@@ -1,0 +1,199 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <MinHook.h>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include "queue.hpp"
+#include "features.hpp"
+#include "../wait/policy.hpp"
+
+bool prepare_save(unsigned char*, unsigned);
+void save_stats(unsigned long long*);
+namespace v3::growth {
+bool prepare(unsigned char*, uint64_t);
+void stats(unsigned long long*);
+void modifier_stats(unsigned long long*);
+void price_stats(unsigned long long*);
+void construction_stats(unsigned long long*);
+}
+namespace v3::pace {
+bool prepare(unsigned char*, uint64_t);
+void stats(unsigned long long*);
+}
+namespace v3::ai {
+bool prepare(unsigned char*, uint64_t, bool);
+void stats(unsigned long long*);
+}
+namespace v3::migration {
+bool prepare(unsigned char*, unsigned, bool);
+#ifdef V3_PROFILE
+void activate_lookup();
+#endif
+void stats(unsigned long long*);
+}
+#ifdef V3_PROFILE
+bool prepare_profile(unsigned char*, unsigned);
+bool prepare_search(unsigned char*, unsigned);
+void search_stats(unsigned long long*);
+#endif
+extern "C" __declspec(dllimport) BOOL WINAPI V3OpenTaskPool();
+extern "C" __declspec(dllimport) void* WINAPI V3TakeTask(void*, size_t, unsigned);
+extern "C" __declspec(dllimport) BOOL WINAPI V3ReturnTask(void*, void*);
+extern "C" __declspec(dllimport) size_t WINAPI V3TaskPoolBytes();
+
+namespace {
+using NotifyBatch = void (WINAPI*)(unsigned char*, int);
+using SignalSlot = void (WINAPI*)(v3::WaitSlot*);
+NotifyBatch original;
+SignalSlot signal_slot;
+unsigned policy;
+std::atomic<unsigned long long> calls{}, signals{}, large_batches{}, waits{};
+v3::wait::Policy wait_policy{};
+using Alloc = void* (WINAPI*)(void*, size_t, unsigned);
+using Free = void (WINAPI*)(void*, void*);
+Alloc allocate_original;
+Free free_original;
+std::atomic<bool> pool_active{};
+
+void* WINAPI allocate_task(void* owner, size_t size, unsigned alignment) {
+    if (pool_active.load(std::memory_order_acquire))
+        if (auto p = V3TakeTask(owner, size, alignment)) return p;
+    return allocate_original(owner, size, alignment);
+}
+
+void WINAPI free_task(void* owner, void* ptr) {
+    if (!V3ReturnTask(owner, ptr)) free_original(owner, ptr);
+}
+
+bool prepare_pool(unsigned char* image) {
+    const unsigned char alloc[] = {0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x6c,0x24,0x10,0x48,0x89,
+        0x74,0x24,0x18,0x48,0x89,0x7c,0x24,0x20,0x41,0x56,0x48,0x83,0xec,0x30,0x45,0x8b,0xf0,
+        0x48,0x8b,0xf2,0x48,0x8b,0xf9};
+    const unsigned char release[] = {0x48,0x85,0xd2,0x0f,0x84,0xc4,0,0,0,0x48,0x89,0x5c,
+        0x24,0x10,0x57,0x48,0x83,0xec,0x20,0x48,0x8b,0xf9};
+    auto methods = reinterpret_cast<void**>(image + 0x4b30798);
+    if (methods[0] != image + 0x3e22c40 || methods[1] != image + 0x3e22d80 ||
+        std::memcmp(methods[0], alloc, sizeof(alloc)) ||
+        std::memcmp(methods[1], release, sizeof(release)) || !V3OpenTaskPool()) return false;
+    // Until all entry points are in place every allocation follows the stock path.
+    return MH_CreateHook(methods[1], reinterpret_cast<void*>(free_task),
+                         reinterpret_cast<void**>(&free_original)) == MH_OK &&
+           MH_CreateHook(methods[0], reinterpret_cast<void*>(allocate_task),
+                         reinterpret_cast<void**>(&allocate_original)) == MH_OK;
+}
+
+template<bool record>
+void WINAPI wait_one(void* handle) {
+    if constexpr (record) waits.fetch_add(1, std::memory_order_relaxed);
+    v3::wait::wait_task(handle, wait_policy);
+}
+
+void WINAPI notify_batch(unsigned char* queue, int requested) {
+    const int count = __atomic_load_n(reinterpret_cast<int*>(queue + 0x18), __ATOMIC_ACQUIRE);
+    auto slots = *reinterpret_cast<v3::WaitSlot**>(queue);
+    if (!slots || count <= 0 || requested <= 0) return original(queue, requested);
+    calls.fetch_add(1, std::memory_order_relaxed);
+    if (requested >= count) large_batches.fetch_add(1, std::memory_order_relaxed);
+    if (policy == 1) return original(queue, requested);
+    const v3::Batch batch{slots, count};
+    unsigned sent = 0;
+    const auto wake = [&](v3::WaitSlot* slot) {
+        signal_slot(slot);
+        ++sent;
+    };
+    auto ring = *reinterpret_cast<unsigned char**>(queue + 0x298);
+    if (policy == 3 && ring) {
+        const auto written = __atomic_load_n(reinterpret_cast<unsigned*>(ring + 0x80), __ATOMIC_ACQUIRE);
+        const auto read = __atomic_load_n(reinterpret_cast<unsigned*>(ring + 0xc0), __ATOMIC_ACQUIRE);
+        batch.notify_pending(requested, static_cast<int>(written - read), wake);
+    } else {
+        batch.notify(requested, wake);
+    }
+    signals.fetch_add(sent, std::memory_order_relaxed);
+}
+} // namespace
+
+// Called once by the verified 1.15.3 host, outside DllMain. No changes to worker
+// creation, task execution, shutdown broadcast, simulation callbacks or mod APIs.
+extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL record) {
+    namespace feature = v3::feature;
+    if (!feature::valid(mode) || mode == feature::memory_only) return FALSE;
+    auto image = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"victoria3.exe"));
+    if (!image) return FALSE;
+    const unsigned char batch_prologue[] = {
+        0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x6c,0x24,0x18,0x56,0x48,
+        0x83,0xec,0x20,0x8b,0x41,0x18,0x48,0x8b,0xf1,0x8b,0xea,0x90};
+    const unsigned char slot_prologue[] = {
+        0x40,0x53,0x48,0x83,0xec,0x20,0x48,0x8b,0xd9,0xe8,0x16,0x21,
+        0x5f,0x00,0x85,0xc0,0x75,0x4d,0x81,0x7b,0x4c,0xff,0xff,0xff,0x7f};
+    const unsigned char wait_prologue[] = {
+        0x40,0x53,0x48,0x83,0xec,0x20,0x48,0x8b,0x59,0x18,0x48,0x85,
+        0xdb,0x74,0x73,0x8b,0x43,0x60,0x83,0xf8,0x02,0x74,0x6b};
+    auto entry = image + 0x3e1f510;
+    auto wait_entry = image + 0x237d440;
+    const unsigned low_mode = static_cast<unsigned>(mode);
+    policy = low_mode & static_cast<unsigned>(feature::batch);
+    if (policy && (std::memcmp(entry, batch_prologue, sizeof(batch_prologue)) ||
+        std::memcmp(image + 0x3e1f700, slot_prologue, sizeof(slot_prologue)))) return FALSE;
+    const bool use_wait = (mode & (feature::wait | feature::quick_wait)) != 0;
+    const auto waiter = record ? wait_one<true> : wait_one<false>;
+    if (use_wait && std::memcmp(wait_entry, wait_prologue, sizeof(wait_prologue))) return FALSE;
+    signal_slot = reinterpret_cast<SignalSlot>(image + 0x3e1f700);
+    if (MH_Initialize() != MH_OK) return FALSE;
+    if (use_wait) wait_policy = v3::wait::calibrate();
+    if (mode & feature::quick_wait) wait_policy = v3::wait::quick(wait_policy);
+    if (
+#ifdef V3_PROFILE
+        !prepare_search(image, low_mode) ||
+        ((mode & feature::timing) && !prepare_profile(image, low_mode)) ||
+#endif
+        !prepare_save(image, low_mode) ||
+        ((mode & feature::pool) && !prepare_pool(image)) ||
+        !v3::growth::prepare(image, mode) ||
+        !v3::pace::prepare(image, mode) ||
+        !v3::ai::prepare(image, mode, record) ||
+        ((mode & (feature::migration | feature::copy_slots)) &&
+            !v3::migration::prepare(image, low_mode, record)) ||
+        (policy && MH_CreateHook(entry, reinterpret_cast<void*>(notify_batch),
+                                 reinterpret_cast<void**>(&original)) != MH_OK) ||
+        (use_wait && MH_CreateHook(wait_entry, reinterpret_cast<void*>(waiter), nullptr) != MH_OK)) {
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
+        // A partially enabled wrapper may still be calling its trampoline.
+        // Restore the entries but keep trampoline storage until process exit.
+        MH_DisableHook(MH_ALL_HOOKS);
+        return FALSE;
+    }
+#ifdef V3_PROFILE
+    v3::migration::activate_lookup();
+#endif
+    if (mode & feature::pool) pool_active.store(true, std::memory_order_release);
+    return TRUE;
+}
+
+extern "C" __declspec(dllexport) void WINAPI V3TaskStats(unsigned long long* out) {
+    out[0] = calls.load(std::memory_order_relaxed);
+    out[1] = signals.load(std::memory_order_relaxed);
+    out[2] = large_batches.load(std::memory_order_relaxed);
+    if (!policy) save_stats(out);
+    out[3] = waits.load(std::memory_order_relaxed);
+    out[4] = wait_policy.cap;
+    out[5] = V3TaskPoolBytes();
+    v3::growth::stats(out + 6);
+    v3::migration::stats(out + 10);
+    v3::growth::modifier_stats(out + 14);
+    v3::growth::price_stats(out + 16);
+#ifdef V3_PROFILE
+    search_stats(out + 16);
+#endif
+}
+
+extern "C" __declspec(dllexport) void WINAPI V3ExtraStats(unsigned long long* out) {
+    v3::pace::stats(out);
+    v3::growth::construction_stats(out + 4);
+    v3::ai::stats(out + 5);
+}

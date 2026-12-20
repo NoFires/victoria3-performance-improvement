@@ -1,0 +1,59 @@
+param([switch]$TaskTiming)
+$ErrorActionPreference = 'Stop'
+Set-Location -LiteralPath $PSScriptRoot
+$toolchain = 'E:\Program\C Compiler\MSYS2\ucrt64\bin'
+$out = 'dist\V3Performance'
+New-Item -ItemType Directory -Force -Path $out, '.local' | Out-Null
+$env:Path = "$toolchain;$env:Path"
+$env:TMP = $env:TEMP = (Resolve-Path .local).Path
+function Build-Target {
+    & "$toolchain\g++.exe" -std=c++20 -O3 -Wall -Wextra -static -s '-Wl,--no-insert-timestamp' @args
+    if ($LASTEXITCODE -ne 0) { throw "Compile failed: $args" }
+}
+Build-Target -shared native/scheduling/worker.cpp '-Wl,--out-implib,.local/scheduler.a' -o "$out\V3Scheduler.dll"
+Build-Target -shared native/memory/options.cpp native/memory/task_objects.cpp '-Wl,--out-implib,.local/memory.a' -o "$out\V3Memory.dll"
+$mh = 'third_party\minhook'
+foreach ($source in 'buffer', 'hook', 'trampoline', 'hde\hde64') {
+    $obj = Split-Path $source -Leaf
+    & "$toolchain\gcc.exe" -O2 -I "$mh\include" -c "$mh\src\$source.c" -o ".local\$obj.o"
+    if ($LASTEXITCODE -ne 0) { throw "MinHook compilation failed: $source" }
+}
+$traceFlags = @()
+$traceSource = @()
+if ($TaskTiming) {
+    $traceFlags = @('-DV3_PROFILE')
+    Build-Target native/profiling/predictions_test.cpp -o .local/predictions_test.exe
+    & .local\predictions_test.exe
+    if ($LASTEXITCODE -ne 0) { throw "Prediction test failed" }
+    $traceSource = @('native/profiling/tasks.cpp', 'native/profiling/handoffs.cpp',
+                     'native/profiling/dispatch.cpp', 'native/profiling/search.cpp',
+                     'native/profiling/calls.cpp', 'native/profiling/stages.cpp',
+                     'native/profiling/ai.cpp')
+}
+Build-Target -shared native/scheduling/tasks.cpp native/scheduling/pace.cpp native/population/parallel.cpp native/population/migration.cpp native/memory/save_capacity.cpp native/ai/fast_paths.cpp @traceFlags @traceSource -I "$mh\include" .local/memory.a .local/buffer.o .local/hook.o .local/trampoline.o .local/hde64.o -luser32 '-Wl,--out-implib,.local/tasks.a' -o "$out\V3TaskQueue.dll"
+Copy-Item -LiteralPath "$mh\LICENSE.txt" -Destination "$out\MinHook-LICENSE.txt"
+Build-Target -shared native/engine.cpp @traceFlags .local/scheduler.a .local/memory.a .local/tasks.a -lcrypt32 -o "$out\V3Performance.dll"
+Build-Target -mwindows -municode native/play.cpp .local/memory.a -lcrypt32 -o "$out\Play.exe"
+Build-Target -shared native/bootstrap/version.cpp -Wno-cast-function-type -o dist/version.dll
+
+Build-Target native/scheduling/integration.cpp .local/scheduler.a -o .local/scheduler_test.exe
+Build-Target native/scheduling/queue_test.cpp @traceFlags -o .local/queue_test.exe
+Build-Target native/scheduling/pace_test.cpp -o .local/pace_test.exe
+Build-Target native/ai/fast_paths_test.cpp -o .local/ai_fast_test.exe
+Build-Target native/wait/test.cpp -o .local/wait_test.exe
+Build-Target native/memory/task_pool_test.cpp -o .local/task_pool_test.exe
+Build-Target native/memory/save_capacity_test.cpp -o .local/save_capacity_test.exe
+Build-Target native/population/growth_test.cpp -o .local/growth_test.exe
+Build-Target native/population/migration_test.cpp -o .local/migration_test.exe
+$env:Path = "$(Resolve-Path $out);$env:Path"
+
+# The population model is an offline correctness test, deliberately excluded from dist.
+Build-Target -shared native/population/module.cpp '-Wl,--out-implib,.local/population.a' -o .local/population.dll
+Build-Target native/population/test.cpp .local/population.a -o .local/population_test.exe
+Build-Target native/pop_test.cpp -o .local/pop_test.exe
+foreach ($test in @('.local\queue_test.exe', '.local\pace_test.exe', '.local\ai_fast_test.exe', '.local\wait_test.exe', '.local\task_pool_test.exe',
+                    '.local\save_capacity_test.exe', '.local\growth_test.exe', '.local\migration_test.exe', '.local\scheduler_test.exe',
+                    '.local\population_test.exe', '.local\pop_test.exe')) {
+    & $test
+    if ($LASTEXITCODE -ne 0) { throw "Test failed: $test" }
+}

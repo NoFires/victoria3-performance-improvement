@@ -1,0 +1,259 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <MinHook.h>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <cwchar>
+#include "features.hpp"
+#include "pace.hpp"
+
+namespace v3::pace {
+namespace {
+using ObjectFn = void (WINAPI*)(unsigned char*);
+using CommandFn = void (WINAPI*)(void*, unsigned, int);
+using SleepFn = void (WINAPI*)(const int64_t*);
+using BeginFn = unsigned char* (WINAPI*)(unsigned char*, unsigned char, unsigned char, const void*);
+
+ObjectFn orig_poll = nullptr;
+CommandFn orig_command = nullptr;
+SleepFn orig_sleep = nullptr;
+ObjectFn orig_graphics = nullptr;
+BeginFn orig_yield_ctor = nullptr;
+
+unsigned char* image = nullptr;
+DWORD self_pid = 0;
+long long hz = 0;
+long long pace_ticks = 0;
+long long last_render_qpc = 0;
+HANDLE wake_session = nullptr;
+HANDLE wake_main = nullptr;
+
+std::atomic<long long> last_dispatch_qpc{};
+std::atomic<unsigned long long> dispatch_seq{};
+std::atomic<unsigned long long> completed_seq{};
+std::atomic<bool> last_pending{};
+std::atomic<bool> pacing_armed{};
+std::atomic<unsigned> idle_skips{};
+
+std::atomic<unsigned long long> frames_paced{};
+std::atomic<unsigned long long> frames_rendered{};
+std::atomic<unsigned long long> wake_hits{};
+std::atomic<unsigned long long> labels_avoided{};
+
+struct Label {
+    const char* text;
+    int length;
+    unsigned char flag;
+};
+
+template<class T>
+T load(const void* p) noexcept {
+    T value;
+    std::memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+long long qpc_now() noexcept {
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    return q.QuadPart;
+}
+
+template<size_t N>
+bool matches(const unsigned char* base, size_t rva, const char (&bytes)[N]) noexcept {
+    return std::memcmp(base + rva, bytes, N - 1) == 0;
+}
+
+unsigned read_pace_ms() noexcept {
+    wchar_t buf[32]{};
+    const DWORD len = GetEnvironmentVariableW(L"V3PERF_PACE_MS", buf, sizeof(buf) / sizeof(*buf));
+    if (!len || len >= sizeof(buf) / sizeof(*buf)) return 50u;
+    if (std::wcsspn(buf, L"0123456789") != len) return 50u;
+    wchar_t* end = nullptr;
+    const unsigned long long val = std::wcstoull(buf, &end, 10);
+    if (!end || *end) return 50u;
+    return clamp_pace_ms(val);
+}
+
+bool has_recent_foreground_input() noexcept {
+    HWND fg = GetForegroundWindow();
+    if (!fg || !IsWindowVisible(fg) || IsIconic(fg)) return false;
+    DWORD fg_pid = 0;
+    GetWindowThreadProcessId(fg, &fg_pid);
+    if (fg_pid != self_pid) return false;
+    LASTINPUTINFO lii{sizeof(lii), 0};
+    if (!GetLastInputInfo(&lii)) return false;
+    return input_is_recent(GetTickCount(), lii.dwTime, 250u);
+}
+
+void WINAPI on_poll(unsigned char* p) {
+    if (__builtin_return_address(0) != image + 0xf9d874 || !p) return orig_poll(p);
+    const int32_t before = load<int32_t>(p + 0xd8);
+    orig_poll(p);
+    const int32_t after = load<int32_t>(p + 0xd8);
+    const uint8_t pending = load<uint8_t>(p + 0x10a);
+    last_pending.store(pending != 0, std::memory_order_relaxed);
+    if (after > before && __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0) {
+        last_dispatch_qpc.store(qpc_now(), std::memory_order_relaxed);
+        dispatch_seq.fetch_add(1, std::memory_order_release);
+        idle_skips.store(0, std::memory_order_relaxed);
+        if (wake_session) SetEvent(wake_session);
+    }
+}
+
+void WINAPI on_command(void* cmd, unsigned id, int nested) {
+    orig_command(cmd, id, nested);
+    if (!nested && (id == 0x308a || id == 0x5b22) &&
+        __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0) {
+        const auto* q = load<const unsigned char*>(image + 0x5c9d6c0);
+        const bool queue_empty = !q || (!load<int32_t>(q + 0x24) &&
+                                        !load<int32_t>(q + 0x0c) &&
+                                        !load<int32_t>(q + 0x6c));
+        if (queue_empty || id == 0x5b22) {
+            completed_seq.store(dispatch_seq.load(std::memory_order_acquire), std::memory_order_release);
+            if (wake_main) SetEvent(wake_main);
+        }
+    }
+}
+
+void WINAPI on_sleep(const int64_t* ms) {
+    if (__builtin_return_address(0) == image + 0x3677837 && ms &&
+        __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0 &&
+        (*ms == 1 || *ms == 5)) {
+        const auto dseq = dispatch_seq.load(std::memory_order_acquire);
+        if (dseq > 0) {
+            completed_seq.store(dseq, std::memory_order_release);
+            if (wake_main) SetEvent(wake_main);
+        }
+        if (pacing_armed.load(std::memory_order_acquire) && wake_session) {
+            const DWORD res = WaitForSingleObject(wake_session, static_cast<DWORD>(*ms));
+            if (res == WAIT_OBJECT_0) {
+                wake_hits.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            if (res == WAIT_TIMEOUT) return;
+        }
+    }
+    orig_sleep(ms);
+}
+
+void WINAPI on_graphics(unsigned char* p) {
+    if (__builtin_return_address(0) != image + 0x36ace86 || !p) return orig_graphics(p);
+    const bool single_player = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0;
+    const auto* app = load<const unsigned char*>(p + 0x28);
+    const bool in_game = app && load<int32_t>(app + 0x588) == 4;
+    const auto* logic = app ? load<const unsigned char*>(app + 0x608) : nullptr;
+    const int speed = logic ? load<int32_t>(logic + 0x70) : -1;
+    const auto* pause_obj = load<const unsigned char*>(image + 0x5c70d28);
+    const bool running = __atomic_load_n(image + 0x5c9d6db, __ATOMIC_RELAXED) != 0 &&
+                         pause_obj && load<uint8_t>(pause_obj + 0x20) == 0;
+    const long long now = qpc_now();
+    const long long ld = last_dispatch_qpc.load(std::memory_order_relaxed);
+    const bool recent_input = (single_player && in_game && running && speed == 4 && ld > 0)
+                                  ? has_recent_foreground_input()
+                                  : false;
+    const bool active = single_player && in_game && running && speed == 4 &&
+                        ld > 0 && now >= ld && (now - ld) < hz;
+    pacing_armed.store(active, std::memory_order_release);
+
+    const PaceState state{
+        single_player, in_game, running, ld > 0, recent_input, speed,
+        now, ld, last_render_qpc, pace_ticks, hz
+    };
+    if (should_pace(state)) {
+        frames_paced.fetch_add(1, std::memory_order_relaxed);
+        const bool in_flight = (completed_seq.load(std::memory_order_acquire) <
+                                dispatch_seq.load(std::memory_order_acquire)) ||
+                               last_pending.load(std::memory_order_relaxed);
+        const unsigned skips = in_flight ? 0u : idle_skips.fetch_add(1, std::memory_order_relaxed);
+        const unsigned wait_ms = compute_wait_ms(now, last_render_qpc, pace_ticks, hz, in_flight, skips);
+        if (wait_ms > 0 && wake_main)
+            MsgWaitForMultipleObjects(1, &wake_main, FALSE, wait_ms, QS_ALLINPUT);
+        return;
+    }
+    idle_skips.store(0, std::memory_order_relaxed);
+    last_render_qpc = now;
+    orig_graphics(p);
+    frames_rendered.fetch_add(1, std::memory_order_relaxed);
+}
+
+unsigned char* WINAPI short_label_begin(unsigned char* p, unsigned char enabled,
+                                        unsigned char limited, const void* label) {
+    if (limited == 1 && label) {
+        const auto site = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) -
+                          reinterpret_cast<uintptr_t>(image);
+        if (site == 0xe6c7d2 || site == 0x147be4a || site == 0x165c77d) {
+            Label empty{};
+            std::memcpy(&empty, label, offsetof(Label, flag) + 1);
+            if (empty.length == 19 && !empty.flag &&
+                reinterpret_cast<uintptr_t>(empty.text) ==
+                    reinterpret_cast<uintptr_t>(image) + 0x4788c30) {
+                empty.length = 0;
+                labels_avoided.fetch_add(1, std::memory_order_relaxed);
+                return orig_yield_ctor(p, enabled, limited, &empty);
+            }
+        }
+    }
+    return orig_yield_ctor(p, enabled, limited, label);
+}
+} // namespace
+
+bool prepare(unsigned char* base, uint64_t mode) {
+    image = base;
+    if (mode & feature::smart_pace) {
+        LARGE_INTEGER freq;
+        if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return false;
+        hz = freq.QuadPart;
+        self_pid = GetCurrentProcessId();
+        const unsigned pace_ms = read_pace_ms();
+        pace_ticks = (hz * static_cast<long long>(pace_ms)) / 1000LL;
+        if (!matches(base, 0xf9ecf0, "\x48\x89\x5c\x24\x18\x55\x56\x57\x48\x8d\x6c\x24\xb9") ||
+            !matches(base, 0xf9d86f, "\xe8\x7c\x14\x00\x00") ||
+            !matches(base, 0xf9ed4d, "\x0f\xb6\x05\x24\xe8\xcf\x04\xa8\xfd") ||
+            !matches(base, 0xf9ed5c, "\x80\x3d\x78\xe9\xcf\x04\x00") ||
+            !matches(base, 0xf9ed7d, "\x48\x8b\x05\x3c\xe9\xcf\x04") ||
+            !matches(base, 0xf9edb4, "\x48\x8b\x05\x6d\x1f\xcd\x04\x80\x78\x20\x00\x0f") ||
+            !matches(base, 0xf9ee09, "\x8b\x70\x08\x39\xb3\xd8\x00\x00\x00") ||
+            !matches(base, 0xf9eead, "\x89\xbb\xd0\x00\x00\x00\x89\xb3\xd8\x00\x00\x00") ||
+            !matches(base, 0x1097c70, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x55\x57\x41\x54\x41\x56") ||
+            !matches(base, 0x6c2360, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x57\x48\x83\xec\x20") ||
+            !matches(base, 0x3677832, "\xe8\x29\xab\x04\xfd\xb0\x01") ||
+            !matches(base, 0x23dc8b0, "\x48\x89\x5c\x24\x18\x55\x56\x57\x41\x56\x41\x57\x48\x81\xec\xb0") ||
+            !matches(base, 0x36ace83, "\xff\x50\x20\x48\x8b\x9e\x18\x05\x00\x00")) return false;
+        wake_session = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        wake_main = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!wake_session || !wake_main) return false;
+        if (MH_CreateHook(base + 0xf9ecf0, reinterpret_cast<void*>(on_poll),
+                          reinterpret_cast<void**>(&orig_poll)) != MH_OK ||
+            MH_CreateHook(base + 0x1097c70, reinterpret_cast<void*>(on_command),
+                          reinterpret_cast<void**>(&orig_command)) != MH_OK ||
+            MH_CreateHook(base + 0x6c2360, reinterpret_cast<void*>(on_sleep),
+                          reinterpret_cast<void**>(&orig_sleep)) != MH_OK ||
+            MH_CreateHook(base + 0x23dc8b0, reinterpret_cast<void*>(on_graphics),
+                          reinterpret_cast<void**>(&orig_graphics)) != MH_OK) return false;
+    }
+    if (mode & feature::release_short_label) {
+        const unsigned char ctor[] = {0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x74,0x24,0x18,
+            0x48,0x89,0x4c,0x24,0x08,0x57,0x48,0x83,0xec,0x20,0x41,0x0f,0xb6,0xd8};
+        const unsigned char gate[] = {0x84,0xdb,0x74,0x10,0x48,0x63,0x05,0x1a,0x80,0xfc,
+            0x03,0x48,0x3b,0xc8,0x0f,0x8c,0x8c,0,0,0};
+        if (std::memcmp(base + 0x147bb50, ctor, sizeof(ctor)) ||
+            std::memcmp(base + 0x147bc0b, gate, sizeof(gate)) ||
+            std::memcmp(base + 0xe6c7cd, "\xe8\x7e\xf3\x60\0\x48\x8d\x4d\xa7\xe8\xf5\xf4\x60\0", 14) ||
+            MH_CreateHook(base + 0x147bb50, reinterpret_cast<void*>(short_label_begin),
+                          reinterpret_cast<void**>(&orig_yield_ctor)) != MH_OK) return false;
+    }
+    return true;
+}
+
+void stats(unsigned long long* out) {
+    out[0] = frames_paced.load(std::memory_order_relaxed);
+    out[1] = frames_rendered.load(std::memory_order_relaxed);
+    out[2] = wake_hits.load(std::memory_order_relaxed);
+    out[3] = labels_avoided.load(std::memory_order_relaxed);
+}
+
+} // namespace v3::pace

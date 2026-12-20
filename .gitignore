@@ -1,0 +1,11 @@
+.local/
+.agents/
+.codex/
+dist/
+handoff/
+__pycache__/
+*.pyc
+*.o
+*.a
+*.exe
+*.dll

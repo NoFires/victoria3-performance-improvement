@@ -1,0 +1,79 @@
+#pragma once
+
+#include <cstdint>
+
+// Stable selection bits for comparisons of individual 1.15.3 engine paths.
+// These select implementations, never the number of game workers.
+namespace v3::feature {
+constexpr uint64_t batch = 3; // 1 observes, 2 coalesces, 3 considers the shared ring.
+constexpr uint64_t wait = 4;
+constexpr uint64_t pool = 8;
+constexpr uint64_t growth = 16;
+constexpr uint64_t init_rows = 32;
+constexpr uint64_t memory_only = 64;
+constexpr uint64_t timing = 128;
+constexpr uint64_t migration = 256;
+constexpr uint64_t render_budget = 512;
+constexpr uint64_t short_label = 1024;
+constexpr uint64_t copy_slots = 2048;
+constexpr uint64_t wake = 4096;
+constexpr uint64_t pulse_filter = 8192;
+constexpr uint64_t quick_wait = 16384;
+constexpr uint64_t modifiers = 32768;
+constexpr uint64_t observe_search = 65536;
+constexpr uint64_t pause_search = 131072;
+constexpr uint64_t observe_calls = 262144;
+constexpr uint64_t trivial_action = 524288;
+constexpr uint64_t observe_save = 1048576;
+constexpr uint64_t compact_save = 2097152;
+constexpr uint64_t fast_rate = 4194304;
+constexpr uint64_t country_grain = 8388608;
+constexpr uint64_t audit_lookup = 16777216;
+constexpr uint64_t direct_lookup = 33554432;
+constexpr uint64_t audit_distance = 67108864;
+constexpr uint64_t fast_distance = 134217728;
+constexpr uint64_t pricing_grain = 268435456;
+constexpr uint64_t adaptive_search = 536870912;
+constexpr uint64_t widget_counts = 1073741824;
+constexpr uint64_t market_grain = 1ULL << 31;
+constexpr uint64_t smart_pace = 1ULL << 32;
+constexpr uint64_t release_short_label = 1ULL << 33;
+constexpr uint64_t construction_grain = 1ULL << 34;
+constexpr uint64_t diplomacy_fast = 1ULL << 35;
+constexpr uint64_t fast_isqrt = 1ULL << 36;
+constexpr uint64_t search = observe_search | pause_search | adaptive_search;
+constexpr uint64_t player = wait | copy_slots | modifiers | compact_save |
+                            pricing_grain | market_grain |
+                            smart_pace | release_short_label | construction_grain |
+                            diplomacy_fast | fast_isqrt;
+
+constexpr bool valid(uint64_t mode) {
+    constexpr uint64_t needs_timer = render_budget | short_label | wake | observe_calls |
+                                     trivial_action | observe_save | pulse_filter | fast_rate |
+                                     country_grain | audit_lookup | direct_lookup | audit_distance | fast_distance |
+                                     widget_counts;
+    constexpr uint64_t diagnostic = timing | needs_timer | search;
+    constexpr uint64_t tasks = batch | wait | pool | growth | init_rows | migration |
+                               copy_slots | quick_wait | modifiers | pricing_grain | market_grain | compact_save |
+                               smart_pace | release_short_label | construction_grain |
+                               diplomacy_fast | fast_isqrt;
+    if (mode == memory_only) return true;
+    if (!mode || (mode & ~(tasks | diagnostic))) return false;
+    if ((mode & needs_timer) && !(mode & timing)) return false;
+    if ((mode & timing) && (mode & (smart_pace | release_short_label))) return false;
+    if ((mode & observe_calls) && (mode & (construction_grain | diplomacy_fast | fast_isqrt))) return false;
+    if ((mode & (trivial_action | pulse_filter | fast_rate | country_grain |
+                 audit_distance | fast_distance | widget_counts)) && !(mode & observe_calls)) return false;
+    if ((mode & (audit_lookup | direct_lookup)) && !(mode & copy_slots)) return false;
+    if ((mode & (audit_lookup | direct_lookup)) == (audit_lookup | direct_lookup)) return false;
+    if ((mode & audit_distance) && (mode & fast_distance)) return false;
+    if ((mode & observe_save) && (mode & compact_save)) return false;
+    if ((mode & wait) && (mode & quick_wait)) return false;
+    const uint64_t retry = mode & search;
+    if (retry && (retry & (retry - 1))) return false;
+#ifndef V3_PROFILE
+    if (mode & diagnostic) return false;
+#endif
+    return true;
+}
+} // namespace v3::feature

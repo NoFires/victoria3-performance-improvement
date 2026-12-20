@@ -1,0 +1,166 @@
+"""Compare two completed Victoria 3 runs, including the actual mod load and binding errors."""
+
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+
+from benchmark import fixture_save, measure, state_digest, window
+from v3 import EXE_HASH, digest
+
+
+def conditions(meta):
+    args = meta['command'][1:]
+    if sum(arg.startswith('-userdir=') for arg in args) != 1 or '-nographics' in args:
+        raise ValueError('Expected an isolated, rendered game')
+    return [arg for arg in args if not arg.startswith('-userdir=')], meta.get('settings_sha256')
+
+
+def engine_proof(meta, records):
+    mode = meta.get('task_mode', 0)
+    if not records or int(records[0][0]) != meta['pid']:
+        raise ValueError('Missing engine evidence or PID mismatch')
+    if not mode:
+        valid_sizes = (8,)
+    elif mode >> 32:
+        valid_sizes = (38,)
+    else:
+        valid_sizes = (32, 38)
+    if any(len(r) not in valid_sizes or int(r[0]) != meta['pid'] for r in records):
+        raise ValueError('Missing engine evidence or PID mismatch')
+    last = records[-1]
+    out = dict(max_ideal_cores=max(int(r[3]) for r in records),
+               image_base=records[0][2], memory_readback=last[4:8])
+    if not out['max_ideal_cores'] or out['memory_readback'] != ['1', '0', '10', '100']:
+        raise ValueError('Failed to verify active scheduler or allocator options')
+    if mode:
+        files = meta.get('files_verified', {})
+        expected = {'version.dll'} | {str(Path('V3Performance') / name) for name in (
+            'V3Performance.dll', 'V3TaskQueue.dll', 'V3Scheduler.dll', 'V3Memory.dll',
+            'Play.exe', 'MinHook-LICENSE.txt')}
+        if (set(files) != expected or not all(re.fullmatch('[a-f0-9]{64}', h) for h in files.values())
+                or files[str(Path('V3Performance/V3TaskQueue.dll'))] != meta.get('queue_sha256')):
+            raise ValueError('Incomplete or inconsistent installed module hashes')
+        if any(int(r[8]) != mode for r in records):
+            raise ValueError('Unexpected scheduler mode')
+        out.update(task_mode=mode, waits=int(last[12]), pause_cap=int(last[13]),
+                   migration_skipped=int(last[20]), copied_tables=int(last[21]))
+        if mode & (4 | 16384) and (out['waits'] <= 0 or out['pause_cap'] not in (32, 64, 128, 256, 512)):
+            raise ValueError('Task wait path not verified')
+        if mode & (256 | 2048) and not 0 < out['migration_skipped'] <= int(last[19]):
+            raise ValueError('Migration copy path not verified')
+        if mode & 2048 and out['copied_tables'] <= 0:
+            raise ValueError('Native table layout reuse not verified')
+        if mode & 2097152 and not mode & 3:
+            count, old, new = map(int, last[9:12])
+            if not ((count == old == new == 0) or (count > 0 and old > new > 0)):
+                raise ValueError('Invalid ZIP buffer counters')
+            if count and '-debug_mode' in meta.get('command', []):
+                raise ValueError('Unexpected buffer change on a text save')
+            out.update(save_compactions=count, buffer_bytes_avoided=old-new)
+        if mode & 32768:
+            out['modifier_changes'] = int(last[24])
+            if out['modifier_changes'] <= 0:
+                raise ValueError('Modifier range adjustment not verified')
+        if mode & 268435456:
+            out.update(price_passes=int(last[25]), price_changes=int(last[26]))
+            if not 0 < out['price_changes'] <= out['price_passes']:
+                raise ValueError('State pricing range adjustment not verified')
+        if mode & 2147483648:
+            out['market_changes'] = int(last[27])
+            if out['market_changes'] <= 0:
+                raise ValueError('Market range adjustment not verified')
+        if len(last) == 38:
+            out.update(frames_paced=int(last[32]), frames_rendered=int(last[33]),
+                       wake_hits=int(last[34]), labels_avoided=int(last[35]),
+                       construction_changes=int(last[36]), diplo_fast_hits=int(last[37]))
+            if mode & (1 << 32) and (out['frames_paced'] <= 0 or out['frames_rendered'] <= 0 or out['wake_hits'] <= 0):
+                raise ValueError('Smart pacing or session wakeup not verified')
+            if mode & (1 << 33) and out['labels_avoided'] <= 0:
+                raise ValueError('Short label allocation avoidance not verified')
+            if mode & (1 << 34) and out['construction_changes'] <= 0:
+                raise ValueError('Construction range adjustment not verified')
+            if mode & (1 << 35) and out['diplo_fast_hits'] <= 0:
+                raise ValueError('Diplomacy fast path not verified')
+    return out
+
+
+def inspect_run(folder):
+    meta = json.loads((folder / 'run.json').read_text())
+    if meta.get('exit_code', 0) != 0:
+        raise ValueError('Game did not exit cleanly')
+    if (folder / 'mods-changed.txt').exists():
+        raise ValueError('Mod files changed while testing')
+    year = meta.get('year', 1894)
+    month = meta.get('month', 1)
+    _, expected = fixture_save(year, month)
+    start, checkpoint, until = window(year, month)
+    if (meta['exe_sha256'] != EXE_HASH or meta['save_sha256'] != expected or
+            digest(folder / 'save games/input.v3') != expected or
+            f'-run_until={until}' not in meta['command']):
+        raise ValueError('Unexpected game build or input')
+    debug = '\n'.join(p.read_text('utf8', errors='replace') for p in (folder / 'logs').glob('debug*.log'))
+    mods = re.findall(r'^(Naval Treaty Expanded|Iron & Steam: Naval Overhaul)\|(.+)$', debug, re.M)
+    if [m[0] for m in mods] != ['Naval Treaty Expanded', 'Iron & Steam: Naval Overhaul']:
+        raise ValueError('Required naval mods missing or loaded out of order')
+    if 'Quit: Quit from inside game' not in debug:
+        raise ValueError('Incomplete run')
+    errors = Counter()
+    for file in (folder / 'logs').glob('error*.log'):
+        for line in file.read_text('utf8', errors='replace').splitlines():
+            errors[re.sub(r'^\[\d+:\d+:\d+\]', '', line)] += 1
+    stats = measure(folder, start)
+    if 'gfx_vk_master_context.cpp' in debug and 'Selected device:' in debug:
+        stats['renderer'] = 'Vulkan'
+    elif 'gfx_dx11_master_context.cpp' in debug and 'Selected adapter:' in debug:
+        stats['renderer'] = 'DX11'
+    stats.update(pid=meta['pid'], run=folder.name, year=year, month=month, mods=mods,
+                 mods_sha256=meta.get('mods_sha256'),
+                 workers=re.findall(r'Spawning (\d+ [a-z ]+) worker threads', debug),
+                 state_sha256=state_digest(folder / 'save games/autosave.v3', checkpoint),
+                 missing_functions=sum(n for line, n in errors.items() if 'Could not find data system function' in line),
+                 assertions=sum(n for line, n in errors.items() if 'Assertion failed:' in line))
+    stats['simulation_sha256'] = stats['state_sha256']
+    if year in (1902, 1908) and month == 1:
+        stats['simulation_sha256'] = state_digest(folder / 'save games/autosave.v3', checkpoint, war_check=True)
+    if meta['allocator']:
+        records = [row.split(',') for row in (folder / 'engine.csv').read_text().splitlines()]
+        stats.update(engine_proof(meta, records))
+    return stats, errors
+
+
+def compare(base, candidate):
+    conditions_a, conditions_b = (conditions(json.loads((d / 'run.json').read_text()))
+                                  for d in (base, candidate))
+    if conditions_a != conditions_b:
+        raise ValueError('Different benchmark commands or settings')
+    a, before = inspect_run(base)
+    b, after = inspect_run(candidate)
+    if not a.get('renderer') or a['renderer'] != b.get('renderer'):
+        raise ValueError('Different or unverified graphics backends')
+    if a['mods'] != b['mods'] or (base / 'content_load.json').read_bytes() != (candidate / 'content_load.json').read_bytes():
+        raise ValueError('Mod load differs')
+    if 'max_ideal_cores' in a or 'max_ideal_cores' not in b:
+        raise ValueError('Expected baseline then tuned run')
+    if a['mods_sha256'] != b['mods_sha256']:
+        raise ValueError('Different mod contents')
+    if a['workers'] != b['workers']:
+        raise ValueError('Different worker counts')
+    return dict(baseline=a, tuned=b, same_save_state=a['state_sha256'] == b['state_sha256'],
+                same_simulation=a['simulation_sha256'] == b['simulation_sha256'],
+                speedup=round(a['seconds']/b['seconds'], 4),
+                private_pct=round(100*(b['private_mib']/a['private_mib']-1), 2),
+                working_set_pct=round(100*(b['working_set_mib']/a['working_set_mib']-1), 2),
+                added_errors=after-before, removed_errors=before-after)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('base', type=Path)
+    parser.add_argument('tuned', type=Path)
+    args = parser.parse_args()
+    result = compare(args.base, args.tuned)
+    print(json.dumps(result, indent=2))
+    if not result['same_simulation'] or result['added_errors'] or result['removed_errors']:
+        raise SystemExit(1)
