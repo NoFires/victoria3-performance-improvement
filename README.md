@@ -94,3 +94,7 @@ $python = 'E:\Program\Python\Anaconda3\python.exe'
 ./.local/pop_test.exe
 ./.local/pop_test.exe .local/pops.bin 4 501
 ```
+
+## 许可协议
+
+本项目源码采用 **MIT + NO CLAUDE License（MITNC-1.0 / MITNA，`LicenseRef-MITNC-1.0`）**，见 [LICENSE](LICENSE)（因针对特定主体设限，属源码可用协议而非 OSI 开源协议）。`third_party/minhook` 保留其原有 BSD-2-Clause 许可，见 [MinHook LICENSE](third_party/minhook/LICENSE.txt)。
