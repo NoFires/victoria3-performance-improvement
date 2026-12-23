@@ -1,0 +1,79 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+namespace v3::map_opt {
+
+struct NavalSideKey {
+    uintptr_t side = 0;
+    uintptr_t battle = 0;
+    uint64_t cmd_epoch = 0;
+    uint32_t logic_ver = 0;
+    uint8_t side_index = 0;
+    uint8_t valid = 0;
+};
+
+class NavalSideCache {
+public:
+    static constexpr size_t kSize = 64;
+    static constexpr size_t kMask = kSize - 1;
+    static constexpr size_t kWays = 4;
+
+    bool is_synced(uintptr_t side, uintptr_t battle, uint8_t side_index,
+                   uint32_t logic_ver, uint64_t cmd_epoch) const noexcept {
+        const size_t base = hash(side, side_index) & kMask;
+        for (size_t i = 0; i < kWays; ++i) {
+            const auto& e = entries_[(base + i) & kMask];
+            if (e.valid && e.side == side && e.battle == battle &&
+                e.side_index == side_index && e.logic_ver == logic_ver &&
+                e.cmd_epoch == cmd_epoch) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void mark_synced(uintptr_t side, uintptr_t battle, uint8_t side_index,
+                     uint32_t logic_ver, uint64_t cmd_epoch) noexcept {
+        const size_t base = hash(side, side_index) & kMask;
+        for (size_t i = 0; i < kWays; ++i) {
+            auto& e = entries_[(base + i) & kMask];
+            if (!e.valid || (e.side == side && e.side_index == side_index)) {
+                e = NavalSideKey{side, battle, cmd_epoch, logic_ver, side_index, 1};
+                return;
+            }
+        }
+        // Evict one slot in the 4-way window when saturated.
+        const size_t victim = (base + (evict_cursor_++ & (kWays - 1))) & kMask;
+        entries_[victim] = NavalSideKey{side, battle, cmd_epoch, logic_ver, side_index, 1};
+    }
+
+    void clear() noexcept {
+        entries_.fill(NavalSideKey{});
+        evict_cursor_ = 0;
+    }
+
+private:
+    static constexpr size_t hash(uintptr_t side, uint8_t side_index) noexcept {
+        uintptr_t x = (side >> 4) ^ (static_cast<uintptr_t>(side_index) * 0x9e3779b9ULL);
+        x ^= x >> 16;
+        x *= 0x7feb352dULL;
+        x ^= x >> 15;
+        return static_cast<size_t>(x);
+    }
+
+    std::array<NavalSideKey, kSize> entries_{};
+    size_t evict_cursor_ = 0;
+};
+
+constexpr bool is_height_dormant(bool cam_valid, float cam_h, float cutoff, bool strict_gt) noexcept {
+    if (!cam_valid || !(cutoff > 0.0f) || !(cam_h == cam_h)) return false;
+    return strict_gt ? (cam_h > cutoff) : (cam_h >= cutoff);
+}
+
+bool prepare(unsigned char* base, uint64_t mode);
+void stats(unsigned long long* out);
+
+} // namespace v3::map_opt

@@ -147,10 +147,11 @@ class MeasureTest(unittest.TestCase):
         row[9:12] = ['0'] * 3
         self.assertEqual(compare.engine_proof(meta, [row])['save_compactions'], 0)
 
-        full_mode = v3.TASK_MODE
-        meta['task_mode'] = full_mode
+        legacy_mode = (4 | 2048 | 32768 | 2097152 | 268435456 | 2147483648 |
+                       (1 << 32) | (1 << 33) | (1 << 34) | (1 << 35) | (1 << 36))
+        meta['task_mode'] = legacy_mode
         row38 = row + ['120', '40', '100', '500', '18', '250']
-        row38[8] = str(full_mode)
+        row38[8] = str(legacy_mode)
         row38[24] = '15'
         row38[27] = '70'
         proof = compare.engine_proof(meta, [row38])
@@ -159,12 +160,34 @@ class MeasureTest(unittest.TestCase):
                           proof['construction_changes'], proof['diplo_fast_hits']),
                          (15, 120, 40, 100, 500, 18, 250))
         with self.assertRaises(ValueError):
-            compare.engine_proof(meta, [row[:8] + [str(full_mode)] + row[9:]])
+            compare.engine_proof(meta, [row[:8] + [str(legacy_mode)] + row[9:]])
         for idx in (24, 32, 33, 34, 35, 36, 37):
             bad = row38.copy()
             bad[idx] = '0'
             with self.assertRaises(ValueError):
                 compare.engine_proof(meta, [bad])
+
+        full_mode = v3.TASK_MODE
+        meta['task_mode'] = full_mode
+        row44 = row38 + ['900', '120', '45', '800', '0', '0']
+        row44[8] = str(full_mode)
+        proof44 = compare.engine_proof(meta, [row44])
+        self.assertEqual((proof44['yield_fast_skips'], proof44['naval_opt_skips'],
+                          proof44['map430_opt_skips'], proof44['marker_diff_hits'],
+                          proof44['gui_cache_hits'], proof44['gui_cache_misses']),
+                         (900, 120, 45, 800, 0, 0))
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [row38[:8] + [str(full_mode)] + row38[9:]])
+        for idx in (38, 41):
+            bad = row44.copy()
+            bad[idx] = '0'
+            with self.assertRaises(ValueError):
+                compare.engine_proof(meta, [bad])
+        bad_map = row44.copy()
+        bad_map[39] = '0'
+        bad_map[40] = '0'
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [bad_map])
 
     def test_compare_conditions(self):
         a = dict(command=['victoria3.exe', '-userdir=A', '-handsoff'], settings_sha256='a')

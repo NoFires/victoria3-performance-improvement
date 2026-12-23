@@ -33,8 +33,23 @@ static_assert(v3::feature::valid(v3::feature::release_short_label));
 static_assert(v3::feature::valid(v3::feature::construction_grain));
 static_assert(v3::feature::valid(v3::feature::diplomacy_fast));
 static_assert(v3::feature::valid(v3::feature::fast_isqrt));
-static_assert(!v3::feature::valid(1ULL << 37));
+static_assert(v3::feature::valid(v3::feature::yield_fast_skip));
+static_assert(v3::feature::valid(v3::feature::smart_pace | v3::feature::smart_lock_gate));
+static_assert(!v3::feature::valid(v3::feature::smart_lock_gate));
+static_assert(v3::feature::valid(v3::feature::map_diorama_opt));
+static_assert(v3::feature::valid(v3::feature::marker_diff_fast));
+static_assert(v3::feature::valid(v3::feature::military_gui_cache));
+static_assert(!v3::feature::valid(1ULL << 43));
 #ifdef V3_PROFILE
+static_assert(v3::feature::valid(v3::feature::player | v3::feature::opt_probe));
+static_assert(v3::feature::valid(v3::feature::player | v3::feature::yield_fast_skip |
+                                 v3::feature::smart_lock_gate | v3::feature::marker_diff_fast |
+                                 v3::feature::opt_probe));
+static_assert(!v3::feature::valid(v3::feature::timing | v3::feature::opt_probe));
+static_assert(!v3::feature::valid(v3::feature::opt_probe | v3::feature::map_diorama_opt));
+static_assert(!v3::feature::valid(v3::feature::opt_probe | v3::feature::military_gui_cache));
+static_assert(!v3::feature::valid(v3::feature::timing | v3::feature::yield_fast_skip));
+static_assert(!v3::feature::valid(v3::feature::timing | v3::feature::smart_pace | v3::feature::smart_lock_gate));
 static_assert(!v3::feature::valid(v3::feature::timing | v3::feature::smart_pace));
 static_assert(!v3::feature::valid(v3::feature::timing | v3::feature::release_short_label));
 static_assert(!v3::feature::valid(v3::feature::timing | v3::feature::observe_calls | v3::feature::construction_grain));
@@ -51,6 +66,8 @@ static_assert(v3::feature::valid(v3::feature::pulse_filter | v3::feature::fast_r
                                  v3::feature::observe_calls | v3::feature::timing));
 static_assert(v3::feature::valid(v3::feature::wake | v3::feature::timing));
 #else
+static_assert(!v3::feature::valid(v3::feature::player | v3::feature::opt_probe));
+static_assert(!v3::feature::valid(v3::feature::opt_probe));
 static_assert(!v3::feature::valid(v3::feature::adaptive_search));
 static_assert(!v3::feature::valid(v3::feature::timing));
 #endif

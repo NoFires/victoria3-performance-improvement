@@ -23,10 +23,12 @@ def engine_proof(meta, records):
         raise ValueError('Missing engine evidence or PID mismatch')
     if not mode:
         valid_sizes = (8,)
+    elif mode >> 38:
+        valid_sizes = (44,)
     elif mode >> 32:
-        valid_sizes = (38,)
+        valid_sizes = (38, 44)
     else:
-        valid_sizes = (32, 38)
+        valid_sizes = (32, 38, 44)
     if any(len(r) not in valid_sizes or int(r[0]) != meta['pid'] for r in records):
         raise ValueError('Missing engine evidence or PID mismatch')
     last = records[-1]
@@ -71,7 +73,7 @@ def engine_proof(meta, records):
             out['market_changes'] = int(last[27])
             if out['market_changes'] <= 0:
                 raise ValueError('Market range adjustment not verified')
-        if len(last) == 38:
+        if len(last) >= 38:
             out.update(frames_paced=int(last[32]), frames_rendered=int(last[33]),
                        wake_hits=int(last[34]), labels_avoided=int(last[35]),
                        construction_changes=int(last[36]), diplo_fast_hits=int(last[37]))
@@ -83,6 +85,16 @@ def engine_proof(meta, records):
                 raise ValueError('Construction range adjustment not verified')
             if mode & (1 << 35) and out['diplo_fast_hits'] <= 0:
                 raise ValueError('Diplomacy fast path not verified')
+        if len(last) == 44:
+            out.update(yield_fast_skips=int(last[38]), naval_opt_skips=int(last[39]),
+                       map430_opt_skips=int(last[40]), marker_diff_hits=int(last[41]),
+                       gui_cache_hits=int(last[42]), gui_cache_misses=int(last[43]))
+            if mode & (1 << 38) and out['yield_fast_skips'] <= 0:
+                raise ValueError('Yield fast-skip path not verified')
+            if mode & (1 << 40) and (out['naval_opt_skips'] + out['map430_opt_skips']) <= 0:
+                raise ValueError('Map diorama optimization not verified')
+            if mode & (1 << 41) and out['marker_diff_hits'] <= 0:
+                raise ValueError('Marker diff fast path not verified')
     return out
 
 

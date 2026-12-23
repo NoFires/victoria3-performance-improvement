@@ -1,10 +1,10 @@
 # V3 Performance · Windows x64 实验版
 
-面向本机 Victoria 3 1.15.3 的单机线程调度、五速智能渲染节流与分配器优化实验。极限目标为五速推进吞吐量提高到原来的 10 倍、私有提交量和工作集降到 10%。**2026-12-20 ABBA 实测：1894 档提速 `1.435×`（`+43.5%`）、总 CPU 周期 `-18.7%`、私有提交 `-1.22%`；1902 战时档提速 `1.294×`（`+29.4%`）、总 CPU 周期 `-18.17%`、私有提交 `-0.97%`；尚未达到 10 倍极限目标。** 见 [测试记录](RESULTS.md)。
+面向本机 Victoria 3 1.15.3 的单机线程调度、五速智能渲染节流与分配器优化实验。极限目标为五速推进吞吐量提高到原来的 10 倍、私有提交量和工作集降到 10%。**2026-12-23 ABBA 实测（15 项生产特性）：1894 档提速 `1.387×`（`27.826 s → 20.060 s`）、总 CPU 周期 `-18.33%`（`412.98 G`）、私有提交 `-0.30%`；1902 战时档提速 `1.425×`（`35.784 s → 25.111 s`）、总 CPU 周期 `-23.04%`（`512.96 G`）、私有提交 `-0.95%`、工作集 `-5.68%`；尚未达到 10 倍极限目标。** 见 [测试记录](RESULTS.md)。
 
 ## 启动和撤回
 
-预编译安装：从 [GitHub Releases](https://github.com/NoFires/victoria3-performance-improvement/releases) 下载 `V3Performance-v0.1.0-win64-v3-1.15.3.zip`，将 `version.dll` 和 `V3Performance/` 直接解压到游戏目录 `Victoria 3\binaries\` 下，通过 `binaries\V3Performance\Play.exe` 启动即可（普通启动仍只转发系统 `version.dll`）。
+预编译安装：从 [GitHub Releases](https://github.com/NoFires/victoria3-performance-improvement/releases) 下载 `V3Performance-v0.2.0-win64-v3-1.15.3.zip`，将 `version.dll` 和 `V3Performance/` 直接解压到游戏目录 `Victoria 3\binaries\` 下，通过 `binaries\V3Performance\Play.exe` 启动即可（普通启动仍只转发系统 `version.dll`）。
 
 文件安装到游戏的 `binaries` 目录。正常启动时 `version.dll` 只转发原有 17 个 Windows 版本查询导出，CPU 和内存策略保持游戏默认。通过 Play 启动时才从固定子目录启动性能模块。
 
@@ -15,7 +15,7 @@
 | `version.dll` | 系统版本查询转发，仅在 victoria3.exe 下启动固定的性能模块 |
 | `V3Performance/V3Performance.dll` | 核对 EXE 大小及 SHA-256，启用 64 位特性掩码，按秒采样调度，基准测试时通过 `V3TaskStats` 与 `V3ExtraStats` 记录回读结果 |
 | `V3Performance/V3Scheduler.dll` | 采样忙线程，动态匹配可用物理核，更新 Windows 首选处理器提示。线程不再繁忙时恢复原提示 |
-| `V3Performance/V3TaskQueue.dll` | 校验内部调用和指令签名，接入五速无输入智能渲染节流与主/会话双向事件唤醒（`smart_pace`，默认 50 ms / 20 Hz，可用 `V3PERF_PACE_MS` 在 `0..100` ms 调整；前台鼠标/键盘输入 `<0.1 ms` 立即恢复原生帧率）、任务等待、短标签零分配（`release_short_label`）、人口迁移临时表复用（`copy_slots`）、修正节点/价格/市场/建造队列细分粒度（`modifiers`、`pricing_grain`、`market_grain`、`construction_grain`）、压缩存档预留优化（`compact_save`）、外交条件零分配快路径（`diplomacy_fast`）及 MXCSR 精确 SSE2 整数开方（`fast_isqrt`） |
+| `V3Performance/V3TaskQueue.dll` | 校验内部调用和指令签名，接入五速无输入智能渲染节流与主/会话双向事件唤醒（`smart_pace`，默认 50 ms / 20 Hz，可用 `V3PERF_PACE_MS` 在 `0..100` ms 调整；前台鼠标/键盘输入 `<0.1 ms` 立即恢复原生帧率）、任务等待、短标签零分配（`release_short_label`）、11 处自愿让锁无操作快跳（`yield_fast_skip`）、零视觉损失的远景/迷雾海战与地图实体休眠及同 tick 去重（`map_diorama_opt`）、59 处平坦列表标记差集快路径（`marker_diff_fast`）、4 处未缓存军事 GUI 查询按版本缓存（`military_gui_cache`）、人口迁移临时表复用（`copy_slots`）、修正节点/价格/市场/建造队列细分粒度（`modifiers`、`pricing_grain`、`market_grain`、`construction_grain`）、压缩存档预留优化（`compact_save`）、外交条件零分配快路径（`diplomacy_fast`）及 MXCSR 精确 SSE2 整数开方（`fast_isqrt`） |
 | `V3Performance/V3Memory.dll` | 由 Play 在游戏启动前设置 mimalloc 按需提交和回收延迟。提供小作业对象池实验及基准回读接口 |
 | `V3Performance/Play.exe` | 为新进程启用实验功能。转交游戏参数，清除继承的探针和跟踪路径，保留原生线程池及画质 |
 | `V3Performance/MinHook-LICENSE.txt` | [MinHook 1.3.4](https://github.com/TsudaKageyu/minhook/tree/v1.3.4) 的许可声明 |
@@ -45,6 +45,10 @@
 | `0x15B96B0`、`0x14B0CA0`、`0x14B0F00`、`0x99B360`、`0x99C180`–`0x99CD60` | 分别对应修正节点、州价格、市场刷新、国家计数与 6 轮建造队列缓存并行分发粒度调整，不改变作业总数、回调顺序或归并逻辑 |
 | `0x17B3E40` | `diplomacy_fast`：来自 `0x15EBC00` 且无解释文本、初始结果全零、位掩码 `<=31` 时消除 784 字节临时哈希表分配，谓词 1–4 仍按原序委托原生辅助函数 |
 | `0x3E5F330` | `fast_isqrt`：在 `_MM_MASK_INEXACT` 屏蔽时用 SSE2 `sqrtsd` + 1 位校正替代整数除法迭代，保留完整 MXCSR 语义与未屏蔽回退 |
+| `0x147BE00`、`0x147BB50` | `yield_fast_skip`：在 `0x5C403CD==0` 或 `0x543A574==0` 时跳过 `RenderFrameIfNeeded`；并在全部 11 处自愿让锁点 `enabled==0 && limited==1` 时直接初始化 `0x147BCD0` 所需的 5 个字段（`p[0]`、`p[0x48]`、`p[0x50]`、SSO `size`/`cap`），避免无效构造与字符串拷贝 |
+| `0x282A600`、`0x28A3EC0`、`0x28B81A0` | `map_diorama_opt`：零模型损失的远景/实时迷雾休眠与同 tick 去重（`0x28A3EC0` 仅在单机 `update==1` 且高于 `0x5C412E4` 舰队视距或处于实时 FoW 迷雾时跳过且不更新去重槽位；`0x28B81A0` 在 `cam_h >= 0x5C4184C` 时延后重建，拉近镜头当帧即刻同步恢复全部 3D 模型与挂件） |
+| `0x25404A0` 等 59 处 | `marker_diff_fast`：仅限经完整 16 字节入口与 5 字节调用字节校验的平坦 `u32`/`u64` 标记差集扫描（排除槽位 15、44、52、53、54），等长无重叠且 `memcmp==0` 时短路 |
+| `0x1A86640`/`720`/`810`/`AA0`、`0x2314460`、`0x231B270` | `military_gui_cache`：对 4 处原生未缓存的编队部署/驻扎/调港只读查询使用零堆分配 `thread_local` 2048 槽缓存，并在 `0x1097C70`、选择清空与刷新时即时失效 |
 
 参考 TrueMultiThreadingStellaris 的[任务等待和分配](https://github.com/tom63001/TrueMultiThreadingStellaris/blob/main/mt/src/opt_scheduler.cpp)与[内存分配策略](https://github.com/tom63001/TrueMultiThreadingStellaris/blob/main/mt/src/opt_allocator.cpp)。本机重新核对 V3 的线程池、等待状态、对象所有权和清理顺序。群星的地址和对象布局只适用于其对应版本。CArrow 的 `native/src/game.cpp`、`native_snapshot.h`、`latest_worker.h`、`offsets.h` 和 `overlay.cpp` 用于核查 API 边界和本机版本转发接口。
 

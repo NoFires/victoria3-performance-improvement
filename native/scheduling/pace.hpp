@@ -56,4 +56,39 @@ constexpr unsigned compute_wait_ms(long long now_qpc, long long last_render_qpc,
     return rem_ms >= 16LL ? 16u : static_cast<unsigned>(rem_ms);
 }
 
+constexpr bool should_gate_lock(bool pacing_armed, bool recent_input, bool single_player,
+                                bool render_requested, long long now_qpc,
+                                long long last_render_qpc, long long pace_ticks,
+                                long long hz) noexcept {
+    if (!pacing_armed || recent_input || !single_player || render_requested ||
+        hz <= 0 || pace_ticks <= 0 || last_render_qpc <= 0 || now_qpc < last_render_qpc) {
+        return false;
+    }
+    const long long margin = hz / 250LL; // 4 ms safety margin before next render deadline
+    if (pace_ticks <= margin) return false;
+    return (now_qpc - last_render_qpc) < (pace_ticks - margin);
+}
+
+constexpr bool is_voluntary_yield_site(uintptr_t rva) noexcept {
+    switch (rva) {
+        case 0x8eec4d:
+        case 0x9bbf18:
+        case 0xbce74e:
+        case 0xde16f1:
+        case 0xe6c7d2:
+        case 0xfc68a7:
+        case 0x147be4a:
+        case 0x148027d:
+        case 0x14871aa:
+        case 0x14ea423:
+        case 0x165c77d:
+            return true;
+        default:
+            return false;
+    }
+}
+
+uint64_t command_epoch() noexcept;
+unsigned long long fast_skip_count() noexcept;
+
 } // namespace v3::pace

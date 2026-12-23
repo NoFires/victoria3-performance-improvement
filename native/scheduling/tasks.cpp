@@ -21,6 +21,7 @@ void construction_stats(unsigned long long*);
 namespace v3::pace {
 bool prepare(unsigned char*, uint64_t);
 void stats(unsigned long long*);
+unsigned long long fast_skip_count() noexcept;
 }
 namespace v3::ai {
 bool prepare(unsigned char*, uint64_t, bool);
@@ -33,10 +34,23 @@ void activate_lookup();
 #endif
 void stats(unsigned long long*);
 }
+namespace v3::map_opt {
+bool prepare(unsigned char*, uint64_t);
+void stats(unsigned long long*);
+}
+namespace v3::marker_diff {
+bool prepare(unsigned char*, uint64_t);
+void stats(unsigned long long*);
+}
+namespace v3::gui_cache {
+bool prepare(unsigned char*, uint64_t);
+void stats(unsigned long long*);
+}
 #ifdef V3_PROFILE
 bool prepare_profile(unsigned char*, unsigned);
 bool prepare_search(unsigned char*, unsigned);
 void search_stats(unsigned long long*);
+bool prepare_opt_probe(unsigned char*, uint64_t);
 #endif
 extern "C" __declspec(dllimport) BOOL WINAPI V3OpenTaskPool();
 extern "C" __declspec(dllimport) void* WINAPI V3TakeTask(void*, size_t, unsigned);
@@ -148,11 +162,15 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
 #ifdef V3_PROFILE
         !prepare_search(image, low_mode) ||
         ((mode & feature::timing) && !prepare_profile(image, low_mode)) ||
+        ((mode & feature::opt_probe) && !prepare_opt_probe(image, mode)) ||
 #endif
         !prepare_save(image, low_mode) ||
         ((mode & feature::pool) && !prepare_pool(image)) ||
         !v3::growth::prepare(image, mode) ||
         !v3::pace::prepare(image, mode) ||
+        !v3::map_opt::prepare(image, mode) ||
+        !v3::marker_diff::prepare(image, mode) ||
+        !v3::gui_cache::prepare(image, mode) ||
         !v3::ai::prepare(image, mode, record) ||
         ((mode & (feature::migration | feature::copy_slots)) &&
             !v3::migration::prepare(image, low_mode, record)) ||
@@ -196,4 +214,16 @@ extern "C" __declspec(dllexport) void WINAPI V3ExtraStats(unsigned long long* ou
     v3::pace::stats(out);
     v3::growth::construction_stats(out + 4);
     v3::ai::stats(out + 5);
+    out[6] = v3::pace::fast_skip_count();
+    unsigned long long map_s[4]{};
+    v3::map_opt::stats(map_s);
+    out[7] = map_s[0] + map_s[1] + map_s[2];
+    out[8] = map_s[3];
+    unsigned long long marker_s[1]{};
+    v3::marker_diff::stats(marker_s);
+    out[9] = marker_s[0];
+    unsigned long long gui_s[3]{};
+    v3::gui_cache::stats(gui_s);
+    out[10] = gui_s[0];
+    out[11] = gui_s[1];
 }

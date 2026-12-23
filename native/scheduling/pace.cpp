@@ -10,6 +10,13 @@
 #include "features.hpp"
 #include "pace.hpp"
 
+#ifdef V3_PROFILE
+namespace v3::opt_probe {
+void on_yield_enter(uintptr_t ret_rva, unsigned char enabled, unsigned char limited) noexcept;
+void on_yield_after(uintptr_t ret_rva, unsigned char active) noexcept;
+}
+#endif
+
 namespace v3::pace {
 namespace {
 using ObjectFn = void (WINAPI*)(unsigned char*);
@@ -22,6 +29,12 @@ CommandFn orig_command = nullptr;
 SleepFn orig_sleep = nullptr;
 ObjectFn orig_graphics = nullptr;
 BeginFn orig_yield_ctor = nullptr;
+using VoidFn = void (WINAPI*)();
+VoidFn orig_render_if_needed = nullptr;
+uint64_t active_mode = 0;
+#ifdef V3_PROFILE
+bool probe_yields = false;
+#endif
 
 unsigned char* image = nullptr;
 DWORD self_pid = 0;
@@ -32,16 +45,20 @@ HANDLE wake_session = nullptr;
 HANDLE wake_main = nullptr;
 
 std::atomic<long long> last_dispatch_qpc{};
+std::atomic<long long> last_render_qpc_atomic{};
+std::atomic<uint64_t> cmd_epoch{1};
 std::atomic<unsigned long long> dispatch_seq{};
 std::atomic<unsigned long long> completed_seq{};
 std::atomic<bool> last_pending{};
 std::atomic<bool> pacing_armed{};
+std::atomic<bool> recent_input_atomic{};
 std::atomic<unsigned> idle_skips{};
 
 std::atomic<unsigned long long> frames_paced{};
 std::atomic<unsigned long long> frames_rendered{};
 std::atomic<unsigned long long> wake_hits{};
 std::atomic<unsigned long long> labels_avoided{};
+std::atomic<unsigned long long> yield_fast_skips{};
 
 struct Label {
     const char* text;
@@ -105,8 +122,10 @@ void WINAPI on_poll(unsigned char* p) {
 }
 
 void WINAPI on_command(void* cmd, unsigned id, int nested) {
+    cmd_epoch.fetch_add(1, std::memory_order_release);
     orig_command(cmd, id, nested);
-    if (!nested && (id == 0x308a || id == 0x5b22) &&
+    cmd_epoch.fetch_add(1, std::memory_order_release);
+    if ((active_mode & feature::smart_pace) && !nested && (id == 0x308a || id == 0x5b22) &&
         __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0) {
         const auto* q = load<const unsigned char*>(image + 0x5c9d6c0);
         const bool queue_empty = !q || (!load<int32_t>(q + 0x24) &&
@@ -157,6 +176,7 @@ void WINAPI on_graphics(unsigned char* p) {
                                   : false;
     const bool active = single_player && in_game && running && speed == 4 &&
                         ld > 0 && now >= ld && (now - ld) < hz;
+    recent_input_atomic.store(recent_input, std::memory_order_release);
     pacing_armed.store(active, std::memory_order_release);
 
     const PaceState state{
@@ -176,33 +196,110 @@ void WINAPI on_graphics(unsigned char* p) {
     }
     idle_skips.store(0, std::memory_order_relaxed);
     last_render_qpc = now;
+    last_render_qpc_atomic.store(now, std::memory_order_release);
     orig_graphics(p);
     frames_rendered.fetch_add(1, std::memory_order_relaxed);
 }
 
+inline unsigned char* init_inactive_yield(unsigned char* p) noexcept {
+    p[0] = 0;
+    p[0x48] = 0;
+    p[0x50] = 0;
+    const uint64_t zero = 0, sso_cap = 15;
+    std::memcpy(p + 0x60, &zero, sizeof(zero));
+    std::memcpy(p + 0x68, &sso_cap, sizeof(sso_cap));
+    return p;
+}
+
+void WINAPI fast_render_if_needed() {
+    if (__atomic_load_n(image + 0x5c403cd, __ATOMIC_ACQUIRE) == 0 ||
+        __atomic_load_n(image + 0x543a574, __ATOMIC_RELAXED) == 0) {
+        labels_avoided.fetch_add(1, std::memory_order_relaxed);
+        yield_fast_skips.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    orig_render_if_needed();
+}
+
 unsigned char* WINAPI short_label_begin(unsigned char* p, unsigned char enabled,
                                         unsigned char limited, const void* label) {
-    if (limited == 1 && label) {
-        const auto site = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) -
-                          reinterpret_cast<uintptr_t>(image);
+    const auto site = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) -
+                      reinterpret_cast<uintptr_t>(image);
+#ifdef V3_PROFILE
+    if (probe_yields) v3::opt_probe::on_yield_enter(site, enabled, limited);
+#endif
+    if ((active_mode & feature::yield_fast_skip) &&
+        enabled == 0 && limited == 1 && p && is_voluntary_yield_site(site)) {
         if (site == 0xe6c7d2 || site == 0x147be4a || site == 0x165c77d) {
-            Label empty{};
-            std::memcpy(&empty, label, offsetof(Label, flag) + 1);
-            if (empty.length == 19 && !empty.flag &&
-                reinterpret_cast<uintptr_t>(empty.text) ==
-                    reinterpret_cast<uintptr_t>(image) + 0x4788c30) {
-                empty.length = 0;
-                labels_avoided.fetch_add(1, std::memory_order_relaxed);
-                return orig_yield_ctor(p, enabled, limited, &empty);
-            }
+            labels_avoided.fetch_add(1, std::memory_order_relaxed);
+        }
+        yield_fast_skips.fetch_add(1, std::memory_order_relaxed);
+        init_inactive_yield(p);
+#ifdef V3_PROFILE
+        if (probe_yields) v3::opt_probe::on_yield_after(site, 0);
+#endif
+        return p;
+    }
+    if ((active_mode & feature::smart_lock_gate) &&
+        site == 0x1480316 && enabled == 1 && limited == 0 && p) {
+        const bool sp = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0;
+        const bool render_req = __atomic_load_n(image + 0x5c403cd, __ATOMIC_ACQUIRE) != 0;
+        if (should_gate_lock(pacing_armed.load(std::memory_order_acquire),
+                             recent_input_atomic.load(std::memory_order_acquire),
+                             sp, render_req, qpc_now(),
+                             last_render_qpc_atomic.load(std::memory_order_acquire),
+                             pace_ticks, hz)) {
+            init_inactive_yield(p);
+#ifdef V3_PROFILE
+            if (probe_yields) v3::opt_probe::on_yield_after(site, 0);
+#endif
+            return p;
         }
     }
-    return orig_yield_ctor(p, enabled, limited, label);
+    unsigned char* res = nullptr;
+    bool handled = false;
+    if ((active_mode & feature::release_short_label) && limited == 1 && label &&
+        (site == 0xe6c7d2 || site == 0x147be4a || site == 0x165c77d)) {
+        Label empty{};
+        std::memcpy(&empty, label, offsetof(Label, flag) + 1);
+        if (empty.length == 19 && !empty.flag &&
+            reinterpret_cast<uintptr_t>(empty.text) ==
+                reinterpret_cast<uintptr_t>(image) + 0x4788c30) {
+            empty.length = 0;
+            labels_avoided.fetch_add(1, std::memory_order_relaxed);
+            res = orig_yield_ctor(p, enabled, limited, &empty);
+            handled = true;
+        }
+    }
+    if (!handled) res = orig_yield_ctor(p, enabled, limited, label);
+#ifdef V3_PROFILE
+    if (probe_yields) v3::opt_probe::on_yield_after(site, p ? *p : 0);
+#endif
+    return res;
 }
 } // namespace
 
+uint64_t command_epoch() noexcept {
+    return cmd_epoch.load(std::memory_order_acquire);
+}
+
+unsigned long long fast_skip_count() noexcept {
+    return yield_fast_skips.load(std::memory_order_relaxed);
+}
+
 bool prepare(unsigned char* base, uint64_t mode) {
     image = base;
+    active_mode = mode;
+#ifdef V3_PROFILE
+    probe_yields = (mode & feature::opt_probe) != 0;
+#endif
+    const bool need_command_hook =
+        (mode & (feature::smart_pace | feature::map_diorama_opt | feature::military_gui_cache)) != 0;
+    if (need_command_hook) {
+        if (!matches(base, 0x1097c70, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x55\x57\x41\x54\x41\x56") ||
+            MH_CreateHook(base + 0x1097c70, reinterpret_cast<void*>(on_command),
+                          reinterpret_cast<void**>(&orig_command)) != MH_OK) return false;
+    }
     if (mode & feature::smart_pace) {
         LARGE_INTEGER freq;
         if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return false;
@@ -218,7 +315,6 @@ bool prepare(unsigned char* base, uint64_t mode) {
             !matches(base, 0xf9edb4, "\x48\x8b\x05\x6d\x1f\xcd\x04\x80\x78\x20\x00\x0f") ||
             !matches(base, 0xf9ee09, "\x8b\x70\x08\x39\xb3\xd8\x00\x00\x00") ||
             !matches(base, 0xf9eead, "\x89\xbb\xd0\x00\x00\x00\x89\xb3\xd8\x00\x00\x00") ||
-            !matches(base, 0x1097c70, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x55\x57\x41\x54\x41\x56") ||
             !matches(base, 0x6c2360, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x57\x48\x83\xec\x20") ||
             !matches(base, 0x3677832, "\xe8\x29\xab\x04\xfd\xb0\x01") ||
             !matches(base, 0x23dc8b0, "\x48\x89\x5c\x24\x18\x55\x56\x57\x41\x56\x41\x57\x48\x81\xec\xb0") ||
@@ -228,22 +324,42 @@ bool prepare(unsigned char* base, uint64_t mode) {
         if (!wake_session || !wake_main) return false;
         if (MH_CreateHook(base + 0xf9ecf0, reinterpret_cast<void*>(on_poll),
                           reinterpret_cast<void**>(&orig_poll)) != MH_OK ||
-            MH_CreateHook(base + 0x1097c70, reinterpret_cast<void*>(on_command),
-                          reinterpret_cast<void**>(&orig_command)) != MH_OK ||
             MH_CreateHook(base + 0x6c2360, reinterpret_cast<void*>(on_sleep),
                           reinterpret_cast<void**>(&orig_sleep)) != MH_OK ||
             MH_CreateHook(base + 0x23dc8b0, reinterpret_cast<void*>(on_graphics),
                           reinterpret_cast<void**>(&orig_graphics)) != MH_OK) return false;
     }
-    if (mode & feature::release_short_label) {
+    const bool need_yield_hook =
+        (mode & (feature::release_short_label | feature::yield_fast_skip | feature::smart_lock_gate)) != 0;
+    if (need_yield_hook) {
         const unsigned char ctor[] = {0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x74,0x24,0x18,
             0x48,0x89,0x4c,0x24,0x08,0x57,0x48,0x83,0xec,0x20,0x41,0x0f,0xb6,0xd8};
         const unsigned char gate[] = {0x84,0xdb,0x74,0x10,0x48,0x63,0x05,0x1a,0x80,0xfc,
             0x03,0x48,0x3b,0xc8,0x0f,0x8c,0x8c,0,0,0};
         if (std::memcmp(base + 0x147bb50, ctor, sizeof(ctor)) ||
             std::memcmp(base + 0x147bc0b, gate, sizeof(gate)) ||
-            std::memcmp(base + 0xe6c7cd, "\xe8\x7e\xf3\x60\0\x48\x8d\x4d\xa7\xe8\xf5\xf4\x60\0", 14) ||
-            MH_CreateHook(base + 0x147bb50, reinterpret_cast<void*>(short_label_begin),
+            std::memcmp(base + 0xe6c7cd, "\xe8\x7e\xf3\x60\0\x48\x8d\x4d\xa7\xe8\xf5\xf4\x60\0", 14)) return false;
+        if (mode & feature::yield_fast_skip) {
+            if (!matches(base, 0x147be00, "\x48\x81\xec\xa8\x00\x00\x00\x80\x3d\xbf\x45\x7c\x04\x00\x74\x0d") ||
+                !matches(base, 0x147bcd0, "\x48\x83\xec\x28\x80\x39\x00\x48\x89\x5c\x24\x38\x48\x8b\xd9\x0f") ||
+                !matches(base, 0x8eec48, "\xe8\x03\xcf\xb8\x00\x48\x8d\x8c\x24\xf0\x00\x00\x00\xe8\x76\xd0\xb8\x00") ||
+                !matches(base, 0x9bbf13, "\xe8\x38\xfc\xab\x00\x48\x8d\x4c\x24\x40\xe8\xae\xfd\xab\x00") ||
+                !matches(base, 0xbce749, "\xe8\x02\xd4\x8a\x00\x48\x8d\x4d\x90\xe8\x79\xd5\x8a\x00") ||
+                !matches(base, 0xde16ec, "\xe8\x5f\xa4\x69\x00\x48\x8d\x8d\x70\x02\x00\x00\xe8\xd3\xa5\x69\x00") ||
+                !matches(base, 0xe6c7cd, "\xe8\x7e\xf3\x60\x00\x48\x8d\x4d\xa7\xe8\xf5\xf4\x60\x00") ||
+                !matches(base, 0xfc68a2, "\xe8\xa9\x52\x4b\x00\x48\x8d\x4c\x24\x40\xe8\x1f\x54\x4b\x00") ||
+                !matches(base, 0x147be45, "\xe8\x06\xfd\xff\xff\x48\x8d\x4c\x24\x30\xe8\x7c\xfe\xff\xff") ||
+                !matches(base, 0x1480278, "\xe8\xd3\xb8\xff\xff\x48\x8d\x8d\x90\x01\x00\x00\xe8\x47\xba\xff\xff") ||
+                !matches(base, 0x14871a5, "\xe8\xa6\x49\xff\xff\x48\x8d\x8d\xd0\x00\x00\x00\xe8\x1a\x4b\xff\xff") ||
+                !matches(base, 0x14ea41e, "\xe8\x2d\x17\xf9\xff\x48\x8d\x8d\x70\x01\x00\x00\xe8\xa1\x18\xf9\xff") ||
+                !matches(base, 0x165c778, "\xe8\xd3\xf3\xe1\xff\x48\x8d\x4c\x24\x40\xe8\x49\xf5\xe1\xff")) return false;
+            if (MH_CreateHook(base + 0x147be00, reinterpret_cast<void*>(fast_render_if_needed),
+                              reinterpret_cast<void**>(&orig_render_if_needed)) != MH_OK) return false;
+        }
+        if (mode & feature::smart_lock_gate) {
+            if (!matches(base, 0x1480311, "\xe8\x3a\xb8\xff\xff\xc6\x85\x80\x01\x00\x00\x01")) return false;
+        }
+        if (MH_CreateHook(base + 0x147bb50, reinterpret_cast<void*>(short_label_begin),
                           reinterpret_cast<void**>(&orig_yield_ctor)) != MH_OK) return false;
     }
     return true;

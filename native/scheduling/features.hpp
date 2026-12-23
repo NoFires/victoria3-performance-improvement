@@ -41,26 +41,37 @@ constexpr uint64_t release_short_label = 1ULL << 33;
 constexpr uint64_t construction_grain = 1ULL << 34;
 constexpr uint64_t diplomacy_fast = 1ULL << 35;
 constexpr uint64_t fast_isqrt = 1ULL << 36;
+constexpr uint64_t opt_probe = 1ULL << 37;
+constexpr uint64_t yield_fast_skip = 1ULL << 38;
+constexpr uint64_t smart_lock_gate = 1ULL << 39;
+constexpr uint64_t map_diorama_opt = 1ULL << 40;
+constexpr uint64_t marker_diff_fast = 1ULL << 41;
+constexpr uint64_t military_gui_cache = 1ULL << 42;
 constexpr uint64_t search = observe_search | pause_search | adaptive_search;
 constexpr uint64_t player = wait | copy_slots | modifiers | compact_save |
                             pricing_grain | market_grain |
                             smart_pace | release_short_label | construction_grain |
-                            diplomacy_fast | fast_isqrt;
+                            diplomacy_fast | fast_isqrt | yield_fast_skip |
+                            map_diorama_opt | marker_diff_fast | military_gui_cache;
 
 constexpr bool valid(uint64_t mode) {
     constexpr uint64_t needs_timer = render_budget | short_label | wake | observe_calls |
                                      trivial_action | observe_save | pulse_filter | fast_rate |
                                      country_grain | audit_lookup | direct_lookup | audit_distance | fast_distance |
                                      widget_counts;
-    constexpr uint64_t diagnostic = timing | needs_timer | search;
+    constexpr uint64_t diagnostic = timing | needs_timer | search | opt_probe;
     constexpr uint64_t tasks = batch | wait | pool | growth | init_rows | migration |
                                copy_slots | quick_wait | modifiers | pricing_grain | market_grain | compact_save |
                                smart_pace | release_short_label | construction_grain |
-                               diplomacy_fast | fast_isqrt;
+                               diplomacy_fast | fast_isqrt | yield_fast_skip | smart_lock_gate |
+                               map_diorama_opt | marker_diff_fast | military_gui_cache;
     if (mode == memory_only) return true;
     if (!mode || (mode & ~(tasks | diagnostic))) return false;
     if ((mode & needs_timer) && !(mode & timing)) return false;
-    if ((mode & timing) && (mode & (smart_pace | release_short_label))) return false;
+    if ((mode & timing) && (mode & (smart_pace | release_short_label | opt_probe |
+                                      yield_fast_skip | smart_lock_gate))) return false;
+    if ((mode & smart_lock_gate) && !(mode & smart_pace)) return false;
+    if ((mode & opt_probe) && (mode & (map_diorama_opt | military_gui_cache))) return false;
     if ((mode & observe_calls) && (mode & (construction_grain | diplomacy_fast | fast_isqrt))) return false;
     if ((mode & (trivial_action | pulse_filter | fast_rate | country_grain |
                  audit_distance | fast_distance | widget_counts)) && !(mode & observe_calls)) return false;
