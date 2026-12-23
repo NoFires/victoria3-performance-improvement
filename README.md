@@ -65,14 +65,14 @@
 | 内存与对象池 | 保留引擎分配器。实验性小作业池将 64、128 字节对象分开，按批提交并跨线程归还。校验归属失败走原路径。独立统计累计少申请的字节、实际提交和工作集 |
 | 增量与确定性 | 工作区人口内核按变化分块重算，分块结果分离缓存行并固定归并顺序。游戏内部缺少能覆盖所有写入的变更版本号，跨 tick 缓存不会代替原版模拟 |
 
-具体玩家配置由 [features.hpp](native/scheduling/features.hpp) 中的 `player` 选择。用 `./build.ps1` 构建常规版。`./build.ps1 -TaskTiming` 额外编入诊断代码，会改变测量开销。两种构建共用 `dist`，先用与已装版本一致的构建撤回旧版，再重新构建和部署。
+具体玩家配置由 [features.hpp](native/scheduling/features.hpp) 中的 `player` 选择。用 `./build.ps1` 构建常规版（按 `-Toolchain`、`$env:V3_TOOLCHAIN`、`.local/toolchain.txt`、`PATH` 或 `C:\msys64\ucrt64\bin` 定位 MSYS2 UCRT64 `g++.exe`）。`./build.ps1 -TaskTiming` 额外编入诊断代码，会改变测量开销。两种构建共用 `dist`，先用与已装版本一致的构建撤回旧版，再重新构建和部署。
 
 ## 复测
 
 本机使用 MSYS2 UCRT64 的 g++ 13.1，Python 3.12 和 psutil。测试输入副本、输出、日志和备份均存放在工作区。以下命令使用本工作区已准备的 `.local/warm` 和 `.local/navy`。运行前保持游戏关闭，安装本版后即可分组对照。
 
 ```powershell
-$python = 'E:\Program\Python\Anaconda3\python.exe'
+$python = 'python'
 & $python -B -m unittest test_v3 native.test_extract_pops
 & $python -B benchmark.py base --navy-copy
 & $python -B benchmark.py tuned --navy-copy

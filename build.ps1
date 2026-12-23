@@ -1,7 +1,18 @@
-param([switch]$TaskTiming)
+param([switch]$TaskTiming, [string]$Toolchain = $env:V3_TOOLCHAIN)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
-$toolchain = 'E:\Program\C Compiler\MSYS2\ucrt64\bin'
+if (-not $Toolchain -and (Test-Path -LiteralPath '.local\toolchain.txt')) {
+    $Toolchain = (Get-Content -LiteralPath '.local\toolchain.txt' | Where-Object { $_.Trim() } | Select-Object -First 1)
+    if ($Toolchain) { $Toolchain = $Toolchain.Trim() }
+}
+if (-not $Toolchain) {
+    $gxx = Get-Command g++.exe -ErrorAction SilentlyContinue
+    if ($gxx) { $Toolchain = Split-Path -Parent $gxx.Source }
+}
+if (-not $Toolchain) { $Toolchain = 'C:\msys64\ucrt64\bin' }
+if (-not (Test-Path -LiteralPath (Join-Path $Toolchain 'g++.exe'))) {
+    throw "MSYS2 UCRT64 g++.exe not found in '$Toolchain'. Pass -Toolchain, set V3_TOOLCHAIN, or write the path to .local/toolchain.txt."
+}
 $out = 'dist\V3Performance'
 New-Item -ItemType Directory -Force -Path $out, '.local' | Out-Null
 $env:Path = "$toolchain;$env:Path"
