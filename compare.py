@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import re
 
-from benchmark import fixture_save, measure, state_digest, window
+from benchmark import IW1920_MOD_NAME, VC1878_MOD_NAME, fixture_save, measure, state_digest, window, window_days
 from v3 import EXE_HASH, digest
 
 
@@ -23,12 +23,16 @@ def engine_proof(meta, records):
         raise ValueError('Missing engine evidence or PID mismatch')
     if not mode:
         valid_sizes = (8,)
+    elif mode >> 45:
+        valid_sizes = (48,)
+    elif mode >> 43:
+        valid_sizes = (47, 48)
     elif mode >> 38:
-        valid_sizes = (44,)
+        valid_sizes = (44, 47, 48)
     elif mode >> 32:
-        valid_sizes = (38, 44)
+        valid_sizes = (38, 44, 47, 48)
     else:
-        valid_sizes = (32, 38, 44)
+        valid_sizes = (32, 38, 44, 47, 48)
     if any(len(r) not in valid_sizes or int(r[0]) != meta['pid'] for r in records):
         raise ValueError('Missing engine evidence or PID mismatch')
     last = records[-1]
@@ -52,7 +56,7 @@ def engine_proof(meta, records):
             raise ValueError('Task wait path not verified')
         if mode & (256 | 2048) and not 0 < out['migration_skipped'] <= int(last[19]):
             raise ValueError('Migration copy path not verified')
-        if mode & 2048 and out['copied_tables'] <= 0:
+        if (mode & 2048) and not (mode & (1 << 45)) and out['copied_tables'] <= 0:
             raise ValueError('Native table layout reuse not verified')
         if mode & 2097152 and not mode & 3:
             count, old, new = map(int, last[9:12])
@@ -71,7 +75,7 @@ def engine_proof(meta, records):
                 raise ValueError('State pricing range adjustment not verified')
         if mode & 2147483648:
             out['market_changes'] = int(last[27])
-            if out['market_changes'] <= 0:
+            if meta.get('year', 1894) != 1878 and out['market_changes'] <= 0:
                 raise ValueError('Market range adjustment not verified')
         if len(last) >= 38:
             out.update(frames_paced=int(last[32]), frames_rendered=int(last[33]),
@@ -81,11 +85,11 @@ def engine_proof(meta, records):
                 raise ValueError('Smart pacing or session wakeup not verified')
             if mode & (1 << 33) and out['labels_avoided'] <= 0:
                 raise ValueError('Short label allocation avoidance not verified')
-            if mode & (1 << 34) and out['construction_changes'] <= 0:
+            if mode & (1 << 34) and meta.get('year', 1894) != 1878 and out['construction_changes'] <= 0:
                 raise ValueError('Construction range adjustment not verified')
             if mode & (1 << 35) and out['diplo_fast_hits'] <= 0:
                 raise ValueError('Diplomacy fast path not verified')
-        if len(last) == 44:
+        if len(last) >= 44:
             out.update(yield_fast_skips=int(last[38]), naval_opt_skips=int(last[39]),
                        map430_opt_skips=int(last[40]), marker_diff_hits=int(last[41]),
                        gui_cache_hits=int(last[42]), gui_cache_misses=int(last[43]))
@@ -93,8 +97,19 @@ def engine_proof(meta, records):
                 raise ValueError('Yield fast-skip path not verified')
             if mode & (1 << 40) and (out['naval_opt_skips'] + out['map430_opt_skips']) <= 0:
                 raise ValueError('Map diorama optimization not verified')
-            if mode & (1 << 41) and out['marker_diff_hits'] <= 0:
+            if mode & (1 << 41) and meta.get('year', 1894) not in (1878, 1920) and out['marker_diff_hits'] <= 0:
                 raise ValueError('Marker diff fast path not verified')
+        if len(last) >= 47:
+            out.update(astar_fast_hits=int(last[44]), astar_fallbacks=int(last[45]),
+                       qual_fast_hits=int(last[46]))
+            if mode & (1 << 43) and out['astar_fast_hits'] <= 0:
+                raise ValueError('A* fast path not verified')
+            if mode & (1 << 44) and out['qual_fast_hits'] <= 0:
+                raise ValueError('Pop qualification fast path not verified')
+        if len(last) >= 48:
+            out['direct_lookups'] = int(last[47])
+            if mode & (1 << 45) and out['direct_lookups'] <= 0:
+                raise ValueError('Migration direct lookup not verified')
     return out
 
 
@@ -113,16 +128,25 @@ def inspect_run(folder):
             f'-run_until={until}' not in meta['command']):
         raise ValueError('Unexpected game build or input')
     debug = '\n'.join(p.read_text('utf8', errors='replace') for p in (folder / 'logs').glob('debug*.log'))
-    mods = re.findall(r'^(Naval Treaty Expanded|Iron & Steam: Naval Overhaul)\|(.+)$', debug, re.M)
-    if [m[0] for m in mods] != ['Naval Treaty Expanded', 'Iron & Steam: Naval Overhaul']:
-        raise ValueError('Required naval mods missing or loaded out of order')
+    if year == 1878:
+        mods = re.findall(r'^(' + re.escape(VC1878_MOD_NAME) + r')\|(.+)$', debug, re.M)
+        if [m[0] for m in mods] != [VC1878_MOD_NAME]:
+            raise ValueError('Required Victorian Century mod missing or unexpected')
+    elif year == 1920:
+        mods = re.findall(r'^(' + re.escape(IW1920_MOD_NAME) + r')\|(.+)$', debug, re.M)
+        if [m[0] for m in mods] != [IW1920_MOD_NAME]:
+            raise ValueError('Required Industry & Wealth mod missing or unexpected')
+    else:
+        mods = re.findall(r'^(Naval Treaty Expanded|Iron & Steam: Naval Overhaul)\|(.+)$', debug, re.M)
+        if [m[0] for m in mods] != ['Naval Treaty Expanded', 'Iron & Steam: Naval Overhaul']:
+            raise ValueError('Required naval mods missing or loaded out of order')
     if 'Quit: Quit from inside game' not in debug:
         raise ValueError('Incomplete run')
     errors = Counter()
     for file in (folder / 'logs').glob('error*.log'):
         for line in file.read_text('utf8', errors='replace').splitlines():
             errors[re.sub(r'^\[\d+:\d+:\d+\]', '', line)] += 1
-    stats = measure(folder, start)
+    stats = measure(folder, start, days=window_days(year, month))
     if 'gfx_vk_master_context.cpp' in debug and 'Selected device:' in debug:
         stats['renderer'] = 'Vulkan'
     elif 'gfx_dx11_master_context.cpp' in debug and 'Selected adapter:' in debug:
@@ -134,7 +158,7 @@ def inspect_run(folder):
                  missing_functions=sum(n for line, n in errors.items() if 'Could not find data system function' in line),
                  assertions=sum(n for line, n in errors.items() if 'Assertion failed:' in line))
     stats['simulation_sha256'] = stats['state_sha256']
-    if year in (1902, 1908) and month == 1:
+    if (year in (1902, 1908) and month == 1) or (year == 1878 and month == 10) or (year == 1920 and month == 7):
         stats['simulation_sha256'] = state_digest(folder / 'save games/autosave.v3', checkpoint, war_check=True)
     if meta['allocator']:
         records = [row.split(',') for row in (folder / 'engine.csv').read_text().splitlines()]

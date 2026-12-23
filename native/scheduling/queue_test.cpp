@@ -39,10 +39,18 @@ static_assert(!v3::feature::valid(v3::feature::smart_lock_gate));
 static_assert(v3::feature::valid(v3::feature::map_diorama_opt));
 static_assert(v3::feature::valid(v3::feature::marker_diff_fast));
 static_assert(v3::feature::valid(v3::feature::military_gui_cache));
-static_assert(!v3::feature::valid(1ULL << 43));
+static_assert(v3::feature::valid(v3::feature::astar_fast));
+static_assert(v3::feature::valid(v3::feature::pop_qual_fast));
+static_assert(v3::feature::player == 69679672494084ULL);
+static_assert(v3::feature::valid(v3::feature::copy_slots | v3::feature::migration_direct_lookup));
+static_assert(!v3::feature::valid(v3::feature::migration_direct_lookup));
+static_assert(!v3::feature::valid(1ULL << 46));
 #ifdef V3_PROFILE
-static_assert(v3::feature::valid(v3::feature::player | v3::feature::opt_probe));
-static_assert(v3::feature::valid(v3::feature::player | v3::feature::yield_fast_skip |
+constexpr uint64_t player_no_probe_conflict =
+    v3::feature::player & ~(v3::feature::map_diorama_opt | v3::feature::military_gui_cache);
+static_assert(!v3::feature::valid(v3::feature::player | v3::feature::opt_probe));
+static_assert(v3::feature::valid(player_no_probe_conflict | v3::feature::opt_probe));
+static_assert(v3::feature::valid(player_no_probe_conflict | v3::feature::yield_fast_skip |
                                  v3::feature::smart_lock_gate | v3::feature::marker_diff_fast |
                                  v3::feature::opt_probe));
 static_assert(!v3::feature::valid(v3::feature::timing | v3::feature::opt_probe));
@@ -55,6 +63,10 @@ static_assert(!v3::feature::valid(v3::feature::timing | v3::feature::release_sho
 static_assert(!v3::feature::valid(v3::feature::timing | v3::feature::observe_calls | v3::feature::construction_grain));
 static_assert(!v3::feature::valid(v3::feature::timing | v3::feature::observe_calls | v3::feature::diplomacy_fast));
 static_assert(!v3::feature::valid(v3::feature::timing | v3::feature::observe_calls | v3::feature::fast_isqrt));
+static_assert(!v3::feature::valid(v3::feature::copy_slots | v3::feature::migration_direct_lookup |
+                                  v3::feature::audit_lookup | v3::feature::timing));
+static_assert(!v3::feature::valid(v3::feature::copy_slots | v3::feature::migration_direct_lookup |
+                                  v3::feature::direct_lookup | v3::feature::timing));
 static_assert(v3::feature::valid(v3::feature::market_grain | v3::feature::timing | v3::feature::observe_calls));
 static_assert(v3::feature::valid(v3::feature::widget_counts | v3::feature::timing | v3::feature::observe_calls));
 static_assert(v3::feature::valid(v3::feature::adaptive_search | v3::feature::copy_slots));

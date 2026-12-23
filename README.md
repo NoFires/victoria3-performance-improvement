@@ -1,103 +1,138 @@
-# V3 Performance · Windows x64 实验版
+# V3 Performance —《维多利亚 3》1.15.3 原生性能优化补丁（Windows x64）
 
-面向本机 Victoria 3 1.15.3 的单机线程调度、五速智能渲染节流与分配器优化实验。极限目标为五速推进吞吐量提高到原来的 10 倍、私有提交量和工作集降到 10%。**2026-12-23 ABBA 实测（15 项生产特性）：1894 档提速 `1.387×`（`27.826 s → 20.060 s`）、总 CPU 周期 `-18.33%`（`412.98 G`）、私有提交 `-0.30%`；1902 战时档提速 `1.425×`（`35.784 s → 25.111 s`）、总 CPU 周期 `-23.04%`（`512.96 G`）、私有提交 `-0.95%`、工作集 `-5.68%`；尚未达到 10 倍极限目标。** 见 [测试记录](RESULTS.md)。
+面向 Steam 正版《维多利亚 3》`1.15.3`（Windows x64）的轻量原生性能优化模块。通过运行时内存优化（MinHook）提升五速推进速度 **22%–51%**、降低 CPU 周期消耗 **14%–30%**——**不删任何 3D 模型、不降画质、不改玩法规则、不破坏存档兼容性**。
 
-## 启动和撤回
+## 实测性能提升
 
-预编译安装：从 [GitHub Releases](https://github.com/NoFires/victoria3-performance-improvement/releases) 下载 `V3Performance-v0.2.0-win64-v3-1.15.3.zip`，将 `version.dll` 和 `V3Performance/` 直接解压到游戏目录 `Victoria 3\binaries\` 下，通过 `binaries\V3Performance\Play.exe` 启动即可（普通启动仍只转发系统 `version.dll`）。
+以下数据为同机 DX11 四轮 ABBA 交替实测中位数，完整保留全部 3D 模型、贴图预算与原版模拟结果：
 
-文件安装到游戏的 `binaries` 目录。正常启动时 `version.dll` 只转发原有 17 个 Windows 版本查询导出，CPU 和内存策略保持游戏默认。通过 Play 启动时才从固定子目录启动性能模块。
+| 测试场景 | 原版耗时 | 优化后耗时 | 推进速度（天/秒） | 加速比 | CPU 周期变化 | 模拟一致性 |
+|---|---:|---:|---:|---:|---:|---|
+| 中后期常规档（1894，120 天） | 27.17 s | **19.78 s** | 4.42 → **6.07** | **1.37× (+37.4%)** | -16.7% | 100% 一致 |
+| 中后期多线大战档（1902，120 天） | 35.12 s | **24.82 s** | 3.42 → **4.84** | **1.42× (+41.5%)** | -23.1% | 100% 一致 |
+| 大型经济 Mod 后期档（*工业与财富 v3.0 DEV*，1920，120 天） | 52.05 s | **42.48 s** | 2.31 → **2.83** | **1.23× (+22.5%)** | -14.0% | 100% 一致 |
+| 超大型多国 Mod 极限压测档（*Victorian Century*，1878，60 天） | 145.43 s | **96.13 s** | 0.41 → **0.62** | **1.51× (+51.3%)** | -29.9% | 100% 一致 |
 
-要使用测试过的完整参数，在 Steam 已运行时双击游戏目录的 **`binaries\V3Performance\Play.exe`**。它从本机安装目录直接启动游戏，沿用现有游戏用户目录。不会改写系统环境变量、启动器播放集、脚本或存档格式。请勿与其他同名 `version.dll` 同时安装。
+> 完整逐轮数据、隔离筛选记录（含已淘汰方案）与校验说明见 [RESULTS.md](RESULTS.md)。
 
-| 安装文件 | 职责 |
+## 为什么安全（三大保证）
+
+1. **绝不删模型、绝不降画质**：完整保留陆军前线/战场 3D 兵模、海军舰队与 1.15 模块化舰船挂件、城市建筑、地形与原版纹理流预算。远景/迷雾休眠仅在镜头拉高超出可视高度或处于实时战争迷雾时延后不可见实体的同步；拉近镜头当帧即时恢复完整 3D 表现。
+2. **零玩法改动、零原文件修改**：仅在游戏运行内存生效，不修改磁盘上任何 `victoria3.exe`、`.gui`、`.txt`、`defines` 或存档文件；每个钩子启用前均严格校验入口与调用点机器码签名，版本不符自动回退原版。
+3. **按需启用、随时卸载**：正常从 Steam 启动游戏时，`version.dll` 仅原样转发系统接口，不激活任何优化；只有通过 `Play.exe` 启动时才会启用本补丁。
+
+## 安装与使用（3 步上手）
+
+1. 确认游戏为 Steam **Windows x64 正版 `1.15.3`**。
+2. 从 [GitHub Releases](https://github.com/NoFires/victoria3-performance-improvement/releases) 下载 `V3Performance-v0.3.0-win64-v3-1.15.3.zip`，解压后将 `version.dll` 与 `V3Performance/` 文件夹直接放到游戏目录 `Victoria 3\binaries\` 下（与 `victoria3.exe` 同级）。
+3. 保持 Steam 运行，双击 `Victoria 3\binaries\V3Performance\Play.exe` 启动游戏（自动沿用你原有的 Mod 播放集与存档）。
+
+- **临时回退原版**：直接从 Steam 正常启动游戏即可。
+- **彻底卸载**：关闭游戏后，删除 `Victoria 3\binaries\version.dll` 与 `Victoria 3\binaries\V3Performance\` 文件夹即可（源码构建用户也可执行 `./deploy.ps1 -Uninstall`）。
+
+## 常见问题（FAQ）
+
+**五速画面会不会卡？点击菜单或暂停会不会延迟？**
+默认在五速无输入期间将渲染节流到 20 FPS（50 ms）以释放 CPU 给模拟计算；一旦检测到鼠标移动/点击/滚轮/键盘操作、打开面板、暂停或切换 1–4 速，会在 `< 1 ms` 内立即恢复原生帧率。如需自定义五速帧率，可设置环境变量 `V3PERF_PACE_MS`（范围 `0..100` ms，例如 `33` 约 30 FPS、`100` 约 10 FPS）。
+
+**兼容大型 Mod、联机或其他注入工具吗？**
+- 兼容不改写底层 EXE 的常规经济、历史、地图与玩法 Mod（已实测 *工业与财富* 与 *Victorian Century* 等重型 Mod）。
+- 本补丁目前仅在 `1.15.3` 单机模式完成完整验证；检测到联机状态时自动回退绝大多数内部快路径。
+- 请勿与其他同样使用 `binaries\version.dll` 名称的注入插件同时安装。
+
+**为什么内存占用变化不大？**
+DX11 下的高私有提交量主要来自 Windows WDDM 显卡驱动后备提交与引擎必需的地形/加载缓冲。本项目坚持不通过删除模型或降低贴图质量换取内存数字，实测内存降幅为 `-0.1%` 至 `-2.0%`。
+
+## 核心优化一览（18 项生产特性）
+
+- **五速渲染与调度响应**
+  - **智能五速节流与事件唤醒（`smart_pace`）**：单机无操作五速期间降低冗余渲染，并在 v0.3.0 修复超过 1 秒的重 tick 结算期间误解除节流的问题；主线程与会话线程双向事件唤醒，输入即时恢复满帧。
+  - **自愿让锁快跳与短标签零分配（`yield_fast_skip`、`release_short_label`）**：消除大量无效让锁检查与静态 `"RenderFrameIfNeeded"` 标签的堆分配开销。
+  - **物理核首选调度与按需内存提交（`V3Scheduler.dll`、`V3Memory.dll`）**：每秒采样忙线程，动态提示 Windows 调度到可用物理核（不改硬亲和性）；启用 mimalloc 按需提交与平滑回收延迟。
+  - **精准任务等待（`wait`）**：按本机 `PAUSE` 指令耗时自适应轮询间隔，减少等待空转。
+- **模拟热路径零误差加速**
+  - **经济迁移零拷贝查找（`migration_direct_lookup`、`copy_slots`）**：消除经济迁移内循环中全部连续双份哈希表的分配、拷贝与释放。
+  - **寻路热路径加速（`astar_fast`）**：使用线程本地世代标记数组、州通行缓存与精确等价的 SSE2 整数开方及堆比较逻辑，零回退替代原版临时分配与清零。
+  - **人口职业资格转换快路径（`pop_qual_fast`）**：在安全边界内避免逐职业重复 TLS 数据库查询与拆分 128 位乘法。
+  - **外交条件快路径与精确整数开方（`diplomacy_fast`、`fast_isqrt`）**：消除外交动作筛选中的 784 字节临时表分配，保留原版谓词顺序与完整 MXCSR 语义。
+  - **细分并行粒度（`modifiers`、`pricing_grain`、`market_grain`、`construction_grain`）**：更均衡地切分修正节点、州价格、市场更新与建造队列计算任务，不改变作业数与归并顺序。
+  - **压缩存档预留优化（`compact_save`）**：降低压缩存档写入期间的多余缓冲区扩容峰值。
+- **地图与交互优化（零视觉损失）**
+  - **远景/迷雾实体休眠（`map_diorama_opt`）**：镜头远高于可视高度或目标处于实时战争迷雾时延后不可见实体同步，拉近即恢复。
+  - **平坦标记差集快路径（`marker_diff_fast`）**：等长无重叠且字节完全一致时直接短路。
+  - **军事面板查询缓存（`military_gui_cache`）**：对 4 处未缓存的编队部署/驻扎/调港只读查询启用零堆分配线程本地缓存，任何命令或选择变化时立即失效。
+
+## 安装文件清单
+
+| 文件 | 作用 |
 |---|---|
-| `version.dll` | 系统版本查询转发，仅在 victoria3.exe 下启动固定的性能模块 |
-| `V3Performance/V3Performance.dll` | 核对 EXE 大小及 SHA-256，启用 64 位特性掩码，按秒采样调度，基准测试时通过 `V3TaskStats` 与 `V3ExtraStats` 记录回读结果 |
-| `V3Performance/V3Scheduler.dll` | 采样忙线程，动态匹配可用物理核，更新 Windows 首选处理器提示。线程不再繁忙时恢复原提示 |
-| `V3Performance/V3TaskQueue.dll` | 校验内部调用和指令签名，接入五速无输入智能渲染节流与主/会话双向事件唤醒（`smart_pace`，默认 50 ms / 20 Hz，可用 `V3PERF_PACE_MS` 在 `0..100` ms 调整；前台鼠标/键盘输入 `<0.1 ms` 立即恢复原生帧率）、任务等待、短标签零分配（`release_short_label`）、11 处自愿让锁无操作快跳（`yield_fast_skip`）、零视觉损失的远景/迷雾海战与地图实体休眠及同 tick 去重（`map_diorama_opt`）、59 处平坦列表标记差集快路径（`marker_diff_fast`）、4 处未缓存军事 GUI 查询按版本缓存（`military_gui_cache`）、人口迁移临时表复用（`copy_slots`）、修正节点/价格/市场/建造队列细分粒度（`modifiers`、`pricing_grain`、`market_grain`、`construction_grain`）、压缩存档预留优化（`compact_save`）、外交条件零分配快路径（`diplomacy_fast`）及 MXCSR 精确 SSE2 整数开方（`fast_isqrt`） |
-| `V3Performance/V3Memory.dll` | 由 Play 在游戏启动前设置 mimalloc 按需提交和回收延迟。提供小作业对象池实验及基准回读接口 |
-| `V3Performance/Play.exe` | 为新进程启用实验功能。转交游戏参数，清除继承的探针和跟踪路径，保留原生线程池及画质 |
-| `V3Performance/MinHook-LICENSE.txt` | [MinHook 1.3.4](https://github.com/TsudaKageyu/minhook/tree/v1.3.4) 的许可声明 |
+| `version.dll` | 转发系统 17 个版本查询导出；仅在通过 `Play.exe` 启动 `victoria3.exe` 时加载优化模块 |
+| `V3Performance/V3Performance.dll` | 校验游戏版本 SHA-256、启用 18 项优化特性并协调采样调度 |
+| `V3Performance/V3Scheduler.dll` | 动态匹配活跃线程与物理核心（Windows 首选处理器提示） |
+| `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验与 18 项核心引擎/渲染优化实现 |
+| `V3Performance/V3Memory.dll` | 配置 mimalloc 按需提交及回收延迟 |
+| `V3Performance/Play.exe` | 按需启用优化的游戏启动器 |
+| `V3Performance/MinHook-LICENSE.txt` | MinHook 1.3.4（BSD-2-Clause）许可声明 |
 
-从工作区运行 PowerShell，游戏关闭后可用 `./deploy.ps1 -Uninstall` 撤回本版。脚本逐个校验当前 dist 的哈希，把本版文件移到工作区 `.local/removed-*`。升级前先卸载旧版，再运行 `./build.ps1` 和 `./deploy.ps1`。遇到其他引导或模块目录会停止，避免覆盖。Freight 已单独卸载，不是本版依赖。
+---
 
-## 跨 CPU 调度
+<details>
+<summary>开发者指南：源码构建、引擎 RVA 证据与测试复现</summary>
 
-游戏自行决定每个线程池的规模。启动器不传线程数参数，不创建额外的模拟线程池。调度器每秒读取 Windows CPU Sets、核心停驻和分配状态，用线程周期增量给活跃线程排序。程序启动后每 15 秒查找新线程。实际提示数量由当前活跃线程和可用的物理核共同决定，运行中可以缩小或恢复。
+### 构建与部署
 
-按处理器组和物理核索引合并 SMT 同胞，优先把繁忙线程放在高性能级别的核上，同级尽量保留原位置。遵守进程默认 CPU Sets、线程当前组和亲和性，跳过已有独立 CPU Sets 的线程。只写首选处理器提示，不改硬亲和性或跨组搬迁线程。多组机器上，其他组仍由游戏和操作系统调度。读不到可用拓扑时撤销本模块的提示。参见 [Windows 处理器组语义](https://learn.microsoft.com/en-us/windows/win32/api/processtopologyapi/nf-processtopologyapi-getthreadgroupaffinity) 和 [首选处理器 API](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadidealprocessorex)。
+需要 MSYS2 UCRT64（`g++` 13+，C++20）与 PowerShell。`build.ps1` 会按 `-Toolchain`、`$env:V3_TOOLCHAIN`、`.local/toolchain.txt`、`PATH` 或 `C:\msys64\ucrt64\bin` 自动定位编译器。
 
-## 引擎证据和兼容边界
+```powershell
+# 关闭游戏后卸载旧版、构建常规版并部署
+./deploy.ps1 -Uninstall
+./build.ps1
+./deploy.ps1
 
-使用本机 Ghidra headless 和 x64 汇编复核。模块 `victoria3.exe`，SHA-256 为 `e7fe351a1428a6fc402c3c3369e682671a3483c76cebc1969df50c84e8056a25`，静态基址 `0x140000000`。以下都是相对虚拟地址，不能沿用到不同版本。实机基址见各轮 `modules.txt` 和 `engine.csv`。
+# 仅编入剖析探针（会改变运行开销，不用于常规游玩）
+./build.ps1 -TaskTiming
+```
 
-| RVA | 本轮证据 |
-|---|---|
-| `0x3E1F7D0` | 原生线程池初始化。在本机 16 个逻辑处理器上默认以 15 为输入，普通池向上取整 0.8 倍，低优先级池向下取整 0.4 倍，之后各自限幅。实测游戏创建 12 个普通工作线程和 6 个低优先级工作线程。其他硬件由游戏自行计算 |
-| `0x147F100` | 游戏已有按范围大小及历史成本分布决定是否并行的分支。静态调用链无法证明某个写入任务可以跨屏障重排 |
-| `0x695711`、`0xF9E259` | 自动观察模式及速度命令。日志中速度索引 4 与 `game/gui/timemanip.gui` 第 70 行的第五档对应 |
-| `0x4400C70`、`0x4401230`、`0x5436BB0` | mimalloc 环境读取、选项查询、32 字节表项。索引 3、15、23 的默认值为 1、25、500，实验值为 0、10、100 |
-| `0x237D440` | 等待单项作业完成。根据本机 PAUSE 耗时控制轮询间隔，保留完成状态 2、3 及总自旋预算 |
-| `0x1592910` | 经济迁移中两条按键查询路径。第一份临时表用游戏自身的空构造与析构，第二份保留独立所有权，其他用途转回原版 |
-| `0x23DC8B0`、`0xF9ECF0`、`0x1097C70`、`0x6C2360` | 智能五速节流与主/会话双向事件唤醒。仅在单机、局内、未暂停、五速、1 s 内有 tick 派发且前台无近期输入（250 ms 宽限）时节流 Gfx 更新，经 `MsgWaitForMultipleObjects` 等待完成事件或输入消息（不持世界锁） |
-| `0x147BB50` | `release_short_label`：在 `0xE6C7D2`、`0x147BE4A`、`0x165C77D` 三处临时让锁点对静态 `"RenderFrameIfNeeded"` 标签使用局部零长度副本，消除每次 32 字节堆分配/释放 |
-| `0x15B96B0`、`0x14B0CA0`、`0x14B0F00`、`0x99B360`、`0x99C180`–`0x99CD60` | 分别对应修正节点、州价格、市场刷新、国家计数与 6 轮建造队列缓存并行分发粒度调整，不改变作业总数、回调顺序或归并逻辑 |
-| `0x17B3E40` | `diplomacy_fast`：来自 `0x15EBC00` 且无解释文本、初始结果全零、位掩码 `<=31` 时消除 784 字节临时哈希表分配，谓词 1–4 仍按原序委托原生辅助函数 |
-| `0x3E5F330` | `fast_isqrt`：在 `_MM_MASK_INEXACT` 屏蔽时用 SSE2 `sqrtsd` + 1 位校正替代整数除法迭代，保留完整 MXCSR 语义与未屏蔽回退 |
-| `0x147BE00`、`0x147BB50` | `yield_fast_skip`：在 `0x5C403CD==0` 或 `0x543A574==0` 时跳过 `RenderFrameIfNeeded`；并在全部 11 处自愿让锁点 `enabled==0 && limited==1` 时直接初始化 `0x147BCD0` 所需的 5 个字段（`p[0]`、`p[0x48]`、`p[0x50]`、SSO `size`/`cap`），避免无效构造与字符串拷贝 |
-| `0x282A600`、`0x28A3EC0`、`0x28B81A0` | `map_diorama_opt`：零模型损失的远景/实时迷雾休眠与同 tick 去重（`0x28A3EC0` 仅在单机 `update==1` 且高于 `0x5C412E4` 舰队视距或处于实时 FoW 迷雾时跳过且不更新去重槽位；`0x28B81A0` 在 `cam_h >= 0x5C4184C` 时延后重建，拉近镜头当帧即刻同步恢复全部 3D 模型与挂件） |
-| `0x25404A0` 等 59 处 | `marker_diff_fast`：仅限经完整 16 字节入口与 5 字节调用字节校验的平坦 `u32`/`u64` 标记差集扫描（排除槽位 15、44、52、53、54），等长无重叠且 `memcmp==0` 时短路 |
-| `0x1A86640`/`720`/`810`/`AA0`、`0x2314460`、`0x231B270` | `military_gui_cache`：对 4 处原生未缓存的编队部署/驻扎/调港只读查询使用零堆分配 `thread_local` 2048 槽缓存，并在 `0x1097C70`、选择清空与刷新时即时失效 |
-
-参考 TrueMultiThreadingStellaris 的[任务等待和分配](https://github.com/tom63001/TrueMultiThreadingStellaris/blob/main/mt/src/opt_scheduler.cpp)与[内存分配策略](https://github.com/tom63001/TrueMultiThreadingStellaris/blob/main/mt/src/opt_allocator.cpp)。本机重新核对 V3 的线程池、等待状态、对象所有权和清理顺序。群星的地址和对象布局只适用于其对应版本。CArrow 的 `native/src/game.cpp`、`native_snapshot.h`、`latest_worker.h`、`offsets.h` 和 `overlay.cpp` 用于核查 API 边界和本机版本转发接口。
-
-启用时，MinHook 只在当前进程内重定向已核对的内部函数入口，退出后失效。磁盘上的 `victoria3.exe` 不变。保留原有脚本和数据绑定接口，无新增 Mod 命令。调用不匹配会回退或取消安装相关钩子。该保障无法排除其他原生 DLL 同时拦截相同位置的冲突。只用于已验证的 1.15.3 单机版，未验证联机、所有 GUI 交互或其他构建。
-
-### 调度与内存实验的边界
-
-| 机制 | 在 V3 中的处理 |
-|---|---|
-| 并行调度与负载均衡 | 保留引擎的普通及低优先级工作池、每批的绝对索引和原生等待点。运行中根据线程周期和物理核心变化重算首选核 |
-| 任务领取与工作窃取 | [核查原生领取路径](.local/steal-study/README.md)。等待方能先尝试领取自己提交的未完成任务，工作线程也会查同级共享队列。跨任意私有队列窃取没有接入游戏。独立人口内核有分块窃取测试 |
-| 粒度和锁 | [人口增长](.local/hotspots/analysis.md)与[修正节点](.local/hotspots/modifier.md)只调整符合条件的区间大小。原版仍按索引执行回调和提交结果。保留读写锁、脏标记和队列引用计数 |
-| 局部性与减少重复工作 | [迁移查询](.local/hotspots/source_sized.md)只在连续两次建表后只读查值的两个位置复用已有桶布局。不同线程不会共享临时表所有权 |
-| 内存与对象池 | 保留引擎分配器。实验性小作业池将 64、128 字节对象分开，按批提交并跨线程归还。校验归属失败走原路径。独立统计累计少申请的字节、实际提交和工作集 |
-| 增量与确定性 | 工作区人口内核按变化分块重算，分块结果分离缓存行并固定归并顺序。游戏内部缺少能覆盖所有写入的变更版本号，跨 tick 缓存不会代替原版模拟 |
-
-具体玩家配置由 [features.hpp](native/scheduling/features.hpp) 中的 `player` 选择。用 `./build.ps1` 构建常规版（按 `-Toolchain`、`$env:V3_TOOLCHAIN`、`.local/toolchain.txt`、`PATH` 或 `C:\msys64\ucrt64\bin` 定位 MSYS2 UCRT64 `g++.exe`）。`./build.ps1 -TaskTiming` 额外编入诊断代码，会改变测量开销。两种构建共用 `dist`，先用与已装版本一致的构建撤回旧版，再重新构建和部署。
-
-## 复测
-
-本机使用 MSYS2 UCRT64 的 g++ 13.1，Python 3.12 和 psutil。测试输入副本、输出、日志和备份均存放在工作区。以下命令使用本工作区已准备的 `.local/warm` 和 `.local/navy`。运行前保持游戏关闭，安装本版后即可分组对照。
+### 测试与复现
 
 ```powershell
 $python = 'python'
 & $python -B -m unittest test_v3 native.test_extract_pops
-& $python -B benchmark.py base --navy-copy
-& $python -B benchmark.py tuned --navy-copy
-& $python -B compare.py .local/base_20261220_195508 .local/tuned_20261220_195634
-& $python -B '.local/run_suite.py' --phase abba1894
-& $python -B '.local/run_suite.py' --phase abba1902
-& $python -B '.local/run_suite.py' --phase isolation
+& $python -B benchmark.py base --year 1894
+& $python -B benchmark.py tuned --year 1894
+& $python -B compare.py .local/<base_run> .local/<tuned_run>
 ```
 
-最后一行演示复核本次结果。复测时换成前两次运行打印的目录。两边都去掉 `--navy-copy` 即使用已安装的两个海军 Mod。测试以独立 `-userdir` 运行，`benchmark.py` 直接创建进程并传递与 Play 相同的参数，保留 PID、计时和内存样本。遇到重叠游戏进程、错误速度、缺失日期、内存采样断档或 DLL 回读失败会拒绝有效成绩。
+独立的离线人口批处理内核（`native/pop_batch.hpp`）目前仅用于算法验证，尚未接入游戏运行时。
 
-## 单独验证的人口内核
+### 引擎 RVA 证据（Victoria 3 `1.15.3`）
 
-`native/pop_batch.hpp` 使用连续数组，每块最多 4096 条，变化块达到 8 个时唤醒常驻线程。每线程先处理本地范围，空闲时通过原子索引领取其他范围未执行的块。独占分块输出，64 字节对齐，计算阶段不持有全局互斥量。稠密槽位、局部结果、任务对象和各线程内存池跨批次复用。比较块快照识别未变化数据，小范围更新只移除和合入变化块，州归属变化时重建索引。输出按块顺序归并、按州 ID 排序。传入空批次或销毁句柄后释放内部批次资源。
+- 文件 SHA-256：`e7fe351a1428a6fc402c3c3369e682671a3483c76cebc1969df50c84e8056a25`
+- 静态基址：`0x140000000`（所有地址均为 RVA，不可跨版本沿用）
 
-离线 DLL 的 `v3_population_create(0)` 根据可用 CPU 和总分块数自动调整并发，每个参与线程至少分到两个块，低于并行阈值的批次走串行。参与线程数变化时重建池和块缓存。下面命令中的 4 仅用于复现离线四线程对照。
+| RVA | 对应特性 / 说明 |
+|---|---|
+| `0x23DC8B0`、`0xF9ECF0`、`0x1097C70`、`0x6C2360` | `smart_pace`：五速渲染节流、主/会话事件唤醒与 `tick_in_flight` 重 tick 持续节流修复 |
+| `0x147BB50`、`0x147BE00` | `release_short_label`、`yield_fast_skip`：短标签零分配与 11 处自愿让锁快跳 |
+| `0x237D440` | `wait`：自适应 `PAUSE` 间隔的任务等待 |
+| `0x1592910`、`0x996AD0` | `copy_slots`、`migration_direct_lookup`：经济迁移临时表复用与零拷贝直查 |
+| `0xCBEE30` | `astar_fast`：A* 寻路世代标记数组、州通行缓存与精确堆比较 |
+| `0xE83730` | `pop_qual_fast`：人口职业资格转移快路径 |
+| `0x17B3E40`、`0x3E5F330` | `diplomacy_fast`、`fast_isqrt`：外交条件零分配快路径与 MXCSR 精确 SSE2 开方 |
+| `0x15B96B0`、`0x14B0CA0`、`0x14B0F00`、`0x99B360`、`0x99C180`–`0x99CD60` | `modifiers`、`pricing_grain`、`market_grain`、`construction_grain`：细分并行粒度 |
+| `0x84BEF0` | `compact_save`：压缩存档缓冲区预留优化 |
+| `0x282A600`、`0x28A3EC0`、`0x28B81A0` | `map_diorama_opt`：零模型损失远景/迷雾实体休眠 |
+| `0x25404A0` 等 59 处 | `marker_diff_fast`：平坦 `u32`/`u64` 标记差集短路 |
+| `0x1A86640`/`720`/`810`/`AA0`、`0x2314460`、`0x231B270` | `military_gui_cache`：4 处军事 GUI 只读查询线程本地缓存 |
 
-这段代码仅对文本存档人口进行独立计算，未接入 V3 运行时。独立测试 DLL 留在 `.local`。启用真实模拟任务替换前，还需逐项确认任务的读写集、锁、回收点、世界切换、随机数顺序和归并屏障。
+完整特性位掩码见 [native/scheduling/features.hpp](native/scheduling/features.hpp)。
 
-```powershell
-& $python -B native/extract_pops.py '.local/warm/save games/input.v3' .local/pops.bin
-./.local/population_test.exe
-./.local/pop_test.exe
-./.local/pop_test.exe .local/pops.bin 4 501
-```
+### 致谢与参考
+
+- 调度等待与分配策略参考 [TrueMultiThreadingStellaris](https://github.com/tom63001/TrueMultiThreadingStellaris)（已按《维多利亚 3》`1.15.3` 独立复核实现）。
+- 运行时钩子库：[MinHook 1.3.4](https://github.com/TsudaKageyu/minhook/tree/v1.3.4)。
+
+</details>
 
 ## 许可协议
 

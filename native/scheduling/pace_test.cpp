@@ -11,7 +11,7 @@ int main() {
     using namespace v3::pace;
     constexpr long long hz = 10'000'000LL;
     constexpr long long pace50 = hz / 20;
-    PaceState base{true, true, true, true, false, 4, hz * 10 + pace50 / 2, hz * 10, hz * 10, pace50, hz};
+    PaceState base{true, true, true, true, false, false, 4, hz * 10 + pace50 / 2, hz * 10, hz * 10, pace50, hz};
     assert(should_pace(base));
 
     auto s = base;
@@ -26,6 +26,17 @@ int main() {
     s = base; s.pace_ticks = 0; assert(!should_pace(s));
     s = base; s.last_render_qpc = 0; assert(!should_pace(s));
     s = base; s.now_qpc = s.last_dispatch_qpc + hz; assert(!should_pace(s));
+    s = base; s.tick_in_flight = true;
+    s.last_render_qpc = hz * 15; s.now_qpc = hz * 15 + pace50 / 2;
+    assert(should_pace(s));
+    s.last_render_qpc = hz * 70; s.now_qpc = hz * 70 + pace50 / 2;
+    assert(should_pace(s));
+    s.recent_user_input = true; assert(!should_pace(s));
+    s.recent_user_input = false; s.running = false; assert(!should_pace(s));
+    s.running = true; s.speed = 3; assert(!should_pace(s));
+    s.speed = 4; s.last_render_qpc = hz * 130; s.now_qpc = hz * 130 + pace50 / 2;
+    assert(!should_pace(s));
+    s = base; s.activity_timeout_ticks = 0; assert(!should_pace(s));
     s = base; s.now_qpc = s.last_render_qpc + pace50; assert(!should_pace(s));
     s = base; s.now_qpc = s.last_render_qpc - 1; assert(!should_pace(s));
 

@@ -4,9 +4,9 @@
 #include <MinHook.h>
 #include <atomic>
 #include "migration.hpp"
+#include "lookup.hpp"
 #include "../scheduling/features.hpp"
 #ifdef V3_PROFILE
-#include "lookup.hpp"
 #include <cstdio>
 #endif
 
@@ -16,26 +16,33 @@ Copy original, empty;
 Reserve reserve;
 uintptr_t base;
 std::atomic<unsigned long long> saved{}, considered{}, contiguous{}, avoided_bytes{};
+std::atomic<unsigned long long> direct_hits{};
 
-#ifdef V3_PROFILE
 Find find;
 thread_local Lookup lookup;
 std::atomic<bool> active{};
 bool direct;
+#ifdef V3_PROFILE
 std::atomic<unsigned long long> bound{}, consumed{}, misses{}, different{}, avoided{};
+#endif
 
 const void** WINAPI find_once(const void* table, const void** out, const void* key) {
     const auto ret = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - base;
     Lookup item;
     if ((ret != outer_find && ret != inner_find) || !lookup.take(ret, table, item))
         return find(table, out, key);
+#ifdef V3_PROFILE
     consumed.fetch_add(1, std::memory_order_relaxed);
+#endif
     if (direct) {
         const auto result = item.read(find, base, out, key);
+#ifdef V3_PROFILE
         if (reinterpret_cast<uintptr_t>(*out) == base + 0x5cac454)
             misses.fetch_add(1, std::memory_order_relaxed);
+#endif
         return result;
     }
+#ifdef V3_PROFILE
     const auto result = find(table, out, key);
     const void* value = nullptr;
     const auto other = find(item.source, &value, key);
@@ -48,31 +55,42 @@ const void** WINAPI find_once(const void* table, const void** out, const void* k
                               static_cast<const unsigned char*>(value) + 4, 8)))
         different.fetch_add(1, std::memory_order_relaxed);
     return result;
-}
+#else
+    return find(table, out, key);
 #endif
+}
 
 template<bool record>
 const void* WINAPI copy_table(void* dst, const void* src) {
     const auto at = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - base;
     if (__atomic_load_n(reinterpret_cast<const unsigned char*>(base + 0x5c9d578),
                         __ATOMIC_ACQUIRE) != 0) return original(dst, src);
-#ifdef V3_PROFILE
     Lookup item;
     if (find && lookup.table == dst) lookup = {};
     else if (find && active.load(std::memory_order_acquire) && !lookup.table &&
              item.bind(base, at, dst, src)) {
-        if (direct) empty(dst, src);
-        else if (!copy_slots(base, at, dst, src, empty, reserve)) return original(dst, src);
-        lookup = item;
-        bound.fetch_add(1, std::memory_order_relaxed);
         if (direct) {
+            empty(dst, src);
+            lookup = item;
+            direct_hits.fetch_add(1, std::memory_order_relaxed);
+#ifdef V3_PROFILE
+            bound.fetch_add(1, std::memory_order_relaxed);
             Fields f;
             std::memcpy(&f, static_cast<const unsigned char*>(src) + 8, sizeof(f));
             avoided.fetch_add(end_slot(f) + 12 - f.slots, std::memory_order_relaxed);
-        } else contiguous.fetch_add(1, std::memory_order_relaxed);
-        return dst;
-    }
 #endif
+            return dst;
+        }
+#ifdef V3_PROFILE
+        if (!copy_slots(base, at, dst, src, empty, reserve)) return original(dst, src);
+        lookup = item;
+        bound.fetch_add(1, std::memory_order_relaxed);
+        contiguous.fetch_add(1, std::memory_order_relaxed);
+        return dst;
+#else
+        return original(dst, src);
+#endif
+    }
     std::size_t bytes = 0;
     if (reserve && copy_slots(base, at, dst, src, empty, reserve, record ? &bytes : nullptr)) {
         if constexpr (record) {
@@ -91,7 +109,7 @@ const void* WINAPI copy_table(void* dst, const void* src) {
 }
 } // namespace
 
-bool prepare(unsigned char* image, unsigned mode, bool record) {
+bool prepare(unsigned char* image, uint64_t mode, bool record) {
     // Require both producer and consumer sequences. In particular the consumer
     // must copy from the return value, never the first temporary on the stack.
     const unsigned char copy_head[] = {0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x74,0x24,0x18,
@@ -121,9 +139,14 @@ bool prepare(unsigned char* image, unsigned mode, bool record) {
             std::memcmp(image + reserve_rva, head, sizeof(head))) return false;
         reserve = reinterpret_cast<Reserve>(image + reserve_rva);
     }
+    const bool prod_direct = (mode & feature::migration_direct_lookup) != 0;
 #ifdef V3_PROFILE
-    if (mode & (feature::audit_lookup | feature::direct_lookup)) {
-        if (!record ||
+    const bool diag_lookup = (mode & (feature::audit_lookup | feature::direct_lookup)) != 0;
+#else
+    constexpr bool diag_lookup = false;
+#endif
+    if (prod_direct || diag_lookup) {
+        if ((diag_lookup && !record) ||
             std::memcmp(image + 0x996ad0, "\x48\x89\x5c\x24\x08\x48\x89\x7c\x24\x10\x48\x8b\x59\x08\x4c\x8b\xd9", 17) ||
             std::memcmp(image + 0x996b6c, "\x49\x89\x02\x49\x8b\xc2\xc3", 7) ||
             std::memcmp(image + 0x14ee5d6, "\x4d\x8b\xc5\x48\x8d\x55\xe8\x48\x8d\x4d\xc0\xe8\xea\x84\x4a\xff", 16) ||
@@ -131,18 +154,26 @@ bool prepare(unsigned char* image, unsigned mode, bool record) {
             std::memcmp(image + 0x9ac870, "\x48\x8d\x05\xd1\xfb\x2f\x05", 7) ||
             MH_CreateHook(image + 0x996ad0, reinterpret_cast<void*>(find_once),
                           reinterpret_cast<void**>(&find)) != MH_OK) return false;
-        direct = mode & feature::direct_lookup;
-    }
+#ifdef V3_PROFILE
+        direct = prod_direct || (mode & feature::direct_lookup);
+#else
+        direct = prod_direct;
 #endif
+    }
     const auto copy = record ? copy_table<true> : copy_table<false>;
     return MH_CreateHook(image + copy_rva, reinterpret_cast<void*>(copy),
                          reinterpret_cast<void**>(&original)) == MH_OK;
 }
 
-#ifdef V3_PROFILE
 void activate_lookup() {
     if (find) active.store(true, std::memory_order_release);
 }
+
+unsigned long long direct_lookup_count() noexcept {
+    return direct_hits.load(std::memory_order_relaxed);
+}
+
+#ifdef V3_PROFILE
 void flush_lookup(const wchar_t* path) {
     if (!active.load(std::memory_order_acquire)) return;
     if (auto file = _wfopen(path, L"a")) {

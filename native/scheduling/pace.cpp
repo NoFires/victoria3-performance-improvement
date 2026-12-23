@@ -174,20 +174,21 @@ void WINAPI on_graphics(unsigned char* p) {
     const bool recent_input = (single_player && in_game && running && speed == 4 && ld > 0)
                                   ? has_recent_foreground_input()
                                   : false;
+    const bool in_flight = (completed_seq.load(std::memory_order_acquire) <
+                            dispatch_seq.load(std::memory_order_acquire)) ||
+                           last_pending.load(std::memory_order_relaxed);
+    const long long active_timeout = in_flight ? (hz * 120LL) : hz;
     const bool active = single_player && in_game && running && speed == 4 &&
-                        ld > 0 && now >= ld && (now - ld) < hz;
+                        ld > 0 && now >= ld && (now - ld) < active_timeout;
     recent_input_atomic.store(recent_input, std::memory_order_release);
     pacing_armed.store(active, std::memory_order_release);
 
     const PaceState state{
-        single_player, in_game, running, ld > 0, recent_input, speed,
+        single_player, in_game, running, ld > 0, recent_input, in_flight, speed,
         now, ld, last_render_qpc, pace_ticks, hz
     };
     if (should_pace(state)) {
         frames_paced.fetch_add(1, std::memory_order_relaxed);
-        const bool in_flight = (completed_seq.load(std::memory_order_acquire) <
-                                dispatch_seq.load(std::memory_order_acquire)) ||
-                               last_pending.load(std::memory_order_relaxed);
         const unsigned skips = in_flight ? 0u : idle_skips.fetch_add(1, std::memory_order_relaxed);
         const unsigned wait_ms = compute_wait_ms(now, last_render_qpc, pace_ticks, hz, in_flight, skips);
         if (wait_ms > 0 && wake_main)

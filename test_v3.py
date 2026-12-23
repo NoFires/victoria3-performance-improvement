@@ -49,6 +49,12 @@ class MeasureTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             benchmark.replay('base', year=1906)
         self.assertEqual(benchmark.window(1908)[1:], ('1908.7.1', '1908.7.2'))
+        self.assertEqual(benchmark.window(1920, 7),
+                         (dt.datetime(1920, 8, 1), '1921.1.1', '1921.1.2'))
+        self.assertEqual(benchmark.window(1878, 10),
+                         (dt.datetime(1878, 11, 1), '1879.1.1', '1879.1.2'))
+        self.assertEqual(benchmark.window_days(1878, 10), 60)
+        self.assertEqual(benchmark.window_days(1894), 120)
 
     def test_rotated_tick_log(self):
         v3.LOCAL.mkdir(exist_ok=True)
@@ -82,6 +88,36 @@ class MeasureTest(unittest.TestCase):
             war.parent.mkdir(parents=True)
             war.touch()
             self.assertEqual(benchmark.fixture_save(1902, 7), (war, benchmark.WAR_HASH[7]))
+            iw_dir = local / 'iw1920'
+            iw_dir.mkdir()
+            iw_save = iw_dir / 'input.v3'
+            iw_save.touch()
+            iw_manifest = dict(name=benchmark.IW1920_MOD_NAME, mod_dir=benchmark.IW1920_MOD_DIR,
+                               date='1920.7.14', exe_sha256=v3.EXE_HASH,
+                               save_sha256='iw_hash', mods_sha256='mod_hash')
+            (iw_dir / 'manifest.json').write_text(json.dumps(iw_manifest), 'utf8')
+            self.assertEqual(benchmark.fixture_save(1920, 7), (iw_save, 'iw_hash'))
+            for bad in (dict(date='1920.7.15'), dict(mod_dir='other'), dict(exe_sha256='bad')):
+                (iw_dir / 'manifest.json').write_text(json.dumps(iw_manifest | bad), 'utf8')
+                with self.assertRaises(ValueError):
+                    benchmark.fixture_save(1920, 7)
+            with self.assertRaises(ValueError):
+                benchmark.fixture_save(1920, 1)
+            vc_dir = local / 'vc1878'
+            vc_dir.mkdir()
+            vc_save = vc_dir / 'input.v3'
+            vc_save.touch()
+            vc_manifest = dict(name=benchmark.VC1878_MOD_NAME, mod_dir=benchmark.VC1878_MOD_DIR,
+                               date='1878.10.1', exe_sha256=v3.EXE_HASH,
+                               save_sha256='vc_hash', mods_sha256='vc_mod_hash')
+            (vc_dir / 'manifest.json').write_text(json.dumps(vc_manifest), 'utf8')
+            self.assertEqual(benchmark.fixture_save(1878, 10), (vc_save, 'vc_hash'))
+            for bad in (dict(date='1878.10.2'), dict(mod_dir='other'), dict(exe_sha256='bad')):
+                (vc_dir / 'manifest.json').write_text(json.dumps(vc_manifest | bad), 'utf8')
+                with self.assertRaises(ValueError):
+                    benchmark.fixture_save(1878, 10)
+            with self.assertRaises(ValueError):
+                benchmark.fixture_save(1878, 1)
             with self.assertRaises(ValueError):
                 benchmark.fixture_save(1900)
             for change in [dict(source='../' + source), dict(ticks_to_january=29000),
@@ -167,17 +203,17 @@ class MeasureTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compare.engine_proof(meta, [bad])
 
-        full_mode = v3.TASK_MODE
-        meta['task_mode'] = full_mode
+        v020_mode = legacy_mode | (1 << 38) | (1 << 40) | (1 << 41) | (1 << 42)
+        meta['task_mode'] = v020_mode
         row44 = row38 + ['900', '120', '45', '800', '0', '0']
-        row44[8] = str(full_mode)
+        row44[8] = str(v020_mode)
         proof44 = compare.engine_proof(meta, [row44])
         self.assertEqual((proof44['yield_fast_skips'], proof44['naval_opt_skips'],
                           proof44['map430_opt_skips'], proof44['marker_diff_hits'],
                           proof44['gui_cache_hits'], proof44['gui_cache_misses']),
                          (900, 120, 45, 800, 0, 0))
         with self.assertRaises(ValueError):
-            compare.engine_proof(meta, [row38[:8] + [str(full_mode)] + row38[9:]])
+            compare.engine_proof(meta, [row38[:8] + [str(v020_mode)] + row38[9:]])
         for idx in (38, 41):
             bad = row44.copy()
             bad[idx] = '0'
@@ -188,6 +224,25 @@ class MeasureTest(unittest.TestCase):
         bad_map[40] = '0'
         with self.assertRaises(ValueError):
             compare.engine_proof(meta, [bad_map])
+
+        ext_mode = v3.TASK_MODE
+        meta['task_mode'] = ext_mode
+        row48 = row44 + ['512', '3', '12000', '1000']
+        row48[8] = str(ext_mode)
+        row48[21] = '0'  # copied_tables == 0 is allowed when migration_direct_lookup (bit 45) is set
+        proof48 = compare.engine_proof(meta, [row48])
+        self.assertEqual((proof48['astar_fast_hits'], proof48['astar_fallbacks'],
+                          proof48['qual_fast_hits'], proof48['direct_lookups']),
+                         (512, 3, 12000, 1000))
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [row44[:8] + [str(ext_mode)] + row44[9:]])
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [row48[:-1]])
+        for idx in (44, 46, 47):
+            bad = row48.copy()
+            bad[idx] = '0'
+            with self.assertRaises(ValueError):
+                compare.engine_proof(meta, [bad])
 
     def test_compare_conditions(self):
         a = dict(command=['victoria3.exe', '-userdir=A', '-handsoff'], settings_sha256='a')
@@ -237,6 +292,21 @@ class MeasureTest(unittest.TestCase):
                     retained * 30 + line * 61 + other, line * 92):
             with self.assertRaises(ValueError):
                 late(bad)
+        iw_a = line.replace(b'cDP/VWwDAAA=', b'cDOrg54DAAA=')
+        iw_b = line.replace(b'cDP/VWwDAAA=', b'cDOrzzQDAAA=')
+        self.assertEqual(benchmark.war_section(iw_a * 128, '1921.1.1'),
+                         benchmark.war_section(iw_b * 128, '1921.1.1'))
+        for bad in (iw_a * 127, iw_a * 127 + iw_b):
+            with self.assertRaises(ValueError):
+                benchmark.war_section(bad, '1921.1.1')
+        vc_keep = line.replace(b'VWwD', b'EcED')
+        vc_a = line.replace(b'cDP/VWwDAAA=', b'cDP/p44DAAA=')
+        vc_b = line.replace(b'cDP/VWwDAAA=', b'cDP/k68CAAA=')
+        self.assertEqual(benchmark.war_section(vc_keep * 2 + vc_a * 2, '1879.1.1'),
+                         benchmark.war_section(vc_keep * 2 + vc_b * 2, '1879.1.1'))
+        for bad in (vc_keep * 1 + vc_a * 3, vc_keep * 2 + vc_a + vc_b, vc_a * 4):
+            with self.assertRaises(ValueError):
+                benchmark.war_section(bad, '1879.1.1')
 
     def test_save_comparison(self):
         v3.LOCAL.mkdir(exist_ok=True)
@@ -280,6 +350,14 @@ class MeasureTest(unittest.TestCase):
             self.assertEqual(benchmark.measure(folder, dt.datetime(1914, 2, 1)), stats)
             ticks.write_text('\n'.join(rows).replace('1894.', '1908.'))
             self.assertEqual(benchmark.measure(folder, dt.datetime(1908, 2, 1)), stats)
+            vc_rows = ['0,Changing game speed to: 4']
+            for i in range(241):
+                date = dt.datetime(1878, 11, 1) + dt.timedelta(hours=6*i)
+                vc_rows.append(f'{i/4},Processing Tick: {date:%Y.%m.%d.%H}')
+            ticks.write_text('\n'.join(vc_rows))
+            vc_stats = benchmark.measure(folder, dt.datetime(1878, 11, 1), days=60)
+            self.assertEqual((vc_stats['seconds'], vc_stats['days_per_second']), (60, 1))
+            ticks.write_text('\n'.join(rows).replace('1894.', '1908.'))
             ticks.write_text(ticks.read_text().replace('1908.03.01.00', '1908.02.29.00'))
             with self.assertRaises(ValueError):
                 benchmark.measure(folder, dt.datetime(1908, 2, 1))

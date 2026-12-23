@@ -52,7 +52,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
                              GetTickCount64(), static_cast<void*>(GetModuleHandleW(nullptr)),
                              active, ready, values[0], values[1], values[2]);
                 if (mode) {
-                    unsigned long long counters[35]{};
+                    unsigned long long counters[39]{};
                     V3TaskStats(counters);
                     V3CommitSnapshot(counters + 19);
                     V3ExtraStats(counters + 23);

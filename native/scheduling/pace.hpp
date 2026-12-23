@@ -10,6 +10,7 @@ struct PaceState {
     bool running = false;
     bool has_dispatched = false;
     bool recent_user_input = false;
+    bool tick_in_flight = false;
     int speed = -1;
     long long now_qpc = 0;
     long long last_dispatch_qpc = 0;
@@ -28,16 +29,19 @@ constexpr bool input_is_recent(uint32_t now_ms, uint32_t last_input_ms,
 }
 
 constexpr bool should_pace(const PaceState& s) noexcept {
+    const long long timeout = s.tick_in_flight ? (s.activity_timeout_ticks * 120LL)
+                                               : s.activity_timeout_ticks;
     return s.single_player &&
            s.in_game &&
            s.running &&
            s.speed == 4 &&
            s.pace_ticks > 0 &&
+           s.activity_timeout_ticks > 0 &&
            s.has_dispatched &&
            !s.recent_user_input &&
            s.last_render_qpc > 0 &&
            s.now_qpc >= s.last_dispatch_qpc &&
-           (s.now_qpc - s.last_dispatch_qpc) < s.activity_timeout_ticks &&
+           (s.now_qpc - s.last_dispatch_qpc) < timeout &&
            s.now_qpc >= s.last_render_qpc &&
            (s.now_qpc - s.last_render_qpc) < s.pace_ticks;
 }

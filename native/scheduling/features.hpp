@@ -47,12 +47,16 @@ constexpr uint64_t smart_lock_gate = 1ULL << 39;
 constexpr uint64_t map_diorama_opt = 1ULL << 40;
 constexpr uint64_t marker_diff_fast = 1ULL << 41;
 constexpr uint64_t military_gui_cache = 1ULL << 42;
+constexpr uint64_t astar_fast = 1ULL << 43;
+constexpr uint64_t pop_qual_fast = 1ULL << 44;
+constexpr uint64_t migration_direct_lookup = 1ULL << 45;
 constexpr uint64_t search = observe_search | pause_search | adaptive_search;
 constexpr uint64_t player = wait | copy_slots | modifiers | compact_save |
                             pricing_grain | market_grain |
                             smart_pace | release_short_label | construction_grain |
                             diplomacy_fast | fast_isqrt | yield_fast_skip |
-                            map_diorama_opt | marker_diff_fast | military_gui_cache;
+                            map_diorama_opt | marker_diff_fast | military_gui_cache |
+                            astar_fast | pop_qual_fast | migration_direct_lookup;
 
 constexpr bool valid(uint64_t mode) {
     constexpr uint64_t needs_timer = render_budget | short_label | wake | observe_calls |
@@ -64,7 +68,8 @@ constexpr bool valid(uint64_t mode) {
                                copy_slots | quick_wait | modifiers | pricing_grain | market_grain | compact_save |
                                smart_pace | release_short_label | construction_grain |
                                diplomacy_fast | fast_isqrt | yield_fast_skip | smart_lock_gate |
-                               map_diorama_opt | marker_diff_fast | military_gui_cache;
+                               map_diorama_opt | marker_diff_fast | military_gui_cache |
+                               astar_fast | pop_qual_fast | migration_direct_lookup;
     if (mode == memory_only) return true;
     if (!mode || (mode & ~(tasks | diagnostic))) return false;
     if ((mode & needs_timer) && !(mode & timing)) return false;
@@ -77,6 +82,8 @@ constexpr bool valid(uint64_t mode) {
                  audit_distance | fast_distance | widget_counts)) && !(mode & observe_calls)) return false;
     if ((mode & (audit_lookup | direct_lookup)) && !(mode & copy_slots)) return false;
     if ((mode & (audit_lookup | direct_lookup)) == (audit_lookup | direct_lookup)) return false;
+    if ((mode & migration_direct_lookup) && !(mode & copy_slots)) return false;
+    if ((mode & migration_direct_lookup) && (mode & (audit_lookup | direct_lookup))) return false;
     if ((mode & audit_distance) && (mode & fast_distance)) return false;
     if ((mode & observe_save) && (mode & compact_save)) return false;
     if ((mode & wait) && (mode & quick_wait)) return false;

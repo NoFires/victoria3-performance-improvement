@@ -27,11 +27,18 @@ namespace v3::ai {
 bool prepare(unsigned char*, uint64_t, bool);
 void stats(unsigned long long*);
 }
+namespace v3::astar_fast {
+bool prepare(unsigned char*, uint64_t);
+void stats(unsigned long long*);
+}
+namespace v3::pop_fast {
+bool prepare(unsigned char*, uint64_t);
+void stats(unsigned long long*);
+}
 namespace v3::migration {
-bool prepare(unsigned char*, unsigned, bool);
-#ifdef V3_PROFILE
+bool prepare(unsigned char*, uint64_t, bool);
 void activate_lookup();
-#endif
+unsigned long long direct_lookup_count() noexcept;
 void stats(unsigned long long*);
 }
 namespace v3::map_opt {
@@ -172,8 +179,10 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         !v3::marker_diff::prepare(image, mode) ||
         !v3::gui_cache::prepare(image, mode) ||
         !v3::ai::prepare(image, mode, record) ||
-        ((mode & (feature::migration | feature::copy_slots)) &&
-            !v3::migration::prepare(image, low_mode, record)) ||
+        !v3::astar_fast::prepare(image, mode) ||
+        !v3::pop_fast::prepare(image, mode) ||
+        ((mode & (feature::migration | feature::copy_slots | feature::migration_direct_lookup)) &&
+            !v3::migration::prepare(image, mode, record)) ||
         (policy && MH_CreateHook(entry, reinterpret_cast<void*>(notify_batch),
                                  reinterpret_cast<void**>(&original)) != MH_OK) ||
         (use_wait && MH_CreateHook(wait_entry, reinterpret_cast<void*>(waiter), nullptr) != MH_OK)) {
@@ -186,9 +195,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         MH_DisableHook(MH_ALL_HOOKS);
         return FALSE;
     }
-#ifdef V3_PROFILE
     v3::migration::activate_lookup();
-#endif
     if (mode & feature::pool) pool_active.store(true, std::memory_order_release);
     return TRUE;
 }
@@ -226,4 +233,7 @@ extern "C" __declspec(dllexport) void WINAPI V3ExtraStats(unsigned long long* ou
     v3::gui_cache::stats(gui_s);
     out[10] = gui_s[0];
     out[11] = gui_s[1];
+    v3::astar_fast::stats(out + 12);
+    v3::pop_fast::stats(out + 14);
+    out[15] = v3::migration::direct_lookup_count();
 }
