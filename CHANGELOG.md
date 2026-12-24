@@ -1,0 +1,47 @@
+# Changelog
+
+All notable changes to **V3 Performance** are documented in this file.
+
+## [v0.3.1] - 2026-12-24
+
+### Added
+- **启动与运行期诊断日志（`v3perf_error.log`）**：`Play.exe`、`version.dll`、`V3Performance.dll` 与 `V3TaskQueue.dll` 统一写入结构化错误日志（优先 `Victoria 3\binaries\V3Performance\v3perf_error.log`，无写权限自动回退 `%TEMP%\v3perf_error.log`），记录具体失败原因、路径、实测文件大小/SHA-256、PE 头信息、`launcher-settings.json` 版本号、Win32 错误码与失败的挂钩模块名，并在弹窗中直接给出日志路径。
+- **`Play.exe` 缺失 `version.dll` 启动前检测**：防止只解压 `V3Performance/` 漏放 `version.dll` 时静默未生效。
+- **GitHub Actions Windows 自动构建与发版工作流**（`.github/workflows/release.yml`）与 `native/build_id_test.cpp` 单元测试。
+- **`deploy.ps1` 支持 `-GameDir` 参数与 `V3_GAME_DIR` 环境变量**，适配非默认 Steam 安装路径。
+
+### Fixed
+- **修复 `build_id.hpp` 中 `CreateFileW` 缺少 `FILE_SHARE_WRITE` 导致的校验误报**：避免杀毒软件或 Steam 持有写共享句柄时触发 `Victoria 3 1.15.3 build or allocator setup mismatch.`。
+- **修复 `version.cpp` 中 `GetFileVersionInfoByHandle` 的 x64 签名错误**：将第 3 参数从 32 位 `DWORD` 修正为 64 位 `LPVOID*`，消除指针高 32 位截断崩溃风险。
+- **加固模拟热路径与联机安全边界**：
+  - `astar_fast` 新增节点索引越界检查、重入守卫、`start == goal` 回写安全回退与联机标志（`0x5c9d578`）自动回退。
+  - `migration_direct_lookup` 补齐联机回退并彻底清理陈旧线程本地 `lookup` 状态。
+  - `pop_qual_fast` 与 `modifiers` 补齐联机自动回退。
+  - `features.hpp` 禁止 `V3_PROFILE` 下 `search` 与 `pricing_grain|market_grain` 统计槽冲突；清理 `military_cache.cpp` 闲置槽位。
+- **文档整理**：清理 `RESULTS.md` 中 100 处指向未提交 `.local/` 目录的失效链接，优化 `README.md` 排障与安装指引。
+
+## [v0.3.0] - 2026-12-24
+
+### Added
+- 新增 3 项零误差原生优化：`astar_fast`、`pop_qual_fast`、`migration_direct_lookup`（共 **18 项生产特性**）。
+- 新增 `smart_pace` 的 `tick_in_flight` 逻辑，修复超大型 Mod 单 tick 超过 1 秒时误解除节流的问题。
+- 四场景四轮 ABBA 实测验证（1894 常规、1902 战时、1920 工业与财富、1878 Victorian Century），加速比 `1.23×`–`1.51×`，100% 模拟一致。
+
+### Changed
+- 移除 `build.ps1` 与 `README.md` 中的本机硬编码工具链路径；面向玩家重写 `README.md`。
+
+## [v0.2.0] - 2026-12-23
+
+### Added
+- 新增 4 项零画质损失优化：`yield_fast_skip`、`map_diorama_opt`、`marker_diff_fast`、`military_gui_cache`（共 **15 项生产特性**）。
+
+## [v0.1.0] - 2026-12-20
+
+### Added
+- 初始发布，面向 Victoria 3 `1.15.3`（Windows x64）提供 `version.dll` 转发引导、`Play.exe` 启动器、物理核首选调度、mimalloc 按需提交配置、`smart_pace` 等 11 项核心优化。
+- 许可证切换为 `MITNC-1.0`（MIT + NO CLAUDE License）。
+
+[v0.3.1]: https://github.com/NoFires/victoria3-performance-improvement/compare/v0.3.0...v0.3.1
+[v0.3.0]: https://github.com/NoFires/victoria3-performance-improvement/compare/v0.2.0...v0.3.0
+[v0.2.0]: https://github.com/NoFires/victoria3-performance-improvement/compare/v0.1.0...v0.2.0
+[v0.1.0]: https://github.com/NoFires/victoria3-performance-improvement/releases/tag/v0.1.0
