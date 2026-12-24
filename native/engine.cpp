@@ -1,5 +1,6 @@
 #include "build_id.hpp"
 #include "diag_log.hpp"
+#include "runtime_diag.hpp"
 #include "scheduling/features.hpp"
 #include <cerrno>
 #include <cstdint>
@@ -16,6 +17,15 @@ extern "C" __declspec(dllimport) BOOL WINAPI V3CommitSnapshot(unsigned long long
 extern "C" __declspec(dllimport) BOOL WINAPI V3StartTasks(uint64_t, BOOL);
 extern "C" __declspec(dllimport) void WINAPI V3TaskStats(unsigned long long*);
 extern "C" __declspec(dllimport) void WINAPI V3ExtraStats(unsigned long long*);
+
+BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(self);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        v3::diag::runtime::log_session_exit();
+    }
+    return TRUE;
+}
 
 extern "C" __declspec(dllexport) void WINAPI V3Run() {
     wchar_t exe[32768]{};
@@ -56,6 +66,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
             return;
         }
     }
+    v3::diag::runtime::install(log_dir, mode, &V3TaskStats, &V3ExtraStats);
     if (mode != v3::feature::memory_only && !V3StartTasks(mode, record)) {
         char buf[128]{};
         std::snprintf(buf, sizeof(buf), "mode=%llu\nrecord=%d\n",
@@ -63,13 +74,71 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
         v3::diag::append_error_log(log_dir, "v3run", "v3start_tasks_failed", GetLastError(), buf);
         return;
     }
+    if (mode != v3::feature::memory_only) v3::diag::runtime::mark_tasks_ready();
 #ifdef V3_PROFILE
     const auto profile = std::wstring(trace) + L".timings";
 #endif
+    bool logged_session = false;
+    bool logged_mem_warn = false;
+    bool logged_zero_cores = false;
+    bool logged_astar_fb = false;
+    unsigned zero_core_streak = 0;
+    unsigned sample_tick = 0;
     for (;;) {
         // Isolated probes change one path at a time. A regular Play launch
         // combines the selected task work with live CPU topology updates.
         const unsigned active = length ? 0 : V3ScheduleSample();
+        if (!logged_session) {
+            int init_vals[3]{};
+            const BOOL init_ready = V3MemorySnapshot(init_vals);
+            v3::diag::runtime::log_session_active(
+                static_cast<void*>(GetModuleHandleW(nullptr)), active,
+                init_ready != FALSE, init_vals, exe_dir);
+            if (!init_ready || init_vals[0] != 0 || init_vals[1] != 10 || init_vals[2] != 100) {
+                char wbuf[128]{};
+                std::snprintf(wbuf, sizeof(wbuf), "mem_ready=%d\nmimalloc_opts=%d,%d,%d\n",
+                              init_ready ? 1 : 0, init_vals[0], init_vals[1], init_vals[2]);
+                v3::diag::runtime::log_runtime_warning("mimalloc_opts_mismatch", wbuf);
+                logged_mem_warn = true;
+            }
+            logged_session = true;
+        }
+        if (!length) {
+            if (active == 0) {
+                if (++zero_core_streak == 5 && !logged_zero_cores) {
+                    v3::diag::runtime::log_runtime_warning(
+                        "scheduler_zero_cores",
+                        "detail=V3ScheduleSample returned 0 active ideal cores for 5 consecutive samples\n");
+                    logged_zero_cores = true;
+                }
+            } else {
+                zero_core_streak = 0;
+            }
+        }
+        if ((sample_tick++ % 10u) == 0u && mode != v3::feature::memory_only) {
+            if (!logged_astar_fb && (mode & v3::feature::astar_fast)) {
+                unsigned long long extra[16]{};
+                V3ExtraStats(extra);
+                if (extra[13] > 0) {
+                    char wbuf[128]{};
+                    std::snprintf(wbuf, sizeof(wbuf), "astar_hits=%llu\nastar_fallbacks=%llu\n",
+                                  extra[12], extra[13]);
+                    v3::diag::runtime::log_runtime_warning("astar_fallback_detected", wbuf);
+                    logged_astar_fb = true;
+                }
+            }
+            if (!logged_mem_warn && sample_tick == 11u) {
+                int chk[3]{};
+                const BOOL ok = V3MemorySnapshot(chk);
+                if (!ok || chk[0] != 0 || chk[1] != 10 || chk[2] != 100) {
+                    char wbuf[128]{};
+                    std::snprintf(wbuf, sizeof(wbuf), "mem_ready=%d\nmimalloc_opts=%d,%d,%d\n",
+                                  ok ? 1 : 0, chk[0], chk[1], chk[2]);
+                    v3::diag::runtime::log_runtime_warning("mimalloc_opts_mismatch", wbuf);
+                    logged_mem_warn = true;
+                }
+            }
+        }
         if (record) {
 #ifdef V3_PROFILE
             if (mode & (v3::feature::timing | v3::feature::opt_probe)) V3FlushProfile(profile.c_str());

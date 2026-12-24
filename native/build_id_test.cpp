@@ -2,7 +2,10 @@
 #ifdef _WIN32
 #include "build_id.hpp"
 #include "diag_log.hpp"
+#include "runtime_diag.hpp"
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #endif
 
 #ifdef NDEBUG
@@ -14,6 +17,40 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+namespace {
+void WINAPI mock_task_stats(unsigned long long* out) {
+    for (int i = 0; i < 19; ++i) out[i] = 0;
+    out[0] = 2;
+    out[3] = 500;
+    out[4] = 128;
+    out[15] = 42;
+    out[17] = 18;
+    out[18] = 9;
+}
+
+void WINAPI mock_extra_stats(unsigned long long* out) {
+    for (int i = 0; i < 16; ++i) out[i] = 0;
+    out[0] = 1200;
+    out[1] = 300;
+    out[2] = 250;
+    out[3] = 40000;
+    out[4] = 7;
+    out[5] = 9000;
+    out[6] = 41000;
+    out[7] = 55;
+    out[8] = 12;
+    out[9] = 3;
+    out[10] = 15;
+    out[11] = 4;
+    out[12] = 600;
+    out[13] = 1;
+    out[14] = 12345;
+    out[15] = 99999;
+}
+} // namespace
+#endif
 
 int main() {
     using namespace v3::diag;
@@ -80,8 +117,41 @@ int main() {
         assert(extract_json_string(sample, "missing").empty());
     }
 
+    // 4. Fatal exception classification, module ownership, and counter summary formatting
+    {
+        assert(is_fatal_exception_code(0xC0000005u));
+        assert(is_fatal_exception_code(0xC000001Du));
+        assert(is_fatal_exception_code(0xC00000FDu));
+        assert(is_fatal_exception_code(0xC0000409u));
+        // Must ignore non-fatal C++ / debug exceptions
+        assert(!is_fatal_exception_code(0xE06D7363u));
+        assert(!is_fatal_exception_code(0x40010006u));
+        assert(!is_fatal_exception_code(0x406D1388u));
+        assert(std::strcmp(exception_code_name(0xC0000005u), "ACCESS_VIOLATION") == 0);
+        assert(std::strcmp(exception_code_name(0x12345678u), "OTHER") == 0);
+
+        assert(is_v3perf_module_name("V3TaskQueue.dll"));
+        assert(is_v3perf_module_name("v3performance.DLL"));
+        assert(is_v3perf_module_name("version.dll"));
+        assert(!is_v3perf_module_name("victoria3.exe"));
+        assert(!is_v3perf_module_name("d3d11.dll"));
+        assert(!is_v3perf_module_name(nullptr));
+
+        unsigned long long task[19]{};
+        unsigned long long extra[16]{};
+        task[0] = 1; task[3] = 99; task[4] = 256; task[15] = 7; task[17] = 8; task[18] = 9;
+        extra[0] = 100; extra[1] = 25; extra[12] = 44; extra[13] = 2; extra[14] = 333; extra[15] = 555;
+        char buf[512]{};
+        const size_t n = format_runtime_counters(buf, sizeof(buf), task, extra);
+        assert(n > 0 && n < sizeof(buf));
+        assert(std::strstr(buf, "frames_paced=100") != nullptr);
+        assert(std::strstr(buf, "astar_hits=44 astar_fallbacks=2") != nullptr);
+        assert(std::strstr(buf, "direct_lookups=555") != nullptr);
+        assert(std::strstr(buf, "pause_cap=256") != nullptr);
+    }
+
 #ifdef _WIN32
-    // 4. Windows BuildCheck failure diagnostics and error log write
+    // 5. Windows BuildCheck, log rotation, and runtime diagnostics lifecycle
     {
         const BuildCheck missing = check_build(L"Z:\\nonexistent_v3perf_dir\\victoria3.exe");
         assert(!missing.ok);
@@ -91,6 +161,8 @@ int main() {
         const DWORD n = GetTempPathW(MAX_PATH, tmp);
         assert(n > 0 && n < MAX_PATH);
         const auto dir = std::filesystem::path(tmp) / L"v3perf_build_id_test";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
         std::filesystem::create_directories(dir);
 
         const auto empty_exe = dir / L"empty.exe";
@@ -111,7 +183,6 @@ int main() {
             const char bytes[] = "not-a-real-victoria3-exe";
             DWORD written = 0;
             assert(WriteFile(f, bytes, sizeof(bytes) - 1, &written, nullptr));
-            // Verify check_build can inspect while another handle holds write access.
             const BuildCheck locked_res = check_build(dummy_exe.c_str());
             assert(!locked_res.ok);
             assert(std::strcmp(locked_res.reason, "size_mismatch") == 0);
@@ -125,11 +196,35 @@ int main() {
                                                        0, format_build_check(empty_res));
         assert(!log_path.empty());
         assert(std::filesystem::exists(log_path));
-        std::error_code ec;
+
+        // Verify log rotation when file exceeds threshold
+        rotate_log_if_large(log_path, 16);
+        assert(!std::filesystem::exists(log_path));
+        assert(std::filesystem::exists(dir / L"v3perf_error.prev.log"));
+
+        // Verify runtime session + warning + exit logging
+        runtime::install(dir.wstring(), 12345ULL, &mock_task_stats, &mock_extra_stats);
+        runtime::mark_tasks_ready();
+        const int mem_vals[3] = {0, 10, 100};
+        runtime::log_session_active(reinterpret_cast<void*>(0x140000000ULL), 8, true, mem_vals, dir.wstring());
+        runtime::log_runtime_warning("astar_fallback_detected", "astar_hits=600\nastar_fallbacks=1\n");
+        runtime::log_session_exit();
+        runtime::uninstall();
+
+        std::ifstream ifs(dir / L"v3perf_error.log");
+        std::stringstream ss;
+        ss << ifs.rdbuf();
+        const std::string text = ss.str();
+        assert(text.find("reason=session_active") != std::string::npos);
+        assert(text.find("mimalloc_opts=0,10,100") != std::string::npos);
+        assert(text.find("reason=astar_fallback_detected") != std::string::npos);
+        assert(text.find("reason=session_exit") != std::string::npos);
+        assert(text.find("direct_lookups=99999") != std::string::npos);
+
         std::filesystem::remove_all(dir, ec);
     }
 #endif
 
-    std::puts("PASS build_id diagnostics, PE parser, JSON extractor, and error log");
+    std::puts("PASS build_id diagnostics, PE parser, exception filter helpers, and runtime log");
     return 0;
 }

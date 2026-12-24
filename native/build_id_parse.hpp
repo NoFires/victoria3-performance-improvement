@@ -1,13 +1,15 @@
 #pragma once
 
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
 namespace v3::diag {
 
-constexpr const char* kPatchVersion = "v0.3.1";
+constexpr const char* kPatchVersion = "v0.3.2-dev";
 constexpr uint64_t kExpectedExeSize = 100431480ULL;
 constexpr const char* kExpectedExeSha256 =
     "e7fe351a1428a6fc402c3c3369e682671a3483c76cebc1969df50c84e8056a25";
@@ -90,6 +92,77 @@ inline std::string extract_json_string(const std::string& json, const char* key)
         return value;
     }
     return {};
+}
+
+constexpr bool is_fatal_exception_code(uint32_t code) noexcept {
+    switch (code) {
+        case 0xC0000005u: // EXCEPTION_ACCESS_VIOLATION
+        case 0xC0000006u: // EXCEPTION_IN_PAGE_ERROR
+        case 0xC000001Du: // EXCEPTION_ILLEGAL_INSTRUCTION
+        case 0xC000008Cu: // EXCEPTION_ARRAY_BOUNDS_EXCEEDED
+        case 0xC0000094u: // EXCEPTION_INT_DIVIDE_BY_ZERO
+        case 0xC0000096u: // EXCEPTION_PRIV_INSTRUCTION
+        case 0xC00000FDu: // EXCEPTION_STACK_OVERFLOW
+        case 0xC0000374u: // STATUS_HEAP_CORRUPTION
+        case 0xC0000409u: // STATUS_STACK_BUFFER_OVERRUN
+            return true;
+        default:
+            return false;
+    }
+}
+
+constexpr const char* exception_code_name(uint32_t code) noexcept {
+    switch (code) {
+        case 0xC0000005u: return "ACCESS_VIOLATION";
+        case 0xC0000006u: return "IN_PAGE_ERROR";
+        case 0xC000001Du: return "ILLEGAL_INSTRUCTION";
+        case 0xC000008Cu: return "ARRAY_BOUNDS_EXCEEDED";
+        case 0xC0000094u: return "INT_DIVIDE_BY_ZERO";
+        case 0xC0000096u: return "PRIV_INSTRUCTION";
+        case 0xC00000FDu: return "STACK_OVERFLOW";
+        case 0xC0000374u: return "HEAP_CORRUPTION";
+        case 0xC0000409u: return "STACK_BUFFER_OVERRUN";
+        default: return "OTHER";
+    }
+}
+
+inline bool iequals_ascii(const char* a, const char* b) noexcept {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (std::tolower(static_cast<unsigned char>(*a)) !=
+            std::tolower(static_cast<unsigned char>(*b))) {
+            return false;
+        }
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+inline bool is_v3perf_module_name(const char* basename) noexcept {
+    return iequals_ascii(basename, "V3TaskQueue.dll") ||
+           iequals_ascii(basename, "V3Performance.dll") ||
+           iequals_ascii(basename, "V3Scheduler.dll") ||
+           iequals_ascii(basename, "V3Memory.dll") ||
+           iequals_ascii(basename, "version.dll");
+}
+
+inline size_t format_runtime_counters(char* out, size_t cap,
+                                      const unsigned long long task[19],
+                                      const unsigned long long extra[16]) noexcept {
+    if (!out || cap == 0 || !task || !extra) return 0;
+    const int n = std::snprintf(
+        out, cap,
+        "frames_paced=%llu frames_rendered=%llu wake_hits=%llu labels_avoided=%llu yield_skips=%llu\n"
+        "astar_hits=%llu astar_fallbacks=%llu qual_hits=%llu diplo_hits=%llu direct_lookups=%llu\n"
+        "naval_skips=%llu map430_skips=%llu marker_hits=%llu gui_hits=%llu gui_misses=%llu\n"
+        "waits=%llu pause_cap=%llu mod_changes=%llu price_changes=%llu market_changes=%llu constr_changes=%llu save_compacts=%llu\n",
+        extra[0], extra[1], extra[2], extra[3], extra[6],
+        extra[12], extra[13], extra[14], extra[5], extra[15],
+        extra[7], extra[8], extra[9], extra[10], extra[11],
+        task[3], task[4], task[15], task[17], task[18], extra[4], task[0]);
+    if (n <= 0) return 0;
+    return static_cast<size_t>(n) >= cap ? (cap - 1) : static_cast<size_t>(n);
 }
 
 } // namespace v3::diag

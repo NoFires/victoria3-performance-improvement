@@ -42,15 +42,55 @@ inline std::wstring default_log_dir_from_exe() {
     return join_path(exe_dir, L"V3Performance");
 }
 
-inline bool write_bytes_append(const std::wstring& path, const std::string& content) {
+inline bool write_bytes_append(const std::wstring& path, const char* data, size_t len) noexcept {
+    if (path.empty() || !data || len == 0) return false;
     HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
-    const BOOL ok = WriteFile(file, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
+    const BOOL ok = WriteFile(file, data, static_cast<DWORD>(len), &written, nullptr);
     CloseHandle(file);
-    return ok && written == static_cast<DWORD>(content.size());
+    return ok && written == static_cast<DWORD>(len);
+}
+
+inline bool write_bytes_append(const std::wstring& path, const std::string& content) {
+    return write_bytes_append(path, content.data(), content.size());
+}
+
+inline void rotate_log_if_large(const std::wstring& path, uint64_t max_bytes = 262144ULL) {
+    if (path.empty()) return;
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) return;
+    ULARGE_INTEGER sz{};
+    sz.LowPart = info.nFileSizeLow;
+    sz.HighPart = info.nFileSizeHigh;
+    if (sz.QuadPart <= max_bytes) return;
+    std::wstring prev = path;
+    const size_t dot = prev.find_last_of(L'.');
+    if (dot != std::wstring::npos) prev.insert(dot, L".prev");
+    else prev += L".prev";
+    MoveFileExW(path.c_str(), prev.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
+inline std::wstring resolve_writable_log_path(const std::wstring& primary_dir) {
+    if (!primary_dir.empty()) {
+        CreateDirectoryW(primary_dir.c_str(), nullptr);
+        const std::wstring primary = join_path(primary_dir, L"v3perf_error.log");
+        HANDLE f = CreateFileW(primary.c_str(), FILE_APPEND_DATA,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            CloseHandle(f);
+            return primary;
+        }
+    }
+    wchar_t temp[MAX_PATH + 16]{};
+    const DWORD tn = GetTempPathW(MAX_PATH, temp);
+    if (tn > 0 && tn < MAX_PATH) {
+        return join_path(std::wstring(temp, tn), L"v3perf_error.log");
+    }
+    return {};
 }
 
 inline std::string read_launcher_settings_fields(const std::wstring& bin_dir) {

@@ -2,6 +2,14 @@
 
 All notable changes to **V3 Performance** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **游戏运行期崩溃与状态诊断日志**（[native/runtime_diag.hpp](native/runtime_diag.hpp)、[native/engine.cpp](native/engine.cpp)）：
+  - 全栈缓冲、零堆分配崩溃落盘：通过仅观察己方 5 个模块/调用栈的致命硬件异常 VEH + 链式 `SetUnhandledExceptionFilter`（绝不吞掉原版崩溃流程），发生闪退时自动在 `v3perf_error.log` 记录异常码、读写/执行违规地址、`module+RVA`、关键寄存器、16 帧调用栈以及崩溃瞬间的优化计数快照。
+  - 启动生效快照与去重异常告警：挂钩成功后记录一次 `session_active`（`mode`、物理核数、`mimalloc_opts`、`launcher-settings.json` 版本），运行期首次检测到 `mimalloc` 选项异常、物理核调度持续归零或 `astar_fast` 回退时单次记录告警，热路径零 I/O。
+  - 退出汇总与日志轮转：进程退出时记录核心优化命中汇总（`frames_paced`/`direct_lookups`/`astar_hits`/`qual_hits`/`gui_hits` 等）；`v3perf_error.log` 超过 256 KiB 时启动自动轮转至 `v3perf_error.prev.log`。
+
 ## [v0.3.1] - 2026-12-24
 
 ### Added
