@@ -80,15 +80,23 @@ thread_local std::vector<uint32_t> tl_mark{};
 thread_local std::vector<int64_t> tl_g_score{};
 thread_local std::vector<const unsigned char*> tl_came_from{};
 thread_local uint32_t tl_search_gen = 0;
+thread_local bool tl_in_astar = false;
+
+struct ReentryGuard {
+    ReentryGuard() noexcept { tl_in_astar = true; }
+    ~ReentryGuard() noexcept { tl_in_astar = false; }
+};
 
 bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
     const uintptr_t base_addr = reinterpret_cast<uintptr_t>(image);
     const uintptr_t ret_rva = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - base_addr;
-    if (ret_rva != 0xCC1743u || !self || !query ||
+    if (tl_in_astar || ret_rva != 0xCC1743u || !self || !query ||
+        __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) != 0 ||
         load<uintptr_t>(self) != base_addr + 0x478FEF0u) {
         astar_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return orig_astar(self, query);
     }
+    ReentryGuard guard;
 
     const auto* self_8 = load<const unsigned char*>(self + 8);
     const auto* graph = load<const unsigned char*>(self + 0x10);
@@ -169,6 +177,11 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
         return false;
     }
     if (start == goal) {
+        if (load<const unsigned char*>(query + 0x18) != start ||
+            load<const unsigned char*>(query + 0x38) != goal) {
+            astar_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            return orig_astar(self, query);
+        }
         astar_fast_hits.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -272,6 +285,10 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
     };
 
     const int32_t start_id = node_index(start, land_count);
+    if (start_id < 0 || start_id >= total) {
+        astar_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return orig_astar(self, query);
+    }
     tl_g_score[start_id] = 0;
     tl_came_from[start_id] = nullptr;
     const int64_t h0 = heuristic_exact(load<int64_t>(start_meta + 0x10),
@@ -346,6 +363,7 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
                 continue;
             }
             const int32_t nbr_id = node_index(nbr, land_count);
+            if (nbr_id < 0 || nbr_id >= total) continue;
             if (tl_mark[nbr_id] == closed_mark) continue;
 
             const int64_t edge_cost = load<int64_t>(edge + 0x20);

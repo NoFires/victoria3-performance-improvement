@@ -47,6 +47,7 @@ Build-Target -shared native/engine.cpp @traceFlags .local/scheduler.a .local/mem
 Build-Target -mwindows -municode native/play.cpp .local/memory.a -lcrypt32 -o "$out\Play.exe"
 Build-Target -shared native/bootstrap/version.cpp -Wno-cast-function-type -o dist/version.dll
 
+Build-Target native/build_id_test.cpp -lcrypt32 -o .local/build_id_test.exe
 Build-Target native/scheduling/integration.cpp .local/scheduler.a -o .local/scheduler_test.exe
 Build-Target native/scheduling/queue_test.cpp @traceFlags -o .local/queue_test.exe
 Build-Target native/scheduling/pace_test.cpp -o .local/pace_test.exe
@@ -67,7 +68,7 @@ $env:Path = "$(Resolve-Path $out);$env:Path"
 Build-Target -shared native/population/module.cpp '-Wl,--out-implib,.local/population.a' -o .local/population.dll
 Build-Target native/population/test.cpp .local/population.a -o .local/population_test.exe
 Build-Target native/pop_test.cpp -o .local/pop_test.exe
-foreach ($test in @('.local\queue_test.exe', '.local\pace_test.exe', '.local\diorama_opt_test.exe', '.local\marker_diff_test.exe', '.local\military_cache_test.exe', '.local\ai_fast_test.exe', '.local\astar_fast_test.exe', '.local\pop_fast_test.exe', '.local\wait_test.exe', '.local\task_pool_test.exe',
+foreach ($test in @('.local\build_id_test.exe', '.local\queue_test.exe', '.local\pace_test.exe', '.local\diorama_opt_test.exe', '.local\marker_diff_test.exe', '.local\military_cache_test.exe', '.local\ai_fast_test.exe', '.local\astar_fast_test.exe', '.local\pop_fast_test.exe', '.local\wait_test.exe', '.local\task_pool_test.exe',
                     '.local\save_capacity_test.exe', '.local\growth_test.exe', '.local\migration_test.exe', '.local\scheduler_test.exe',
                     '.local\population_test.exe', '.local\pop_test.exe')) {
     & $test

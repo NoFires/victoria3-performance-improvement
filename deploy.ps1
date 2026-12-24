@@ -1,6 +1,18 @@
-param([switch]$Uninstall)
+param(
+    [switch]$Uninstall,
+    [string]$GameDir = $env:V3_GAME_DIR
+)
 $ErrorActionPreference = 'Stop'
-$bin = 'C:\Program Files (x86)\Steam\steamapps\common\Victoria 3\binaries'
+if (-not $GameDir) {
+    $GameDir = 'C:\Program Files (x86)\Steam\steamapps\common\Victoria 3\binaries'
+}
+$bin = $GameDir
+if (Test-Path -LiteralPath (Join-Path $bin 'binaries\victoria3.exe')) {
+    $bin = Join-Path $bin 'binaries'
+}
+if (-not (Test-Path -LiteralPath (Join-Path $bin 'victoria3.exe'))) {
+    throw "victoria3.exe not found in '$bin'. Pass -GameDir <path-to-Victoria3-or-binaries> or set V3_GAME_DIR."
+}
 $release = Join-Path $PSScriptRoot 'dist'
 $entry = Join-Path $bin 'version.dll'
 $core = Join-Path $bin 'V3Performance'

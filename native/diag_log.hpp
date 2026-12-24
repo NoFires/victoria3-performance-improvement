@@ -1,0 +1,136 @@
+#pragma once
+
+#include <windows.h>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <string>
+#include "build_id_parse.hpp"
+
+namespace v3::diag {
+
+inline std::string wide_to_utf8(const wchar_t* text) {
+    if (!text || !*text) return {};
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) return {};
+    std::string out(static_cast<size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+inline std::wstring dir_of(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring{} : path.substr(0, slash);
+}
+
+inline std::wstring join_path(const std::wstring& a, const wchar_t* b) {
+    if (a.empty()) return b ? std::wstring(b) : std::wstring{};
+    if (!b || !*b) return a;
+    if (a.back() == L'\\' || a.back() == L'/') return a + b;
+    return a + L'\\' + b;
+}
+
+inline std::wstring default_log_dir_from_exe() {
+    wchar_t path[32768]{};
+    const DWORD n = GetModuleFileNameW(nullptr, path, 32768);
+    if (!n || n >= 32768) return {};
+    const std::wstring exe_dir = dir_of(std::wstring(path, n));
+    if (exe_dir.empty()) return {};
+    const size_t slash = exe_dir.find_last_of(L"\\/");
+    const std::wstring leaf = slash == std::wstring::npos ? exe_dir : exe_dir.substr(slash + 1);
+    if (_wcsicmp(leaf.c_str(), L"V3Performance") == 0) return exe_dir;
+    return join_path(exe_dir, L"V3Performance");
+}
+
+inline bool write_bytes_append(const std::wstring& path, const std::string& content) {
+    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const BOOL ok = WriteFile(file, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
+    CloseHandle(file);
+    return ok && written == static_cast<DWORD>(content.size());
+}
+
+inline std::string read_launcher_settings_fields(const std::wstring& bin_dir) {
+    if (bin_dir.empty()) return {};
+    const std::wstring parent = dir_of(bin_dir);
+    const std::wstring candidates[2] = {
+        join_path(join_path(parent, L"launcher"), L"launcher-settings.json"),
+        join_path(bin_dir, L"launcher-settings.json"),
+    };
+    for (const auto& candidate : candidates) {
+        HANDLE file = CreateFileW(candidate.c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) continue;
+        char buf[4096]{};
+        DWORD got = 0;
+        const BOOL ok = ReadFile(file, buf, sizeof(buf) - 1, &got, nullptr);
+        CloseHandle(file);
+        if (!ok || got == 0) continue;
+        const std::string json(buf, got);
+        const std::string ver = extract_json_string(json, "version");
+        const std::string raw = extract_json_string(json, "rawVersion");
+        const std::string dist = extract_json_string(json, "distPlatform");
+        std::string summary;
+        if (!ver.empty()) summary += "launcher_version=" + ver + "\n";
+        if (!raw.empty()) summary += "launcher_raw_version=" + raw + "\n";
+        if (!dist.empty()) summary += "launcher_platform=" + dist + "\n";
+        if (!summary.empty()) return summary;
+    }
+    return {};
+}
+
+inline std::string env_line(const wchar_t* name, const char* label) {
+    wchar_t buf[256]{};
+    const DWORD n = GetEnvironmentVariableW(name, buf, 256);
+    if (!n || n >= 256) return std::string(label) + "=<unset>\n";
+    return std::string(label) + "=" + wide_to_utf8(buf) + "\n";
+}
+
+inline std::wstring append_error_log(const std::wstring& primary_dir,
+                                     const char* stage,
+                                     const char* reason,
+                                     DWORD win32_error,
+                                     const std::string& details) {
+    SYSTEMTIME st{};
+    GetSystemTime(&st);
+    char header[512]{};
+    std::snprintf(header, sizeof(header),
+                  "===== V3Performance Error Report (%s) =====\n"
+                  "timestamp_utc=%04u-%02u-%02uT%02u:%02u:%02uZ\n"
+                  "pid=%lu\n"
+                  "stage=%s\n"
+                  "reason=%s\n"
+                  "win32_error=%lu (0x%08lx)\n",
+                  kPatchVersion,
+                  static_cast<unsigned>(st.wYear), static_cast<unsigned>(st.wMonth),
+                  static_cast<unsigned>(st.wDay), static_cast<unsigned>(st.wHour),
+                  static_cast<unsigned>(st.wMinute), static_cast<unsigned>(st.wSecond),
+                  static_cast<unsigned long>(GetCurrentProcessId()),
+                  stage ? stage : "unknown",
+                  reason ? reason : "unknown",
+                  static_cast<unsigned long>(win32_error),
+                  static_cast<unsigned long>(win32_error));
+    std::string payload(header);
+    payload += details;
+    if (!payload.empty() && payload.back() != '\n') payload.push_back('\n');
+    payload += "===============================================\n\n";
+
+    if (!primary_dir.empty()) {
+        CreateDirectoryW(primary_dir.c_str(), nullptr);
+        const std::wstring primary_path = join_path(primary_dir, L"v3perf_error.log");
+        if (write_bytes_append(primary_path, payload)) return primary_path;
+    }
+    wchar_t temp[MAX_PATH + 16]{};
+    const DWORD tn = GetTempPathW(MAX_PATH, temp);
+    if (tn > 0 && tn < MAX_PATH) {
+        const std::wstring fallback = join_path(std::wstring(temp, tn), L"v3perf_error.log");
+        if (write_bytes_append(fallback, payload)) return fallback;
+    }
+    return {};
+}
+
+} // namespace v3::diag

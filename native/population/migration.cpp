@@ -27,6 +27,11 @@ std::atomic<unsigned long long> bound{}, consumed{}, misses{}, different{}, avoi
 #endif
 
 const void** WINAPI find_once(const void* table, const void** out, const void* key) {
+    if (__atomic_load_n(reinterpret_cast<const unsigned char*>(base + 0x5c9d578),
+                        __ATOMIC_ACQUIRE) != 0) {
+        lookup = {};
+        return find(table, out, key);
+    }
     const auto ret = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - base;
     Lookup item;
     if ((ret != outer_find && ret != inner_find) || !lookup.take(ret, table, item))
@@ -64,11 +69,17 @@ template<bool record>
 const void* WINAPI copy_table(void* dst, const void* src) {
     const auto at = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - base;
     if (__atomic_load_n(reinterpret_cast<const unsigned char*>(base + 0x5c9d578),
-                        __ATOMIC_ACQUIRE) != 0) return original(dst, src);
+                        __ATOMIC_ACQUIRE) != 0) {
+        lookup = {};
+        return original(dst, src);
+    }
     Lookup item;
-    if (find && lookup.table == dst) lookup = {};
-    else if (find && active.load(std::memory_order_acquire) && !lookup.table &&
-             item.bind(base, at, dst, src)) {
+    if (find && lookup.table &&
+        (lookup.table == dst || at == outer_return || at == inner_return ||
+         at == 0x14ee575 || at == 0x14eea73)) {
+        lookup = {};
+    } else if (find && active.load(std::memory_order_acquire) && !lookup.table &&
+               item.bind(base, at, dst, src)) {
         if (direct) {
             empty(dst, src);
             lookup = item;

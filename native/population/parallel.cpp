@@ -63,7 +63,9 @@ void WINAPI dispatch_prices(const Desc* d, const void* job, uintptr_t a, uintptr
 
 void WINAPI dispatch_modifiers(const Desc* d, const void* job, uintptr_t a, uintptr_t b,
                                const void* source) {
-    if (__builtin_return_address(0) != modifier_caller || !d || !job || !source)
+    if (__builtin_return_address(0) != modifier_caller || !d || !job || !source ||
+        __atomic_load_n(reinterpret_cast<const unsigned char*>(price_base + 0x5c9d578),
+                        __ATOMIC_ACQUIRE))
         return modifiers(d, job, a, b, source);
     modifier_runs.fetch_add(1, std::memory_order_relaxed);
     const auto grain = modifier_grain(*d);

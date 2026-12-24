@@ -1,0 +1,156 @@
+name: Build and Release Win64
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional tag name to build and package (e.g. v0.3.1)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 UCRT64 toolchain
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build and verify profiling build (-TaskTiming)
+        shell: pwsh
+        run: |
+          $toolchain = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'ucrt64\bin'
+          ./build.ps1 -TaskTiming -Toolchain $toolchain
+
+      - name: Build and test production Win64 release
+        shell: pwsh
+        run: |
+          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
+          $toolchain = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'ucrt64\bin'
+          ./build.ps1 -Toolchain $toolchain
+
+      - name: Run Python unit tests
+        shell: pwsh
+        run: |
+          python -m pip install --quiet psutil
+          python -B -m unittest test_v3 native.test_extract_pops
+
+      - name: Package release archive and SHA256SUMS.txt
+        id: package
+        shell: pwsh
+        run: |
+          $tag = '${{ inputs.tag }}'
+          if (-not $tag -and '${{ github.ref_type }}' -eq 'tag') {
+            $tag = '${{ github.ref_name }}'
+          }
+          if (-not $tag) {
+            $tag = 'dev-' + '${{ github.sha }}'.Substring(0, 7)
+          }
+          $zipName = "V3Performance-$tag-win64-v3-1.15.3.zip"
+          $py = @'
+          import hashlib, pathlib, sys, zipfile
+
+          zip_name = sys.argv[1]
+          dist = pathlib.Path('dist')
+          files = [
+              'version.dll',
+              'V3Performance/Play.exe',
+              'V3Performance/V3Performance.dll',
+              'V3Performance/V3Scheduler.dll',
+              'V3Performance/V3TaskQueue.dll',
+              'V3Performance/V3Memory.dll',
+              'V3Performance/MinHook-LICENSE.txt',
+          ]
+          out_dir = pathlib.Path('release_out')
+          out_dir.mkdir(exist_ok=True)
+          zip_path = out_dir / zip_name
+          with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for rel in files:
+                  src = dist / rel
+                  assert src.is_file() and src.stat().st_size > 0, f'Missing or empty: {src}'
+                  zf.write(src, arcname=rel)
+
+          def sha256(p: pathlib.Path) -> str:
+              return hashlib.sha256(p.read_bytes()).hexdigest()
+
+          lines = [f'{sha256(zip_path)}  {zip_path.name}']
+          for rel in files:
+              lines.append(f'{sha256(dist / rel)}  {rel}')
+          (out_dir / 'SHA256SUMS.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+          print('\n'.join(lines))
+          '@
+          $py | python - $zipName
+          if ($LASTEXITCODE -ne 0) { throw "Packaging failed" }
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: V3Performance-${{ steps.package.outputs.tag }}-win64
+          path: |
+            release_out/${{ steps.package.outputs.zip_name }}
+            release_out/SHA256SUMS.txt
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $zipName = '${{ steps.package.outputs.zip_name }}'
+          $zipPath = "release_out/$zipName"
+          $sumsPath = "release_out/SHA256SUMS.txt"
+          $template = @'
+          ### 安装与使用 / Quick Install
+          1. 下载 `__ZIP_NAME__`，将 `version.dll` 与 `V3Performance/` **直接**解压到 `Victoria 3\binaries\` 目录（与 `victoria3.exe` 同级，不要多套一层压缩包文件夹）。
+          2. 保持 Steam 运行，双击 `Victoria 3\binaries\V3Performance\Play.exe` 启动游戏。
+
+          ### 变更内容 / What's New
+          - **新增启动与运行期诊断日志（`v3perf_error.log`）**：启动校验、找不到 `victoria3.exe`、缺少 `version.dll`、文件占用/哈希不匹配或运行时挂钩失败时，自动写入 `V3Performance\v3perf_error.log`（无写权限时自动回退 `%TEMP%\v3perf_error.log`），并在报错弹窗中展示具体原因与日志路径，便于玩家直接发送排查。
+          - **修复 `CreateFileW` 缺少 `FILE_SHARE_WRITE` 导致的偶发校验误报**：避免杀毒软件或 Steam 持有写共享句柄时触发构建校验失败。
+          - **修复 `version.dll` 中 `GetFileVersionInfoByHandle` 的 x64 签名截断 Bug**：将第 3 参数修正为 64 位 `LPVOID*`，防止系统或覆盖层调用时崩溃。
+          - **加固运行期安全边界**：为 `astar_fast` 补齐节点索引越界检查、重入保护与同点回退；为 `astar_fast`、`pop_qual_fast`、`modifiers` 与 `migration_direct_lookup` 补齐联机自动回退与线程本地状态清理。
+          - **工程改进**：`deploy.ps1` 支持 `-GameDir` 自定义游戏目录；修复 `RESULTS.md` 中的本地失效链接；新增 GitHub Actions Windows 自动构建与发版流程。
+
+          **完整性校验**：可通过附件 `SHA256SUMS.txt` 核对压缩包与全部 7 个文件的 SHA-256 哈希。
+          '@
+          $notes = $template.Replace('__ZIP_NAME__', $zipName)
+          $notesFile = "release_out/NOTES.md"
+          Set-Content -LiteralPath $notesFile -Value $notes -Encoding utf8
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+          if ($exists) {
+            gh release upload $tag $zipPath $sumsPath --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            gh release edit $tag --title "V3Performance $tag (Victoria 3 1.15.3 Win64)" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+          } else {
+            gh release create $tag $zipPath $sumsPath --title "V3Performance $tag (Victoria 3 1.15.3 Win64)" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }

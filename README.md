@@ -24,13 +24,19 @@
 ## 安装与使用（3 步上手）
 
 1. 确认游戏为 Steam **Windows x64 正版 `1.15.3`**。
-2. 从 [GitHub Releases](https://github.com/NoFires/victoria3-performance-improvement/releases) 下载 `V3Performance-v0.3.0-win64-v3-1.15.3.zip`，解压后将 `version.dll` 与 `V3Performance/` 文件夹直接放到游戏目录 `Victoria 3\binaries\` 下（与 `victoria3.exe` 同级）。
+2. 从 [GitHub Releases](https://github.com/NoFires/victoria3-performance-improvement/releases) 下载 `V3Performance-v0.3.1-win64-v3-1.15.3.zip`，解压后将 `version.dll` 与 `V3Performance/` 文件夹直接放到游戏目录 `Victoria 3\binaries\` 下（与 `victoria3.exe` 同级，**不要多套一层压缩包文件夹**）。
 3. 保持 Steam 运行，双击 `Victoria 3\binaries\V3Performance\Play.exe` 启动游戏（自动沿用你原有的 Mod 播放集与存档）。
 
 - **临时回退原版**：直接从 Steam 正常启动游戏即可。
 - **彻底卸载**：关闭游戏后，删除 `Victoria 3\binaries\version.dll` 与 `Victoria 3\binaries\V3Performance\` 文件夹即可（源码构建用户也可执行 `./deploy.ps1 -Uninstall`）。
 
 ## 常见问题（FAQ）
+
+**启动时报错或无法启用怎么办？如何反馈？**
+从 `v0.3.1` 起，任何启动校验、缺失文件或运行时挂钩失败都会自动生成诊断日志 **`Victoria 3\binaries\V3Performance\v3perf_error.log`**（若游戏目录无写入权限则自动写入 `%TEMP%\v3perf_error.log`），并在报错弹窗中给出具体原因与日志文件完整路径。
+- 常见原因 1：解压多套了一层目录，导致 `Play.exe` 上级目录找不到 `victoria3.exe`；请确保目录结构为 `Victoria 3\binaries\version.dll` 与 `Victoria 3\binaries\V3Performance\Play.exe`。
+- 常见原因 2：游戏不是 Steam 正版 `1.15.3`（日志中会记录你本机 `victoria3.exe` 的文件大小、SHA-256、PE 时间戳与 `launcher-settings.json` 版本号）。
+- 反馈方式：直接在 [GitHub Issues](https://github.com/NoFires/victoria3-performance-improvement/issues) 提交或把 **`v3perf_error.log`** 发给作者即可定位。
 
 **五速画面会不会卡？点击菜单或暂停会不会延迟？**
 默认在五速无输入期间将渲染节流到 20 FPS（50 ms）以释放 CPU 给模拟计算；一旦检测到鼠标移动/点击/滚轮/键盘操作、打开面板、暂停或切换 1–4 速，会在 `< 1 ms` 内立即恢复原生帧率。如需自定义五速帧率，可设置环境变量 `V3PERF_PACE_MS`（范围 `0..100` ms，例如 `33` 约 30 FPS、`100` 约 10 FPS）。
@@ -84,10 +90,10 @@ DX11 下的高私有提交量主要来自 Windows WDDM 显卡驱动后备提交�
 需要 MSYS2 UCRT64（`g++` 13+，C++20）与 PowerShell。`build.ps1` 会按 `-Toolchain`、`$env:V3_TOOLCHAIN`、`.local/toolchain.txt`、`PATH` 或 `C:\msys64\ucrt64\bin` 自动定位编译器。
 
 ```powershell
-# 关闭游戏后卸载旧版、构建常规版并部署
+# 关闭游戏后卸载旧版、构建常规版并部署（非 C 盘 Steam 目录可传 -GameDir）
 ./deploy.ps1 -Uninstall
 ./build.ps1
-./deploy.ps1
+./deploy.ps1 -GameDir 'C:\Program Files (x86)\Steam\steamapps\common\Victoria 3\binaries'
 
 # 仅编入剖析探针（会改变运行开销，不用于常规游玩）
 ./build.ps1 -TaskTiming

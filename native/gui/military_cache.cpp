@@ -15,7 +15,7 @@ namespace {
 using QueryFn = int32_t (WINAPI*)(const unsigned char*);
 using SelVoidFn = void (WINAPI*)(void*);
 
-QueryFn orig_query[5]{};
+QueryFn orig_query[4]{};
 SelVoidFn orig_sel_clear = nullptr;
 SelVoidFn orig_sel_refresh = nullptr;
 unsigned char* image = nullptr;
@@ -108,8 +108,8 @@ bool prepare(unsigned char* base, uint64_t mode) {
                          reinterpret_cast<void**>(&orig_query[1])) == MH_OK &&
            MH_CreateHook(base + 0x1a86810, reinterpret_cast<void*>(on_query<2>),
                          reinterpret_cast<void**>(&orig_query[2])) == MH_OK &&
-           MH_CreateHook(base + 0x1a86aa0, reinterpret_cast<void*>(on_query<4>),
-                         reinterpret_cast<void**>(&orig_query[4])) == MH_OK &&
+           MH_CreateHook(base + 0x1a86aa0, reinterpret_cast<void*>(on_query<3>),
+                         reinterpret_cast<void**>(&orig_query[3])) == MH_OK &&
            MH_CreateHook(base + 0x2314460, reinterpret_cast<void*>(on_sel_clear),
                          reinterpret_cast<void**>(&orig_sel_clear)) == MH_OK &&
            MH_CreateHook(base + 0x231b270, reinterpret_cast<void*>(on_sel_refresh),

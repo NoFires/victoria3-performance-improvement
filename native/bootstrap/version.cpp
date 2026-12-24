@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <winver.h>
 #include <string>
+#include "../diag_log.hpp"
 
 namespace {
 HMODULE RealVersion() {
@@ -33,13 +34,26 @@ DWORD WINAPI StartPerformance(LPVOID) {
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                           reinterpret_cast<LPCWSTR>(&StartPerformance), &pinned)) return 0;
   std::wstring directory(path, slash - path);
-  const auto dll = directory + L"\\V3Performance\\V3Performance.dll";
+  const std::wstring perf_dir = directory + L"\\V3Performance";
+  const auto dll = perf_dir + L"\\V3Performance.dll";
   const auto module = LoadLibraryExW(dll.c_str(), nullptr,
       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-  if (!module) return 0;
+  if (!module) {
+    const DWORD err = GetLastError();
+    std::string details = "exe_path=" + v3::diag::wide_to_utf8(path) + "\n";
+    details += "dll_path=" + v3::diag::wide_to_utf8(dll.c_str()) + "\n";
+    v3::diag::append_error_log(perf_dir, "version_dll", "load_v3performance_failed", err, details);
+    return 0;
+  }
   using Run = void (WINAPI*)();
   const auto run = reinterpret_cast<Run>(GetProcAddress(module, "V3Run"));
-  if (run) run();
+  if (!run) {
+    const DWORD err = GetLastError();
+    std::string details = "dll_path=" + v3::diag::wide_to_utf8(dll.c_str()) + "\n";
+    v3::diag::append_error_log(perf_dir, "version_dll", "missing_v3run_export", err, details);
+    return 0;
+  }
+  run();
   return 0;
 }
 }  // namespace
@@ -126,10 +140,10 @@ __declspec(dllexport) DWORD APIENTRY GetFileVersionInfoSizeExW(DWORD flags, LPCW
   auto fn = RealProc<decltype(&GetFileVersionInfoSizeExW)>("GetFileVersionInfoSizeExW");
   return fn ? fn(flags, file, handle) : 0;
 }
-__declspec(dllexport) BOOL APIENTRY GetFileVersionInfoByHandle(HANDLE file, LPCWSTR filename,
-                                                               DWORD len, LPVOID data) {
-  auto fn = RealProc<BOOL(APIENTRY*)(HANDLE, LPCWSTR, DWORD, LPVOID)>("GetFileVersionInfoByHandle");
-  return fn ? fn(file, filename, len, data) : FALSE;
+__declspec(dllexport) BOOL APIENTRY GetFileVersionInfoByHandle(DWORD flags, HANDLE file,
+                                                               LPVOID* data, PDWORD len) {
+  auto fn = RealProc<BOOL(APIENTRY*)(DWORD, HANDLE, LPVOID*, PDWORD)>("GetFileVersionInfoByHandle");
+  return fn ? fn(flags, file, data, len) : FALSE;
 }
 
 }  // extern "C"

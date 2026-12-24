@@ -89,6 +89,7 @@ constexpr bool valid(uint64_t mode) {
     if ((mode & wait) && (mode & quick_wait)) return false;
     const uint64_t retry = mode & search;
     if (retry && (retry & (retry - 1))) return false;
+    if (retry && (mode & (pricing_grain | market_grain))) return false;
 #ifndef V3_PROFILE
     if (mode & diagnostic) return false;
 #endif

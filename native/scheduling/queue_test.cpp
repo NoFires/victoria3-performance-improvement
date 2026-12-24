@@ -70,6 +70,8 @@ static_assert(!v3::feature::valid(v3::feature::copy_slots | v3::feature::migrati
 static_assert(v3::feature::valid(v3::feature::market_grain | v3::feature::timing | v3::feature::observe_calls));
 static_assert(v3::feature::valid(v3::feature::widget_counts | v3::feature::timing | v3::feature::observe_calls));
 static_assert(v3::feature::valid(v3::feature::adaptive_search | v3::feature::copy_slots));
+static_assert(!v3::feature::valid(v3::feature::adaptive_search | v3::feature::pricing_grain));
+static_assert(!v3::feature::valid(v3::feature::observe_search | v3::feature::market_grain));
 static_assert(v3::feature::valid(v3::feature::fast_distance | v3::feature::observe_calls | v3::feature::timing));
 static_assert(v3::feature::valid(v3::feature::country_grain | v3::feature::observe_calls |
                                  v3::feature::copy_slots | v3::feature::timing | v3::feature::audit_lookup));

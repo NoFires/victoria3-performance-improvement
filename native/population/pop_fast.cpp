@@ -17,6 +17,7 @@ using PopSizeFn = const int64_t* (WINAPI*)(const unsigned char*);
 QualFn orig_qual = nullptr;
 DbSlotFn native_db_slot = nullptr;
 PopSizeFn native_pop_size = nullptr;
+unsigned char* image = nullptr;
 std::atomic<unsigned long long> qual_fast_hits{};
 
 template<class T>
@@ -33,7 +34,8 @@ bool matches(const unsigned char* base, size_t rva, const char (&bytes)[N]) noex
 
 void WINAPI on_qual(unsigned char* a, unsigned char* b,
                     const unsigned char* const* pair, const int64_t* moved_ptr) {
-    if (a && b && pair && moved_ptr && pair[0] && pair[1]) {
+    if (a && b && pair && moved_ptr && pair[0] && pair[1] &&
+        image && __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0) {
         const auto* const* db_slot = native_db_slot();
         const unsigned char* db = db_slot ? *db_slot : nullptr;
         if (db && load<int32_t>(db + 0xf08) == 0) {
@@ -75,6 +77,7 @@ void WINAPI on_qual(unsigned char* a, unsigned char* b,
 
 bool prepare(unsigned char* base, uint64_t mode) {
     if (!(mode & feature::pop_qual_fast)) return true;
+    image = base;
     if (!matches(base, 0xE83730, "\x48\x89\x5c\x24\x20\x48\x89\x54\x24\x10\x48\x89\x4c\x24\x08\x55") ||
         !matches(base, 0xE8731C, "\xe8\x0f\xc4\xff\xff\x48\x8d\x45") ||
         !matches(base, 0x7DC440, "\x48\x89\x5c\x24\x08\x48\x89\x6c\x24\x10\x48\x89\x74\x24\x18\x57") ||

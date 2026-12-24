@@ -4,9 +4,11 @@
 #include <MinHook.h>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include "queue.hpp"
 #include "features.hpp"
+#include "../diag_log.hpp"
 #include "../wait/policy.hpp"
 
 bool prepare_save(unsigned char*, unsigned);
@@ -134,15 +136,28 @@ void WINAPI notify_batch(unsigned char* queue, int requested) {
     }
     signals.fetch_add(sent, std::memory_order_relaxed);
 }
+void log_task_fail(const char* reason, uint64_t mode, int mh_status = 0) {
+    char details[256]{};
+    std::snprintf(details, sizeof(details), "mode=%llu\nmh_status=%d\n",
+                  static_cast<unsigned long long>(mode), mh_status);
+    v3::diag::append_error_log(v3::diag::default_log_dir_from_exe(),
+                               "v3start_tasks", reason, GetLastError(), details);
+}
 } // namespace
 
 // Called once by the verified 1.15.3 host, outside DllMain. No changes to worker
 // creation, task execution, shutdown broadcast, simulation callbacks or mod APIs.
 extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL record) {
     namespace feature = v3::feature;
-    if (!feature::valid(mode) || mode == feature::memory_only) return FALSE;
+    if (!feature::valid(mode) || mode == feature::memory_only) {
+        log_task_fail("invalid_mode", mode);
+        return FALSE;
+    }
     auto image = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"victoria3.exe"));
-    if (!image) return FALSE;
+    if (!image) {
+        log_task_fail("missing_exe_module", mode);
+        return FALSE;
+    }
     const unsigned char batch_prologue[] = {
         0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x6c,0x24,0x18,0x56,0x48,
         0x83,0xec,0x20,0x8b,0x41,0x18,0x48,0x8b,0xf1,0x8b,0xea,0x90};
@@ -157,39 +172,59 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     const unsigned low_mode = static_cast<unsigned>(mode);
     policy = low_mode & static_cast<unsigned>(feature::batch);
     if (policy && (std::memcmp(entry, batch_prologue, sizeof(batch_prologue)) ||
-        std::memcmp(image + 0x3e1f700, slot_prologue, sizeof(slot_prologue)))) return FALSE;
+        std::memcmp(image + 0x3e1f700, slot_prologue, sizeof(slot_prologue)))) {
+        log_task_fail("batch_signature_mismatch", mode);
+        return FALSE;
+    }
     const bool use_wait = (mode & (feature::wait | feature::quick_wait)) != 0;
     const auto waiter = record ? wait_one<true> : wait_one<false>;
-    if (use_wait && std::memcmp(wait_entry, wait_prologue, sizeof(wait_prologue))) return FALSE;
+    if (use_wait && std::memcmp(wait_entry, wait_prologue, sizeof(wait_prologue))) {
+        log_task_fail("wait_signature_mismatch", mode);
+        return FALSE;
+    }
     signal_slot = reinterpret_cast<SignalSlot>(image + 0x3e1f700);
-    if (MH_Initialize() != MH_OK) return FALSE;
+    const MH_STATUS init_st = MH_Initialize();
+    if (init_st != MH_OK) {
+        log_task_fail("mh_init_failed", mode, static_cast<int>(init_st));
+        return FALSE;
+    }
     if (use_wait) wait_policy = v3::wait::calibrate();
     if (mode & feature::quick_wait) wait_policy = v3::wait::quick(wait_policy);
-    if (
+    const char* failed_module = nullptr;
+    MH_STATUS hook_st = MH_OK;
 #ifdef V3_PROFILE
-        !prepare_search(image, low_mode) ||
-        ((mode & feature::timing) && !prepare_profile(image, low_mode)) ||
-        ((mode & feature::opt_probe) && !prepare_opt_probe(image, mode)) ||
+    if (!failed_module && !prepare_search(image, low_mode)) failed_module = "prepare_search";
+    if (!failed_module && (mode & feature::timing) && !prepare_profile(image, low_mode)) failed_module = "prepare_profile";
+    if (!failed_module && (mode & feature::opt_probe) && !prepare_opt_probe(image, mode)) failed_module = "prepare_opt_probe";
 #endif
-        !prepare_save(image, low_mode) ||
-        ((mode & feature::pool) && !prepare_pool(image)) ||
-        !v3::growth::prepare(image, mode) ||
-        !v3::pace::prepare(image, mode) ||
-        !v3::map_opt::prepare(image, mode) ||
-        !v3::marker_diff::prepare(image, mode) ||
-        !v3::gui_cache::prepare(image, mode) ||
-        !v3::ai::prepare(image, mode, record) ||
-        !v3::astar_fast::prepare(image, mode) ||
-        !v3::pop_fast::prepare(image, mode) ||
-        ((mode & (feature::migration | feature::copy_slots | feature::migration_direct_lookup)) &&
-            !v3::migration::prepare(image, mode, record)) ||
-        (policy && MH_CreateHook(entry, reinterpret_cast<void*>(notify_batch),
-                                 reinterpret_cast<void**>(&original)) != MH_OK) ||
-        (use_wait && MH_CreateHook(wait_entry, reinterpret_cast<void*>(waiter), nullptr) != MH_OK)) {
+    if (!failed_module && !prepare_save(image, low_mode)) failed_module = "prepare_save";
+    if (!failed_module && (mode & feature::pool) && !prepare_pool(image)) failed_module = "prepare_pool";
+    if (!failed_module && !v3::growth::prepare(image, mode)) failed_module = "prepare_growth";
+    if (!failed_module && !v3::pace::prepare(image, mode)) failed_module = "prepare_pace";
+    if (!failed_module && !v3::map_opt::prepare(image, mode)) failed_module = "prepare_map_opt";
+    if (!failed_module && !v3::marker_diff::prepare(image, mode)) failed_module = "prepare_marker_diff";
+    if (!failed_module && !v3::gui_cache::prepare(image, mode)) failed_module = "prepare_gui_cache";
+    if (!failed_module && !v3::ai::prepare(image, mode, record)) failed_module = "prepare_ai";
+    if (!failed_module && !v3::astar_fast::prepare(image, mode)) failed_module = "prepare_astar_fast";
+    if (!failed_module && !v3::pop_fast::prepare(image, mode)) failed_module = "prepare_pop_fast";
+    if (!failed_module && (mode & (feature::migration | feature::copy_slots | feature::migration_direct_lookup)) &&
+        !v3::migration::prepare(image, mode, record)) failed_module = "prepare_migration";
+    if (!failed_module && policy &&
+        (hook_st = MH_CreateHook(entry, reinterpret_cast<void*>(notify_batch),
+                                 reinterpret_cast<void**>(&original))) != MH_OK)
+        failed_module = "hook_notify_batch";
+    if (!failed_module && use_wait &&
+        (hook_st = MH_CreateHook(wait_entry, reinterpret_cast<void*>(waiter),
+                                 nullptr)) != MH_OK)
+        failed_module = "hook_wait_task";
+    if (failed_module) {
+        log_task_fail(failed_module, mode, static_cast<int>(hook_st));
         MH_Uninitialize();
         return FALSE;
     }
-    if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
+    const MH_STATUS enable_st = MH_EnableHook(MH_ALL_HOOKS);
+    if (enable_st != MH_OK) {
+        log_task_fail("mh_enable_failed", mode, static_cast<int>(enable_st));
         // A partially enabled wrapper may still be calling its trampoline.
         // Restore the entries but keep trampoline storage until process exit.
         MH_DisableHook(MH_ALL_HOOKS);
