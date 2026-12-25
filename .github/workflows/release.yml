@@ -129,7 +129,8 @@ jobs:
           2. 保持 Steam 运行，双击 `Victoria 3\binaries\V3Performance\Play.exe` 打开原版启动器并启用优化（如需跳过启动器直启可使用 `Play.exe --direct` / `--quick`）。
 
           ### 变更内容 / What's New
-          - **新增后期每周建造队列卡顿优化（`queue_eval_fast`，默认启用共 27 项优化）**：大幅缓解中后期及大型 Mod 档每周建造队列刷新导致的卡顿（*Cold War Project* 2009 实测 31 天总耗时 `62.62 s -> 25.66 s` / **2.44×**，周峰值卡顿 `21.04 s -> 3.69 s` / **5.70×**；*Victorian Century* 1878 提升至 `55.64 s` / **1.08 天/秒**），100% 保持原版模拟与存档完全一致。详见 [实测报告](https://github.com/NoFires/victoria3-performance-improvement/blob/v0.4.1/RESULTS.md)。
+          - **新增后期每周建造队列卡顿优化（`queue_eval_fast`，默认启用共 27 项优化）**：大幅缓解中后期及大型 Mod 档每周建造队列刷新导致的卡顿，100% 保持原版模拟与存档完全一致。
+          - **统一 5 × 120 天实测成绩（DX11 默认开箱，均跳过首月预热）**：全场景提速 **1.40×–2.80×**、CPU 周期下降 **20.7%–45.6%**、5/5 模拟完全一致（零新增报错）。其中 *Cold War Project v0.3.1*（2009，`120d`）总耗时 **`297.05 s -> 105.92 s`（`2.80×`）**、周峰值卡顿 **`109.96 s -> 15.91 s`（`6.91×`）**（读档首周四 `20.40 s -> 3.74 s` / `5.45×`）；*Victorian Century*（1878，`120d`）总耗时 **`258.41 s -> 115.45 s`（`2.24×`，`1.04 d/s`）**；1894 / 1902 / 1920 分别为 **`1.51×` / `1.50×` / `1.40×`**。完整 5 档对比见 [实测报告](https://github.com/NoFires/victoria3-performance-improvement/blob/main/RESULTS.md)。
           - **`Play.exe` 默认打开原版启动器**：双击默认拉起原版 Steam / Paradox 启动器管理 Mod 与存档，同时提供 `--direct` / `--quick` 跳过启动器直启并透传参数，以及 `--steam` 启动模式；直接从 Steam 启动仍保持 100% 原版无注入。
 
           **完整性校验**：可通过附件 `SHA256SUMS.txt` 核对压缩包与全部 7 个文件的 SHA-256 哈希。
