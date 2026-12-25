@@ -50,32 +50,51 @@ constexpr uint64_t military_gui_cache = 1ULL << 42;
 constexpr uint64_t astar_fast = 1ULL << 43;
 constexpr uint64_t pop_qual_fast = 1ULL << 44;
 constexpr uint64_t migration_direct_lookup = 1ULL << 45;
+constexpr uint64_t wall_profile = 1ULL << 46;
+// Bits 47, 48, 51, 56, 57, 59, 61 retired (unpromoted experimental paths pruned).
+constexpr uint64_t state_trades_fast = 1ULL << 49;
+constexpr uint64_t migration_commit_fast = 1ULL << 50;
+constexpr uint64_t adaptive_pace = 1ULL << 52;
+constexpr uint64_t gui_update_skip = 1ULL << 53;
+constexpr uint64_t cnpm_fast = 1ULL << 54;
+constexpr uint64_t market_delta_fast = 1ULL << 55;
+constexpr uint64_t supply_astar_fast = 1ULL << 58;
+constexpr uint64_t pop_set_fast = 1ULL << 60;
 constexpr uint64_t search = observe_search | pause_search | adaptive_search;
 constexpr uint64_t player = wait | copy_slots | modifiers | compact_save |
                             pricing_grain | market_grain |
                             smart_pace | release_short_label | construction_grain |
                             diplomacy_fast | fast_isqrt | yield_fast_skip |
                             map_diorama_opt | marker_diff_fast | military_gui_cache |
-                            astar_fast | pop_qual_fast | migration_direct_lookup;
+                            astar_fast | pop_qual_fast | migration_direct_lookup |
+                            state_trades_fast | migration_commit_fast | adaptive_pace |
+                            gui_update_skip | cnpm_fast | market_delta_fast |
+                            supply_astar_fast | pop_set_fast;
 
 constexpr bool valid(uint64_t mode) {
     constexpr uint64_t needs_timer = render_budget | short_label | wake | observe_calls |
                                      trivial_action | observe_save | pulse_filter | fast_rate |
                                      country_grain | audit_lookup | direct_lookup | audit_distance | fast_distance |
                                      widget_counts;
-    constexpr uint64_t diagnostic = timing | needs_timer | search | opt_probe;
+    constexpr uint64_t diagnostic = timing | needs_timer | search | opt_probe | wall_profile;
     constexpr uint64_t tasks = batch | wait | pool | growth | init_rows | migration |
                                copy_slots | quick_wait | modifiers | pricing_grain | market_grain | compact_save |
                                smart_pace | release_short_label | construction_grain |
                                diplomacy_fast | fast_isqrt | yield_fast_skip | smart_lock_gate |
                                map_diorama_opt | marker_diff_fast | military_gui_cache |
-                               astar_fast | pop_qual_fast | migration_direct_lookup;
+                               astar_fast | pop_qual_fast | migration_direct_lookup |
+                               state_trades_fast | migration_commit_fast | adaptive_pace |
+                               gui_update_skip | cnpm_fast | market_delta_fast |
+                               supply_astar_fast | pop_set_fast;
     if (mode == memory_only) return true;
     if (!mode || (mode & ~(tasks | diagnostic))) return false;
     if ((mode & needs_timer) && !(mode & timing)) return false;
+    if ((mode & wall_profile) && (mode & (timing | opt_probe))) return false;
     if ((mode & timing) && (mode & (smart_pace | release_short_label | opt_probe |
                                       yield_fast_skip | smart_lock_gate))) return false;
     if ((mode & smart_lock_gate) && !(mode & smart_pace)) return false;
+    if ((mode & adaptive_pace) && !(mode & smart_pace)) return false;
+    if ((mode & gui_update_skip) && !(mode & smart_pace)) return false;
     if ((mode & opt_probe) && (mode & (map_diorama_opt | military_gui_cache))) return false;
     if ((mode & observe_calls) && (mode & (construction_grain | diplomacy_fast | fast_isqrt))) return false;
     if ((mode & (trivial_action | pulse_filter | fast_rate | country_grain |

@@ -19,8 +19,76 @@ struct PaceState {
     long long activity_timeout_ticks = 0;
 };
 
+constexpr uint64_t adaptive_pace_bit = 1ULL << 52;
+constexpr int32_t kHoursPerTick = 6;       // [logic+8] CDate advances +6 hours per tick (+24/day)
+constexpr int32_t kStartupWarmupTicks = 16; // 4 in-game days (4 ticks/day)
+constexpr int32_t kStartupWarmupHours = kStartupWarmupTicks * kHoursPerTick;
+
+struct WarmupTracker {
+    bool armed = false;
+    int32_t start_tick = 0;
+    int32_t last_tick = 0;
+
+    constexpr void reset() noexcept {
+        armed = false;
+        start_tick = 0;
+        last_tick = 0;
+    }
+
+    constexpr bool update_and_ready(bool in_game, bool running,
+                                    bool first_start_pending, int32_t tick_date,
+                                    int32_t grace_hours = kStartupWarmupHours) noexcept {
+        if (!in_game || first_start_pending) {
+            reset();
+            return false;
+        }
+        if (!armed) {
+            if (!running) return false;
+            armed = true;
+            start_tick = tick_date;
+            last_tick = tick_date;
+            return grace_hours <= 0;
+        }
+        if (tick_date < last_tick) {
+            if (!running) {
+                reset();
+                return false;
+            }
+            start_tick = tick_date;
+            last_tick = tick_date;
+            return grace_hours <= 0;
+        }
+        last_tick = tick_date;
+        const int64_t elapsed =
+            static_cast<int64_t>(tick_date) - static_cast<int64_t>(start_tick);
+        return elapsed >= static_cast<int64_t>(grace_hours);
+    }
+};
+
 constexpr unsigned clamp_pace_ms(unsigned long long raw) noexcept {
     return raw > 100ULL ? 100u : static_cast<unsigned>(raw);
+}
+
+constexpr unsigned clamp_pace_max_ms(unsigned long long raw, unsigned base_ms) noexcept {
+    const unsigned clamped = raw < 50ULL ? 50u : (raw > 250ULL ? 250u : static_cast<unsigned>(raw));
+    return clamped < base_ms ? base_ms : clamped;
+}
+
+constexpr long long compute_effective_pace_ticks(
+    long long base_pace_ticks, long long max_pace_ticks, long long hz,
+    bool tick_in_flight, long long elapsed_since_dispatch,
+    long long last_gfx_ticks, bool recent_input,
+    bool adaptive_enabled) noexcept {
+    if (base_pace_ticks <= 0 || !adaptive_enabled || !tick_in_flight || recent_input ||
+        hz <= 0 || max_pace_ticks <= base_pace_ticks) {
+        return base_pace_ticks;
+    }
+    const long long dispatch_thresh = hz / 4LL;            // 250 ms
+    const long long gfx_thresh = (hz * 15LL) / 1000LL;     // 15 ms
+    if (elapsed_since_dispatch >= dispatch_thresh || last_gfx_ticks >= gfx_thresh) {
+        return max_pace_ticks;
+    }
+    return base_pace_ticks;
 }
 
 constexpr bool input_is_recent(uint32_t now_ms, uint32_t last_input_ms,
@@ -94,5 +162,6 @@ constexpr bool is_voluntary_yield_site(uintptr_t rva) noexcept {
 
 uint64_t command_epoch() noexcept;
 unsigned long long fast_skip_count() noexcept;
+bool is_past_startup_grace() noexcept;
 
 } // namespace v3::pace

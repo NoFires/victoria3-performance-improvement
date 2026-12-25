@@ -43,6 +43,14 @@ void activate_lookup();
 unsigned long long direct_lookup_count() noexcept;
 void stats(unsigned long long*);
 }
+namespace v3::migration_commit {
+bool prepare(unsigned char*, bool);
+void stats(unsigned long long*);
+}
+namespace v3::state_trades_fast {
+bool prepare(unsigned char*, bool);
+void stats(unsigned long long*);
+}
 namespace v3::map_opt {
 bool prepare(unsigned char*, uint64_t);
 void stats(unsigned long long*);
@@ -55,11 +63,35 @@ namespace v3::gui_cache {
 bool prepare(unsigned char*, uint64_t);
 void stats(unsigned long long*);
 }
+namespace v3::gui_update_fast {
+bool prepare(unsigned char*, bool);
+void stats(unsigned long long*);
+}
+namespace v3::cnpm_fast {
+bool prepare(unsigned char*, bool);
+void stats(unsigned long long*);
+}
+namespace v3::market_delta_fast {
+bool prepare(unsigned char*, bool);
+void stats(unsigned long long*);
+}
+namespace v3::supply_astar_fast {
+bool ensure_updateai_scope(unsigned char*);
+bool prepare(unsigned char*, bool);
+void stats(unsigned long long*);
+}
+namespace v3::pop_set_fast {
+bool prepare(unsigned char*, bool);
+void stats(unsigned long long*);
+}
 #ifdef V3_PROFILE
 bool prepare_profile(unsigned char*, unsigned);
 bool prepare_search(unsigned char*, unsigned);
 void search_stats(unsigned long long*);
 bool prepare_opt_probe(unsigned char*, uint64_t);
+namespace v3::wall_profile {
+bool prepare(unsigned char*, bool, bool, uint64_t);
+}
 #endif
 extern "C" __declspec(dllimport) BOOL WINAPI V3OpenTaskPool();
 extern "C" __declspec(dllimport) void* WINAPI V3TakeTask(void*, size_t, unsigned);
@@ -196,6 +228,13 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     if (!failed_module && !prepare_search(image, low_mode)) failed_module = "prepare_search";
     if (!failed_module && (mode & feature::timing) && !prepare_profile(image, low_mode)) failed_module = "prepare_profile";
     if (!failed_module && (mode & feature::opt_probe) && !prepare_opt_probe(image, mode)) failed_module = "prepare_opt_probe";
+    const bool hook_inner_stages =
+        (mode & (feature::state_trades_fast | feature::migration_commit_fast |
+                 feature::cnpm_fast)) == 0;
+    if (!failed_module &&
+        !v3::wall_profile::prepare(image, (mode & feature::wall_profile) != 0,
+                                   hook_inner_stages, mode))
+        failed_module = "prepare_wall_profile";
 #endif
     if (!failed_module && !prepare_save(image, low_mode)) failed_module = "prepare_save";
     if (!failed_module && (mode & feature::pool) && !prepare_pool(image)) failed_module = "prepare_pool";
@@ -209,6 +248,23 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     if (!failed_module && !v3::pop_fast::prepare(image, mode)) failed_module = "prepare_pop_fast";
     if (!failed_module && (mode & (feature::migration | feature::copy_slots | feature::migration_direct_lookup)) &&
         !v3::migration::prepare(image, mode, record)) failed_module = "prepare_migration";
+    if (!failed_module && !v3::migration_commit::prepare(image, (mode & feature::migration_commit_fast) != 0))
+        failed_module = "prepare_migration_commit";
+    if (!failed_module && !v3::state_trades_fast::prepare(image, (mode & feature::state_trades_fast) != 0))
+        failed_module = "prepare_state_trades_fast";
+    if (!failed_module && !v3::gui_update_fast::prepare(image, (mode & feature::gui_update_skip) != 0))
+        failed_module = "prepare_gui_update_fast";
+    if (!failed_module && !v3::cnpm_fast::prepare(image, (mode & feature::cnpm_fast) != 0))
+        failed_module = "prepare_cnpm_fast";
+    if (!failed_module && !v3::market_delta_fast::prepare(image, (mode & feature::market_delta_fast) != 0))
+        failed_module = "prepare_market_delta_fast";
+    if (!failed_module && (mode & feature::supply_astar_fast) &&
+        !v3::supply_astar_fast::ensure_updateai_scope(image))
+        failed_module = "ensure_updateai_scope";
+    if (!failed_module && !v3::supply_astar_fast::prepare(image, (mode & feature::supply_astar_fast) != 0))
+        failed_module = "prepare_supply_astar_fast";
+    if (!failed_module && !v3::pop_set_fast::prepare(image, (mode & feature::pop_set_fast) != 0))
+        failed_module = "prepare_pop_set_fast";
     if (!failed_module && policy &&
         (hook_st = MH_CreateHook(entry, reinterpret_cast<void*>(notify_batch),
                                  reinterpret_cast<void**>(&original))) != MH_OK)
@@ -271,4 +327,11 @@ extern "C" __declspec(dllexport) void WINAPI V3ExtraStats(unsigned long long* ou
     v3::astar_fast::stats(out + 12);
     v3::pop_fast::stats(out + 14);
     out[15] = v3::migration::direct_lookup_count();
+    v3::state_trades_fast::stats(out + 16);
+    v3::migration_commit::stats(out + 18);
+    v3::gui_update_fast::stats(out + 22);
+    v3::cnpm_fast::stats(out + 24);
+    v3::market_delta_fast::stats(out + 26);
+    v3::supply_astar_fast::stats(out + 30);
+    v3::pop_set_fast::stats(out + 34);
 }

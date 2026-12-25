@@ -16,21 +16,21 @@
 
 ---
 
-面向 Steam 正版《维多利亚 3》`1.15.3`（Windows x64）的轻量原生性能优化模块。通过运行时内存优化（MinHook）提升五速推进速度 **22%–51%**、降低 CPU 周期消耗 **14%–30%** —— **不删任何 3D 模型、不降画质、不改玩法规则、不破坏存档兼容性**。
+面向 Steam 正版《维多利亚 3》`1.15.3`（Windows x64）的轻量原生性能优化模块。通过运行时内存优化（MinHook）提升五速推进速度 **34%–165%**（超大型后期 Mod 实测突破 **1 天/秒**）、降低 CPU 周期消耗 **19%–52%** —— **不删任何 3D 模型、不降画质、不改玩法规则、不破坏存档兼容性**。
 
 ## 实测性能提升
 
-同机 DX11 四轮 ABBA 交替实测中位数（完整保留全部 3D 模型、贴图预算与原版模拟结果）：
+同机 DX11 默认开箱配置实测（无需额外环境变量，完整保留全部 3D 模型、贴图预算与原版模拟结果）：
 
 | 测试场景 | 原版耗时 | 优化后耗时 | 推进速度（天/秒） | 加速比 | CPU 周期变化 | 模拟一致性 |
 |---|---:|---:|---:|---:|---:|---|
-| 中后期常规档（1894，120 天） | 27.17 s | **19.78 s** | 4.42 → **6.07** | **1.37× (+37.4%)** | -16.7% | 100% 一致 |
-| 中后期多线大战档（1902，120 天） | 35.12 s | **24.82 s** | 3.42 → **4.84** | **1.42× (+41.5%)** | -23.1% | 100% 一致 |
-| 大型经济 Mod 后期档（*工业与财富 v3.0 DEV*，1920，120 天） | 52.05 s | **42.48 s** | 2.31 → **2.83** | **1.23× (+22.5%)** | -14.0% | 100% 一致 |
-| 超大型多国 Mod 极限压测档（*Victorian Century*，1878，60 天） | 145.43 s | **96.13 s** | 0.41 → **0.62** | **1.51× (+51.3%)** | -29.9% | 100% 一致 |
+| 中后期常规档（1894，120 天） | 26.78 s | **18.40 s** | 4.48 → **6.52** | **1.46× (+45.6%)** | -19.5% | 100% 一致（存档完全一致） |
+| 中后期多线大战档（1902，120 天） | 34.26 s | **22.87 s** | 3.50 → **5.25** | **1.50× (+49.8%)** | -26.8% | 100% 一致 |
+| 大型经济 Mod 后期档（*工业与财富 v3.0 DEV*，1920，120 天） | 50.99 s | **38.06 s** | 2.35 → **3.15** | **1.34× (+33.9%)** | -19.2% | 100% 一致 |
+| 超大型多国 Mod 极限压测档（*Victorian Century*，1878，60 天） | 156.53 s | **59.12 s** | 0.38 → **1.02** | **2.65× (+164.8%)** | -51.6% | 100% 一致 |
 
 > [!NOTE]
-> 完整逐轮 ABBA 原始指标、单点隔离筛选记录（含已淘汰方案）与哈希校验口径见 [RESULTS.md](RESULTS.md)。
+> 完整测试数据、单点隔离筛选记录（含已精简淘汰的实验项）与哈希校验口径见 [RESULTS.md](RESULTS.md)。
 
 ## 安全承诺
 
@@ -41,7 +41,7 @@
 ## 安装与使用
 
 1. 确认游戏为 **Steam Windows x64 正版 `1.15.3`**。
-2. 前往 [GitHub Releases](https://github.com/NoFires/victoria3-performance-improvement/releases) 下载 `V3Performance-v0.3.1-win64-v3-1.15.3.zip`。
+2. 前往 [GitHub Releases](https://github.com/NoFires/victoria3-performance-improvement/releases) 下载最新版 `V3Performance-*-win64-v3-1.15.3.zip`。
 3. 将压缩包内的 `version.dll` 与 `V3Performance/` **直接解压**到 `Victoria 3\binaries\`（与 `victoria3.exe` 同级）：
 
 ```text
@@ -87,7 +87,7 @@ Victoria 3\binaries\
 <details>
 <summary><b>五速画面会不会卡？点击菜单或暂停会不会延迟？</b></summary>
 
-默认在单机五速无操作期间将渲染节流到 20 FPS（50 ms）以释放 CPU 给模拟计算；一旦检测到鼠标移动/点击/滚轮/键盘操作、打开面板、暂停或切换 1–4 速，会在 `< 1 ms` 内立即恢复原生帧率。如需自定义五速渲染间隔，可设置系统/启动环境变量 `V3PERF_PACE_MS`（范围 `0..100` ms，如 `33` 约 30 FPS、`100` 约 10 FPS）。
+默认在单机五速无操作期间（开局前 4 天启动宽限期结束后）自动启用自适应渲染节流（常规 50 ms / 重 tick 期间最高 150 ms）并按每日一次节拍刷新静态 UI 数据绑定，以把更多 CPU 与世界锁时间留给模拟计算；一旦检测到鼠标移动/点击/滚轮/键盘操作、打开面板、暂停或切换 1–4 速，会在 `< 1 ms` 内立即恢复原生帧率与全量 UI 刷新。如需自定义参数，可设置环境变量 `V3PERF_PACE_MS`（基础节流 `0..100` ms，默认 `50`）、`V3PERF_PACE_MAX_MS`（重 tick 上限 `50..250` ms，默认 `150`）与 `V3PERF_GUI_TICKS`（无操作 UI 刷新跨度 `1..8` tick，默认 `4` 即每日 1 次）。
 
 </details>
 
@@ -108,22 +108,27 @@ DX11 下的高私有提交量主要来自 Windows WDDM 显卡驱动后备提交�
 
 ## 核心优化一览
 
-共包含 **18 项生产特性**（完整位掩码见 [native/scheduling/features.hpp](native/scheduling/features.hpp)）：
+共包含 **26 项生产特性**（完整位掩码见 [native/scheduling/features.hpp](native/scheduling/features.hpp)）：
 
 | 类别 | 特性标识 | 优化内容 |
 |---|---|---|
-| **渲染与调度** | `smart_pace` | 单机无操作五速渲染节流、主/会话线程双向事件唤醒，以及超 1 秒重 tick 持续节流（`tick_in_flight`） |
-| | `yield_fast_skip`、`release_short_label` | 跳过 11 处无效自愿让锁构造，消除 `"RenderFrameIfNeeded"` 短标签堆分配 |
+| **渲染与调度** | `smart_pace`、`adaptive_pace` | 单机无操作五速自适应渲染节流（含重 tick 持续节流与开局 4 天确定性宽限期）、主/会话线程双向事件唤醒，操作/暂停 `< 1 ms` 即时恢复 |
+| | `gui_update_skip` | 无操作五速期间按每日节拍跳过重复 UI 控件树重算（不删任何画面/3D 模型，操作、焦点切换或脏标记变化当帧即刷新） |
+| | `yield_fast_skip`、`release_short_label` | 跳过 11 处无效自愿让锁构造，消除短标签堆分配 |
 | | `wait` | 按本机 `PAUSE` 耗时自适应校准任务等待轮询间隔 |
 | | `V3Scheduler.dll`、`V3Memory.dll` | 动态提示 Windows 将忙线程调度至可用物理核（不改硬亲和性）；启用 mimalloc 按需提交与平滑回收延迟 |
-| **模拟热路径** | `migration_direct_lookup`、`copy_slots` | 消除经济迁移内循环中连续双份哈希表的分配、拷贝与释放 |
-| | `astar_fast` | 线程本地世代标记数组、州通行缓存与精确等价的堆比较及 SSE2 整数开方 |
-| | `pop_qual_fast` | 人口职业资格转移快路径，避免逐职业重复 TLS 查询与 128 位拆分乘法 |
-| | `diplomacy_fast`、`fast_isqrt` | 消除外交动作筛选中的 784 字节临时表分配，提供 MXCSR 精确 SSE2 整数开方 |
+| **经济与贸易** | `state_trades_fast` | 州贸易更新作用域内对只读市场贸易条约与商品成本查询启用线程本地缓存，退出作用域立即按代失效 |
+| | `market_delta_fast` | 零堆分配内联市场商品增量评估，复用未变商品中间项并严格复现原版定点数溢出与裁剪语义 |
+| **人口与政治** | `migration_commit_fast`、`migration_direct_lookup`、`copy_slots` | 经济迁移提交批处理与零拷贝直查，消除内循环双份哈希表分配、拷贝与逐州重复提交开销 |
+| | `pop_set_fast` | 为利益集团与政治运动人口集合移除维护精确影子索引，将 `O(N)` 线性扫描优化为 `O(1)` 原位尾交换并保持完全一致顺序 |
+| | `cnpm_fast` | 文化/政治运动生成评估的并行化与线程状态安全绑定，保持确定性归并顺序 |
+| | `pop_qual_fast` | 人口职业资格转移快路径，避免逐职业重复查询与拆分乘法 |
+| **AI 与寻路** | `astar_fast`、`supply_astar_fast` | 陆海补给与路径双套 A* 寻路世代标记数组、州通行缓存、`UpdateAI` 只读阶段补给路线缓存与精确堆比较 |
+| | `diplomacy_fast`、`fast_isqrt` | 消除外交动作筛选中的临时表分配，提供 MXCSR 精确 SSE2 整数开方 |
 | | `modifiers`、`pricing_grain`、`market_grain`、`construction_grain` | 细分修正节点、州价格、市场更新与建造队列并行粒度，不改变作业数与归并顺序 |
 | | `compact_save` | 预估压缩存档总长以降低写入期间的多余缓冲区扩容峰值 |
 | **地图与交互** | `map_diorama_opt` | 镜头远高于可视高度或处于实时战争迷雾时延后不可见实体同步，拉近即恢复 |
-| | `marker_diff_fast` | 平坦 `u32`/`u64` 标记数组等长无重叠且字节完全一致时直接短路 |
+| | `marker_diff_fast` | 平坦标记数组等长无重叠且字节完全一致时直接短路 |
 | | `military_gui_cache` | 对 4 处未缓存军事编队只读 GUI 查询启用零堆分配线程本地缓存，命令或选择变化时立即失效 |
 
 <details>
@@ -133,9 +138,9 @@ DX11 下的高私有提交量主要来自 Windows WDDM 显卡驱动后备提交�
 |---|---|
 | `version.dll` | 转发系统 17 个版本查询导出；仅在通过 `Play.exe` 启动 `victoria3.exe` 时加载优化模块 |
 | `V3Performance/Play.exe` | 校验游戏版本、配置 mimalloc 环境变量并按需启用优化的启动器（失败自动生成 `v3perf_error.log`） |
-| `V3Performance/V3Performance.dll` | 二次校验游戏版本、启用 18 项优化特性并协调采样调度 |
+| `V3Performance/V3Performance.dll` | 二次校验游戏版本、启用 26 项优化特性并协调采样调度 |
 | `V3Performance/V3Scheduler.dll` | 动态匹配活跃线程与物理核心（Windows 首选处理器提示） |
-| `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验与 18 项核心引擎/渲染优化实现 |
+| `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验与 26 项核心引擎/渲染优化实现 |
 | `V3Performance/V3Memory.dll` | 配置 mimalloc 按需提交及回收延迟 |
 | `V3Performance/MinHook-LICENSE.txt` | MinHook 1.3.4（BSD-2-Clause）许可声明 |
 
@@ -179,11 +184,14 @@ python -B compare.py .local/<base_run> .local/<tuned_run>
 
 | RVA | 对应特性 / 说明 |
 |---|---|
-| `0x23DC8B0`、`0xF9ECF0`、`0x1097C70`、`0x6C2360` | `smart_pace`：五速渲染节流、主/会话事件唤醒与 `tick_in_flight` 重 tick 持续节流 |
+| `0x23DC8B0`、`0xF9ECF0`、`0x1097C70`、`0x6C2360` | `smart_pace`、`adaptive_pace`：五速自适应渲染节流、主/会话事件唤醒与开局 96 小时（4 天）确定性宽限期 |
+| `0x38CFE00`、`0x38D6550` | `gui_update_skip`：无操作五速按 `V3PERF_GUI_TICKS`（默认 4 tick = 24 游戏小时）跳过冗余控件树遍历 |
 | `0x147BB50`、`0x147BE00` | `release_short_label`、`yield_fast_skip`：短标签零分配与 11 处自愿让锁快跳 |
 | `0x237D440` | `wait`：自适应 `PAUSE` 间隔的任务等待 |
-| `0x1592910`、`0x996AD0` | `copy_slots`、`migration_direct_lookup`：经济迁移临时表复用与零拷贝直查 |
-| `0xCBEE30` | `astar_fast`：A* 寻路世代标记数组、州通行缓存与精确堆比较 |
+| `0x1592910`、`0x996AD0`、`0x15997F0`、`0x15D40F0` | `copy_slots`、`migration_direct_lookup`、`migration_commit_fast`：经济迁移临时表零拷贝直查与提交快路径 |
+| `0xCBEE30`、`0xCBE060`、`0xCC14C0`、`0x165C4C0`、`0x16E1E40` | `astar_fast`、`supply_astar_fast`：双套 A* 世代标记数组、`UpdateAI` 作用域持续通行缓存与补给路线缓存 |
+| `0xDE08E0`、`0x941960`、`0xDD6260`、`0x10434D0`、`0xC89450` | `state_trades_fast`、`market_delta_fast`：州贸易作用域查询缓存与零堆分配市场增量快路径 |
+| `0xE5C1F0`、`0xE5D210`、`0xFB4C60`、`0xFB4E10`、`0xE65B10`、`0xE65CD0` | `cnpm_fast`、`pop_set_fast`：政治运动生成并行评估与利益集团/运动人口集合 `O(1)` 移除索引 |
 | `0xE83730` | `pop_qual_fast`：人口职业资格转移快路径 |
 | `0x17B3E40`、`0x3E5F330` | `diplomacy_fast`、`fast_isqrt`：外交条件零分配快路径与 MXCSR 精确 SSE2 开方 |
 | `0x15B96B0`、`0x14B0CA0`、`0x14B0F00`、`0x99B360`、`0x99C180`–`0x99CD60` | `modifiers`、`pricing_grain`、`market_grain`、`construction_grain`：细分并行粒度 |

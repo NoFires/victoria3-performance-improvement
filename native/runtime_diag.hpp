@@ -87,7 +87,7 @@ inline size_t append_counter_snapshot(char* buf, size_t cap, size_t pos) noexcep
         return pos;
     }
     unsigned long long task[19]{};
-    unsigned long long extra[16]{};
+    unsigned long long extra[38]{};
     g_task_stats(task);
     g_extra_stats(extra);
     if (pos + 1 >= cap) return pos;

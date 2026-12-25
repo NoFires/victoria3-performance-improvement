@@ -84,5 +84,182 @@ int main() {
     assert(!is_voluntary_yield_site(0x1480167u));
     assert(!is_voluntary_yield_site(0x1480316u));
     assert(!is_voluntary_yield_site(0u));
-    std::puts("PASS pace guards, lock gate, yield sites, input wrap-around, and wait scheduling");
+
+    // Post-render timestamping (Contract P1): slow render still enforces full pace_ms sim interval
+    {
+        constexpr long long ms = hz / 1000LL;
+        const long long render_start = hz * 20;
+        const long long render_60ms_done = render_start + 60 * ms;
+        // Pre-render stamp regression check: stamping render_start allows back-to-back render at 0 ms
+        PaceState pre_stamp{true, true, true, true, false, true, 4,
+                            render_60ms_done, render_start, render_start, pace50, hz};
+        assert(!should_pace(pre_stamp));
+        // Post-render stamp: stamping render_60ms_done enforces full 50 ms sim interval after completion
+        PaceState post_stamp = pre_stamp;
+        post_stamp.last_render_qpc = render_60ms_done;
+        assert(should_pace(post_stamp));
+        assert(compute_wait_ms(post_stamp.now_qpc, post_stamp.last_render_qpc, pace50, hz, true, 0) == 16u);
+        assert(should_gate_lock(true, false, true, false, post_stamp.now_qpc,
+                                post_stamp.last_render_qpc, pace50, hz));
+        post_stamp.now_qpc = render_60ms_done + 25 * ms;
+        assert(should_pace(post_stamp));
+        assert(should_gate_lock(true, false, true, false, post_stamp.now_qpc,
+                                post_stamp.last_render_qpc, pace50, hz));
+        post_stamp.now_qpc = render_60ms_done + 46 * ms - 1;
+        assert(should_pace(post_stamp));
+        assert(should_gate_lock(true, false, true, false, post_stamp.now_qpc,
+                                post_stamp.last_render_qpc, pace50, hz));
+        post_stamp.now_qpc = render_60ms_done + 46 * ms;
+        assert(should_pace(post_stamp));
+        assert(!should_gate_lock(true, false, true, false, post_stamp.now_qpc,
+                                 post_stamp.last_render_qpc, pace50, hz));
+        post_stamp.now_qpc = render_60ms_done + 50 * ms;
+        assert(!should_pace(post_stamp));
+        // Recent foreground input still bypasses pacing immediately after a slow render
+        post_stamp.now_qpc = render_60ms_done + 1 * ms;
+        post_stamp.recent_user_input = true;
+        assert(!should_pace(post_stamp));
+        // Moderate 30 ms render also enforces full 50 ms sim (not 20 ms)
+        const long long render_30ms_done = render_start + 30 * ms;
+        PaceState mod_post{true, true, true, true, false, true, 4,
+                           render_30ms_done + 25 * ms, render_start, render_30ms_done, pace50, hz};
+        assert(should_pace(mod_post));
+        mod_post.last_render_qpc = render_start;
+        assert(!should_pace(mod_post));
+    }
+
+    // Adaptive unattended speed-5 pacing (Contract P2)
+    {
+        constexpr long long ms = hz / 1000LL;
+        constexpr long long pace150 = 150 * ms;
+        constexpr long long pace250 = 250 * ms;
+
+        // clamp_pace_max_ms: [50, 250] and >= base_ms
+        assert(clamp_pace_max_ms(0, 50u) == 50u);
+        assert(clamp_pace_max_ms(30, 50u) == 50u);
+        assert(clamp_pace_max_ms(50, 50u) == 50u);
+        assert(clamp_pace_max_ms(150, 50u) == 150u);
+        assert(clamp_pace_max_ms(250, 50u) == 250u);
+        assert(clamp_pace_max_ms(400, 50u) == 250u);
+        assert(clamp_pace_max_ms(60, 80u) == 80u);
+        assert(clamp_pace_max_ms(100, 100u) == 100u);
+
+        // adaptive_enabled=false preserves base_pace_ticks identically
+        assert(compute_effective_pace_ticks(pace50, pace150, hz, true, 500 * ms, 40 * ms, false, false) == pace50);
+
+        // Below both thresholds (<250ms dispatch AND <15ms gfx) stays at base_pace_ticks
+        assert(compute_effective_pace_ticks(pace50, pace150, hz, true, 0, 0, false, true) == pace50);
+        assert(compute_effective_pace_ticks(pace50, pace150, hz, true, 250 * ms - 1, 15 * ms - 1, false, true) == pace50);
+        assert(compute_effective_pace_ticks(pace50, pace150, hz, true, -10 * ms, -1, false, true) == pace50);
+
+        // Activates on elapsed_since_dispatch >= 250ms alone
+        assert(compute_effective_pace_ticks(pace50, pace150, hz, true, 250 * ms, 0, false, true) == pace150);
+        assert(compute_effective_pace_ticks(pace50, pace250, hz, true, 1000 * ms, 5 * ms, false, true) == pace250);
+
+        // Activates on last_gfx_ticks >= 15ms alone
+        assert(compute_effective_pace_ticks(pace50, pace150, hz, true, 0, 15 * ms, false, true) == pace150);
+        assert(compute_effective_pace_ticks(pace50, pace150, hz, true, 10 * ms, 37 * ms, false, true) == pace150);
+
+        // Instant dropback on recent foreground input or tick completion (idle)
+        assert(compute_effective_pace_ticks(pace50, pace150, hz, true, 500 * ms, 40 * ms, true, true) == pace50);
+        assert(compute_effective_pace_ticks(pace50, pace150, hz, false, 500 * ms, 40 * ms, false, true) == pace50);
+
+        // Degenerate / disabled base or max <= base guards
+        assert(compute_effective_pace_ticks(0, pace150, hz, true, 500 * ms, 40 * ms, false, true) == 0);
+        assert(compute_effective_pace_ticks(pace50, pace50, hz, true, 500 * ms, 40 * ms, false, true) == pace50);
+        assert(compute_effective_pace_ticks(pace50, pace50 / 2, hz, true, 500 * ms, 40 * ms, false, true) == pace50);
+        assert(compute_effective_pace_ticks(pace50, pace150, 0, true, 500 * ms, 40 * ms, false, true) == pace50);
+
+        // End-to-end integration with should_pace & should_gate_lock at 150ms
+        const long long eff = compute_effective_pace_ticks(pace50, pace150, hz, true, 300 * ms, 35 * ms, false, true);
+        assert(eff == pace150);
+        const long long t_disp = hz * 30;
+        const long long t_ren = t_disp + 300 * ms;
+        PaceState st{true, true, true, true, false, true, 4,
+                     t_ren + 120 * ms, t_disp, t_ren, eff, hz};
+        assert(should_pace(st));
+        assert(should_gate_lock(true, false, true, false, t_ren + 146 * ms - 1, t_ren, eff, hz));
+        assert(!should_gate_lock(true, false, true, false, t_ren + 146 * ms, t_ren, eff, hz));
+        st.now_qpc = t_ren + 150 * ms;
+        assert(!should_pace(st));
+        // Input recovery drops pacing immediately even mid-150ms interval
+        st.now_qpc = t_ren + 20 * ms;
+        st.recent_user_input = true;
+        assert(!should_pace(st));
+        // Speed change or pause drops pacing immediately
+        st.recent_user_input = false;
+        st.speed = 3;
+        assert(!should_pace(st));
+        st.speed = 4;
+        st.running = false;
+        assert(!should_pace(st));
+    }
+
+    // Startup warmup grace window (#105: 16 ticks = 96 in-game hours = 4 days, [logic+8] steps +6/tick)
+    {
+        WarmupTracker wt{};
+        constexpr int32_t kH = kHoursPerTick;       // 6 hours/tick
+        constexpr int32_t kG = kStartupWarmupHours; // 96 hours (16 ticks)
+        static_assert(kH == 6 && kG == 96);
+
+        // Menu / loading / first_start_pending / paused never arm
+        assert(!wt.update_and_ready(false, true, false, 100));
+        assert(!wt.armed);
+        assert(!wt.update_and_ready(true, true, true, 100));
+        assert(!wt.armed);
+        assert(!wt.update_and_ready(true, false, false, 100));
+        assert(!wt.armed);
+
+        // First active frame arms start_tick=60257832 (1878.10.1.0); ticks +0..+15 (+0..+90h) stay unpaced
+        assert(!wt.update_and_ready(true, true, false, 60257832));
+        assert(wt.armed && wt.start_tick == 60257832);
+        assert(!wt.update_and_ready(true, true, false, 60257832 + 15 * kH));
+        // Pause mid-warmup preserves arming without resetting start_tick
+        assert(!wt.update_and_ready(true, false, false, 60257832 + 15 * kH));
+        assert(wt.armed && wt.start_tick == 60257832);
+        // Exact +16 ticks (+96h = 1878.10.5.0) boundary enables pacing
+        assert(wt.update_and_ready(true, true, false, 60257832 + kG));
+        assert(wt.update_and_ready(true, true, false, 60257832 + 500 * kH));
+
+        // Reset on leaving in_game (menu)
+        assert(!wt.update_and_ready(false, true, false, 60260000));
+        assert(!wt.armed);
+        assert(!wt.update_and_ready(true, true, false, 60260000));
+        assert(wt.start_tick == 60260000);
+        assert(!wt.update_and_ready(true, true, false, 60260000 + kG - 1));
+        assert(wt.update_and_ready(true, true, false, 60260000 + kG));
+
+        // Reset on first_start_pending (save reload)
+        assert(!wt.update_and_ready(true, true, true, 60257832));
+        assert(!wt.armed);
+        assert(!wt.update_and_ready(true, true, false, 60257832));
+        assert(!wt.update_and_ready(true, true, false, 60257832 + 15 * kH));
+        assert(wt.update_and_ready(true, true, false, 60257832 + 16 * kH));
+
+        // Backward tick jump (even to start_tick < tick < last_tick) re-arms
+        assert(!wt.update_and_ready(true, true, false, 60257832 + 5 * kH));
+        assert(wt.armed && wt.start_tick == 60257832 + 5 * kH);
+        assert(!wt.update_and_ready(true, true, false, 60257832 + 20 * kH));
+        assert(wt.update_and_ready(true, true, false, 60257832 + 21 * kH));
+        assert(!wt.update_and_ready(true, true, false, 60257000));
+        assert(wt.armed && wt.start_tick == 60257000);
+        assert(!wt.update_and_ready(true, true, false, 60257000 + 15 * kH));
+        assert(wt.update_and_ready(true, true, false, 60257000 + 16 * kH));
+        // Backward tick jump while paused resets cleanly
+        assert(!wt.update_and_ready(true, false, false, 60256000));
+        assert(!wt.armed);
+
+        // Signed 32-bit extreme/negative wrap safety (int64_t diff)
+        wt.reset();
+        assert(!wt.update_and_ready(true, true, false, -120));
+        assert(!wt.update_and_ready(true, true, false, -25));
+        assert(wt.update_and_ready(true, true, false, -24));
+        wt.reset();
+        assert(!wt.update_and_ready(true, true, false, 0x7fffffa0));
+        assert(!wt.update_and_ready(true, true, false, 0x7fffffff));
+        wt.reset();
+        assert(!wt.update_and_ready(true, true, false, -2147483648));
+        assert(wt.update_and_ready(true, true, false, 100));
+    }
+    std::puts("PASS pace guards, lock gate, yield sites, input wrap-around, wait scheduling, post-render stamp, adaptive pace, and startup warmup");
 }

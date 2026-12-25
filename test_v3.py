@@ -225,7 +225,7 @@ class MeasureTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare.engine_proof(meta, [bad_map])
 
-        ext_mode = v3.TASK_MODE
+        ext_mode = v020_mode | (1 << 43) | (1 << 44) | (1 << 45)
         meta['task_mode'] = ext_mode
         row48 = row44 + ['512', '3', '12000', '1000']
         row48[8] = str(ext_mode)
@@ -243,6 +243,282 @@ class MeasureTest(unittest.TestCase):
             bad[idx] = '0'
             with self.assertRaises(ValueError):
                 compare.engine_proof(meta, [bad])
+
+        # 56-column rows remain backward compatible with bit-45 mode and verify bits 46..49.
+        row56_compat = row48 + ['0'] * 8
+        proof56_compat = compare.engine_proof(meta, [row56_compat])
+        self.assertEqual((proof56_compat['direct_lookups'], proof56_compat['m1_hits']), (1000, 0))
+
+        wave1_mode = ext_mode | (1 << 47) | (1 << 48) | (1 << 49)
+        meta['task_mode'] = wave1_mode
+        row56 = row48 + ['800', '0', '400', '15000', '20000', '5000', '12000', '9000']
+        row56[8] = str(wave1_mode)
+        row56[19:22] = ['0', '0', '0']  # migration.cpp bypassed when migration_fast (bit 47) runs
+        row56[47] = '0'                 # direct_lookups bypassed when migration_fast (bit 47) runs
+        proof56 = compare.engine_proof(meta, [row56])
+        self.assertEqual((proof56['m1_hits'], proof56['m1_fallbacks'], proof56['m2_hits'],
+                          proof56['m2_skipped'], proof56['inv_lockfree_hits'],
+                          proof56['inv_company_hits'], proof56['trade_treaty_hits'],
+                          proof56['trade_cap_hits']),
+                         (800, 0, 400, 15000, 20000, 5000, 12000, 9000))
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [row48[:8] + [str(wave1_mode)] + row48[9:]])
+        bad_m1 = row56.copy()
+        bad_m1[48] = '0'
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [bad_m1])
+        bad_inv = row56.copy()
+        bad_inv[52] = '0'
+        bad_inv[53] = '0'
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [bad_inv])
+        bad_trade = row56.copy()
+        bad_trade[54] = '0'
+        bad_trade[55] = '0'
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [bad_trade])
+
+        wall_mode = ext_mode | (1 << 46)
+        meta['task_mode'] = wall_mode
+        row56_wall = row48 + ['0'] * 8
+        row56_wall[8] = str(wall_mode)
+        self.assertEqual(compare.engine_proof(meta, [row56_wall])['task_mode'], wall_mode)
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [row48[:8] + [str(wall_mode)] + row48[9:]])
+
+        # 62-column rows stay backward compatible with bit-45 and bit-46..49 modes and verify bits 50..52.
+        meta['task_mode'] = ext_mode
+        row62_compat = row56_compat + ['0'] * 6
+        proof62_compat = compare.engine_proof(meta, [row62_compat])
+        self.assertEqual((proof62_compat['direct_lookups'], proof62_compat['mc_states'],
+                          proof62_compat['trd_inplace_hits']), (1000, 0, 0))
+
+        meta['task_mode'] = wave1_mode
+        row62_w1 = row56 + ['0'] * 6
+        self.assertEqual(compare.engine_proof(meta, [row62_w1])['m1_hits'], 800)
+
+        wave2_mode = wave1_mode | (1 << 50) | (1 << 51) | (1 << 52)
+        meta['task_mode'] = wave2_mode
+        row62 = row56 + ['1200', '2', '45000', '3400', '88000', '15']
+        row62[8] = str(wave2_mode)
+        proof62 = compare.engine_proof(meta, [row62])
+        self.assertEqual((proof62['mc_states'], proof62['mc_fallbacks'], proof62['mc_moves'],
+                          proof62['mc_ef070'], proof62['trd_inplace_hits'],
+                          proof62['trd_inplace_fallbacks']),
+                         (1200, 2, 45000, 3400, 88000, 15))
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [row56[:8] + [str(wave2_mode)] + row56[9:]])
+        bad_mc = row62.copy()
+        bad_mc[56] = '0'
+        bad_mc[59] = '0'
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [bad_mc])
+        bad_b4 = row62.copy()
+        bad_b4[60] = '0'
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [bad_b4])
+
+        # 66-column rows stay backward compatible with bit-45/46..52 modes and verify bits 53..54.
+        meta['task_mode'] = ext_mode
+        row66_compat = row62_compat + ['0'] * 4
+        proof66_compat = compare.engine_proof(meta, [row66_compat])
+        self.assertEqual((proof66_compat['direct_lookups'], proof66_compat['gui_upd_skips'],
+                          proof66_compat['cnpm_calls']), (1000, 0, 0))
+
+        meta['task_mode'] = wave2_mode
+        row66_w2 = row62 + ['0'] * 4
+        self.assertEqual(compare.engine_proof(meta, [row66_w2])['trd_inplace_hits'], 88000)
+
+        wave3_mode = wave2_mode | (1 << 53) | (1 << 54)
+        meta['task_mode'] = wave3_mode
+        row66 = row62 + ['750', '250', '14', '28000']
+        row66[8] = str(wave3_mode)
+        proof66 = compare.engine_proof(meta, [row66])
+        self.assertEqual((proof66['gui_upd_skips'], proof66['gui_upd_runs'],
+                          proof66['cnpm_calls'], proof66['cnpm_pops']),
+                         (750, 250, 14, 28000))
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [row62[:8] + [str(wave3_mode)] + row62[9:]])
+        bad_gui = row66.copy()
+        bad_gui[62] = '0'
+        bad_gui[63] = '0'
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [bad_gui])
+        bad_cnpm = row66.copy()
+        bad_cnpm[65] = '0'
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [bad_cnpm])
+
+        # 74-column rows stay backward compatible with bit-45/46..54 modes and verify bits 55..56.
+        meta['task_mode'] = ext_mode
+        row74_compat = row66_compat + ['0'] * 8
+        proof74_compat = compare.engine_proof(meta, [row74_compat])
+        self.assertEqual((proof74_compat['direct_lookups'], proof74_compat['mkt_delta_10434d0_hits'],
+                          proof74_compat['inv_par_calls']), (1000, 0, 0))
+
+        meta['task_mode'] = wave3_mode
+        row74_w3 = row66 + ['0'] * 8
+        self.assertEqual(compare.engine_proof(meta, [row74_w3])['cnpm_pops'], 28000)
+
+        wave4_mode = wave3_mode | (1 << 55) | (1 << 56)
+        meta['task_mode'] = wave4_mode
+        row74 = row66 + ['900000', '12', '450000', '5', '600', '18000', '2400', '4']
+        row74[8] = str(wave4_mode)
+        proof74 = compare.engine_proof(meta, [row74])
+        self.assertEqual((proof74['mkt_delta_10434d0_hits'], proof74['mkt_delta_10434d0_fb'],
+                          proof74['mkt_delta_c89450_hits'], proof74['mkt_delta_c89450_fb'],
+                          proof74['inv_par_calls'], proof74['inv_par_items'],
+                          proof74['inv_par_hoist_hits'], proof74['inv_par_fallbacks']),
+                         (900000, 12, 450000, 5, 600, 18000, 2400, 4))
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [row66[:8] + [str(wave4_mode)] + row66[9:]])
+        bad_b7 = row74.copy()
+        bad_b7[66] = '0'
+        bad_b7[68] = '0'
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [bad_b7])
+        bad_a3 = row74.copy()
+        bad_a3[70] = '0'
+        bad_a3[72] = '0'
+        bad_a3[73] = '0'
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [bad_a3])
+
+        # 76-column rows stay backward compatible with bit-45/46..56 modes and verify bit 57.
+        meta['task_mode'] = ext_mode
+        row76_compat = row74_compat + ['0', '0']
+        proof76_compat = compare.engine_proof(meta, [row76_compat])
+        self.assertEqual((proof76_compat['direct_lookups'], proof76_compat['map_idle_skips'],
+                          proof76_compat['mkr_idle_skips']), (1000, 0, 0))
+
+        meta['task_mode'] = wave4_mode
+        row76_w4 = row74 + ['0', '0']
+        self.assertEqual(compare.engine_proof(meta, [row76_w4])['mkt_delta_c89450_hits'], 450000)
+
+        wave5_mode = wave4_mode | (1 << 57)
+        meta['task_mode'] = wave5_mode
+        row76 = row74 + ['620', '615']
+        row76[8] = str(wave5_mode)
+        proof76 = compare.engine_proof(meta, [row76])
+        self.assertEqual((proof76['map_idle_skips'], proof76['mkr_idle_skips']), (620, 615))
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [row74[:8] + [str(wave5_mode)] + row74[9:]])
+        bad_b57 = row76.copy()
+        bad_b57[74] = '0'
+        bad_b57[75] = '0'
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [bad_b57])
+
+        # 84-column rows stay backward compatible with bit-45/46..57 modes and verify bits 58..59.
+        meta['task_mode'] = ext_mode
+        row84_compat = row76_compat + ['0'] * 8
+        proof84_compat = compare.engine_proof(meta, [row84_compat])
+        self.assertEqual((proof84_compat['direct_lookups'], proof84_compat['sup_astar_hits'],
+                          proof84_compat['tariff_fb90_hits']), (1000, 0, 0))
+
+        meta['task_mode'] = wave5_mode
+        row84_w5 = row76 + ['0'] * 8
+        self.assertEqual(compare.engine_proof(meta, [row84_w5])['mkr_idle_skips'], 615)
+
+        wave5_all_mode = wave5_mode | (1 << 58) | (1 << 59)
+        meta['task_mode'] = wave5_all_mode
+        row84 = row76 + ['42000', '3', '4100', '2100', '28000000', '150000', '400000', '20000']
+        row84[8] = str(wave5_all_mode)
+        proof84 = compare.engine_proof(meta, [row84])
+        self.assertEqual((proof84['sup_astar_hits'], proof84['sup_astar_fb'],
+                          proof84['sup_sr_hits'], proof84['sup_sr_misses'],
+                          proof84['tariff_fb90_hits'], proof84['tariff_fb90_misses'],
+                          proof84['tariff_48f0_hits'], proof84['tariff_48f0_misses']),
+                         (42000, 3, 4100, 2100, 28000000, 150000, 400000, 20000))
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [row76[:8] + [str(wave5_all_mode)] + row76[9:]])
+        bad_b58 = row84.copy()
+        bad_b58[76] = '0'
+        bad_b58[78] = '0'
+        bad_b58[79] = '0'
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [bad_b58])
+        bad_b59 = row84.copy()
+        bad_b59[80] = '0'
+        bad_b59[81] = '0'
+        bad_b59[82] = '0'
+        bad_b59[83] = '0'
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [bad_b59])
+
+        # 92-column rows stay backward compatible with bit-45/46..59 modes and verify bits 60..61.
+        meta['task_mode'] = ext_mode
+        row92_compat = row84_compat + ['0'] * 8
+        proof92_compat = compare.engine_proof(meta, [row92_compat])
+        self.assertEqual((proof92_compat['direct_lookups'], proof92_compat['pop_ig_hits'],
+                          proof92_compat['enq_dda_hits']), (1000, 0, 0))
+
+        meta['task_mode'] = wave5_all_mode
+        row92_w5 = row84 + ['0'] * 8
+        self.assertEqual(compare.engine_proof(meta, [row92_w5])['tariff_fb90_hits'], 28000000)
+
+        wave6_mode = wave5_all_mode | (1 << 60) | (1 << 61)
+        meta['task_mode'] = wave6_mode
+        row92 = row84 + ['150000', '2', '48000', '1', '32000', '4000', '19000', '6000']
+        row92[8] = str(wave6_mode)
+        proof92 = compare.engine_proof(meta, [row92])
+        self.assertEqual((proof92['pop_ig_hits'], proof92['pop_ig_fb'],
+                          proof92['pop_mov_hits'], proof92['pop_mov_fb'],
+                          proof92['enq_dda_hits'], proof92['enq_dda_misses'],
+                          proof92['enq_1542_hits'], proof92['enq_1542_misses']),
+                         (150000, 2, 48000, 1, 32000, 4000, 19000, 6000))
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [row84[:8] + [str(wave6_mode)] + row84[9:]])
+        bad_b60 = row92.copy()
+        bad_b60[84:88] = ['0', '0', '0', '0']
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [bad_b60])
+        bad_b61 = row92.copy()
+        bad_b61[88:92] = ['0', '0', '0', '0']
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [bad_b61])
+
+        # Default v3.TASK_MODE matches promoted feature::player (1510464404701874180) on both
+        # compact 70-col post-prune CSV and historical 92-col CSV.
+        self.assertEqual(v3.TASK_MODE, 1510464404701874180)
+        meta['task_mode'] = v3.TASK_MODE
+        row70_player = row48 + [
+            '12000', '9000',              # bit 49: state_trades_fast
+            '1200', '0', '45000', '3400', # bit 50: migration_commit_fast
+            '800', '480',                 # bit 53: gui_update_skip
+            '22', '228224',               # bit 54: cnpm_fast
+            '900000', '12', '450000', '0',# bit 55: market_delta_fast
+            '42000', '3', '4100', '2100', # bit 58: supply_astar_fast
+            '150000', '0', '48000', '0',  # bit 60: pop_set_fast
+        ]
+        row70_player[8] = str(v3.TASK_MODE)
+        proof70 = compare.engine_proof(meta, [row70_player])
+        self.assertEqual((proof70['task_mode'], proof70['trade_treaty_hits'],
+                          proof70['mc_states'], proof70['gui_upd_skips'],
+                          proof70['cnpm_pops'], proof70['mkt_delta_10434d0_hits'],
+                          proof70['sup_astar_hits'], proof70['pop_ig_hits']),
+                         (1510464404701874180, 12000, 1200, 800, 228224, 900000, 42000, 150000))
+        bad70_pop = row70_player.copy()
+        bad70_pop[66:70] = ['0', '0', '0', '0']
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [bad70_pop])
+        bad70_sup = row70_player.copy()
+        bad70_sup[62:66] = ['0', '0', '0', '0']
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [bad70_sup])
+
+        # Historical 92-col row still accepted for v3.TASK_MODE as well.
+        row_player = row92.copy()
+        row_player[8] = str(v3.TASK_MODE)
+        row_player[19:22] = ['100', '100', '0']  # bit 47 off, bit 45 on
+        row_player[47] = '1000'                  # direct_lookups active
+        row_player[48:54] = ['0'] * 6            # bits 47/48 off
+        row_player[60:62] = ['0', '0']           # bit 51 off
+        row_player[70:76] = ['0'] * 6            # bits 56/57 off
+        row_player[80:84] = ['0'] * 4            # bit 59 off
+        row_player[88:92] = ['0'] * 4            # bit 61 off
+        proof_player = compare.engine_proof(meta, [row_player])
+        self.assertEqual(proof_player['task_mode'], 1510464404701874180)
 
     def test_compare_conditions(self):
         a = dict(command=['victoria3.exe', '-userdir=A', '-handsoff'], settings_sha256='a')

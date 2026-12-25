@@ -191,7 +191,7 @@ void (WINAPI* orig_map)(Byte*, P, float) = nullptr;
 void WINAPI probe_map(Byte* map, P view, float dt) {
     const uintptr_t ret = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) -
                           reinterpret_cast<uintptr_t>(image);
-    if ((ret != 0x23d63cf && ret != 0x239e827) || in_map_frame) {
+    if ((ret != 0x23d63cf && ret != 0x239e82c) || in_map_frame) {
         orig_map(map, view, dt);
         return;
     }

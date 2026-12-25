@@ -193,4 +193,81 @@ struct StatePassCache {
     }
 };
 
+// O(1) epoch-stamped persistent per-worker passability cache shared across 0x0cbee30 & 0x0cbe060
+// during UpdateAI's read-only parallel phase (0x16e1e40).
+// Keyed strictly on (epoch, land_country, sea_country, state_id, is_sea).
+struct EpochStatePassCache {
+    static constexpr uint32_t kSize = 16384;
+    static constexpr uint32_t kMask = kSize - 1;
+    static constexpr uint32_t kMaxProbe = 32;
+
+    struct Entry {
+        uint64_t epoch;
+        const void* land_country;
+        const void* sea_country;
+        uint32_t state_id;
+        uint8_t is_sea;
+        uint8_t result;
+        uint16_t pad;
+    };
+
+    Entry entries[kSize]{};
+
+    static uint32_t slot_hash(const void* land_c, const void* sea_c,
+                              uint32_t state_id, uint8_t is_sea) noexcept {
+        uint64_t h = reinterpret_cast<uintptr_t>(land_c) * 0x9e3779b97f4a7c15ULL;
+        h ^= reinterpret_cast<uintptr_t>(sea_c) * 0xbf58476d1ce4e5b9ULL;
+        h ^= (static_cast<uint64_t>(state_id) << 1) | static_cast<uint64_t>(is_sea & 1u);
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27;
+        return static_cast<uint32_t>(h) & kMask;
+    }
+
+    bool lookup(uint64_t epoch, const void* land_c, const void* sea_c,
+                uint32_t state_id, uint8_t is_sea, bool& out) const noexcept {
+        if (epoch == 0) return false;
+        uint32_t idx = slot_hash(land_c, sea_c, state_id, is_sea);
+        for (uint32_t p = 0; p < kMaxProbe; ++p) {
+            const Entry& e = entries[idx];
+            if (e.epoch != epoch) return false;
+            if (e.land_country == land_c && e.sea_country == sea_c &&
+                e.state_id == state_id && e.is_sea == is_sea) {
+                out = e.result != 0;
+                return true;
+            }
+            idx = (idx + 1u) & kMask;
+        }
+        return false;
+    }
+
+    void insert(uint64_t epoch, const void* land_c, const void* sea_c,
+                uint32_t state_id, uint8_t is_sea, bool res) noexcept {
+        if (epoch == 0) return;
+        uint32_t idx = slot_hash(land_c, sea_c, state_id, is_sea);
+        for (uint32_t p = 0; p < kMaxProbe; ++p) {
+            Entry& e = entries[idx];
+            if (e.epoch != epoch ||
+                (e.land_country == land_c && e.sea_country == sea_c &&
+                 e.state_id == state_id && e.is_sea == is_sea)) {
+                e.epoch = epoch;
+                e.land_country = land_c;
+                e.sea_country = sea_c;
+                e.state_id = state_id;
+                e.is_sea = is_sea;
+                e.result = res ? 1u : 0u;
+                return;
+            }
+            idx = (idx + 1u) & kMask;
+        }
+    }
+};
+
+// Internal cross-TU hooks (registered by supply_astar_fast when bit 58 or bit 61 is enabled).
+using EpochQueryFn = uint64_t (*)() noexcept;
+void set_updateai_epoch_fn(EpochQueryFn fn) noexcept;
+void enable_epoch_pass_cache(bool enabled) noexcept;
+uint64_t current_updateai_epoch() noexcept;
+EpochStatePassCache& tls_epoch_pass_cache() noexcept;
+
 } // namespace v3::astar_fast

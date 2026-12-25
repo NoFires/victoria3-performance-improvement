@@ -1,0 +1,316 @@
+// Offline unit & concurrency test for supply_astar_fast.hpp & EpochStatePassCache.
+#include "supply_astar_fast.hpp"
+
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+using v3::astar_fast::EpochStatePassCache;
+using v3::astar_fast::Seg80;
+using namespace v3::supply_astar_fast;
+
+namespace {
+
+struct FakeMeta {
+    std::uint8_t pad0[4]{};
+    std::uint16_t flags = 0;
+    std::uint8_t pad1[10]{};
+    std::int64_t x = 0;
+    std::int64_t y = 0;
+};
+static_assert(offsetof(FakeMeta, flags) == 4 && offsetof(FakeMeta, x) == 0x10 &&
+              offsetof(FakeMeta, y) == 0x18);
+
+struct FakeEdgeMeta {
+    std::uint8_t pad0[4]{};
+    std::uint8_t type = 0;
+    std::uint8_t pad1[19]{};
+    std::int64_t dist = 0;
+};
+static_assert(offsetof(FakeEdgeMeta, type) == 4 && offsetof(FakeEdgeMeta, dist) == 0x18);
+
+struct FakeEdge {
+    std::uint64_t pad0 = 0;
+    const FakeEdgeMeta* meta = nullptr;
+    const unsigned char* a = nullptr;
+    const unsigned char* b = nullptr;
+    std::int64_t cost = 0;
+};
+static_assert(offsetof(FakeEdge, meta) == 8 && offsetof(FakeEdge, a) == 0x10 &&
+              offsetof(FakeEdge, b) == 0x18 && offsetof(FakeEdge, cost) == 0x20);
+
+struct FakeNode {
+    std::int32_t id = 0;
+    std::uint16_t pad0 = 0;
+    std::uint16_t prov = 0;
+    const FakeMeta* meta = nullptr;
+    std::int32_t region = 0;
+    std::uint32_t pad1 = 0;
+    const unsigned char* const* edges = nullptr;
+    std::uint32_t cap = 0;
+    std::int32_t edge_count = 0;
+};
+static_assert(offsetof(FakeNode, prov) == 6 && offsetof(FakeNode, meta) == 8 &&
+              offsetof(FakeNode, region) == 0x10 && offsetof(FakeNode, edges) == 0x18 &&
+              offsetof(FakeNode, edge_count) == 0x24);
+
+} // namespace
+
+int main() {
+    // 1. Caller return-address gating.
+    assert(is_cbe060_caller_ret(rva_ret_cbcefd));
+    assert(is_cbe060_caller_ret(rva_ret_cbd01f));
+    assert(!is_cbe060_caller_ret(0x0cc1743u));
+    assert(!is_cbe060_caller_ret(0u));
+
+    // 2. Port-jump endpoint resolution (0xcbe160..0xcbe1dc / 0xcbe2cb..0xcbe33b) & Seg80 construction.
+    {
+        FakeMeta land_m{}, sea_m{};
+        land_m.flags = 1; // land ((flags & 0x7f) != 0)
+        land_m.x = 100000;
+        land_m.y = 200000;
+        sea_m.flags = 0;  // sea ((flags & 0x7f) == 0)
+        sea_m.x = 300000;
+        sea_m.y = 400000;
+
+        FakeEdgeMeta land_em{}, port_em{};
+        land_em.type = 3;
+        land_em.dist = 111;
+        port_em.type = 6;
+        port_em.dist = 777;
+
+        FakeNode land_n{}, sea_n{};
+        land_n.id = 10;
+        land_n.prov = 55;
+        land_n.meta = &land_m;
+        sea_n.id = 20;
+        sea_n.prov = 88;
+        sea_n.meta = &sea_m;
+
+        FakeEdge e_land{}, e_port{};
+        e_land.meta = &land_em;
+        e_land.a = reinterpret_cast<const unsigned char*>(&land_n);
+        e_land.b = reinterpret_cast<const unsigned char*>(&land_n);
+        e_land.cost = 50;
+
+        e_port.meta = &port_em;
+        e_port.a = reinterpret_cast<const unsigned char*>(&land_n);
+        e_port.b = reinterpret_cast<const unsigned char*>(&sea_n);
+        e_port.cost = 999;
+
+        const unsigned char* land_edges[2] = {
+            reinterpret_cast<const unsigned char*>(&e_land),
+            reinterpret_cast<const unsigned char*>(&e_port),
+        };
+        land_n.edges = land_edges;
+        land_n.edge_count = 2;
+
+        const unsigned char* port = nullptr;
+        // Land search on land node -> returns land_n with no port jump.
+        const unsigned char* r1 =
+            resolve_endpoint_node(reinterpret_cast<const unsigned char*>(&land_n), false, port);
+        assert(r1 == reinterpret_cast<const unsigned char*>(&land_n) && port == nullptr);
+
+        // Land search on sea node -> fails (nullptr).
+        const unsigned char* r2 =
+            resolve_endpoint_node(reinterpret_cast<const unsigned char*>(&sea_n), false, port);
+        assert(r2 == nullptr && port == nullptr);
+
+        // Sea search on sea node -> returns sea_n directly, no port jump.
+        const unsigned char* r3 =
+            resolve_endpoint_node(reinterpret_cast<const unsigned char*>(&sea_n), true, port);
+        assert(r3 == reinterpret_cast<const unsigned char*>(&sea_n) && port == nullptr);
+
+        // Sea search on land node with port edge -> jumps to sea_n and records e_port!
+        const unsigned char* r4 =
+            resolve_endpoint_node(reinterpret_cast<const unsigned char*>(&land_n), true, port);
+        assert(r4 == reinterpret_cast<const unsigned char*>(&sea_n));
+        assert(port == reinterpret_cast<const unsigned char*>(&e_port));
+
+        // Verify Seg80 direction for start_port (land -> sea) and goal_port (sea -> land).
+        const Seg80 s_start = make_seg80(reinterpret_cast<const unsigned char*>(&land_n),
+                                         reinterpret_cast<const unsigned char*>(&sea_n), port);
+        assert(s_start.from_pos[0] == 100000 && s_start.from_pos[1] == 200000);
+        assert(s_start.to_pos[0] == 300000 && s_start.to_pos[1] == 400000);
+        assert(s_start.from_prov == 55 && s_start.to_prov == 88);
+        assert(s_start.edge_meta_dist == 777 && s_start.edge_cost == 999);
+        assert(s_start.from_node == reinterpret_cast<const unsigned char*>(&land_n));
+        assert(s_start.to_node == reinterpret_cast<const unsigned char*>(&sea_n));
+        assert(s_start.edge == port);
+
+        // Sea search on land node WITHOUT port edge -> fails (nullptr).
+        land_n.edge_count = 1;
+        const unsigned char* r5 =
+            resolve_endpoint_node(reinterpret_cast<const unsigned char*>(&land_n), true, port);
+        assert(r5 == nullptr && port == nullptr);
+    }
+
+    // 3. EpochStatePassCache isolation across epoch, land_country, sea_country, state_id, is_sea.
+    {
+        EpochStatePassCache cache{};
+        int c1 = 1, c2 = 2, cdef = 3;
+        bool out = false;
+        assert(!cache.lookup(0, &c1, &cdef, 100, 0, out)); // epoch 0 never hits
+        cache.insert(1, &c1, &cdef, 100, 0, true);
+        cache.insert(1, &c1, &cdef, 100, 1, false);
+        cache.insert(1, &c2, &cdef, 100, 0, false);
+        cache.insert(1, &c1, &c1, 100, 0, false);
+
+        assert(cache.lookup(1, &c1, &cdef, 100, 0, out) && out == true);
+        assert(cache.lookup(1, &c1, &cdef, 100, 1, out) && out == false);
+        assert(cache.lookup(1, &c2, &cdef, 100, 0, out) && out == false);
+        assert(cache.lookup(1, &c1, &c1, 100, 0, out) && out == false);
+        // New epoch invalidates in O(1).
+        assert(!cache.lookup(2, &c1, &cdef, 100, 0, out));
+        cache.insert(2, &c1, &cdef, 100, 0, false);
+        assert(cache.lookup(2, &c1, &cdef, 100, 0, out) && out == false);
+    }
+
+    // 4. SupplyRouteKey live-field hashing (NO padding sensitivity!) & clean out precondition.
+    {
+        unsigned char from_a[0x20], from_b[0x20], to_a[0x20], to_b[0x20];
+        std::memset(from_a, 0xAA, sizeof(from_a));
+        std::memset(from_b, 0x55, sizeof(from_b));
+        std::memset(to_a, 0xCC, sizeof(to_a));
+        std::memset(to_b, 0x33, sizeof(to_b));
+        // Same live fields: from[0..15], to[0..15], u16 to[0x10]; DIFFERENT padding bytes!
+        for (int i = 0; i < 16; ++i) {
+            from_a[i] = from_b[i] = static_cast<unsigned char>(i + 1);
+            to_a[i] = to_b[i] = static_cast<unsigned char>(i + 33);
+        }
+        store_u<std::uint16_t>(to_a + 0x10, 421u);
+        store_u<std::uint16_t>(to_b + 0x10, 421u);
+
+        int ctry = 1;
+        const SupplyRouteKey ka = SupplyRouteKey::make(&ctry, from_a, to_a);
+        const SupplyRouteKey kb = SupplyRouteKey::make(&ctry, from_b, to_b);
+        assert(ka.equals(kb) && ka.hash() == kb.hash());
+
+        // Changing u16 to[0x10] MUST change key!
+        store_u<std::uint16_t>(to_b + 0x10, 422u);
+        const SupplyRouteKey kc = SupplyRouteKey::make(&ctry, from_b, to_b);
+        assert(!ka.equals(kc));
+
+        // Clean out precondition checks.
+        unsigned char out_buf[0x68]{};
+        assert(is_clean_supply_route_out(out_buf));
+        out_buf[0x10] = 1;
+        out_buf[0x30] = 1;
+        assert(is_clean_supply_route_out(out_buf));
+        out_buf[0x10] = 2;
+        assert(!is_clean_supply_route_out(out_buf));
+        out_buf[0x10] = 0;
+        store_u<const void*>(out_buf + 0x18, &ctry);
+        assert(!is_clean_supply_route_out(out_buf));
+        store_u<const void*>(out_buf + 0x18, nullptr);
+        store_u<std::int32_t>(out_buf + 0x4c, 1);
+        assert(!is_clean_supply_route_out(out_buf));
+        store_u<std::int32_t>(out_buf + 0x4c, 0);
+        store_u<std::int64_t>(out_buf + 0x60, 10);
+        assert(!is_clean_supply_route_out(out_buf));
+    }
+
+    // 5. SupplyRouteCache positive + negative caching, exact 64B header + Seg80 replay, epoch reset.
+    {
+        SupplyRouteCache cache;
+        int ctry = 1;
+        unsigned char from[0x20]{}, to[0x20]{};
+        store_u<std::uint64_t>(from, 100);
+        store_u<std::uint64_t>(to, 200);
+        store_u<std::uint16_t>(to + 0x10, 77);
+        const SupplyRouteKey k_pos = SupplyRouteKey::make(&ctry, from, to);
+
+        store_u<std::uint16_t>(to + 0x10, 78);
+        const SupplyRouteKey k_neg = SupplyRouteKey::make(&ctry, from, to);
+
+        unsigned char hdr_pos[0x40]{}, hdr_neg[0x40]{};
+        for (int i = 0; i < 0x40; ++i) {
+            hdr_pos[i] = static_cast<unsigned char>(i ^ 0x5A);
+            hdr_neg[i] = static_cast<unsigned char>(i ^ 0xA5);
+        }
+        Seg80 segs[2]{};
+        segs[0].from_prov = 10;
+        segs[0].to_prov = 11;
+        segs[0].edge_cost = 123;
+        segs[0].edge_meta_dist = 456;
+        segs[1].from_prov = 11;
+        segs[1].to_prov = 12;
+        segs[1].edge_cost = 789;
+        segs[1].edge_meta_dist = 1011;
+
+        assert(cache.insert(1, k_pos, true, hdr_pos, segs, 2, 912, 1467));
+        assert(cache.insert(1, k_neg, false, hdr_neg, nullptr, 0, 0, 0));
+
+        const auto* h1 = cache.lookup(1, k_pos);
+        assert(h1 && h1->found && h1->seg_count == 2 && h1->f58 == 912 && h1->f60 == 1467);
+        assert(std::memcmp(h1->out_hdr, hdr_pos, 0x40) == 0);
+        assert(cache.arena_data()[h1->seg_offset].edge_cost == 123);
+        assert(cache.arena_data()[h1->seg_offset + 1].edge_meta_dist == 1011);
+
+        const auto* h2 = cache.lookup(1, k_neg);
+        assert(h2 && !h2->found && h2->seg_count == 0);
+        assert(std::memcmp(h2->out_hdr, hdr_neg, 0x40) == 0);
+
+        // Live-field-only replay preserves caller stack padding at [0x11..0x17] and [0x31..0x37].
+        unsigned char dst_out[0x40];
+        std::memset(dst_out, 0xEE, sizeof(dst_out));
+        replay_supply_route_hdr(dst_out, h1->out_hdr);
+        assert(std::memcmp(dst_out + 0x00, hdr_pos + 0x00, 0x11) == 0);
+        assert(std::memcmp(dst_out + 0x18, hdr_pos + 0x18, 0x19) == 0);
+        assert(std::memcmp(dst_out + 0x38, hdr_pos + 0x38, 0x08) == 0);
+        for (int i = 0x11; i < 0x18; ++i) assert(dst_out[i] == 0xEE);
+        for (int i = 0x31; i < 0x38; ++i) assert(dst_out[i] == 0xEE);
+
+        // Epoch bump resets arena & invalidates all prior entries in O(1).
+        cache.begin_epoch(2);
+        assert(cache.entry_count() == 0 && cache.arena_size() == 0);
+        assert(cache.lookup(2, k_pos) == nullptr);
+        assert(cache.lookup(2, k_neg) == nullptr);
+    }
+
+    // 6. 8-thread independent TLS cache stress test.
+    {
+        std::vector<std::thread> ts;
+        for (int t = 0; t < 8; ++t) {
+            ts.emplace_back([t]() {
+                SupplyRouteCache cache;
+                EpochStatePassCache pcache;
+                int ctry = t + 1;
+                for (std::uint64_t ep = 1; ep <= 4; ++ep) {
+                    cache.begin_epoch(ep);
+                    for (std::uint16_t p = 1; p <= 64; ++p) {
+                        unsigned char from[0x20]{}, to[0x20]{};
+                        store_u<std::uint64_t>(from, static_cast<std::uint64_t>(t * 1000 + p));
+                        store_u<std::uint16_t>(to + 0x10, p);
+                        const SupplyRouteKey k = SupplyRouteKey::make(&ctry, from, to);
+                        unsigned char hdr[0x40]{};
+                        store_u<std::uint16_t>(hdr, p);
+                        Seg80 seg{};
+                        seg.from_prov = p;
+                        seg.edge_cost = static_cast<std::int64_t>(p * 10);
+                        assert(cache.insert(ep, k, (p & 1) != 0, hdr, &seg, 1, p * 10, p * 20));
+                        pcache.insert(ep, &ctry, &ctry, p, 0, (p & 1) != 0);
+                    }
+                    for (std::uint16_t p = 1; p <= 64; ++p) {
+                        unsigned char from[0x20]{}, to[0x20]{};
+                        store_u<std::uint64_t>(from, static_cast<std::uint64_t>(t * 1000 + p));
+                        store_u<std::uint16_t>(to + 0x10, p);
+                        const SupplyRouteKey k = SupplyRouteKey::make(&ctry, from, to);
+                        const auto* hit = cache.lookup(ep, k);
+                        assert(hit && hit->found == ((p & 1) != 0));
+                        bool pass = false;
+                        assert(pcache.lookup(ep, &ctry, &ctry, p, 0, pass) && pass == ((p & 1) != 0));
+                    }
+                }
+            });
+        }
+        for (auto& th : ts) th.join();
+    }
+
+    std::puts("supply_astar_fast_test: gating, port-jump, Seg80, EpochStatePassCache, SupplyRouteCache, 8-thread OK");
+    return 0;
+}

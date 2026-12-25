@@ -35,6 +35,8 @@ ReverseFn native_reverse = nullptr;
 unsigned char* image = nullptr;
 std::atomic<unsigned long long> astar_fast_hits{};
 std::atomic<unsigned long long> astar_fallbacks{};
+std::atomic<EpochQueryFn> g_updateai_epoch_fn{nullptr};
+std::atomic<bool> g_epoch_pass_cache_enabled{false};
 
 template<class T>
 inline T load(const void* p) noexcept {
@@ -177,11 +179,6 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
         return false;
     }
     if (start == goal) {
-        if (load<const unsigned char*>(query + 0x18) != start ||
-            load<const unsigned char*>(query + 0x38) != goal) {
-            astar_fallbacks.fetch_add(1, std::memory_order_relaxed);
-            return orig_astar(self, query);
-        }
         astar_fast_hits.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -240,7 +237,10 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
     const bool both_land = ((load<uint8_t>(start_meta + 4) & 0x7fu) != 0) &&
                            ((load<uint8_t>(goal_meta + 4) & 0x7fu) != 0);
 
-    tl_cache.reset();
+    const uint64_t ai_epoch =
+        g_epoch_pass_cache_enabled.load(std::memory_order_acquire) ? current_updateai_epoch() : 0ULL;
+    EpochStatePassCache* ep_cache = (ai_epoch != 0ULL) ? &tls_epoch_pass_cache() : nullptr;
+    if (!ep_cache) tl_cache.reset();
     if (tl_heap.capacity() < 1024) tl_heap.reserve(1024);
     tl_heap.clear();
 
@@ -254,10 +254,19 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
     const auto state_pass = [&](uint32_t state_id, bool is_sea) noexcept -> bool {
         const uint8_t sea_key = same_country ? 0u : (is_sea ? 1u : 0u);
         bool cached = false;
-        if (tl_cache.lookup(state_id, sea_key, cached)) return cached;
+        if (ep_cache) {
+            if (ep_cache->lookup(ai_epoch, land_country, sea_country, state_id, sea_key, cached))
+                return cached;
+        } else if (tl_cache.lookup(state_id, sea_key, cached)) {
+            return cached;
+        }
         const void* st = native_state_get(&state_id);
         const bool res = native_state_pass(cache_map, war_mgr, is_sea ? sea_country : land_country, st);
-        tl_cache.insert(state_id, sea_key, res);
+        if (ep_cache) {
+            ep_cache->insert(ai_epoch, land_country, sea_country, state_id, sea_key, res);
+        } else {
+            tl_cache.insert(state_id, sea_key, res);
+        }
         return res;
     };
 
@@ -426,6 +435,24 @@ bool prepare(unsigned char* base, uint64_t mode) {
 void stats(unsigned long long* out) {
     out[0] = astar_fast_hits.load(std::memory_order_relaxed);
     out[1] = astar_fallbacks.load(std::memory_order_relaxed);
+}
+
+void set_updateai_epoch_fn(EpochQueryFn fn) noexcept {
+    g_updateai_epoch_fn.store(fn, std::memory_order_release);
+}
+
+void enable_epoch_pass_cache(bool enabled) noexcept {
+    g_epoch_pass_cache_enabled.store(enabled, std::memory_order_release);
+}
+
+uint64_t current_updateai_epoch() noexcept {
+    const EpochQueryFn fn = g_updateai_epoch_fn.load(std::memory_order_acquire);
+    return fn ? fn() : 0ULL;
+}
+
+EpochStatePassCache& tls_epoch_pass_cache() noexcept {
+    thread_local EpochStatePassCache tl_epoch_cache{};
+    return tl_epoch_cache;
 }
 
 } // namespace v3::astar_fast

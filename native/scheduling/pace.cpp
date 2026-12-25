@@ -11,6 +11,7 @@
 #include "pace.hpp"
 
 #ifdef V3_PROFILE
+#include "../profiling/wall_profile.hpp"
 namespace v3::opt_probe {
 void on_yield_enter(uintptr_t ret_rva, unsigned char enabled, unsigned char limited) noexcept;
 void on_yield_after(uintptr_t ret_rva, unsigned char active) noexcept;
@@ -40,12 +41,16 @@ unsigned char* image = nullptr;
 DWORD self_pid = 0;
 long long hz = 0;
 long long pace_ticks = 0;
+long long pace_max_ticks = 0;
+long long last_gfx_ticks = 0;
 long long last_render_qpc = 0;
+WarmupTracker warmup_tracker{};
 HANDLE wake_session = nullptr;
 HANDLE wake_main = nullptr;
 
 std::atomic<long long> last_dispatch_qpc{};
 std::atomic<long long> last_render_qpc_atomic{};
+std::atomic<long long> effective_pace_ticks_atomic{};
 std::atomic<uint64_t> cmd_epoch{1};
 std::atomic<unsigned long long> dispatch_seq{};
 std::atomic<unsigned long long> completed_seq{};
@@ -59,6 +64,7 @@ std::atomic<unsigned long long> frames_rendered{};
 std::atomic<unsigned long long> wake_hits{};
 std::atomic<unsigned long long> labels_avoided{};
 std::atomic<unsigned long long> yield_fast_skips{};
+std::atomic<bool> past_startup_grace_atomic{false};
 
 struct Label {
     const char* text;
@@ -95,6 +101,17 @@ unsigned read_pace_ms() noexcept {
     return clamp_pace_ms(val);
 }
 
+unsigned read_pace_max_ms(unsigned base_ms) noexcept {
+    wchar_t buf[32]{};
+    const DWORD len = GetEnvironmentVariableW(L"V3PERF_PACE_MAX_MS", buf, sizeof(buf) / sizeof(*buf));
+    if (!len || len >= sizeof(buf) / sizeof(*buf)) return clamp_pace_max_ms(150ULL, base_ms);
+    if (std::wcsspn(buf, L"0123456789") != len) return clamp_pace_max_ms(150ULL, base_ms);
+    wchar_t* end = nullptr;
+    const unsigned long long val = std::wcstoull(buf, &end, 10);
+    if (!end || *end) return clamp_pace_max_ms(150ULL, base_ms);
+    return clamp_pace_max_ms(val, base_ms);
+}
+
 bool has_recent_foreground_input() noexcept {
     HWND fg = GetForegroundWindow();
     if (!fg || !IsWindowVisible(fg) || IsIconic(fg)) return false;
@@ -109,22 +126,50 @@ bool has_recent_foreground_input() noexcept {
 void WINAPI on_poll(unsigned char* p) {
     if (__builtin_return_address(0) != image + 0xf9d874 || !p) return orig_poll(p);
     const int32_t before = load<int32_t>(p + 0xd8);
+#ifdef V3_PROFILE
+    const bool wp_on = v3::wall_profile::active.load(std::memory_order_relaxed);
+    bool wp_queue_busy = false;
+    bool wp_pending_before = false;
+    if (wp_on) {
+        const auto* q = load<const unsigned char*>(image + 0x5c9d6c0);
+        wp_queue_busy = (q && (load<int32_t>(q + 0x24) != 0 ||
+                               load<int32_t>(q + 0x0c) != 0 ||
+                               load<int32_t>(q + 0x6c) != 0)) ||
+                        (load<uint8_t>(image + 0x5c9d6df) != 0);
+        wp_pending_before = load<uint8_t>(p + 0x10a) != 0;
+    }
+#endif
     orig_poll(p);
     const int32_t after = load<int32_t>(p + 0xd8);
     const uint8_t pending = load<uint8_t>(p + 0x10a);
     last_pending.store(pending != 0, std::memory_order_relaxed);
     if (after > before && __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0) {
-        last_dispatch_qpc.store(qpc_now(), std::memory_order_relaxed);
+        const long long adv = qpc_now();
+        last_dispatch_qpc.store(adv, std::memory_order_relaxed);
         dispatch_seq.fetch_add(1, std::memory_order_release);
         idle_skips.store(0, std::memory_order_relaxed);
+#ifdef V3_PROFILE
+        v3::wall_profile::on_poll_advance(adv);
+#endif
         if (wake_session) SetEvent(wake_session);
     }
+#ifdef V3_PROFILE
+    else if (wp_on && __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0) {
+        v3::wall_profile::on_poll_no_advance(wp_queue_busy, wp_pending_before || pending != 0);
+    }
+#endif
 }
 
 void WINAPI on_command(void* cmd, unsigned id, int nested) {
+#ifdef V3_PROFILE
+    const long long wp_cmd_t0 = v3::wall_profile::on_command_enter();
+#endif
     cmd_epoch.fetch_add(1, std::memory_order_release);
     orig_command(cmd, id, nested);
     cmd_epoch.fetch_add(1, std::memory_order_release);
+#ifdef V3_PROFILE
+    v3::wall_profile::on_command_exit(id, nested, wp_cmd_t0);
+#endif
     if ((active_mode & feature::smart_pace) && !nested && (id == 0x308a || id == 0x5b22) &&
         __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0) {
         const auto* q = load<const unsigned char*>(image + 0x5c9d6c0);
@@ -133,8 +178,8 @@ void WINAPI on_command(void* cmd, unsigned id, int nested) {
                                         !load<int32_t>(q + 0x6c));
         if (queue_empty || id == 0x5b22) {
             completed_seq.store(dispatch_seq.load(std::memory_order_acquire), std::memory_order_release);
-            if (wake_main) SetEvent(wake_main);
         }
+        if (wake_main) SetEvent(wake_main);
     }
 }
 
@@ -167,8 +212,14 @@ void WINAPI on_graphics(unsigned char* p) {
     const auto* logic = app ? load<const unsigned char*>(app + 0x608) : nullptr;
     const int speed = logic ? load<int32_t>(logic + 0x70) : -1;
     const auto* pause_obj = load<const unsigned char*>(image + 0x5c70d28);
-    const bool running = __atomic_load_n(image + 0x5c9d6db, __ATOMIC_RELAXED) != 0 &&
-                         pause_obj && load<uint8_t>(pause_obj + 0x20) == 0;
+    const int32_t tick_date = logic ? load<int32_t>(logic + 8) : 0;
+    const bool first_start_pending = !logic || load<uint8_t>(logic + 0x150) != 0;
+    const bool raw_running = __atomic_load_n(image + 0x5c9d6db, __ATOMIC_RELAXED) != 0 &&
+                             pause_obj && load<uint8_t>(pause_obj + 0x20) == 0;
+    const bool warmup_done = warmup_tracker.update_and_ready(
+        in_game, raw_running, first_start_pending, tick_date);
+    past_startup_grace_atomic.store(warmup_done, std::memory_order_release);
+    const bool running = raw_running && !first_start_pending && warmup_done;
     const long long now = qpc_now();
     const long long ld = last_dispatch_qpc.load(std::memory_order_relaxed);
     const bool recent_input = (single_player && in_game && running && speed == 4 && ld > 0)
@@ -180,25 +231,42 @@ void WINAPI on_graphics(unsigned char* p) {
     const long long active_timeout = in_flight ? (hz * 120LL) : hz;
     const bool active = single_player && in_game && running && speed == 4 &&
                         ld > 0 && now >= ld && (now - ld) < active_timeout;
+    const bool adaptive_on = (active_mode & adaptive_pace_bit) != 0;
+    const long long elapsed_since_dispatch = (ld > 0 && now >= ld) ? (now - ld) : 0LL;
+    const long long eff_pace_ticks =
+        active ? compute_effective_pace_ticks(pace_ticks, pace_max_ticks, hz, in_flight,
+                                              elapsed_since_dispatch, last_gfx_ticks,
+                                              recent_input, adaptive_on)
+               : pace_ticks;
     recent_input_atomic.store(recent_input, std::memory_order_release);
+    effective_pace_ticks_atomic.store(eff_pace_ticks, std::memory_order_release);
     pacing_armed.store(active, std::memory_order_release);
 
     const PaceState state{
         single_player, in_game, running, ld > 0, recent_input, in_flight, speed,
-        now, ld, last_render_qpc, pace_ticks, hz
+        now, ld, last_render_qpc, eff_pace_ticks, hz
     };
     if (should_pace(state)) {
         frames_paced.fetch_add(1, std::memory_order_relaxed);
         const unsigned skips = in_flight ? 0u : idle_skips.fetch_add(1, std::memory_order_relaxed);
-        const unsigned wait_ms = compute_wait_ms(now, last_render_qpc, pace_ticks, hz, in_flight, skips);
+        const unsigned wait_ms = compute_wait_ms(now, last_render_qpc, eff_pace_ticks, hz, in_flight, skips);
         if (wait_ms > 0 && wake_main)
             MsgWaitForMultipleObjects(1, &wake_main, FALSE, wait_ms, QS_ALLINPUT);
         return;
     }
     idle_skips.store(0, std::memory_order_relaxed);
-    last_render_qpc = now;
-    last_render_qpc_atomic.store(now, std::memory_order_release);
+    const long long render_start = qpc_now();
+#ifdef V3_PROFILE
+    const long long wp_t0 = v3::wall_profile::on_graphics_enter();
+#endif
     orig_graphics(p);
+#ifdef V3_PROFILE
+    v3::wall_profile::on_graphics_exit(wp_t0);
+#endif
+    const long long done = qpc_now();
+    last_gfx_ticks = done >= render_start ? (done - render_start) : 0LL;
+    last_render_qpc = done;
+    last_render_qpc_atomic.store(done, std::memory_order_release);
     frames_rendered.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -228,6 +296,7 @@ unsigned char* WINAPI short_label_begin(unsigned char* p, unsigned char enabled,
                       reinterpret_cast<uintptr_t>(image);
 #ifdef V3_PROFILE
     if (probe_yields) v3::opt_probe::on_yield_enter(site, enabled, limited);
+    v3::wall_profile::on_yield_begin_enter(site, enabled, limited);
 #endif
     if ((active_mode & feature::yield_fast_skip) &&
         enabled == 0 && limited == 1 && p && is_voluntary_yield_site(site)) {
@@ -238,6 +307,7 @@ unsigned char* WINAPI short_label_begin(unsigned char* p, unsigned char enabled,
         init_inactive_yield(p);
 #ifdef V3_PROFILE
         if (probe_yields) v3::opt_probe::on_yield_after(site, 0);
+        v3::wall_profile::on_yield_begin_exit(site, 0);
 #endif
         return p;
     }
@@ -249,10 +319,11 @@ unsigned char* WINAPI short_label_begin(unsigned char* p, unsigned char enabled,
                              recent_input_atomic.load(std::memory_order_acquire),
                              sp, render_req, qpc_now(),
                              last_render_qpc_atomic.load(std::memory_order_acquire),
-                             pace_ticks, hz)) {
+                             effective_pace_ticks_atomic.load(std::memory_order_acquire), hz)) {
             init_inactive_yield(p);
 #ifdef V3_PROFILE
             if (probe_yields) v3::opt_probe::on_yield_after(site, 0);
+            v3::wall_profile::on_yield_begin_exit(site, 0);
 #endif
             return p;
         }
@@ -275,6 +346,7 @@ unsigned char* WINAPI short_label_begin(unsigned char* p, unsigned char enabled,
     if (!handled) res = orig_yield_ctor(p, enabled, limited, label);
 #ifdef V3_PROFILE
     if (probe_yields) v3::opt_probe::on_yield_after(site, p ? *p : 0);
+    v3::wall_profile::on_yield_begin_exit(site, p ? *p : 0);
 #endif
     return res;
 }
@@ -288,6 +360,10 @@ unsigned long long fast_skip_count() noexcept {
     return yield_fast_skips.load(std::memory_order_relaxed);
 }
 
+bool is_past_startup_grace() noexcept {
+    return past_startup_grace_atomic.load(std::memory_order_acquire);
+}
+
 bool prepare(unsigned char* base, uint64_t mode) {
     image = base;
     active_mode = mode;
@@ -295,7 +371,11 @@ bool prepare(unsigned char* base, uint64_t mode) {
     probe_yields = (mode & feature::opt_probe) != 0;
 #endif
     const bool need_command_hook =
-        (mode & (feature::smart_pace | feature::map_diorama_opt | feature::military_gui_cache)) != 0;
+        (mode & (feature::smart_pace | feature::map_diorama_opt | feature::military_gui_cache
+#ifdef V3_PROFILE
+                 | feature::wall_profile
+#endif
+                 )) != 0;
     if (need_command_hook) {
         if (!matches(base, 0x1097c70, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x55\x57\x41\x54\x41\x56") ||
             MH_CreateHook(base + 0x1097c70, reinterpret_cast<void*>(on_command),
@@ -307,7 +387,10 @@ bool prepare(unsigned char* base, uint64_t mode) {
         hz = freq.QuadPart;
         self_pid = GetCurrentProcessId();
         const unsigned pace_ms = read_pace_ms();
+        const unsigned pace_max_ms = read_pace_max_ms(pace_ms);
         pace_ticks = (hz * static_cast<long long>(pace_ms)) / 1000LL;
+        pace_max_ticks = (hz * static_cast<long long>(pace_max_ms)) / 1000LL;
+        effective_pace_ticks_atomic.store(pace_ticks, std::memory_order_relaxed);
         if (!matches(base, 0xf9ecf0, "\x48\x89\x5c\x24\x18\x55\x56\x57\x48\x8d\x6c\x24\xb9") ||
             !matches(base, 0xf9d86f, "\xe8\x7c\x14\x00\x00") ||
             !matches(base, 0xf9ed4d, "\x0f\xb6\x05\x24\xe8\xcf\x04\xa8\xfd") ||
@@ -319,7 +402,10 @@ bool prepare(unsigned char* base, uint64_t mode) {
             !matches(base, 0x6c2360, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x57\x48\x83\xec\x20") ||
             !matches(base, 0x3677832, "\xe8\x29\xab\x04\xfd\xb0\x01") ||
             !matches(base, 0x23dc8b0, "\x48\x89\x5c\x24\x18\x55\x56\x57\x41\x56\x41\x57\x48\x81\xec\xb0") ||
-            !matches(base, 0x36ace83, "\xff\x50\x20\x48\x8b\x9e\x18\x05\x00\x00")) return false;
+            !matches(base, 0x36ace83, "\xff\x50\x20\x48\x8b\x9e\x18\x05\x00\x00") ||
+            !matches(base, 0x239ddec, "\x48\x8b\x88\x08\x06\x00\x00\x80\xb9\x50\x01\x00\x00\x00\x0f\x84") ||
+            !matches(base, 0x0cb3cc3, "\xc6\x86\x50\x01\x00\x00\x00") ||
+            !matches(base, 0x1471e28, "\xc6\x87\x50\x01\x00\x00\x01")) return false;
         wake_session = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         wake_main = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!wake_session || !wake_main) return false;

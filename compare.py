@@ -21,18 +21,34 @@ def engine_proof(meta, records):
     mode = meta.get('task_mode', 0)
     if not records or int(records[0][0]) != meta['pid']:
         raise ValueError('Missing engine evidence or PID mismatch')
+    retired_bits = ((1 << 47) | (1 << 48) | (1 << 51) | (1 << 56) |
+                    (1 << 57) | (1 << 59) | (1 << 61))
     if not mode:
         valid_sizes = (8,)
+    elif mode >> 60:
+        valid_sizes = (92,) if (mode & retired_bits) else (70, 92)
+    elif mode >> 58:
+        valid_sizes = (84, 92) if (mode & retired_bits) else (70, 84, 92)
+    elif mode >> 57:
+        valid_sizes = (76, 84, 92)
+    elif mode >> 55:
+        valid_sizes = (74, 76, 84, 92) if (mode & retired_bits) else (70, 74, 76, 84, 92)
+    elif mode >> 53:
+        valid_sizes = (66, 74, 76, 84, 92) if (mode & retired_bits) else (66, 70, 74, 76, 84, 92)
+    elif mode >> 50:
+        valid_sizes = (62, 66, 74, 76, 84, 92) if (mode & retired_bits) else (62, 66, 70, 74, 76, 84, 92)
+    elif mode >> 46:
+        valid_sizes = (56, 62, 66, 74, 76, 84, 92) if (mode & retired_bits) else (56, 62, 66, 70, 74, 76, 84, 92)
     elif mode >> 45:
-        valid_sizes = (48,)
+        valid_sizes = (48, 56, 62, 66, 70, 74, 76, 84, 92)
     elif mode >> 43:
-        valid_sizes = (47, 48)
+        valid_sizes = (47, 48, 56, 62, 66, 70, 74, 76, 84, 92)
     elif mode >> 38:
-        valid_sizes = (44, 47, 48)
+        valid_sizes = (44, 47, 48, 56, 62, 66, 70, 74, 76, 84, 92)
     elif mode >> 32:
-        valid_sizes = (38, 44, 47, 48)
+        valid_sizes = (38, 44, 47, 48, 56, 62, 66, 70, 74, 76, 84, 92)
     else:
-        valid_sizes = (32, 38, 44, 47, 48)
+        valid_sizes = (32, 38, 44, 47, 48, 56, 62, 66, 70, 74, 76, 84, 92)
     if any(len(r) not in valid_sizes or int(r[0]) != meta['pid'] for r in records):
         raise ValueError('Missing engine evidence or PID mismatch')
     last = records[-1]
@@ -54,9 +70,13 @@ def engine_proof(meta, records):
                    migration_skipped=int(last[20]), copied_tables=int(last[21]))
         if mode & (4 | 16384) and (out['waits'] <= 0 or out['pause_cap'] not in (32, 64, 128, 256, 512)):
             raise ValueError('Task wait path not verified')
-        if mode & (256 | 2048) and not 0 < out['migration_skipped'] <= int(last[19]):
-            raise ValueError('Migration copy path not verified')
-        if (mode & 2048) and not (mode & (1 << 45)) and out['copied_tables'] <= 0:
+        if mode & (256 | 2048):
+            if mode & (1 << 47):
+                if not 0 <= out['migration_skipped'] <= int(last[19]):
+                    raise ValueError('Migration copy path not verified')
+            elif not 0 < out['migration_skipped'] <= int(last[19]):
+                raise ValueError('Migration copy path not verified')
+        if (mode & 2048) and not (mode & ((1 << 45) | (1 << 47))) and out['copied_tables'] <= 0:
             raise ValueError('Native table layout reuse not verified')
         if mode & 2097152 and not mode & 3:
             count, old, new = map(int, last[9:12])
@@ -108,8 +128,97 @@ def engine_proof(meta, records):
                 raise ValueError('Pop qualification fast path not verified')
         if len(last) >= 48:
             out['direct_lookups'] = int(last[47])
-            if mode & (1 << 45) and out['direct_lookups'] <= 0:
+            if (mode & (1 << 45)) and not (mode & (1 << 47)) and out['direct_lookups'] <= 0:
                 raise ValueError('Migration direct lookup not verified')
+        if len(last) == 70:
+            # Compact post-prune layout: 8 promoted winners only (bits 49,50,52,53,54,55,58,60).
+            out.update(trade_treaty_hits=int(last[48]), trade_cap_hits=int(last[49]),
+                       mc_states=int(last[50]), mc_fallbacks=int(last[51]),
+                       mc_moves=int(last[52]), mc_ef070=int(last[53]),
+                       gui_upd_skips=int(last[54]), gui_upd_runs=int(last[55]),
+                       cnpm_calls=int(last[56]), cnpm_pops=int(last[57]),
+                       mkt_delta_10434d0_hits=int(last[58]), mkt_delta_10434d0_fb=int(last[59]),
+                       mkt_delta_c89450_hits=int(last[60]), mkt_delta_c89450_fb=int(last[61]),
+                       sup_astar_hits=int(last[62]), sup_astar_fb=int(last[63]),
+                       sup_sr_hits=int(last[64]), sup_sr_misses=int(last[65]),
+                       pop_ig_hits=int(last[66]), pop_ig_fb=int(last[67]),
+                       pop_mov_hits=int(last[68]), pop_mov_fb=int(last[69]))
+            if mode & (1 << 49) and (out['trade_treaty_hits'] + out['trade_cap_hits']) <= 0:
+                raise ValueError('State trades fast path not verified')
+            if mode & (1 << 50) and (out['mc_states'] + out['mc_ef070']) <= 0:
+                raise ValueError('Migration commit fast path not verified')
+            if mode & (1 << 53) and (out['gui_upd_skips'] + out['gui_upd_runs']) <= 0:
+                raise ValueError('GUI update skip path not verified')
+            if mode & (1 << 54) and (out['cnpm_calls'] < 0 or (out['cnpm_calls'] > 0 and out['cnpm_pops'] <= 0)):
+                raise ValueError('CNPM fast path not verified')
+            if mode & (1 << 55) and (out['mkt_delta_10434d0_hits'] + out['mkt_delta_c89450_hits']) <= 0:
+                raise ValueError('Market delta fast path not verified')
+            if mode & (1 << 58) and (out['sup_astar_hits'] + out['sup_sr_hits'] + out['sup_sr_misses']) <= 0:
+                raise ValueError('Supply A* fast path not verified')
+            if mode & (1 << 60) and (out['pop_ig_hits'] + out['pop_ig_fb'] +
+                                     out['pop_mov_hits'] + out['pop_mov_fb']) <= 0:
+                raise ValueError('Pop set fast path not verified')
+            return out
+        if len(last) >= 56:
+            out.update(m1_hits=int(last[48]), m1_fallbacks=int(last[49]),
+                       m2_hits=int(last[50]), m2_skipped=int(last[51]),
+                       inv_lockfree_hits=int(last[52]), inv_company_hits=int(last[53]),
+                       trade_treaty_hits=int(last[54]), trade_cap_hits=int(last[55]))
+            if mode & (1 << 47) and out['m1_hits'] <= 0:
+                raise ValueError('Migration fast path not verified')
+            if mode & (1 << 48) and (out['inv_lockfree_hits'] + out['inv_company_hits']) <= 0:
+                raise ValueError('Investment fast path not verified')
+            if mode & (1 << 49) and (out['trade_treaty_hits'] + out['trade_cap_hits']) <= 0:
+                raise ValueError('State trades fast path not verified')
+        if len(last) >= 62:
+            out.update(mc_states=int(last[56]), mc_fallbacks=int(last[57]),
+                       mc_moves=int(last[58]), mc_ef070=int(last[59]),
+                       trd_inplace_hits=int(last[60]), trd_inplace_fallbacks=int(last[61]))
+            if mode & (1 << 50) and (out['mc_states'] + out['mc_ef070']) <= 0:
+                raise ValueError('Migration commit fast path not verified')
+            if mode & (1 << 51) and out['trd_inplace_hits'] <= 0:
+                raise ValueError('State trades in-place path not verified')
+        if len(last) >= 66:
+            out.update(gui_upd_skips=int(last[62]), gui_upd_runs=int(last[63]),
+                       cnpm_calls=int(last[64]), cnpm_pops=int(last[65]))
+            if mode & (1 << 53) and (out['gui_upd_skips'] + out['gui_upd_runs']) <= 0:
+                raise ValueError('GUI update skip path not verified')
+            if mode & (1 << 54) and (out['cnpm_calls'] < 0 or (out['cnpm_calls'] > 0 and out['cnpm_pops'] <= 0)):
+                raise ValueError('CNPM fast path not verified')
+        if len(last) >= 74:
+            out.update(mkt_delta_10434d0_hits=int(last[66]), mkt_delta_10434d0_fb=int(last[67]),
+                       mkt_delta_c89450_hits=int(last[68]), mkt_delta_c89450_fb=int(last[69]),
+                       inv_par_calls=int(last[70]), inv_par_items=int(last[71]),
+                       inv_par_hoist_hits=int(last[72]), inv_par_fallbacks=int(last[73]))
+            if mode & (1 << 55) and (out['mkt_delta_10434d0_hits'] + out['mkt_delta_c89450_hits']) <= 0:
+                raise ValueError('Market delta fast path not verified')
+            if mode & (1 << 56) and (out['inv_par_calls'] + out['inv_par_hoist_hits'] + out['inv_par_fallbacks']) <= 0:
+                raise ValueError('Investment parallel fast path not verified')
+        if len(last) >= 76:
+            out.update(map_idle_skips=int(last[74]), mkr_idle_skips=int(last[75]))
+            if mode & (1 << 57) and (out['map_idle_skips'] + out['mkr_idle_skips']) <= 0:
+                raise ValueError('Map/marker idle skip path not verified')
+        if len(last) >= 84:
+            out.update(sup_astar_hits=int(last[76]), sup_astar_fb=int(last[77]),
+                       sup_sr_hits=int(last[78]), sup_sr_misses=int(last[79]),
+                       tariff_fb90_hits=int(last[80]), tariff_fb90_misses=int(last[81]),
+                       tariff_48f0_hits=int(last[82]), tariff_48f0_misses=int(last[83]))
+            if mode & (1 << 58) and (out['sup_astar_hits'] + out['sup_sr_hits'] + out['sup_sr_misses']) <= 0:
+                raise ValueError('Supply A* fast path not verified')
+            if mode & (1 << 59) and (out['tariff_fb90_hits'] + out['tariff_fb90_misses'] +
+                                     out['tariff_48f0_hits'] + out['tariff_48f0_misses']) <= 0:
+                raise ValueError('Tariff cache fast path not verified')
+        if len(last) >= 92:
+            out.update(pop_ig_hits=int(last[84]), pop_ig_fb=int(last[85]),
+                       pop_mov_hits=int(last[86]), pop_mov_fb=int(last[87]),
+                       enq_dda_hits=int(last[88]), enq_dda_misses=int(last[89]),
+                       enq_1542_hits=int(last[90]), enq_1542_misses=int(last[91]))
+            if mode & (1 << 60) and (out['pop_ig_hits'] + out['pop_ig_fb'] +
+                                     out['pop_mov_hits'] + out['pop_mov_fb']) <= 0:
+                raise ValueError('Pop set fast path not verified')
+            if mode & (1 << 61) and (out['enq_dda_hits'] + out['enq_dda_misses'] +
+                                     out['enq_1542_hits'] + out['enq_1542_misses']) <= 0:
+                raise ValueError('Enqueue eval fast path not verified')
     return out
 
 

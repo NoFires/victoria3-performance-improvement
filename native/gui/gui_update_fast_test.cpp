@@ -1,0 +1,267 @@
+#include "gui_update_fast.hpp"
+#include "../scheduling/pace.hpp"
+
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <cassert>
+#include <cstdio>
+#include <initializer_list>
+
+namespace {
+using namespace v3::gui_update_fast;
+
+struct FakeCtx {
+    uint16_t stamp = 100;
+};
+
+struct SimHarness {
+    GuiUpdateCache cache{};
+    unsigned long long skips = 0;
+    unsigned long long runs = 0;
+
+    // Mirrors on_update_ctx + on_walk_root behavior including #80a visit-stamp restore
+    bool step(FakeCtx& ctx, const GuiUpdateInput& pre, const GuiUpdateInput& post,
+              uint32_t tick_span = 1u, unsigned walks_called = 2u) {
+        const bool skip = should_skip_widget_walk(pre, cache, tick_span);
+        const uint16_t old_stamp = ctx.stamp;
+        // 0x38cfe13 always increments [ctx+0x4bc]
+        ctx.stamp = static_cast<uint16_t>(ctx.stamp + 1u);
+
+        unsigned skipped = 0;
+        unsigned ran = 0;
+        for (unsigned i = 0; i < walks_called; ++i) {
+            if (skip) ++skipped;
+            else ++ran;
+        }
+        if (skip && skipped == 2u) {
+            ctx.stamp = old_stamp;
+            ++skips;
+            return true;
+        }
+        ++runs;
+        if (should_record_after_run(post, ran, pre.tick_date)) {
+            cache.record(post.gui_ctx, post.tick_date);
+        } else {
+            cache.invalidate();
+        }
+        return false;
+    }
+};
+} // namespace
+
+int main() {
+    using namespace v3::gui_update_fast;
+
+    // clamp_gui_ticks ([1, 8]) & default kDefaultGuiTicks == 4u
+    static_assert(kDefaultGuiTicks == 4u);
+    assert(clamp_gui_ticks(0) == 1u);
+    assert(clamp_gui_ticks(1) == 1u);
+    assert(clamp_gui_ticks(4) == 4u);
+    assert(clamp_gui_ticks(8) == 8u);
+    assert(clamp_gui_ticks(99) == 8u);
+
+    const GuiUpdateInput base{
+        true,  // single_player
+        true,  // in_game
+        true,  // running
+        false, // first_start_pending
+        false, // recent_input
+        false, // dirty_150
+        true,  // focus_same
+        true,  // past_startup_grace
+        4,     // speed
+        0x12340000ULL,
+        60258576
+    };
+
+    // Cold cache never skips
+    GuiUpdateCache c{};
+    assert(!should_skip_widget_walk(base, c));
+    c.record(base.gui_ctx, base.tick_date);
+    assert(should_skip_widget_walk(base, c));
+
+    // Every single guard must block skipping when violated
+    auto t = base; t.single_player = false; assert(!should_skip_widget_walk(t, c));
+    t = base; t.in_game = false; assert(!should_skip_widget_walk(t, c));
+    t = base; t.running = false; assert(!should_skip_widget_walk(t, c));
+    t = base; t.first_start_pending = true; assert(!should_skip_widget_walk(t, c));
+    t = base; t.recent_input = true; assert(!should_skip_widget_walk(t, c));
+    t = base; t.dirty_150 = true; assert(!should_skip_widget_walk(t, c));
+    t = base; t.focus_same = false; assert(!should_skip_widget_walk(t, c));
+    t = base; t.past_startup_grace = false; assert(!should_skip_widget_walk(t, c));
+    for (int spd : {-1, 0, 1, 2, 3, 5}) {
+        t = base; t.speed = spd; assert(!should_skip_widget_walk(t, c));
+    }
+    constexpr int32_t kH = v3::pace::kHoursPerTick; // 6 in-game hours per tick ([logic+8])
+    static_assert(kH == 6);
+
+    t = base; t.gui_ctx = 0; assert(!should_skip_widget_walk(t, c));
+    t = base; t.gui_ctx = 0x56780000ULL; assert(!should_skip_widget_walk(t, c));
+    // Default span is kDefaultGuiTicks == 4u (24h): skips +0..+18h, runs at +24h; explicit T=1 runs at +6h
+    t = base; t.tick_date = base.tick_date + kH; assert(should_skip_widget_walk(t, c));
+    t = base; t.tick_date = base.tick_date + 3 * kH; assert(should_skip_widget_walk(t, c));
+    t = base; t.tick_date = base.tick_date + 4 * kH; assert(!should_skip_widget_walk(t, c));
+    t = base; t.tick_date = base.tick_date + kH; assert(!should_skip_widget_walk(t, c, 1u));
+    t = base; t.tick_date = base.tick_date - kH; assert(!should_skip_widget_walk(t, c, 4u)); // save reload backward jump
+
+    // U1b cadence (V3PERF_GUI_TICKS=4 => 24 hours: skip ticks T, T+1 (+6h), T+2 (+12h), T+3 (+18h); run at T+4 (+24h))
+    for (int d = 0; d < 4; ++d) {
+        t = base; t.tick_date = base.tick_date + d * kH;
+        assert(should_skip_widget_walk(t, c, 4u));
+    }
+    t = base; t.tick_date = base.tick_date + 4 * kH;
+    assert(!should_skip_widget_walk(t, c, 4u));
+    // User input still breaks U1b immediately even within tick span
+    t = base; t.tick_date = base.tick_date + 2 * kH; t.recent_input = true;
+    assert(!should_skip_widget_walk(t, c, 4u));
+
+    // should_record_after_run guards
+    assert(should_record_after_run(base, 2u, base.tick_date));
+    assert(!should_record_after_run(base, 1u, base.tick_date));
+    assert(!should_record_after_run(base, 0u, base.tick_date));
+    assert(!should_record_after_run(base, 2u, base.tick_date - 1));
+    t = base; t.recent_input = true;
+    assert(!should_record_after_run(t, 2u, base.tick_date));
+
+    // Stateful harness: U1a stamp preservation (#80a), intra-tick skip, instant invalidation
+    SimHarness h{};
+    FakeCtx ctx{42};
+    assert(!h.step(ctx, base, base, 1u));
+    assert(ctx.stamp == 43);
+    assert(h.cache.valid && h.runs == 1 && h.skips == 0);
+
+    // Intra-tick renders skip and preserve stamp 43
+    assert(h.step(ctx, base, base, 1u));
+    assert(ctx.stamp == 43);
+    assert(h.step(ctx, base, base, 1u));
+    assert(ctx.stamp == 43);
+    assert(h.skips == 2 && h.runs == 1);
+
+    // User input arrives mid-tick: runs immediately, increments stamp 43 -> 44, invalidates cache
+    auto inp = base; inp.recent_input = true;
+    assert(!h.step(ctx, inp, inp, 1u));
+    assert(ctx.stamp == 44);
+    assert(!h.cache.valid);
+
+    // Next frame after input grace expires: runs once -> re-arms cache
+    assert(!h.step(ctx, base, base, 1u));
+    assert(ctx.stamp == 45);
+    assert(h.cache.valid);
+    assert(h.step(ctx, base, base, 1u));
+    assert(ctx.stamp == 45);
+
+    // Tick advances T -> T+1 (+6h) under U1a (span=1): runs full walk once, then skips again
+    auto tnext = base; tnext.tick_date += kH;
+    assert(!h.step(ctx, tnext, tnext, 1u));
+    assert(ctx.stamp == 46);
+    assert(h.step(ctx, tnext, tnext, 1u));
+    assert(ctx.stamp == 46);
+
+    // U1b (span=4 => 24h): skips T+1 (+6h), T+2 (+12h), T+3 (+18h); runs full walk at T+4 (+24h)
+    for (int d = 1; d <= 3; ++d) {
+        auto td = tnext; td.tick_date += d * kH;
+        assert(h.step(ctx, td, td, 4u));
+        assert(ctx.stamp == 46);
+    }
+    auto t4 = tnext; t4.tick_date += 4 * kH;
+    assert(!h.step(ctx, t4, t4, 4u));
+    assert(ctx.stamp == 47);
+    assert(h.cache.last_tick_date == t4.tick_date);
+
+    // Dirty flag set before call, cleared by 0x38cfe00 during run: runs full walk, re-arms cleanly
+    auto dirty_pre = t4; dirty_pre.dirty_150 = true;
+    assert(!h.step(ctx, dirty_pre, t4, 4u));
+    assert(ctx.stamp == 48);
+    assert(h.cache.valid);
+    assert(h.step(ctx, t4, t4, 4u));
+    assert(ctx.stamp == 48);
+
+    // Startup grace not yet elapsed (e.g. Day 1..4 / #105): runs and invalidates
+    auto warmup_not_done = t4; warmup_not_done.past_startup_grace = false;
+    assert(!h.step(ctx, warmup_not_done, warmup_not_done, 4u));
+    assert(!h.cache.valid);
+    assert(ctx.stamp == 49);
+
+    // End-to-end #105 WarmupTracker + U1a-v2 integration (tooltip stack no longer blocks;
+    // ticks T0..T0+15 never skip, tick T0+16 populates cache then skips cleanly; reload resets).
+    {
+        v3::pace::WarmupTracker wt{};
+        SimHarness wh{};
+        FakeCtx wctx{200};
+        const int32_t t0 = 60258576;
+        // Pre-unpause (first_start_pending=true) never arms or skips
+        auto s = base; s.tick_date = t0; s.first_start_pending = true;
+        s.past_startup_grace = wt.update_and_ready(s.in_game, s.running, s.first_start_pending, s.tick_date);
+        assert(!s.past_startup_grace && !wt.armed);
+        assert(!wh.step(wctx, s, s, 1u));
+
+        // T0..T0+15 (+0..+90h): multiple frames per tick must NEVER skip during 16-tick warmup grace
+        for (int d = 0; d < v3::pace::kStartupWarmupTicks; ++d) {
+            auto f = base; f.tick_date = t0 + d * kH;
+            f.past_startup_grace = wt.update_and_ready(f.in_game, f.running, f.first_start_pending, f.tick_date);
+            assert(!f.past_startup_grace);
+            assert(!wh.step(wctx, f, f, 1u));
+            assert(!wh.step(wctx, f, f, 1u));
+            assert(!wh.cache.valid);
+        }
+        assert(wh.skips == 0);
+
+        // T0+16 (+96h): grace reached -> first frame runs full walk and populates cache, next frame skips!
+        // (Tooltip-open frames with focus_same==true && dirty_150==false are now eligible!)
+        auto f16 = base; f16.tick_date = t0 + v3::pace::kStartupWarmupHours;
+        f16.past_startup_grace = wt.update_and_ready(f16.in_game, f16.running, f16.first_start_pending, f16.tick_date);
+        assert(f16.past_startup_grace);
+        assert(!wh.step(wctx, f16, f16, 1u));
+        assert(wh.cache.valid);
+        assert(wh.step(wctx, f16, f16, 1u));
+        assert(wh.skips == 1);
+
+        // T=4 (1 day = 24h): ticks T0+17..T0+19 (+6,+12,+18h) skip; T0+20 (+24h) runs!
+        for (int d = 1; d <= 3; ++d) {
+            auto fd = f16; fd.tick_date = f16.tick_date + d * kH;
+            fd.past_startup_grace = wt.update_and_ready(fd.in_game, fd.running, fd.first_start_pending, fd.tick_date);
+            assert(fd.past_startup_grace);
+            assert(wh.step(wctx, fd, fd, 4u));
+        }
+        auto f20 = f16; f20.tick_date = f16.tick_date + 4 * kH;
+        f20.past_startup_grace = wt.update_and_ready(f20.in_game, f20.running, f20.first_start_pending, f20.tick_date);
+        assert(!wh.step(wctx, f20, f20, 4u));
+
+        // Pause mid-session does not reset warmup; unpause resumes skipping after one full walk
+        auto paused = f20; paused.running = false;
+        paused.past_startup_grace = wt.update_and_ready(paused.in_game, paused.running, paused.first_start_pending, paused.tick_date);
+        assert(paused.past_startup_grace);
+        assert(!wh.step(wctx, paused, paused, 1u));
+        assert(!wh.cache.valid);
+        f20.past_startup_grace = wt.update_and_ready(f20.in_game, f20.running, f20.first_start_pending, f20.tick_date);
+        assert(f20.past_startup_grace);
+        assert(!wh.step(wctx, f20, f20, 1u));
+        assert(wh.step(wctx, f20, f20, 1u));
+
+        // Reload (backward tick_date jump) resets warmup and blocks skipping for another 16 ticks (96h)
+        auto rel = base; rel.tick_date = t0 + 2 * kH;
+        rel.past_startup_grace = wt.update_and_ready(rel.in_game, rel.running, rel.first_start_pending, rel.tick_date);
+        assert(!rel.past_startup_grace && wt.start_tick == t0 + 2 * kH);
+        assert(!wh.step(wctx, rel, rel, 1u));
+        assert(!wh.step(wctx, rel, rel, 1u));
+    }
+
+    // uint16_t wraparound on stamp restore (0xffff -> 0x0000 -> restored to 0xffff)
+    ctx.stamp = 0xffffu;
+    assert(!h.step(ctx, base, base, 1u));
+    assert(ctx.stamp == 0x0000u);
+    ctx.stamp = 0xffffu;
+    assert(h.step(ctx, base, base, 1u));
+    assert(ctx.stamp == 0xffffu);
+
+    // Partial walks (< 2) must not record cache or restore stamp
+    auto partial = base; partial.tick_date += 5;
+    ctx.stamp = 70;
+    assert(!h.step(ctx, partial, partial, 1u, 1u));
+    assert(ctx.stamp == 71);
+    assert(!h.cache.valid);
+
+    std::puts("PASS gui_update_fast U1a-v2 guards, #105 +16-tick warmup grace, U1a/U1b cadence, stamp preservation, and wrap-around");
+    return 0;
+}

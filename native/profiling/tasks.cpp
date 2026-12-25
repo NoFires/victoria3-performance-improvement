@@ -15,6 +15,7 @@ void flush_dispatch(const wchar_t*);
 bool prepare_calls(unsigned char*, unsigned);
 void flush_calls(const wchar_t*);
 namespace v3::migration { void flush_lookup(const wchar_t*); }
+namespace v3::wall_profile { void flush(const wchar_t*); }
 void flush_save(const wchar_t*);
 void flush_opt_probe(const wchar_t*);
 
@@ -69,6 +70,7 @@ bool prepare_profile(unsigned char* base, unsigned mode) {
 
 // Only the controller touches disk. A sequence gap invalidates a timing report.
 extern "C" __declspec(dllexport) void WINAPI V3FlushProfile(const wchar_t* path) {
+    v3::wall_profile::flush((std::wstring(path) + L".wall_profile").c_str());
     flush_opt_probe((std::wstring(path) + L".opt_probe").c_str());
     v3::migration::flush_lookup((std::wstring(path) + L".lookup").c_str());
     flush_save((std::wstring(path) + L".save").c_str());

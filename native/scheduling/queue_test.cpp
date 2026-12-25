@@ -41,11 +41,36 @@ static_assert(v3::feature::valid(v3::feature::marker_diff_fast));
 static_assert(v3::feature::valid(v3::feature::military_gui_cache));
 static_assert(v3::feature::valid(v3::feature::astar_fast));
 static_assert(v3::feature::valid(v3::feature::pop_qual_fast));
-static_assert(v3::feature::player == 69679672494084ULL);
+static_assert(v3::feature::player == 1510464404701874180ULL);
 static_assert(v3::feature::valid(v3::feature::copy_slots | v3::feature::migration_direct_lookup));
 static_assert(!v3::feature::valid(v3::feature::migration_direct_lookup));
-static_assert(!v3::feature::valid(1ULL << 46));
+static_assert(v3::feature::valid(v3::feature::state_trades_fast));
+static_assert(v3::feature::valid(v3::feature::migration_commit_fast));
+static_assert(v3::feature::valid(v3::feature::smart_pace | v3::feature::adaptive_pace));
+static_assert(!v3::feature::valid(v3::feature::adaptive_pace));
+static_assert(v3::feature::valid(v3::feature::smart_pace | v3::feature::gui_update_skip));
+static_assert(!v3::feature::valid(v3::feature::gui_update_skip));
+static_assert(v3::feature::valid(v3::feature::cnpm_fast));
+static_assert(v3::feature::valid(v3::feature::market_delta_fast));
+static_assert(v3::feature::valid(v3::feature::supply_astar_fast));
+static_assert(v3::feature::valid(v3::feature::pop_set_fast));
+// Retired experimental bit slots must be rejected by valid().
+static_assert(!v3::feature::valid(1ULL << 47));
+static_assert(!v3::feature::valid(1ULL << 48));
+static_assert(!v3::feature::valid(1ULL << 51));
+static_assert(!v3::feature::valid(1ULL << 56));
+static_assert(!v3::feature::valid(1ULL << 57));
+static_assert(!v3::feature::valid(1ULL << 59));
+static_assert(!v3::feature::valid(1ULL << 61));
+static_assert(!v3::feature::valid(1ULL << 62));
 #ifdef V3_PROFILE
+static_assert(v3::feature::valid(v3::feature::wall_profile));
+static_assert(v3::feature::valid(v3::feature::player | v3::feature::wall_profile));
+static_assert(v3::feature::valid(v3::feature::wall_profile | v3::feature::smart_pace | v3::feature::gui_update_skip));
+static_assert(!v3::feature::valid(v3::feature::wall_profile | v3::feature::gui_update_skip));
+static_assert(!v3::feature::valid(v3::feature::timing | v3::feature::smart_pace | v3::feature::adaptive_pace));
+static_assert(!v3::feature::valid(v3::feature::wall_profile | v3::feature::timing));
+static_assert(!v3::feature::valid(v3::feature::wall_profile | v3::feature::opt_probe));
 constexpr uint64_t player_no_probe_conflict =
     v3::feature::player & ~(v3::feature::map_diorama_opt | v3::feature::military_gui_cache);
 static_assert(!v3::feature::valid(v3::feature::player | v3::feature::opt_probe));
@@ -80,6 +105,8 @@ static_assert(v3::feature::valid(v3::feature::pulse_filter | v3::feature::fast_r
                                  v3::feature::observe_calls | v3::feature::timing));
 static_assert(v3::feature::valid(v3::feature::wake | v3::feature::timing));
 #else
+static_assert(!v3::feature::valid(v3::feature::wall_profile));
+static_assert(!v3::feature::valid(v3::feature::player | v3::feature::wall_profile));
 static_assert(!v3::feature::valid(v3::feature::player | v3::feature::opt_probe));
 static_assert(!v3::feature::valid(v3::feature::opt_probe));
 static_assert(!v3::feature::valid(v3::feature::adaptive_search));
