@@ -84,6 +84,10 @@ namespace v3::pop_set_fast {
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
 }
+namespace v3::queue_eval_fast {
+bool prepare(unsigned char*, bool);
+void stats(unsigned long long*);
+}
 #ifdef V3_PROFILE
 bool prepare_profile(unsigned char*, unsigned);
 bool prepare_search(unsigned char*, unsigned);
@@ -265,6 +269,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_supply_astar_fast";
     if (!failed_module && !v3::pop_set_fast::prepare(image, (mode & feature::pop_set_fast) != 0))
         failed_module = "prepare_pop_set_fast";
+    if (!failed_module && !v3::queue_eval_fast::prepare(image, (mode & feature::queue_eval_fast) != 0))
+        failed_module = "prepare_queue_eval_fast";
     if (!failed_module && policy &&
         (hook_st = MH_CreateHook(entry, reinterpret_cast<void*>(notify_batch),
                                  reinterpret_cast<void**>(&original))) != MH_OK)
@@ -334,4 +340,5 @@ extern "C" __declspec(dllexport) void WINAPI V3ExtraStats(unsigned long long* ou
     v3::market_delta_fast::stats(out + 26);
     v3::supply_astar_fast::stats(out + 30);
     v3::pop_set_fast::stats(out + 34);
+    v3::queue_eval_fast::stats(out + 38);
 }

@@ -478,10 +478,9 @@ class MeasureTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare.engine_proof(meta, [bad_b61])
 
-        # Default v3.TASK_MODE matches promoted feature::player (1510464404701874180) on both
-        # compact 70-col post-prune CSV and historical 92-col CSV.
-        self.assertEqual(v3.TASK_MODE, 1510464404701874180)
-        meta['task_mode'] = v3.TASK_MODE
+        # v0.4.0 compact 70-col CSV remains backward compatible without bit 61.
+        v040_mode = 1510464404701874180
+        meta['task_mode'] = v040_mode
         row70_player = row48 + [
             '12000', '9000',              # bit 49: state_trades_fast
             '1200', '0', '45000', '3400', # bit 50: migration_commit_fast
@@ -491,13 +490,13 @@ class MeasureTest(unittest.TestCase):
             '42000', '3', '4100', '2100', # bit 58: supply_astar_fast
             '150000', '0', '48000', '0',  # bit 60: pop_set_fast
         ]
-        row70_player[8] = str(v3.TASK_MODE)
+        row70_player[8] = str(v040_mode)
         proof70 = compare.engine_proof(meta, [row70_player])
         self.assertEqual((proof70['task_mode'], proof70['trade_treaty_hits'],
                           proof70['mc_states'], proof70['gui_upd_skips'],
                           proof70['cnpm_pops'], proof70['mkt_delta_10434d0_hits'],
                           proof70['sup_astar_hits'], proof70['pop_ig_hits']),
-                         (1510464404701874180, 12000, 1200, 800, 228224, 900000, 42000, 150000))
+                         (v040_mode, 12000, 1200, 800, 228224, 900000, 42000, 150000))
         bad70_pop = row70_player.copy()
         bad70_pop[66:70] = ['0', '0', '0', '0']
         with self.assertRaises(ValueError):
@@ -507,9 +506,34 @@ class MeasureTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare.engine_proof(meta, [bad70_sup])
 
-        # Historical 92-col row still accepted for v3.TASK_MODE as well.
+        # 75-column rows stay backward compatible with v0.4.0 mode and verify promoted v3.TASK_MODE
+        # (feature::player == 3816307413915568132 with bit 61 queue_eval_fast).
+        row75_compat = row70_player + ['0', '0', '0', '0', '0']
+        proof75_compat = compare.engine_proof(meta, [row75_compat])
+        self.assertEqual((proof75_compat['task_mode'], proof75_compat['qev_o1_hits'],
+                          proof75_compat['qev_valid_flips']),
+                         (v040_mode, 0, 0))
+
+        self.assertEqual(v3.TASK_MODE, 3816307413915568132)
+        meta['task_mode'] = v3.TASK_MODE
+        row75_qev = row70_player + ['500000', '14000', '12000', '480000', '95']
+        row75_qev[8] = str(v3.TASK_MODE)
+        proof75_qev = compare.engine_proof(meta, [row75_qev])
+        self.assertEqual((proof75_qev['task_mode'], proof75_qev['qev_o1_hits'],
+                          proof75_qev['qev_owner_scans'], proof75_qev['qev_dda_memo_hits'],
+                          proof75_qev['qev_1867_hits'], proof75_qev['qev_valid_flips']),
+                         (3816307413915568132, 500000, 14000, 12000, 480000, 95))
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [row70_player[:8] + [str(v3.TASK_MODE)] + row70_player[9:]])
+        bad75_qev = row75_qev.copy()
+        bad75_qev[70:74] = ['0', '0', '0', '0']
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta, [bad75_qev])
+
+        # Historical 92-col row still accepted for both v0.4.0 mode and v3.TASK_MODE.
+        meta['task_mode'] = v040_mode
         row_player = row92.copy()
-        row_player[8] = str(v3.TASK_MODE)
+        row_player[8] = str(v040_mode)
         row_player[19:22] = ['100', '100', '0']  # bit 47 off, bit 45 on
         row_player[47] = '1000'                  # direct_lookups active
         row_player[48:54] = ['0'] * 6            # bits 47/48 off
@@ -518,7 +542,14 @@ class MeasureTest(unittest.TestCase):
         row_player[80:84] = ['0'] * 4            # bit 59 off
         row_player[88:92] = ['0'] * 4            # bit 61 off
         proof_player = compare.engine_proof(meta, [row_player])
-        self.assertEqual(proof_player['task_mode'], 1510464404701874180)
+        self.assertEqual(proof_player['task_mode'], v040_mode)
+
+        meta['task_mode'] = v3.TASK_MODE
+        row_player_b61 = row_player.copy()
+        row_player_b61[8] = str(v3.TASK_MODE)
+        row_player_b61[88:92] = ['32000', '4000', '19000', '6000']
+        proof_player_b61 = compare.engine_proof(meta, [row_player_b61])
+        self.assertEqual(proof_player_b61['task_mode'], 3816307413915568132)
 
     def test_compare_conditions(self):
         a = dict(command=['victoria3.exe', '-userdir=A', '-handsoff'], settings_sha256='a')

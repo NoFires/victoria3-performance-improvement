@@ -16,7 +16,7 @@
 
 ---
 
-面向 Steam 正版《维多利亚 3》`1.15.3`（Windows x64）的轻量原生性能优化模块。通过运行时内存优化（MinHook）提升五速推进速度 **34%–165%**（超大型后期 Mod 实测突破 **1 天/秒**）、降低 CPU 周期消耗 **19%–52%** —— **不删任何 3D 模型、不降画质、不改玩法规则、不破坏存档兼容性**。
+面向 Steam 正版《维多利亚 3》`1.15.3`（Windows x64）的轻量原生性能优化模块。通过运行时内存优化（MinHook）提升五速推进速度 **34%–181%**（超大型后期 Mod 实测突破 **1 天/秒**，大型后期 Mod 每周建造队列峰值卡顿最高降低 **5.7×**）、降低 CPU 周期消耗 **19%–53%** —— **不删任何 3D 模型、不降画质、不改玩法规则、不破坏存档兼容性**。
 
 ## 实测性能提升
 
@@ -27,7 +27,8 @@
 | 中后期常规档（1894，120 天） | 26.78 s | **18.40 s** | 4.48 → **6.52** | **1.46× (+45.6%)** | -19.5% | 100% 一致（存档完全一致） |
 | 中后期多线大战档（1902，120 天） | 34.26 s | **22.87 s** | 3.50 → **5.25** | **1.50× (+49.8%)** | -26.8% | 100% 一致 |
 | 大型经济 Mod 后期档（*工业与财富 v3.0 DEV*，1920，120 天） | 50.99 s | **38.06 s** | 2.35 → **3.15** | **1.34× (+33.9%)** | -19.2% | 100% 一致 |
-| 超大型多国 Mod 极限压测档（*Victorian Century*，1878，60 天） | 156.53 s | **59.12 s** | 0.38 → **1.02** | **2.65× (+164.8%)** | -51.6% | 100% 一致 |
+| 超大型多国 Mod 极限压测档（*Victorian Century*，1878，60 天） | 156.53 s | **55.64 s** | 0.38 → **1.08** | **2.81× (+181.3%)** | -52.9% | 100% 一致 |
+| 大型后期 Mod 周卡顿实测（*Cold War Project*，2009，31 天） | 62.62 s | **25.66 s** | 0.50 → **1.21** | **2.44× (+144.0%)** | -47.7% | 100% 一致（存档完全一致；周峰值卡顿 **21.04 s → 3.69 s，5.70×**） |
 
 > [!NOTE]
 > 完整测试数据、单点隔离筛选记录（含已精简淘汰的实验项）与哈希校验口径见 [RESULTS.md](RESULTS.md)。
@@ -49,7 +50,7 @@ Victoria 3\binaries\
 ├── victoria3.exe
 ├── version.dll
 └── V3Performance\
-    ├── Play.exe               <-- 保持 Steam 运行，双击此文件启动游戏
+    ├── Play.exe               <-- 保持 Steam 运行，双击此文件打开原版启动器并启用优化
     ├── V3Performance.dll
     ├── V3Scheduler.dll
     ├── V3TaskQueue.dll
@@ -61,8 +62,9 @@ Victoria 3\binaries\
 > 请勿多套一层压缩包文件夹（例如 `Victoria 3\binaries\V3Performance-v0.3.1-...\V3Performance\Play.exe`），否则 `Play.exe` 无法在上级目录定位 `victoria3.exe`。请勿与其他同样占用 `binaries\version.dll` 的注入插件同时安装。
 
 **日常使用与卸载**
-- **沿用原配置**：`Play.exe` 会直接沿用你原有的 Mod 播放集与存档。
-- **临时回退原版**：直接从 Steam 正常启动游戏即可。
+- **默认打开启动器（v0.4.1 起）**：双击 `Play.exe` 默认打开原版 Steam / Paradox 启动器，可自由调整 Mod 播放集与存档，点击开始游戏后补丁自动生效。
+- **命令行直启与参数透传**：预留 `Play.exe --direct`（或 `Play.exe --quick`）跳过启动器直接启动游戏并原样透传其余游戏参数（如 `-continuelastsave`、`-debug_mode`）；如需通过 Steam 协议拉起可使用 `Play.exe --steam`。
+- **临时回退原版**：直接从 Steam 正常启动游戏即可，保持 100% 原版无注入。
 - **彻底卸载**：关闭游戏后删除 `binaries\version.dll` 与 `binaries\V3Performance\` 即可（源码构建用户可执行 `./deploy.ps1 -Uninstall`）。
 
 ## 报错排查与日志反馈
@@ -108,7 +110,7 @@ DX11 下的高私有提交量主要来自 Windows WDDM 显卡驱动后备提交�
 
 ## 核心优化一览
 
-共包含 **26 项生产特性**（完整位掩码见 [native/scheduling/features.hpp](native/scheduling/features.hpp)）：
+共包含 **27 项生产特性**（完整位掩码见 [native/scheduling/features.hpp](native/scheduling/features.hpp)）：
 
 | 类别 | 特性标识 | 优化内容 |
 |---|---|---|
@@ -117,7 +119,8 @@ DX11 下的高私有提交量主要来自 Windows WDDM 显卡驱动后备提交�
 | | `yield_fast_skip`、`release_short_label` | 跳过 11 处无效自愿让锁构造，消除短标签堆分配 |
 | | `wait` | 按本机 `PAUSE` 耗时自适应校准任务等待轮询间隔 |
 | | `V3Scheduler.dll`、`V3Memory.dll` | 动态提示 Windows 将忙线程调度至可用物理核（不改硬亲和性）；启用 mimalloc 按需提交与平滑回收延迟 |
-| **经济与贸易** | `state_trades_fast` | 州贸易更新作用域内对只读市场贸易条约与商品成本查询启用线程本地缓存，退出作用域立即按代失效 |
+| **经济与贸易** | `queue_eval_fast` | 建造队列与投资池评估 O(1) 计数索引与热路径缓存，大幅消除大型后期档每周建造队列卡顿（实测周峰值卡顿最高降低 5.7×），100% 保持原版建造顺序与结果 |
+| | `state_trades_fast` | 州贸易更新作用域内对只读市场贸易条约与商品成本查询启用线程本地缓存，退出作用域立即按代失效 |
 | | `market_delta_fast` | 零堆分配内联市场商品增量评估，复用未变商品中间项并严格复现原版定点数溢出与裁剪语义 |
 | **人口与政治** | `migration_commit_fast`、`migration_direct_lookup`、`copy_slots` | 经济迁移提交批处理与零拷贝直查，消除内循环双份哈希表分配、拷贝与逐州重复提交开销 |
 | | `pop_set_fast` | 为利益集团与政治运动人口集合移除维护精确影子索引，将 `O(N)` 线性扫描优化为 `O(1)` 原位尾交换并保持完全一致顺序 |
@@ -137,10 +140,10 @@ DX11 下的高私有提交量主要来自 Windows WDDM 显卡驱动后备提交�
 | 文件 | 作用 |
 |---|---|
 | `version.dll` | 转发系统 17 个版本查询导出；仅在通过 `Play.exe` 启动 `victoria3.exe` 时加载优化模块 |
-| `V3Performance/Play.exe` | 校验游戏版本、配置 mimalloc 环境变量并按需启用优化的启动器（失败自动生成 `v3perf_error.log`） |
-| `V3Performance/V3Performance.dll` | 二次校验游戏版本、启用 26 项优化特性并协调采样调度 |
+| `V3Performance/Play.exe` | 校验游戏版本、配置 mimalloc 环境变量并默认打开原版启动器（支持 `--direct` / `--quick` / `--steam`，失败自动生成 `v3perf_error.log`） |
+| `V3Performance/V3Performance.dll` | 二次校验游戏版本、启用 27 项优化特性并协调采样调度 |
 | `V3Performance/V3Scheduler.dll` | 动态匹配活跃线程与物理核心（Windows 首选处理器提示） |
-| `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验与 26 项核心引擎/渲染优化实现 |
+| `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验与 27 项核心引擎/渲染优化实现 |
 | `V3Performance/V3Memory.dll` | 配置 mimalloc 按需提交及回收延迟 |
 | `V3Performance/MinHook-LICENSE.txt` | MinHook 1.3.4（BSD-2-Clause）许可声明 |
 
@@ -191,6 +194,7 @@ python -B compare.py .local/<base_run> .local/<tuned_run>
 | `0x1592910`、`0x996AD0`、`0x15997F0`、`0x15D40F0` | `copy_slots`、`migration_direct_lookup`、`migration_commit_fast`：经济迁移临时表零拷贝直查与提交快路径 |
 | `0xCBEE30`、`0xCBE060`、`0xCC14C0`、`0x165C4C0`、`0x16E1E40` | `astar_fast`、`supply_astar_fast`：双套 A* 世代标记数组、`UpdateAI` 作用域持续通行缓存与补给路线缓存 |
 | `0xDE08E0`、`0x941960`、`0xDD6260`、`0x10434D0`、`0xC89450` | `state_trades_fast`、`market_delta_fast`：州贸易作用域查询缓存与零堆分配市场增量快路径 |
+| `0x918E00`、`0x8F78F0`、`0xDDA1C0`、`0x1867BA0`、`0x8C60A0`、`0x9649B0`、`0x8F72B0` | `queue_eval_fast`：建造队列与投资池评估 O(1) 计数索引、跨国投资分桶索引与无提示快路径 |
 | `0xE5C1F0`、`0xE5D210`、`0xFB4C60`、`0xFB4E10`、`0xE65B10`、`0xE65CD0` | `cnpm_fast`、`pop_set_fast`：政治运动生成并行评估与利益集团/运动人口集合 `O(1)` 移除索引 |
 | `0xE83730` | `pop_qual_fast`：人口职业资格转移快路径 |
 | `0x17B3E40`、`0x3E5F330` | `diplomacy_fast`、`fast_isqrt`：外交条件零分配快路径与 MXCSR 精确 SSE2 开方 |

@@ -17,6 +17,7 @@
 #include <cwchar>
 #include <string>
 #include "../scheduling/features.hpp"
+#include "../economy/queue_eval_fast.hpp"
 #include "wall_profile.hpp"
 
 namespace v3::wall_profile {
@@ -192,6 +193,12 @@ enum StageId {
     ST_W5_08E8F00,
     ST_W5_0B09EA0,
     ST_W5_16603A0,
+    // Wave-6 W7-QUEUE-2 recon sub-probes (5 hooks, 0 collision with queue_eval_fast)
+    ST_W6_0918F80,
+    ST_W6_08C60A0,
+    ST_W6_09649B0,
+    ST_W6_0990FE0,
+    ST_W6_08F72B0,
     ST_COUNT
 };
 
@@ -324,7 +331,12 @@ const char* const kStageNames[ST_COUNT] = {
     "w5_102af20_pt",
     "w5_08e8f00_pt",
     "w5_0b09ea0_pt",
-    "w5_16603a0_pt"
+    "w5_16603a0_pt",
+    "w6_0918f80_inv",
+    "w6_08c60a0_inv",
+    "w6_09649b0_inv",
+    "w6_0990fe0_inv",
+    "w6_08f72b0_inv"
 };
 
 struct Agg {
@@ -406,6 +418,8 @@ long long prepare_qpc = 0;
 bool inner_hooked = false;
 bool ui_skip_38cfe00 = false;
 bool w4_skip_0cc14c0 = false;
+bool w5_skip_0918e00 = false;
+bool w6_skip_qev2 = false;
 unsigned long long win_start = 0;
 unsigned long long win_end = 999999;
 
@@ -1303,7 +1317,7 @@ P WINAPI hook_w5_dcdf90(P a, P b, P c, P d) {
     return res;
 }
 
-bool install_w5_hooks(Byte* base) {
+bool install_w5_hooks(Byte* base, uint64_t active_mode) {
     const bool ok =
         // INV-PROBE (8)
         matches(base, 0x0926450, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x57\x48\x83\xec\x20\x48") &&
@@ -1381,10 +1395,14 @@ bool install_w5_hooks(Byte* base) {
     using H_0B09EA0 = InnerHook<ST_W5_0B09EA0, P, P, P, P, P>;
     using H_16603A0 = InnerHook<ST_W5_16603A0, P, P, P, P, P>;
 
-    return hook_fn(0x0926450, H_0926450::run, H_0926450::orig) &&
+    w5_skip_0918e00 = (active_mode & feature::queue_eval_fast) != 0;
+    const bool ok_0918e00 =
+        w5_skip_0918e00 || hook_fn(0x0918e00, H_0918E00::run, H_0918E00::orig);
+
+    return ok_0918e00 &&
+           hook_fn(0x0926450, H_0926450::run, H_0926450::orig) &&
            hook_fn(0x0918d90, H_0918D90::run, H_0918D90::orig) &&
            hook_fn(0x0918940, H_0918940::run, H_0918940::orig) &&
-           hook_fn(0x0918e00, H_0918E00::run, H_0918E00::orig) &&
            hook_fn(0x0919010, H_0919010::run, H_0919010::orig) &&
            hook_fn(0x09190e0, H_09190E0::run, H_09190E0::orig) &&
            hook_fn(0x0dd0610, H_0DD0610::run, H_0DD0610::orig) &&
@@ -1414,6 +1432,32 @@ bool install_w5_hooks(Byte* base) {
            hook_fn(0x08e8f00, H_08E8F00::run, H_08E8F00::orig) &&
            hook_fn(0x0b09ea0, H_0B09EA0::run, H_0B09EA0::orig) &&
            hook_fn(0x16603a0, H_16603A0::run, H_16603A0::orig);
+}
+
+bool install_w6_hooks(Byte* base, uint64_t active_mode) {
+    const bool ok =
+        matches(base, 0x0918f80, "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x57\x48\x83\xec\x30\x83\x3d\x32\xc9\xb4\x04\x00\x48\x8b") &&
+        matches(base, 0x08c60a0, "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x18\x57\x48\x83\xec\x20\x48\x8b\x02\x48\x8b\xf1\x48\x8b\xca") &&
+        matches(base, 0x09649b0, "\x4c\x89\x4c\x24\x20\x55\x56\x57\x48\x83\xec\x20\x49\x8b\x00\x48\x8b\xe9\x49\x8b\xc8\x49\x8b\xf0") &&
+        matches(base, 0x0990fe0, "\x40\x53\x48\x83\xec\x20\x48\x8b\x01\x48\x8b\xd9\x80\x78\x20\x02\x74\x07\xb8\xff\xff\xff\xff\xeb") &&
+        matches(base, 0x08f72b0, "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x55\x57\x41\x54\x41\x56\x41\x57\x48\x8d\x6c\x24\xd9\x48");
+    if (!ok) return false;
+
+    using H_0918F80 = InnerHook<ST_W6_0918F80, P, P, P, P, P>;
+    using H_08C60A0 = InnerHook<ST_W6_08C60A0, P, P, P, P, P>;
+    using H_09649B0 = InnerHook<ST_W6_09649B0, P, P, P, P, P>;
+    using H_0990FE0 = InnerHook<ST_W6_0990FE0, P, P, P, P, P>;
+    using H_08F72B0 = InnerHook<ST_W6_08F72B0, P, P, P, P, P, P, P>; // 6 args (arg5 = out_ptr, arg6 = tooltip)
+
+    w6_skip_qev2 = (active_mode & feature::queue_eval_fast) != 0;
+    const bool ok_qev2 = w6_skip_qev2 || (
+        hook_fn(0x08c60a0, H_08C60A0::run, H_08C60A0::orig) &&
+        hook_fn(0x09649b0, H_09649B0::run, H_09649B0::orig) &&
+        hook_fn(0x08f72b0, H_08F72B0::run, H_08F72B0::orig));
+
+    return ok_qev2 &&
+           hook_fn(0x0918f80, H_0918F80::run, H_0918F80::orig) &&
+           hook_fn(0x0990fe0, H_0990FE0::run, H_0990FE0::orig);
 }
 
 double to_ms(unsigned long long t) noexcept {
@@ -1924,7 +1968,8 @@ bool prepare(unsigned char* base, bool enabled, bool hook_inner_stages, uint64_t
     if (!core_hooks) return false;
     if (!install_ui_hooks(base, active_mode)) return false;
     if (!install_w4_hooks(base, active_mode)) return false;
-    if (!install_w5_hooks(base)) return false;
+    if (!install_w5_hooks(base, active_mode)) return false;
+    if (!install_w6_hooks(base, active_mode)) return false;
 
     if (hook_inner_stages) {
         if (!install_inner_hooks(base)) return false;
@@ -1941,8 +1986,8 @@ void flush(const wchar_t* path) {
     FILE* f = _wfopen(tmp.c_str(), L"w");
     if (!f) return;
 
-    std::fprintf(f, "# wall_profile qpf=%lld inner_hooks=%d ui_skip_38cfe00=%d w4_skip_0cc14c0=%d win=%llu,%llu task_ovf=%llu gap_ovf=%llu cmd_ovf=%llu cnpm_country_ovf=%llu cnpm_type_ovf=%llu\n",
-                 qpf, inner_hooked ? 1 : 0, ui_skip_38cfe00 ? 1 : 0, w4_skip_0cc14c0 ? 1 : 0, win_start, win_end,
+    std::fprintf(f, "# wall_profile qpf=%lld inner_hooks=%d ui_skip_38cfe00=%d w4_skip_0cc14c0=%d w5_skip_0918e00=%d w6_skip_qev2=%d win=%llu,%llu task_ovf=%llu gap_ovf=%llu cmd_ovf=%llu cnpm_country_ovf=%llu cnpm_type_ovf=%llu\n",
+                 qpf, inner_hooked ? 1 : 0, ui_skip_38cfe00 ? 1 : 0, w4_skip_0cc14c0 ? 1 : 0, w5_skip_0918e00 ? 1 : 0, w6_skip_qev2 ? 1 : 0, win_start, win_end,
                  task_overflow.load(std::memory_order_relaxed),
                  gap_overflow.load(std::memory_order_relaxed),
                  cmd_overflow.load(std::memory_order_relaxed),
@@ -1966,6 +2011,8 @@ void flush(const wchar_t* path) {
                      i, e.id, e.nested, static_cast<unsigned>(e.first_start_pending),
                      e.tick_date, e.ticks_seen_snap, to_ms(e.dt_ticks), rel_ms);
     }
+
+    v3::queue_eval_fast::dump_profile(f);
 
     std::fclose(f);
     MoveFileExW(tmp.c_str(), path, MOVEFILE_REPLACE_EXISTING);

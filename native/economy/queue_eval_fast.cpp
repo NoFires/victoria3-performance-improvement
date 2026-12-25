@@ -1,0 +1,587 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <MinHook.h>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include "queue_eval_fast.hpp"
+
+namespace v3::queue_eval_fast {
+namespace {
+
+using Fn0918e00 = void (WINAPI*)(void*);
+using Fn08f78f0 = std::uint16_t (WINAPI*)(unsigned char*, std::uint32_t, std::int32_t, void*);
+using Fn0dda1c0 = DdaOut16* (WINAPI*)(const unsigned char*, DdaOut16*, const unsigned char*,
+                                      std::uint64_t, const void*);
+using Fn1867ba0 = void (WINAPI*)(const void*, const void*, const void*,
+                                 std::uint32_t, std::uint32_t, std::uint64_t*, const void*);
+using Fn08c60a0 = std::uint32_t (WINAPI*)(const unsigned char*, const unsigned char*,
+                                          const unsigned char*);
+using Fn09649b0 = std::uint32_t (WINAPI*)(const unsigned char*, const unsigned char*,
+                                          const unsigned char*);
+using Fn08f72b0 = void (WINAPI*)(const unsigned char*, const unsigned char*, std::int32_t,
+                                 std::uint32_t, std::uint64_t*, void*);
+
+constexpr std::uintptr_t kRvaFn0918e00 = 0x0918e00u;
+constexpr std::uintptr_t kRvaFn08f78f0 = 0x08f78f0u;
+constexpr std::uintptr_t kRvaFn0dda1c0 = 0x0dda1c0u;
+constexpr std::uintptr_t kRvaFn1867ba0 = 0x1867ba0u;
+constexpr std::uintptr_t kRvaFn08c60a0 = 0x08c60a0u;
+constexpr std::uintptr_t kRvaFn09649b0 = 0x09649b0u;
+constexpr std::uintptr_t kRvaFn08f72b0 = 0x08f72b0u;
+constexpr std::uintptr_t kRvaFn0ddad80 = 0x0ddad80u;
+constexpr std::uintptr_t kRvaFn1867a70 = 0x1867a70u;
+constexpr std::uintptr_t kRvaFn1867b40 = 0x1867b40u;
+constexpr std::uintptr_t kRvaFn0864020 = 0x0864020u;
+constexpr std::uintptr_t kRvaFn0735ba0 = 0x0735ba0u;
+constexpr std::uintptr_t kRvaFn0ddae80 = 0x0ddae80u;
+constexpr std::uintptr_t kRvaSite08f731b = 0x08f731bu;
+constexpr std::uintptr_t kRvaSite08f7a43 = 0x08f7a43u;
+constexpr std::uintptr_t kRvaSite096e8b5 = 0x096e8b5u;
+constexpr std::uintptr_t kRvaSite096ea88 = 0x096ea88u;
+constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
+constexpr std::uint64_t kHitFlushMask = 63u;
+
+Fn0918e00 orig_0918e00 = nullptr;
+Fn08f78f0 orig_08f78f0 = nullptr;
+Fn0dda1c0 orig_0dda1c0 = nullptr;
+Fn1867ba0 orig_1867ba0 = nullptr;
+Fn08c60a0 orig_08c60a0 = nullptr;
+Fn09649b0 orig_09649b0 = nullptr;
+Fn08f72b0 orig_08f72b0 = nullptr;
+unsigned char* image = nullptr;
+NativeDda628 g_native{};
+
+alignas(64) std::atomic<unsigned long long> g_dda628_o1_hits{0};
+alignas(64) std::atomic<unsigned long long> g_owner_scans{0};
+alignas(64) std::atomic<unsigned long long> g_dda_memo_hits{0};
+alignas(64) std::atomic<unsigned long long> g_f1867ba0_hits{0};
+alignas(64) std::atomic<unsigned long long> g_valid_flips{0};
+
+thread_local InvScopeState tl_scope{};
+thread_local MultiOwnerCountIndex tl_count_index{};
+thread_local QueueCountIndex tl_queue_index{};
+thread_local ForeignBucketIndex tl_foreign_index{};
+thread_local Dda1c0Cache<kDdaMemoSlots> tl_dda_memo{};
+thread_local F1867ba0Cache<kF1867ba0MemoSlots> tl_1867ba0_memo{};
+thread_local std::uint64_t tl_pending_dda628 = 0;
+thread_local std::uint64_t tl_pending_dda_memo = 0;
+thread_local std::uint64_t tl_pending_1867ba0 = 0;
+
+#ifdef V3_PROFILE
+struct ProfTimer {
+    std::atomic<unsigned long long> calls{0};
+    std::atomic<unsigned long long> ticks{0};
+    std::atomic<unsigned long long> max_ticks{0};
+
+    void record(std::uint64_t dt) noexcept {
+        calls.fetch_add(1, std::memory_order_relaxed);
+        ticks.fetch_add(dt, std::memory_order_relaxed);
+        unsigned long long prev = max_ticks.load(std::memory_order_relaxed);
+        while (dt > prev && !max_ticks.compare_exchange_weak(
+                   prev, dt, std::memory_order_relaxed, std::memory_order_relaxed)) {
+        }
+    }
+};
+
+std::uint64_t qpc_now() noexcept {
+    LARGE_INTEGER li{};
+    QueryPerformanceCounter(&li);
+    return static_cast<std::uint64_t>(li.QuadPart);
+}
+
+alignas(64) ProfTimer g_prof_0918e00{};
+alignas(64) ProfTimer g_prof_dda628_o1{};
+alignas(64) ProfTimer g_prof_ensure_owner{};
+alignas(64) ProfTimer g_prof_orig_dda1c0{};
+alignas(64) ProfTimer g_prof_1867ba0_gated{};
+alignas(64) ProfTimer g_prof_1867ba0_ungated{};
+
+alignas(64) std::atomic<unsigned long long> g_miss_flags_hi0{0};
+alignas(64) std::atomic<unsigned long long> g_miss_btype_x10{0};
+alignas(64) std::atomic<unsigned long long> g_miss_group_null_or_x40{0};
+alignas(64) std::atomic<unsigned long long> g_miss_can_expand0{0};
+alignas(64) std::atomic<unsigned long long> g_miss_special_a{0};
+alignas(64) std::atomic<unsigned long long> g_miss_special_b{0};
+alignas(64) std::atomic<unsigned long long> g_miss_group_ok0{0};
+alignas(64) std::atomic<unsigned long long> g_miss_ensure_fail{0};
+alignas(64) std::atomic<unsigned long long> g_miss_tooltip_nonnull{0};
+alignas(64) std::atomic<unsigned long long> g_miss_other{0};
+
+alignas(64) std::atomic<unsigned long long> g_flip_1to0{0};
+alignas(64) std::atomic<unsigned long long> g_flip_0to1{0};
+alignas(64) std::atomic<unsigned long long> g_flip_ret_a{0};
+alignas(64) std::atomic<unsigned long long> g_flip_ret_b{0};
+alignas(64) std::atomic<unsigned long long> g_flip_other_ret{0};
+alignas(64) std::atomic<unsigned long long> g_count_index_resets{0};
+alignas(64) std::atomic<unsigned long long> g_dda_epoch_wipes{0};
+alignas(64) std::atomic<unsigned long long> g_q_hits{0};
+alignas(64) std::atomic<unsigned long long> g_q_scans{0};
+alignas(64) std::atomic<unsigned long long> g_f_hits{0};
+alignas(64) std::atomic<unsigned long long> g_f_scans{0};
+alignas(64) std::atomic<unsigned long long> g_f8f72b0_hits{0};
+thread_local std::uint64_t tl_pending_q_hits = 0;
+thread_local std::uint64_t tl_pending_f_hits = 0;
+thread_local std::uint64_t tl_pending_8f72b0_hits = 0;
+
+void record_dda628_miss_reason(Dda628MissReason r) noexcept {
+    switch (r) {
+        case Dda628MissReason::flags_hi0: g_miss_flags_hi0.fetch_add(1, std::memory_order_relaxed); break;
+        case Dda628MissReason::btype_x10: g_miss_btype_x10.fetch_add(1, std::memory_order_relaxed); break;
+        case Dda628MissReason::group_null_or_x40: g_miss_group_null_or_x40.fetch_add(1, std::memory_order_relaxed); break;
+        case Dda628MissReason::can_expand0: g_miss_can_expand0.fetch_add(1, std::memory_order_relaxed); break;
+        case Dda628MissReason::special_a: g_miss_special_a.fetch_add(1, std::memory_order_relaxed); break;
+        case Dda628MissReason::special_b: g_miss_special_b.fetch_add(1, std::memory_order_relaxed); break;
+        case Dda628MissReason::group_ok0: g_miss_group_ok0.fetch_add(1, std::memory_order_relaxed); break;
+        case Dda628MissReason::ensure_fail: g_miss_ensure_fail.fetch_add(1, std::memory_order_relaxed); break;
+        case Dda628MissReason::none: g_miss_other.fetch_add(1, std::memory_order_relaxed); break;
+    }
+}
+#endif
+
+template <std::size_t N>
+bool matches(const unsigned char* base, std::size_t rva, const char (&bytes)[N]) noexcept {
+    return std::memcmp(base + rva, bytes, N - 1) == 0;
+}
+
+inline void record_hit(std::atomic<unsigned long long>& global, std::uint64_t& pending) noexcept {
+    if ((++pending & kHitFlushMask) == 0) {
+        global.fetch_add(kHitFlushMask + 1, std::memory_order_relaxed);
+        pending = 0;
+    }
+}
+
+void WINAPI on_0918e00(void* country) {
+#ifdef V3_PROFILE
+    const std::uint64_t t0 = qpc_now();
+    const std::uint64_t evicts_before = tl_count_index.evict_resets;
+#endif
+    {
+        InvScopeGuard guard(tl_scope);
+        orig_0918e00(country);
+    }
+#ifdef V3_PROFILE
+    g_prof_0918e00.record(qpc_now() - t0);
+    const std::uint64_t evicts_delta = tl_count_index.evict_resets - evicts_before;
+    if (evicts_delta > 0) {
+        g_count_index_resets.fetch_add(evicts_delta, std::memory_order_relaxed);
+    }
+#endif
+}
+
+std::uint16_t WINAPI on_08f78f0(unsigned char* entry, std::uint32_t edx_queued,
+                                std::int32_t r8d_rem_slots, void* r9_tooltip) {
+    if (tl_scope.active() && entry != nullptr) {
+        const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+        if (mp_flag == 0) {
+            const auto ret_rva = static_cast<std::uintptr_t>(
+                reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
+                reinterpret_cast<std::uintptr_t>(image));
+            const bool old_active = (load_pod<std::uint8_t>(entry + 0x40u) != 0u);
+            const std::uint16_t ret = orig_08f78f0(entry, edx_queued, r8d_rem_slots, r9_tooltip);
+            const bool new_active = ((ret & 0xffu) != 0u);
+            if (old_active != new_active) {
+                g_valid_flips.fetch_add(1, std::memory_order_relaxed);
+                tl_scope.bump_dda_epoch();
+#ifdef V3_PROFILE
+                g_dda_epoch_wipes.fetch_add(1, std::memory_order_relaxed);
+                if (old_active) g_flip_1to0.fetch_add(1, std::memory_order_relaxed);
+                else g_flip_0to1.fetch_add(1, std::memory_order_relaxed);
+                if (ret_rva == kRet8f78f0SiteA) g_flip_ret_a.fetch_add(1, std::memory_order_relaxed);
+                else if (ret_rva == kRet8f78f0SiteB) g_flip_ret_b.fetch_add(1, std::memory_order_relaxed);
+                else g_flip_other_ret.fetch_add(1, std::memory_order_relaxed);
+#endif
+                if (!is_known_queue_loop_ret(ret_rva)) {
+                    tl_scope.bump_count_epoch();
+                    tl_scope.bump_queue_epoch();
+                    tl_scope.bump_foreign_epoch();
+#ifdef V3_PROFILE
+                    g_count_index_resets.fetch_add(1, std::memory_order_relaxed);
+#endif
+                } else {
+                    if (!tl_count_index.apply_entry_flip(tl_scope.inv_epoch, tl_scope.count_epoch,
+                                                         entry, new_active)) {
+                        tl_scope.bump_count_epoch();
+#ifdef V3_PROFILE
+                        g_count_index_resets.fetch_add(1, std::memory_order_relaxed);
+#endif
+                    }
+                    if (!tl_queue_index.apply_entry_flip(tl_scope.inv_epoch, tl_scope.queue_epoch,
+                                                         entry, new_active)) {
+                        tl_scope.bump_queue_epoch();
+                    }
+                    if (ret_rva == kRet8f78f0SiteB) {
+                        tl_scope.bump_foreign_epoch();
+                    }
+                }
+            }
+            return ret;
+        }
+    }
+    return orig_08f78f0(entry, edx_queued, r8d_rem_slots, r9_tooltip);
+}
+
+DdaOut16* eval_dda1c0_core(const unsigned char* state_rcx, DdaOut16* out_rdx,
+                           const unsigned char* btype_r8, std::uint64_t flags_r9) {
+    bool scanned = false;
+#ifdef V3_PROFILE
+    Dda628MissReason miss_reason = Dda628MissReason::none;
+    std::uint64_t ensure_dt = 0;
+    const std::uint64_t t_o1 = qpc_now();
+    const bool hit_o1 = try_eval_dda628_o1(
+        state_rcx, out_rdx, btype_r8, flags_r9,
+        tl_scope.inv_epoch, tl_scope.count_epoch,
+        tl_count_index, g_native, scanned,
+        &miss_reason, &qpc_now, &ensure_dt);
+    if (scanned) {
+        g_prof_ensure_owner.record(ensure_dt);
+    }
+    if (hit_o1) {
+        g_prof_dda628_o1.record(qpc_now() - t_o1);
+#else
+    if (try_eval_dda628_o1(state_rcx, out_rdx, btype_r8, flags_r9,
+                           tl_scope.inv_epoch, tl_scope.count_epoch,
+                           tl_count_index, g_native, scanned)) {
+#endif
+        if (scanned) {
+            g_owner_scans.fetch_add(1, std::memory_order_relaxed);
+        }
+        record_hit(g_dda628_o1_hits, tl_pending_dda628);
+        return out_rdx;
+    }
+
+    const std::uint64_t dda_ep = tl_scope.dda_epoch;
+    DdaOut16 cached{};
+    if (tl_dda_memo.lookup(dda_ep, state_rcx, btype_r8, flags_r9, cached)) {
+        *out_rdx = cached;
+        record_hit(g_dda_memo_hits, tl_pending_dda_memo);
+        return out_rdx;
+    }
+#ifdef V3_PROFILE
+    record_dda628_miss_reason(miss_reason);
+    const std::uint64_t t_orig = qpc_now();
+#endif
+    DdaOut16* const res = orig_0dda1c0(state_rcx, out_rdx, btype_r8, flags_r9, nullptr);
+#ifdef V3_PROFILE
+    g_prof_orig_dda1c0.record(qpc_now() - t_orig);
+#endif
+    if (res != nullptr && dda_ep != 0 && tl_scope.dda_epoch == dda_ep) {
+        tl_dda_memo.store(dda_ep, state_rcx, btype_r8, flags_r9, *res);
+    }
+    return res;
+}
+
+DdaOut16* WINAPI on_0dda1c0(const unsigned char* state_rcx, DdaOut16* out_rdx,
+                            const unsigned char* btype_r8, std::uint64_t flags_r9,
+                            const void* tooltip_arg5) {
+    if (tl_scope.active()) {
+        const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+        if (gate_dda1c0(true, mp_flag, state_rcx, out_rdx, btype_r8, tooltip_arg5)) {
+            return eval_dda1c0_core(state_rcx, out_rdx, btype_r8, flags_r9);
+        }
+#ifdef V3_PROFILE
+        if (mp_flag == 0 && tooltip_arg5 != nullptr) {
+            g_miss_tooltip_nonnull.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_miss_other.fetch_add(1, std::memory_order_relaxed);
+        }
+        const std::uint64_t t_orig = qpc_now();
+        DdaOut16* const res = orig_0dda1c0(state_rcx, out_rdx, btype_r8, flags_r9, tooltip_arg5);
+        g_prof_orig_dda1c0.record(qpc_now() - t_orig);
+        return res;
+#endif
+    }
+    return orig_0dda1c0(state_rcx, out_rdx, btype_r8, flags_r9, tooltip_arg5);
+}
+
+std::uint32_t WINAPI on_08c60a0(const unsigned char* queue_rcx,
+                                const unsigned char* btype_rdx,
+                                const unsigned char* state_r8) {
+    if (tl_scope.active() && queue_rcx != nullptr && btype_rdx != nullptr && state_r8 != nullptr) {
+        const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+        if (mp_flag == 0) {
+            std::uint32_t out_count = 0u;
+            bool scanned = false;
+            if (try_eval_08c60a0(queue_rcx, btype_rdx, state_r8,
+                                 tl_scope.inv_epoch, tl_scope.queue_epoch,
+                                 tl_queue_index, out_count, scanned)) {
+#ifdef V3_PROFILE
+                if (scanned) g_q_scans.fetch_add(1, std::memory_order_relaxed);
+                record_hit(g_q_hits, tl_pending_q_hits);
+#endif
+                return out_count;
+            }
+        }
+    }
+    return orig_08c60a0(queue_rcx, btype_rdx, state_r8);
+}
+
+std::uint32_t WINAPI on_09649b0(const unsigned char* investor_rcx,
+                                const unsigned char* btype_rdx,
+                                const unsigned char* state_r8) {
+    if (tl_scope.active() && investor_rcx != nullptr && btype_rdx != nullptr && state_r8 != nullptr) {
+        const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+        if (mp_flag == 0) {
+            std::uint32_t out_count = 0u;
+            std::uint32_t q_scans = 0u;
+            bool f_scanned = false;
+            if (try_eval_09649b0(investor_rcx, btype_rdx, state_r8,
+                                 tl_scope.inv_epoch, tl_scope.queue_epoch, tl_scope.foreign_epoch,
+                                 tl_queue_index, tl_foreign_index, g_native.get_country,
+                                 out_count, q_scans, f_scanned)) {
+#ifdef V3_PROFILE
+                if (q_scans > 0u) g_q_scans.fetch_add(q_scans, std::memory_order_relaxed);
+                if (f_scanned) g_f_scans.fetch_add(1, std::memory_order_relaxed);
+                record_hit(g_f_hits, tl_pending_f_hits);
+#endif
+                return out_count;
+            }
+        }
+    }
+    return orig_09649b0(investor_rcx, btype_rdx, state_r8);
+}
+
+void WINAPI on_08f72b0(const unsigned char* state_rcx,
+                       const unsigned char* btype_rdx,
+                       std::int32_t r8d_total_levels,
+                       std::uint32_t r9d_rem_slots,
+                       std::uint64_t* err_arg5,
+                       void* tooltip_arg6) {
+    if (tl_scope.active()) {
+        const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+        if (gate_8f72b0(true, mp_flag, state_rcx, btype_rdx, err_arg5, tooltip_arg6)) {
+            const std::uint64_t flags40 =
+                static_cast<std::uint64_t>(r9d_rem_slots) | (1ULL << 32u);
+            DdaOut16 out{};
+            DdaOut16* const res = eval_dda1c0_core(state_rcx, &out, btype_rdx, flags40);
+            if (res != nullptr) {
+                std::uint64_t err_val = *err_arg5;
+                if (apply_8f72b0_result(*res, r8d_total_levels, err_val)) {
+                    *err_arg5 = err_val;
+#ifdef V3_PROFILE
+                    record_hit(g_f8f72b0_hits, tl_pending_8f72b0_hits);
+#endif
+                    return;
+                }
+            }
+        }
+    }
+    orig_08f72b0(state_rcx, btype_rdx, r8d_total_levels, r9d_rem_slots, err_arg5, tooltip_arg6);
+}
+
+void WINAPI on_1867ba0(const void* btype_rcx, const void* rdx_unused, const void* state_r8,
+                       std::uint32_t r9d, std::uint32_t arg5, std::uint64_t* err_arg6,
+                       const void* tooltip_arg7) {
+    if (tl_scope.active()) {
+        const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+        const auto ret_rva = static_cast<std::uintptr_t>(
+            reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
+            reinterpret_cast<std::uintptr_t>(image));
+        if (gate_1867ba0(true, mp_flag, ret_rva, btype_rcx, state_r8,
+                         r9d, arg5, err_arg6, tooltip_arg7)) {
+            const std::uint64_t dda_ep = tl_scope.dda_epoch;
+            const std::uint64_t in_err = *err_arg6;
+            std::uint64_t cached_out = 0;
+            if (tl_1867ba0_memo.lookup(dda_ep, btype_rcx, state_r8, in_err, cached_out)) {
+                *err_arg6 = cached_out;
+                record_hit(g_f1867ba0_hits, tl_pending_1867ba0);
+                return;
+            }
+#ifdef V3_PROFILE
+            const std::uint64_t t0 = qpc_now();
+#endif
+            orig_1867ba0(btype_rcx, rdx_unused, state_r8, r9d, arg5, err_arg6, tooltip_arg7);
+#ifdef V3_PROFILE
+            g_prof_1867ba0_gated.record(qpc_now() - t0);
+#endif
+            if (dda_ep != 0 && tl_scope.dda_epoch == dda_ep) {
+                tl_1867ba0_memo.store(dda_ep, btype_rcx, state_r8, in_err, *err_arg6);
+            }
+            return;
+        }
+#ifdef V3_PROFILE
+        const std::uint64_t t0 = qpc_now();
+        orig_1867ba0(btype_rcx, rdx_unused, state_r8, r9d, arg5, err_arg6, tooltip_arg7);
+        g_prof_1867ba0_ungated.record(qpc_now() - t0);
+        return;
+#endif
+    }
+    orig_1867ba0(btype_rcx, rdx_unused, state_r8, r9d, arg5, err_arg6, tooltip_arg7);
+}
+
+} // namespace
+
+bool prepare(unsigned char* base, bool enabled) {
+    if (!enabled) return true;
+    if (!base) return false;
+    image = base;
+
+    if (!matches(base, kRvaFn0918e00,
+                 "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x48\x89\x7c\x24\x20\x55"
+                 "\x48\x8b\xec\x48\x83\xec\x60\x48") ||
+        !matches(base, kRvaFn08f78f0,
+                 "\x48\x89\x5c\x24\x18\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57"
+                 "\x48\x8b\xec\x48\x81\xec\x80\x00") ||
+        !matches(base, kRvaFn0dda1c0,
+                 "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x48\x89\x7c\x24\x18\x4c"
+                 "\x89\x4c\x24\x20\x55\x41\x54\x41") ||
+        !matches(base, kRvaFn1867ba0,
+                 "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x55\x57\x41\x55\x41\x56"
+                 "\x41\x57\x48\x8d\x6c\x24\x80\x48") ||
+        !matches(base, kRvaFn08c60a0,
+                 "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x18\x57\x48\x83\xec\x20\x48"
+                 "\x8b\x02\x48\x8b\xf1\x48\x8b\xca") ||
+        !matches(base, kRvaFn09649b0,
+                 "\x4c\x89\x4c\x24\x20\x55\x56\x57\x48\x83\xec\x20\x49\x8b\x00\x48"
+                 "\x8b\xe9\x49\x8b\xc8\x49\x8b\xf0") ||
+        !matches(base, kRvaFn08f72b0,
+                 "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x55\x57\x41\x54\x41\x56"
+                 "\x41\x57\x48\x8d\x6c\x24\xd9\x48") ||
+        !matches(base, kRvaFn0ddad80,
+                 "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x57\x48\x83\xec\x20\x48"
+                 "\x8b\xb2\x68\x01\x00\x00\x48\x8b") ||
+        !matches(base, kRvaFn1867a70,
+                 "\x40\x57\x48\x83\xec\x40\x48\x8b\xf9\xe8\x92\xff\xff\xff\x84\xc0"
+                 "\x75\x52\x48\x89\x5c\x24\x50\xe8") ||
+        !matches(base, kRvaFn1867b40,
+                 "\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x40\x48\x8b\xf9\xe8\xae\xac"
+                 "\xf6\xfe\x48\x8b\x18\x48\x85\xdb") ||
+        !matches(base, kRvaFn0864020,
+                 "\x40\x53\x48\x83\xec\x20\x48\x8b\x01\x48\x8b\xd9\xff\x10\x84\xc0"
+                 "\x74\x25\x80\xbb\x80\x01\x00\x00") ||
+        !matches(base, kRvaFn0735ba0,
+                 "\x48\x83\xec\x58\x48\x8b\x05\x75\x86\x50\x05\x8b\x11\x48\x85\xc0"
+                 "\x75\x67\x83\xfa\xff\x0f\x84\x8b") ||
+        !matches(base, kRvaFn0ddae80,
+                 "\x48\x89\x5c\x24\x10\x57\x48\x83\xec\x30\x83\x3d\x37\xaa\x68\x04"
+                 "\x00\x48\x8b\xda\x48\x8b\xf9\x75") ||
+        !matches(base, kRvaSite08f731b, "\xe8\xa0\x2e\x4e\x00") ||
+        !matches(base, kRvaSite08f7a43, "\xe8\x58\x01\xf7\x00") ||
+        !matches(base, kRvaSite096e8b5, "\xe8\x36\x90\xf8\xff") ||
+        !matches(base, kRvaSite096ea88, "\xe8\x63\x8e\xf8\xff")) {
+        return false;
+    }
+
+    g_native = NativeDda628{
+        reinterpret_cast<std::uint8_t (*)(const unsigned char*, const unsigned char*)>(base + kRvaFn0ddad80),
+        reinterpret_cast<std::uint8_t (*)(const unsigned char*)>(base + kRvaFn1867a70),
+        reinterpret_cast<std::uint8_t (*)(const unsigned char*)>(base + kRvaFn1867b40),
+        reinterpret_cast<std::uint8_t (*)(const unsigned char*)>(base + kRvaFn0864020),
+        reinterpret_cast<const unsigned char* (*)(const std::uint32_t*)>(base + kRvaFn0735ba0),
+        reinterpret_cast<unsigned char* (*)(const unsigned char*, const unsigned char*)>(base + kRvaFn0ddae80),
+    };
+
+    const std::uintptr_t hooks[7] = {
+        kRvaFn0918e00, kRvaFn08f78f0, kRvaFn0dda1c0, kRvaFn1867ba0,
+        kRvaFn08c60a0, kRvaFn09649b0, kRvaFn08f72b0
+    };
+    void* const detours[7] = {
+        reinterpret_cast<void*>(on_0918e00),
+        reinterpret_cast<void*>(on_08f78f0),
+        reinterpret_cast<void*>(on_0dda1c0),
+        reinterpret_cast<void*>(on_1867ba0),
+        reinterpret_cast<void*>(on_08c60a0),
+        reinterpret_cast<void*>(on_09649b0),
+        reinterpret_cast<void*>(on_08f72b0),
+    };
+    void** const origs[7] = {
+        reinterpret_cast<void**>(&orig_0918e00),
+        reinterpret_cast<void**>(&orig_08f78f0),
+        reinterpret_cast<void**>(&orig_0dda1c0),
+        reinterpret_cast<void**>(&orig_1867ba0),
+        reinterpret_cast<void**>(&orig_08c60a0),
+        reinterpret_cast<void**>(&orig_09649b0),
+        reinterpret_cast<void**>(&orig_08f72b0),
+    };
+
+    for (std::size_t i = 0; i < 7; ++i) {
+        if (MH_CreateHook(base + hooks[i], detours[i], origs[i]) != MH_OK) {
+            for (std::size_t j = 0; j < i; ++j) {
+                MH_RemoveHook(base + hooks[j]);
+                *origs[j] = nullptr;
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+void stats(unsigned long long* out) {
+    if (!out) return;
+    out[0] = g_dda628_o1_hits.load(std::memory_order_relaxed) + tl_pending_dda628;
+    out[1] = g_owner_scans.load(std::memory_order_relaxed);
+    out[2] = g_dda_memo_hits.load(std::memory_order_relaxed) + tl_pending_dda_memo;
+    out[3] = g_f1867ba0_hits.load(std::memory_order_relaxed) + tl_pending_1867ba0;
+    out[4] = g_valid_flips.load(std::memory_order_relaxed);
+}
+
+#ifdef V3_PROFILE
+void dump_profile(std::FILE* f) noexcept {
+    if (!f) return;
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
+    const double to_ms = (freq.QuadPart > 0) ? (1000.0 / static_cast<double>(freq.QuadPart)) : 0.0;
+
+    auto print_timer = [&](const char* name, const ProfTimer& t) {
+        const unsigned long long c = t.calls.load(std::memory_order_relaxed);
+        const double tot = static_cast<double>(t.ticks.load(std::memory_order_relaxed)) * to_ms;
+        const double mx = static_cast<double>(t.max_ticks.load(std::memory_order_relaxed)) * to_ms;
+        std::fprintf(f, "[w7_qev_profile] %s calls=%llu total_ms=%.3f max_ms=%.3f\n",
+                     name, c, tot, mx);
+    };
+
+    print_timer("on_0918e00_total", g_prof_0918e00);
+    print_timer("dda628_o1", g_prof_dda628_o1);
+    print_timer("ensure_owner", g_prof_ensure_owner);
+    print_timer("orig_0dda1c0", g_prof_orig_dda1c0);
+    print_timer("orig_1867ba0_gated", g_prof_1867ba0_gated);
+    print_timer("orig_1867ba0_ungated", g_prof_1867ba0_ungated);
+
+    std::fprintf(
+        f,
+        "[w7_qev_profile] dda_misses flags_hi0=%llu btype_x10=%llu group_null_or_x40=%llu "
+        "can_expand0=%llu special_a=%llu special_b=%llu group_ok0=%llu ensure_fail=%llu "
+        "tooltip_nonnull=%llu dda_memo_miss_other=%llu\n",
+        g_miss_flags_hi0.load(std::memory_order_relaxed),
+        g_miss_btype_x10.load(std::memory_order_relaxed),
+        g_miss_group_null_or_x40.load(std::memory_order_relaxed),
+        g_miss_can_expand0.load(std::memory_order_relaxed),
+        g_miss_special_a.load(std::memory_order_relaxed),
+        g_miss_special_b.load(std::memory_order_relaxed),
+        g_miss_group_ok0.load(std::memory_order_relaxed),
+        g_miss_ensure_fail.load(std::memory_order_relaxed),
+        g_miss_tooltip_nonnull.load(std::memory_order_relaxed),
+        g_miss_other.load(std::memory_order_relaxed));
+
+    std::fprintf(
+        f,
+        "[w7_qev_profile] flips flip_1to0=%llu flip_0to1=%llu flip_ret_a=%llu flip_ret_b=%llu "
+        "flip_other_ret=%llu count_index_resets=%llu dda_epoch_wipes=%llu\n",
+        g_flip_1to0.load(std::memory_order_relaxed),
+        g_flip_0to1.load(std::memory_order_relaxed),
+        g_flip_ret_a.load(std::memory_order_relaxed),
+        g_flip_ret_b.load(std::memory_order_relaxed),
+        g_flip_other_ret.load(std::memory_order_relaxed),
+        g_count_index_resets.load(std::memory_order_relaxed),
+        g_dda_epoch_wipes.load(std::memory_order_relaxed));
+
+    unsigned long long s[5]{};
+    stats(s);
+    std::fprintf(
+        f,
+        "[w7_qev_profile] totals dda628_o1_hits=%llu owner_scans=%llu dda_memo_hits=%llu "
+        "f1867ba0_hits=%llu valid_flips=%llu\n",
+        s[0], s[1], s[2], s[3], s[4]);
+    std::fprintf(
+        f,
+        "[w7_qev_profile] qev2 q_hits=%llu q_scans=%llu f_hits=%llu f_scans=%llu f8f72b0_hits=%llu\n",
+        g_q_hits.load(std::memory_order_relaxed) + tl_pending_q_hits,
+        g_q_scans.load(std::memory_order_relaxed),
+        g_f_hits.load(std::memory_order_relaxed) + tl_pending_f_hits,
+        g_f_scans.load(std::memory_order_relaxed),
+        g_f8f72b0_hits.load(std::memory_order_relaxed) + tl_pending_8f72b0_hits);
+}
+#endif
+
+} // namespace v3::queue_eval_fast

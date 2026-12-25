@@ -4,6 +4,15 @@ All notable changes to **V3 Performance** are documented in this file.
 
 ## [Unreleased]
 
+## [v0.4.1] - 2026-12-26
+
+### Added
+- **后期每周建造队列卡顿优化（`queue_eval_fast`，默认启用共 27 项优化）**：为建筑建造队列与投资池评估引入 O(1) 队列计数索引、跨国投资分桶缓存与无提示评估快路径，显著消除中后期及大型 Mod 档每周建造队列刷新导致的卡顿（*Cold War Project* 2009 实测 31 天总耗时从 `62.62 s` 降至 `25.66 s` / **2.44×**，周峰值卡顿从 `21.04 s` 降至 `3.69 s` / **5.70×**；*Victorian Century* 1878 实测进一步提升至 `55.64 s` / **1.08 天/秒**），100% 保持原版模拟与存档完全一致。
+
+### Changed
+- **`Play.exe` 默认打开原版 Steam / Paradox 启动器**：双击 `Play.exe` 现在默认拉起原版启动器，方便玩家直接调整 Mod 播放集与存档，启动游戏后自动启用补丁（采用限时自动失效的启动授权机制，直接从 Steam 启动游戏仍保持 100% 原版无注入）。
+- **新增命令行启动选项**：支持 `Play.exe --direct` / `--quick`（跳过启动器直接启动游戏并透传后续参数）与 `Play.exe --steam`（通过 Steam 协议拉起）。
+
 ## [v0.4.0] - 2026-12-26
 
 ### Added
@@ -52,6 +61,7 @@ All notable changes to **V3 Performance** are documented in this file.
 - 初始发布，面向 Victoria 3 `1.15.3`（Windows x64）提供 `version.dll` 转发引导、`Play.exe` 启动器、物理核首选调度、mimalloc 按需提交配置、`smart_pace` 等 11 项核心优化。
 - 许可证切换为 `MITNC-1.0`（MIT + NO CLAUDE License）。
 
+[v0.4.1]: https://github.com/NoFires/victoria3-performance-improvement/compare/v0.4.0...v0.4.1
 [v0.4.0]: https://github.com/NoFires/victoria3-performance-improvement/compare/v0.3.1...v0.4.0
 [v0.3.1]: https://github.com/NoFires/victoria3-performance-improvement/compare/v0.3.0...v0.3.1
 [v0.3.0]: https://github.com/NoFires/victoria3-performance-improvement/compare/v0.2.0...v0.3.0

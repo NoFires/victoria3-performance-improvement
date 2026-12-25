@@ -51,7 +51,7 @@ constexpr uint64_t astar_fast = 1ULL << 43;
 constexpr uint64_t pop_qual_fast = 1ULL << 44;
 constexpr uint64_t migration_direct_lookup = 1ULL << 45;
 constexpr uint64_t wall_profile = 1ULL << 46;
-// Bits 47, 48, 51, 56, 57, 59, 61 retired (unpromoted experimental paths pruned).
+// Bits 47, 48, 51, 56, 57, 59 retired (unpromoted experimental paths pruned).
 constexpr uint64_t state_trades_fast = 1ULL << 49;
 constexpr uint64_t migration_commit_fast = 1ULL << 50;
 constexpr uint64_t adaptive_pace = 1ULL << 52;
@@ -60,6 +60,7 @@ constexpr uint64_t cnpm_fast = 1ULL << 54;
 constexpr uint64_t market_delta_fast = 1ULL << 55;
 constexpr uint64_t supply_astar_fast = 1ULL << 58;
 constexpr uint64_t pop_set_fast = 1ULL << 60;
+constexpr uint64_t queue_eval_fast = 1ULL << 61;
 constexpr uint64_t search = observe_search | pause_search | adaptive_search;
 constexpr uint64_t player = wait | copy_slots | modifiers | compact_save |
                             pricing_grain | market_grain |
@@ -69,7 +70,7 @@ constexpr uint64_t player = wait | copy_slots | modifiers | compact_save |
                             astar_fast | pop_qual_fast | migration_direct_lookup |
                             state_trades_fast | migration_commit_fast | adaptive_pace |
                             gui_update_skip | cnpm_fast | market_delta_fast |
-                            supply_astar_fast | pop_set_fast;
+                            supply_astar_fast | pop_set_fast | queue_eval_fast;
 
 constexpr bool valid(uint64_t mode) {
     constexpr uint64_t needs_timer = render_budget | short_label | wake | observe_calls |
@@ -85,7 +86,7 @@ constexpr bool valid(uint64_t mode) {
                                astar_fast | pop_qual_fast | migration_direct_lookup |
                                state_trades_fast | migration_commit_fast | adaptive_pace |
                                gui_update_skip | cnpm_fast | market_delta_fast |
-                               supply_astar_fast | pop_set_fast;
+                               supply_astar_fast | pop_set_fast | queue_eval_fast;
     if (mode == memory_only) return true;
     if (!mode || (mode & ~(tasks | diagnostic))) return false;
     if ((mode & needs_timer) && !(mode & timing)) return false;

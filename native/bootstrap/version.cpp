@@ -1,10 +1,17 @@
 // Preserve the local Ironroad bootstrap's Windows version API forwarding.
 #include <windows.h>
 #include <winver.h>
+#include <cstdint>
 #include <string>
 #include "../diag_log.hpp"
+#include "../play_launch.hpp"
 
 namespace {
+enum : std::uintptr_t {
+  kActivateByEnv = 1,
+  kActivateByToken = 2,
+};
+
 HMODULE RealVersion() {
   static HMODULE mod = []() -> HMODULE {
     wchar_t sys[MAX_PATH]{};
@@ -23,18 +30,97 @@ T RealProc(const char* name) {
   return m ? (T)GetProcAddress(m, name) : nullptr;
 }
 
+std::int64_t CurrentUtcSec() noexcept {
+  FILETIME ft{};
+  GetSystemTimeAsFileTime(&ft);
+  ULARGE_INTEGER u{};
+  u.LowPart = ft.dwLowDateTime;
+  u.HighPart = ft.dwHighDateTime;
+  return v3::play_launch::filetime_to_unix_sec(u.QuadPart);
+}
 
-DWORD WINAPI StartPerformance(LPVOID) {
+void SetEnvIfUnset(const wchar_t* name, const wchar_t* value) noexcept {
+  if (GetEnvironmentVariableW(name, nullptr, 0) == 0 &&
+      GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
+    SetEnvironmentVariableW(name, value);
+  }
+}
+
+bool ConsumeValidArmedToken(const std::wstring& token_path) {
+  char buf[256]{};
+  DWORD got = 0;
+  HANDLE f = CreateFileW(token_path.c_str(), GENERIC_READ,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return false;
+  const BOOL ok = ReadFile(f, buf, sizeof(buf) - 1, &got, nullptr);
+  CloseHandle(f);
+  // One-shot token: always delete immediately so expired/used tokens never re-trigger.
+  DeleteFileW(token_path.c_str());
+  if (!ok || got == 0) return false;
+
+  std::int64_t token_sec = 0;
+  if (!v3::play_launch::parse_armed_token(std::string_view(buf, got), token_sec)) {
+    return false;
+  }
+  return v3::play_launch::is_armed_token_valid(token_sec, CurrentUtcSec());
+}
+
+// Loader-lock-safe stack-only check for DllMain (no heap allocation, no CRT locks, no file open).
+bool HasArmedTokenFileLoaderSafe() noexcept {
+  wchar_t exe_path[1024]{};
+  const DWORD n = GetModuleFileNameW(nullptr, exe_path, 1024);
+  if (!n || n >= 1024) return false;
+  const wchar_t* slash = nullptr;
+  for (DWORD i = n; i > 0; --i) {
+    if (exe_path[i - 1] == L'\\' || exe_path[i - 1] == L'/') {
+      slash = exe_path + (i - 1);
+      break;
+    }
+  }
+  if (!slash || !v3::play_launch::is_victoria3_basename(slash + 1)) return false;
+
+  constexpr wchar_t kSuffix[] = L"\\V3Performance\\.launch_armed";
+  constexpr std::size_t kSuffixLen = (sizeof(kSuffix) / sizeof(wchar_t)) - 1;
+  const std::size_t dir_len = static_cast<std::size_t>(slash - exe_path);
+  if (dir_len + kSuffixLen + 1 > 1088) return false;
+
+  wchar_t token_path[1088]{};
+  for (std::size_t i = 0; i < dir_len; ++i) token_path[i] = exe_path[i];
+  for (std::size_t i = 0; i <= kSuffixLen; ++i) token_path[dir_len + i] = kSuffix[i];
+
+  const DWORD attr = GetFileAttributesW(token_path);
+  return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+DWORD WINAPI StartPerformance(LPVOID param) {
+  const auto mode = reinterpret_cast<std::uintptr_t>(param);
   wchar_t path[32768]{};
   const auto n = GetModuleFileNameW(nullptr, path, 32768);
   if (!n || n >= 32768) return 0;
   const auto slash = wcsrchr(path, L'\\');
   if (!slash || _wcsicmp(slash + 1, L"victoria3.exe")) return 0;
+
+  std::wstring directory(path, slash - path);
+  const std::wstring perf_dir = directory + L"\\V3Performance";
+  const std::wstring token_path = perf_dir + L"\\" + v3::play_launch::kArmedTokenName;
+
+  if (mode == kActivateByToken) {
+    if (!ConsumeValidArmedToken(token_path)) return 0;
+    SetEnvironmentVariableW(L"V3PERF_ACTIVE", L"1");
+    SetEnvIfUnset(L"MIMALLOC_EAGER_COMMIT", L"0");
+    SetEnvIfUnset(L"MIMALLOC_DECOMMIT_DELAY", L"10");
+    SetEnvIfUnset(L"MIMALLOC_SEGMENT_DECOMMIT_DELAY", L"100");
+  } else {
+    // Also consume any leftover one-shot token when launched via inherited V3PERF_ACTIVE=1
+    // (e.g., Play.exe -> fresh dowser.exe -> victoria3.exe), so a later vanilla Steam run stays clean.
+    DeleteFileW(token_path.c_str());
+  }
+
   HMODULE pinned = nullptr;
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                           reinterpret_cast<LPCWSTR>(&StartPerformance), &pinned)) return 0;
-  std::wstring directory(path, slash - path);
-  const std::wstring perf_dir = directory + L"\\V3Performance";
+
   const auto dll = perf_dir + L"\\V3Performance.dll";
   const auto module = LoadLibraryExW(dll.c_str(), nullptr,
       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -152,10 +238,20 @@ __declspec(dllexport) BOOL APIENTRY GetFileVersionInfoByHandle(DWORD flags, HAND
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
   if (reason == DLL_PROCESS_ATTACH) {
     DisableThreadLibraryCalls(self);
-    wchar_t active[2]{};
-    if (GetEnvironmentVariableW(L"V3PERF_ACTIVE", active, 2) != 1 || active[0] != L'1')
-      return TRUE;
-    HANDLE thread = CreateThread(nullptr, 0, &StartPerformance, nullptr, 0, nullptr);
+    wchar_t active[4]{};
+    const DWORD active_len = GetEnvironmentVariableW(L"V3PERF_ACTIVE", active, 4);
+    if (active_len == 1 && active[0] == L'0') return TRUE;
+
+    std::uintptr_t mode = 0;
+    if (active_len == 1 && active[0] == L'1') {
+      mode = kActivateByEnv;
+    } else if (active_len == 0 && HasArmedTokenFileLoaderSafe()) {
+      mode = kActivateByToken;
+    }
+    if (mode == 0) return TRUE;
+
+    HANDLE thread = CreateThread(nullptr, 0, &StartPerformance,
+                                 reinterpret_cast<LPVOID>(mode), 0, nullptr);
     if (thread) CloseHandle(thread);
   }
   return TRUE;

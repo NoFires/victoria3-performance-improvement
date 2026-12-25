@@ -1,0 +1,119 @@
+// Offline unit tests for Play.exe CLI parsing, path resolution, and .launch_armed token logic.
+#include "play_launch.hpp"
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+
+using namespace v3::play_launch;
+
+int main() {
+    // 1. CLI parsing: default (launcher), --direct / --quick / -direct / -quick, --steam / -steam.
+    {
+        const auto p0 = parse_launch_args(L"");
+        assert(p0.mode == LaunchMode::Launcher && p0.passthrough_args.empty());
+
+        const auto p1 = parse_launch_args(L"   \t  ");
+        assert(p1.mode == LaunchMode::Launcher && p1.passthrough_args.empty());
+
+        const auto p2 = parse_launch_args(L"-debug_mode -continuelastsave");
+        assert(p2.mode == LaunchMode::Launcher);
+        assert(p2.passthrough_args == L"-debug_mode -continuelastsave");
+
+        const auto p3 = parse_launch_args(L"--direct -continuelastsave -debug_mode");
+        assert(p3.mode == LaunchMode::Direct);
+        assert(p3.passthrough_args == L"-continuelastsave -debug_mode");
+
+        const auto p4 = parse_launch_args(L"-debug_mode --QUICK \"-userdir=D:\\My Games\\V3\"");
+        assert(p4.mode == LaunchMode::Direct);
+        assert(p4.passthrough_args == L"-debug_mode \"-userdir=D:\\My Games\\V3\"");
+
+        const auto p5 = parse_launch_args(L"-direct");
+        assert(p5.mode == LaunchMode::Direct && p5.passthrough_args.empty());
+
+        const auto p6 = parse_launch_args(L"-quick -log");
+        assert(p6.mode == LaunchMode::Direct && p6.passthrough_args == L"-log");
+
+        const auto p7 = parse_launch_args(L"--steam");
+        assert(p7.mode == LaunchMode::Steam && p7.passthrough_args.empty());
+
+        const auto p8 = parse_launch_args(L"-STEAM -extra");
+        assert(p8.mode == LaunchMode::Steam && p8.passthrough_args == L"-extra");
+
+        // Quoted flag tokens MUST NOT be consumed as Play.exe flags.
+        const auto p9 = parse_launch_args(L"\"--direct\" \"-mod=foo --steam bar\"");
+        assert(p9.mode == LaunchMode::Launcher);
+        assert(p9.passthrough_args == L"\"--direct\" \"-mod=foo --steam bar\"");
+
+        // Trailing escaped backslash before closing quote preserves quote boundary.
+        const auto p10 = parse_launch_args(L"\"C:\\Games\\V3\\\\\" --direct -nolauncher");
+        assert(p10.mode == LaunchMode::Direct);
+        assert(p10.passthrough_args == L"\"C:\\Games\\V3\\\\\" -nolauncher");
+    }
+
+    // 2. Path resolution and command-line building.
+    {
+        const auto paths = resolve_launch_paths(
+            std::filesystem::path(L"D:\\SteamLibrary\\steamapps\\common\\Victoria 3\\binaries\\V3Performance\\Play.exe"));
+        assert(paths.play_dir == std::filesystem::path(L"D:\\SteamLibrary\\steamapps\\common\\Victoria 3\\binaries\\V3Performance"));
+        assert(paths.bin_dir == std::filesystem::path(L"D:\\SteamLibrary\\steamapps\\common\\Victoria 3\\binaries"));
+        assert(paths.game_root == std::filesystem::path(L"D:\\SteamLibrary\\steamapps\\common\\Victoria 3"));
+        assert(paths.victoria3_exe == std::filesystem::path(L"D:\\SteamLibrary\\steamapps\\common\\Victoria 3\\binaries\\victoria3.exe"));
+        assert(paths.version_dll == std::filesystem::path(L"D:\\SteamLibrary\\steamapps\\common\\Victoria 3\\binaries\\version.dll"));
+        assert(paths.dowser_dir == std::filesystem::path(L"D:\\SteamLibrary\\steamapps\\common\\Victoria 3\\launcher"));
+        assert(paths.dowser_exe == std::filesystem::path(L"D:\\SteamLibrary\\steamapps\\common\\Victoria 3\\launcher\\dowser.exe"));
+        assert(paths.armed_token == std::filesystem::path(L"D:\\SteamLibrary\\steamapps\\common\\Victoria 3\\binaries\\V3Performance\\.launch_armed"));
+
+        assert(build_process_cmdline(paths.victoria3_exe, L"") ==
+               L"\"D:\\SteamLibrary\\steamapps\\common\\Victoria 3\\binaries\\victoria3.exe\"");
+        assert(build_process_cmdline(paths.dowser_exe, L"-debug_mode") ==
+               L"\"D:\\SteamLibrary\\steamapps\\common\\Victoria 3\\launcher\\dowser.exe\" -debug_mode");
+
+        assert(is_victoria3_basename(L"victoria3.exe"));
+        assert(is_victoria3_basename(L"VICTORIA3.EXE"));
+        assert(!is_victoria3_basename(L"dowser.exe"));
+        assert(!is_victoria3_basename(L"crashreporter.exe"));
+    }
+
+    // 3. FILETIME -> Unix seconds conversion & .launch_armed serialize/parse/expiry/future-skew.
+    {
+        assert(filetime_to_unix_sec(0ULL) == 0);
+        assert(filetime_to_unix_sec(116444736000000000ULL) == 0);
+        assert(filetime_to_unix_sec(116444736000000000ULL + 1700000000ULL * 10000000ULL) == 1700000000LL);
+
+        assert(serialize_armed_token(0).empty());
+        assert(serialize_armed_token(-10).empty());
+
+        const std::int64_t t0 = 1766700000LL;
+        const std::string tok = serialize_armed_token(t0);
+        assert(tok == "v3perf_armed=1\nutc_sec=1766700000\n");
+
+        std::int64_t parsed_sec = 0;
+        assert(parse_armed_token(tok, parsed_sec) && parsed_sec == t0);
+        assert(parse_armed_token("v3perf_armed=1\r\nutc_sec=1766700000\r\n", parsed_sec) &&
+               parsed_sec == t0);
+
+        // Corrupt / malformed token rejection.
+        assert(!parse_armed_token("", parsed_sec));
+        assert(!parse_armed_token("v3perf_armed=0\nutc_sec=1766700000\n", parsed_sec));
+        assert(!parse_armed_token("v3perf_armed=1\nutc_sec=0\n", parsed_sec));
+        assert(!parse_armed_token("v3perf_armed=1\nutc_sec=-5\n", parsed_sec));
+        assert(!parse_armed_token("v3perf_armed=1\nutc_sec=1766700000abc\n", parsed_sec));
+        assert(!parse_armed_token("v3perf_armed=1\nutc_sec=99999999999999999999\n", parsed_sec));
+        assert(!parse_armed_token("garbage", parsed_sec));
+
+        // Expiry & future-skew boundaries (0 <= now - token <= 900).
+        assert(is_armed_token_valid(t0, t0));
+        assert(is_armed_token_valid(t0, t0 + 1));
+        assert(is_armed_token_valid(t0, t0 + kArmedWindowSec));
+        assert(!is_armed_token_valid(t0, t0 + kArmedWindowSec + 1));  // Expired
+        assert(!is_armed_token_valid(t0, t0 - 1));                    // Future skew rejected
+        assert(!is_armed_token_valid(0, t0));
+        assert(!is_armed_token_valid(t0, 0));
+    }
+
+    std::puts("play_test: CLI parsing, paths, FILETIME, .launch_armed token/expiry/skew OK");
+    return 0;
+}

@@ -117,7 +117,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
         }
         if ((sample_tick++ % 10u) == 0u && mode != v3::feature::memory_only) {
             if (!logged_astar_fb && (mode & v3::feature::astar_fast)) {
-                unsigned long long extra[38]{};
+                unsigned long long extra[43]{};
                 V3ExtraStats(extra);
                 if (extra[13] > 0) {
                     char wbuf[128]{};
@@ -151,7 +151,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
                              GetTickCount64(), static_cast<void*>(GetModuleHandleW(nullptr)),
                              active, ready, values[0], values[1], values[2]);
                 if (mode) {
-                    unsigned long long counters[61]{};
+                    unsigned long long counters[66]{};
                     V3TaskStats(counters);
                     V3CommitSnapshot(counters + 19);
                     V3ExtraStats(counters + 23);

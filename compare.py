@@ -22,33 +22,35 @@ def engine_proof(meta, records):
     if not records or int(records[0][0]) != meta['pid']:
         raise ValueError('Missing engine evidence or PID mismatch')
     retired_bits = ((1 << 47) | (1 << 48) | (1 << 51) | (1 << 56) |
-                    (1 << 57) | (1 << 59) | (1 << 61))
+                    (1 << 57) | (1 << 59))
     if not mode:
         valid_sizes = (8,)
+    elif mode >> 61:
+        valid_sizes = (92,) if (mode & retired_bits) else (75, 92)
     elif mode >> 60:
-        valid_sizes = (92,) if (mode & retired_bits) else (70, 92)
+        valid_sizes = (92,) if (mode & retired_bits) else (70, 75, 92)
     elif mode >> 58:
-        valid_sizes = (84, 92) if (mode & retired_bits) else (70, 84, 92)
+        valid_sizes = (84, 92) if (mode & retired_bits) else (70, 75, 84, 92)
     elif mode >> 57:
         valid_sizes = (76, 84, 92)
     elif mode >> 55:
-        valid_sizes = (74, 76, 84, 92) if (mode & retired_bits) else (70, 74, 76, 84, 92)
+        valid_sizes = (74, 76, 84, 92) if (mode & retired_bits) else (70, 74, 75, 76, 84, 92)
     elif mode >> 53:
-        valid_sizes = (66, 74, 76, 84, 92) if (mode & retired_bits) else (66, 70, 74, 76, 84, 92)
+        valid_sizes = (66, 74, 76, 84, 92) if (mode & retired_bits) else (66, 70, 74, 75, 76, 84, 92)
     elif mode >> 50:
-        valid_sizes = (62, 66, 74, 76, 84, 92) if (mode & retired_bits) else (62, 66, 70, 74, 76, 84, 92)
+        valid_sizes = (62, 66, 74, 76, 84, 92) if (mode & retired_bits) else (62, 66, 70, 74, 75, 76, 84, 92)
     elif mode >> 46:
-        valid_sizes = (56, 62, 66, 74, 76, 84, 92) if (mode & retired_bits) else (56, 62, 66, 70, 74, 76, 84, 92)
+        valid_sizes = (56, 62, 66, 74, 76, 84, 92) if (mode & retired_bits) else (56, 62, 66, 70, 74, 75, 76, 84, 92)
     elif mode >> 45:
-        valid_sizes = (48, 56, 62, 66, 70, 74, 76, 84, 92)
+        valid_sizes = (48, 56, 62, 66, 70, 74, 75, 76, 84, 92)
     elif mode >> 43:
-        valid_sizes = (47, 48, 56, 62, 66, 70, 74, 76, 84, 92)
+        valid_sizes = (47, 48, 56, 62, 66, 70, 74, 75, 76, 84, 92)
     elif mode >> 38:
-        valid_sizes = (44, 47, 48, 56, 62, 66, 70, 74, 76, 84, 92)
+        valid_sizes = (44, 47, 48, 56, 62, 66, 70, 74, 75, 76, 84, 92)
     elif mode >> 32:
-        valid_sizes = (38, 44, 47, 48, 56, 62, 66, 70, 74, 76, 84, 92)
+        valid_sizes = (38, 44, 47, 48, 56, 62, 66, 70, 74, 75, 76, 84, 92)
     else:
-        valid_sizes = (32, 38, 44, 47, 48, 56, 62, 66, 70, 74, 76, 84, 92)
+        valid_sizes = (32, 38, 44, 47, 48, 56, 62, 66, 70, 74, 75, 76, 84, 92)
     if any(len(r) not in valid_sizes or int(r[0]) != meta['pid'] for r in records):
         raise ValueError('Missing engine evidence or PID mismatch')
     last = records[-1]
@@ -130,8 +132,8 @@ def engine_proof(meta, records):
             out['direct_lookups'] = int(last[47])
             if (mode & (1 << 45)) and not (mode & (1 << 47)) and out['direct_lookups'] <= 0:
                 raise ValueError('Migration direct lookup not verified')
-        if len(last) == 70:
-            # Compact post-prune layout: 8 promoted winners only (bits 49,50,52,53,54,55,58,60).
+        if len(last) in (70, 75):
+            # Compact post-prune layout: 8 promoted winners (70 cols) + bit 61 queue_eval_fast (75 cols).
             out.update(trade_treaty_hits=int(last[48]), trade_cap_hits=int(last[49]),
                        mc_states=int(last[50]), mc_fallbacks=int(last[51]),
                        mc_moves=int(last[52]), mc_ef070=int(last[53]),
@@ -158,6 +160,13 @@ def engine_proof(meta, records):
             if mode & (1 << 60) and (out['pop_ig_hits'] + out['pop_ig_fb'] +
                                      out['pop_mov_hits'] + out['pop_mov_fb']) <= 0:
                 raise ValueError('Pop set fast path not verified')
+            if len(last) == 75:
+                out.update(qev_o1_hits=int(last[70]), qev_owner_scans=int(last[71]),
+                           qev_dda_memo_hits=int(last[72]), qev_1867_hits=int(last[73]),
+                           qev_valid_flips=int(last[74]))
+                if mode & (1 << 61) and (out['qev_o1_hits'] + out['qev_owner_scans'] +
+                                         out['qev_dda_memo_hits'] + out['qev_1867_hits']) <= 0:
+                    raise ValueError('Queue eval fast path not verified')
             return out
         if len(last) >= 56:
             out.update(m1_hits=int(last[48]), m1_fallbacks=int(last[49]),
