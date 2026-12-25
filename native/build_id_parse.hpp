@@ -9,7 +9,7 @@
 
 namespace v3::diag {
 
-constexpr const char* kPatchVersion = "v0.3.2-dev";
+constexpr const char* kPatchVersion = "v0.4.0";
 constexpr uint64_t kExpectedExeSize = 100431480ULL;
 constexpr const char* kExpectedExeSha256 =
     "e7fe351a1428a6fc402c3c3369e682671a3483c76cebc1969df50c84e8056a25";

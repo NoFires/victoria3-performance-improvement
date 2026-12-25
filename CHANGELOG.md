@@ -4,7 +4,10 @@ All notable changes to **V3 Performance** are documented in this file.
 
 ## [Unreleased]
 
+## [v0.4.0] - 2026-12-26
+
 ### Added
+- 新增 8 项默认优化，涵盖地区贸易、经济迁移、五速节奏、界面刷新、政治运动评估、市场商品计算、补给寻路和人口集合操作。默认启用的优化共 26 项。详见 [实测结果](RESULTS.md)。
 - **游戏运行期崩溃与状态诊断日志**（[native/runtime_diag.hpp](native/runtime_diag.hpp)、[native/engine.cpp](native/engine.cpp)）：
   - 全栈缓冲、零堆分配崩溃落盘：通过仅观察己方 5 个模块/调用栈的致命硬件异常 VEH + 链式 `SetUnhandledExceptionFilter`（绝不吞掉原版崩溃流程），发生闪退时自动在 `v3perf_error.log` 记录异常码、读写/执行违规地址、`module+RVA`、关键寄存器、16 帧调用栈以及崩溃瞬间的优化计数快照。
   - 启动生效快照与去重异常告警：挂钩成功后记录一次 `session_active`（`mode`、物理核数、`mimalloc_opts`、`launcher-settings.json` 版本），运行期首次检测到 `mimalloc` 选项异常、物理核调度持续归零或 `astar_fast` 回退时单次记录告警，热路径零 I/O。
@@ -49,6 +52,7 @@ All notable changes to **V3 Performance** are documented in this file.
 - 初始发布，面向 Victoria 3 `1.15.3`（Windows x64）提供 `version.dll` 转发引导、`Play.exe` 启动器、物理核首选调度、mimalloc 按需提交配置、`smart_pace` 等 11 项核心优化。
 - 许可证切换为 `MITNC-1.0`（MIT + NO CLAUDE License）。
 
+[v0.4.0]: https://github.com/NoFires/victoria3-performance-improvement/compare/v0.3.1...v0.4.0
 [v0.3.1]: https://github.com/NoFires/victoria3-performance-improvement/compare/v0.3.0...v0.3.1
 [v0.3.0]: https://github.com/NoFires/victoria3-performance-improvement/compare/v0.2.0...v0.3.0
 [v0.2.0]: https://github.com/NoFires/victoria3-performance-improvement/compare/v0.1.0...v0.2.0
