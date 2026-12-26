@@ -2,6 +2,7 @@
 #include "diag_log.hpp"
 #include "runtime_diag.hpp"
 #include "scheduling/features.hpp"
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -50,6 +51,11 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
 }
 
 extern "C" __declspec(dllexport) void WINAPI V3Run() {
+    // All entry points resolve this same DLL. Even a duplicate load must not
+    // initialize the task hooks or start a second scheduler loop.
+    static std::atomic_flag started = ATOMIC_FLAG_INIT;
+    if (started.test_and_set(std::memory_order_relaxed)) return;
+
     wchar_t exe[32768]{};
     auto n = GetModuleFileNameW(nullptr, exe, 32768);
     if (!n || n >= 32768) return;
