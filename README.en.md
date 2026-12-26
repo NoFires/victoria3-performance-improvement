@@ -51,7 +51,7 @@ The patch runs in memory and leaves existing game files and saves intact. If the
 1. Confirm that you have **Victoria 3 1.15.3 on Steam for Windows x64**.
 2. Download `V3Performance-*-win64-v3-1.15.3.zip` from [Releases](https://github.com/NoFires/victoria3-performance-improvement/releases). Check the archive against the same release’s `SHA256SUMS.txt`.
 3. Extract `version.dll` and the entire `V3Performance` folder directly into `Victoria 3\binaries\`. Avoid an extra folder level. If another plugin owns `version.dll`, do not overwrite it.
-4. Keep Steam running. Open `V3Performance\Play.exe`, choose your mod playset in the Paradox launcher and start the game.
+4. Keep Steam running and open `V3Performance\Play.exe`. If the Paradox launcher appears, choose your playset and start the game within 15 minutes.
 
 ```text
 Victoria 3\binaries\
@@ -70,8 +70,9 @@ Victoria 3\binaries\
 
 | Action | How |
 |---|---|
-| Skip the launcher | Run `Play.exe --direct` or `Play.exe --quick`. The active playset stays selected. Additional game arguments such as `-continuelastsave` are forwarded. |
-| Activate through Steam | Run `Play.exe --steam`. |
+| Launch through Steam | The current source build uses Steam when you run `Play.exe` without arguments. Release `v0.4.2` opens the Paradox launcher directly by default. Use `Play.exe --steam` on either build to write a one-time 15-minute token and request launch via `steam://rungameid/529340`. |
+| Skip the launcher | `Play.exe --direct` and `Play.exe --quick` start `victoria3.exe` with the existing mod configuration. Append game arguments as in `Play.exe --direct -continuelastsave`. |
+| Pass arguments | In the current source build, arguments without a mode flag go to `launcher\dowser.exe`. Use `--launcher` or `--dowser` to select it explicitly. The fixed Steam link takes no arguments. With `--steam` and extra arguments, choose direct launch with those arguments or cancel. |
 | Temporarily disable | Launch from your Steam library without running `Play.exe`. If you opened the launcher through the patch but never started the game, close it and let the one-use token expire. It lasts 15 minutes from creation. |
 | Uninstall | Exit the game and remove only the patch’s `version.dll` and `V3Performance` folder. For source deployments, see [uninstall instructions](CONTRIBUTING.en.md#build-and-deploy). |
 
@@ -84,7 +85,7 @@ Open `V3Performance\v3perf_error.log` or, if the game folder is unwritable, `%TE
 | Game executable missing | Check that `victoria3.exe` sits one directory above `Play.exe`. |
 | Size or hash mismatch | Confirm the Steam build is 1.15.3. |
 | DLL missing or blocked, including `0xc0e90002` | Verify the archive and check Windows Security’s protection history. |
-| Launcher closes immediately | Try `Play.exe --direct`. Since v0.4.2, the launcher can also offer this fallback. |
+| No game or launcher after a Steam request | `ok_steam_uri` only confirms Windows accepted the request. Check that the game is not already starting before trying `Play.exe --direct`. The current source build also supports `Play.exe --launcher`. |
 | Hook failure | Check for competing overlays or other injected modules. |
 
 See the [full troubleshooting guide](docs/en/TROUBLESHOOTING.md). To [report a problem](https://github.com/NoFires/victoria3-performance-improvement/issues/new?template=bug_report.md), include the time, steps to reproduce and a redacted log excerpt. Mention if no log was created.

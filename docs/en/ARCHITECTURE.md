@@ -26,18 +26,24 @@ The release adds seven files under `<Victoria 3>\binaries\`. It leaves the origi
 
 ```mermaid
 flowchart TD
-    A["Play.exe"] -->|"Check five DLLs, PE headers, SHA-256 and Windows loading policy"| B["Set MIMALLOC_* and V3PERF_ACTIVE=1"]
-    B -->|"--direct or --quick"| D["Start victoria3.exe directly"]
-    B -->|"Default or --steam"| T["Set Steam app variables and try to write a 900-second .launch_armed token"]
-    T -->|"Default"| C["Start launcher/dowser.exe and monitor for early exit"]
-    T -->|"--steam with token"| E["ShellExecute steam://rungameid/529340"]
-    C -->|"Missing dowser and token available"| E
-    C -->|"Launch failure or early exit without a live launcher or game"| F["Offer direct launch in a bilingual dialog"]
+    A["Play.exe parses arguments and checks the game and five DLLs"] --> B{"Launch route"}
+    B -->|"No arguments or --steam alone"| T["Write a 900-second .launch_armed token"]
+    B -->|"--steam with arguments"| F["Launch directly with arguments or cancel"]
+    T -->|"Token written"| E["ShellExecuteW requests steam://rungameid/529340"]
+    T -->|"Write failed"| F
+    E -->|"Request failed, attempt token cleanup"| F
+    B -->|"--direct or --quick"| D["Set activation and allocator variables, start victoria3.exe with arguments"]
+    B -->|"--launcher, --dowser or arguments without a mode"| C{"Is dowser.exe present?"}
+    C -->|"Yes"| LCH["Prepare the child environment, try to write a token, start dowser.exe with arguments"]
+    C -->|"No, without arguments"| T
+    C -->|"No, with arguments"| F
+    LCH -->|"Creation or early exit check failed"| F
     F -->|"Accept"| D
-    C --> G["victoria3.exe loads the local version.dll"]
+    LCH -->|"If the launcher starts the game"| G["victoria3.exe loads the local version.dll"]
     D --> G
-    E --> G
-    G --> H{"DllMain sees V3PERF_ACTIVE=1 or a token file?"}
+    E -->|"If Steam starts the game"| G
+    S["Launch from Steam library"] --> G
+    G --> H{"V3PERF_ACTIVE=1, or unset with a token file?"}
     H -->|"No"| I["Forward 17 Windows version APIs only"]
     H -->|"Yes"| J["CreateThread runs StartPerformance outside the loader lock"]
     J -->|"No inherited activation and invalid token"| I
@@ -46,12 +52,18 @@ flowchart TD
     K -->|"Monitor once per second"| M["V3ScheduleSample and V3MemorySnapshot. Check alerts and activity in player sessions."]
 ```
 
+The current build recognizes unquoted mode flags without regard to case. The last mode flag wins. Other arguments, including `--help`, retain their order. Release `v0.4.2` starts `dowser.exe` by default.
+
+Before creating a game or `dowser.exe` process, `Play.exe` sets `V3PERF_ACTIVE=1` and three `MIMALLOC_*` variables. It temporarily supplies missing `SteamAppId` and `SteamGameId` values only when creating `dowser.exe`. It watches for an exit for up to five seconds. A nonzero exit offers direct launch. A zero exit triggers a check for a running launcher or game for up to three more seconds. If the token write fails, `dowser.exe` can still start, but an existing launcher may miss the environment changes. Before offering direct launch, `Play.exe` tries to remove any token it wrote for this attempt.
+
+Steam URI requests are asynchronous. `ok_steam_uri` only confirms Windows accepted the request. Activation relies on the one-time token. The launcher and Steam services may still be unavailable.
+
 ### 1.2 Module responsibilities and constraints
 
 | Module | Source | Behavior |
 |---|---|---|
-| `Play.exe` | `native/play.cpp`, `native/play_launch.hpp` | No static import of `V3Memory.dll` or separate MinGW runtime. Uses `CRYPT32.dll`, `KERNEL32.dll`, `USER32.dll` and UCRT. Sets `MIMALLOC_EAGER_COMMIT=0`, `MIMALLOC_DECOMMIT_DELAY=10` and `MIMALLOC_SEGMENT_DECOMMIT_DELAY=100`. Opens `version.dll` and four core DLLs, verifies nonzero sizes up to 64 MiB and x64 PE headers, computes SHA-256 with `CryptHashCertificate2` and checks `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)`. Reports possible Windows 11 Smart App Control blocks (Win32 `4551` / `0xC0E90002` and `577`) in English and Chinese. Waits up to 5 seconds for `dowser.exe` to exit, then checks for a surviving launcher or game for up to 3 seconds. Direct mode inherits activation without creating a token. |
-| `version.dll` | `native/bootstrap/version.cpp` | Forwards 17 exports to `%SystemRoot%\System32\version.dll`. Under the loader lock, `DllMain` checks activation with stack buffers, `GetEnvironmentVariableW` and `GetFileAttributesW`. Avoid heap allocation, CRT locks, file opens and `LoadLibrary` here. Outside the lock, `StartPerformance` removes any leftover token on inherited activation or reads, deletes and validates the one-shot token. An invalid token logs `reason=armed_token_invalid_or_expired`. On success the worker sets `V3PERF_ACTIVATE_VIA` to `env` or `token`, pins the proxy with `GET_MODULE_HANDLE_EX_FLAG_PIN` and loads `V3Performance.dll`. |
+| `Play.exe` | `native/play.cpp`, `native/play_launch.hpp` | No static import of `V3Memory.dll` or a separate MinGW runtime. Checks the game build, x64 PE headers and nonzero sizes up to 64 MiB for `version.dll` and the four core DLLs. Computes SHA-256 with `CryptHashCertificate2` and checks loading policy with `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)`. Reports possible Smart App Control blocks (Win32 `4551` / `0xC0E90002` and `577`) in English and Chinese. |
+| `version.dll` | `native/bootstrap/version.cpp` | Forwards 17 exports to `%SystemRoot%\System32\version.dll`. `DllMain` checks activation and token presence using stack buffers. An explicit `0` skips activation. Avoid heap allocation, CRT locks, file opens and `LoadLibrary` here. Outside the loader lock, `StartPerformance` tries to consume `.launch_armed` and logs `armed_token_invalid_or_expired` for an invalid token. Token activation fills in missing `MIMALLOC_*` variables. The allocator may already have initialized, so check `mimalloc_opts`. The worker sets `V3PERF_ACTIVATE_VIA` to `env` or `token`, pins the proxy with `GET_MODULE_HANDLE_EX_FLAG_PIN` and loads `V3Performance.dll`. |
 | `V3Performance.dll` | `native/engine.cpp`, `native/build_id*.hpp`, `native/runtime_diag.hpp`, `native/diag_log.hpp` | Checks the size and SHA-256 of `victoria3.exe`, installs vectored and unhandled exception handlers (VEH/UEF), and invokes `V3StartTasks` outside memory-only mode. Samples CPU topology and memory every second. Player sessions also check for pending alerts each second and activity every 60 seconds. `DLL_PROCESS_DETACH` triggers `session_exit`. |
 | `V3TaskQueue.dll` | `native/scheduling/tasks.cpp` and subsystem implementations | Checks `v3::feature::valid(mode)` and verifies machine-code signatures, typically 24 bytes, before `MH_CreateHook`. Core preparation failure rolls back the batch with `MH_Uninitialize()`. `mp_gui_diag::prepare` skips individual failed diagnostic sites. `MH_EnableHook(MH_ALL_HOOKS)` activates the batch. Exports `V3StartTasks`, `V3TaskStats(19)`, `V3ExtraStats(43)`, `V3FormatDiagSummary` and `V3HasPendingDiagAlert`. |
 | `V3Scheduler.dll` | `native/scheduling/worker.cpp`, `topology.hpp` | Reads `GetProcessDefaultCpuSets` and `GetSystemCpuSetInformation`. Uses recent per-thread CPU cycle deltas to give active workers `SetThreadIdealProcessorEx` hints. Leaves hard affinity masks and explicit thread CPU sets unchanged. |
@@ -156,7 +168,7 @@ Other switches outside the default mask include `batch` (0–1), `pool` (3), `gr
 
 | Area | Test targets | Count | Coverage |
 |---|---|---:|---|
-| Launcher and diagnostics | `build_id_test`, `mp_gui_diag_test`, `play_test` | 3 | PE parsing, counter formatting including all 43 extra slots, v0.4.2 snapshots, pause exclusion from first 14 and slowest 8 days, FNV deduplication, `\Users\<user>\` redaction, eight-thread concurrency, `.launch_armed` and clock skew, `dowser` fallback and Smart App Control errors |
+| Launcher and diagnostics | `build_id_test`, `mp_gui_diag_test`, `play_test` | 3 | PE parsing, counter formatting including all 43 extra slots, v0.4.2 snapshots, pause exclusion from first 14 and slowest 8 days, FNV deduplication, `\Users\<user>\` redaction, eight-thread concurrency, `.launch_armed` and clock skew, default Steam and `--direct`/`--launcher` argument parsing, `dowser` fallback and Smart App Control errors |
 | Scheduling, waiting and pacing | `scheduler_test`, `queue_test`, `pace_test`, `wait_test` | 4 | CPU set ordering, `feature::valid()` exclusions, `player` mask, 96-hour grace period, adaptive pacing and calibrated waits |
 | Map and UI | `diorama_opt_test`, `marker_diff_test`, `military_cache_test`, `gui_update_fast_test` | 4 | Same-frame restoration at close zoom, marker differences, 2,048-slot TLS cache invalidation, widget traversal skipping and `0x4bc` stamps |
 | AI and paths | `ai_fast_test`, `astar_fast_test`, `supply_astar_fast_test` | 3 | Bit-exact `isqrt` boundaries, A* open sets and fallback, both supply searches and `UpdateAI` caches |

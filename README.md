@@ -61,7 +61,7 @@ Victoria 3\binaries\
 ├── victoria3.exe
 ├── version.dll
 └── V3Performance\
-    ├── Play.exe               <-- 保持 Steam 运行，双击此文件打开原版启动器并启用优化
+    ├── Play.exe               <-- 保持 Steam 运行，双击此文件启动
     ├── V3Performance.dll
     ├── V3Scheduler.dll
     ├── V3TaskQueue.dll
@@ -73,10 +73,10 @@ Victoria 3\binaries\
 > 请勿多套一层压缩包文件夹（例如 `Victoria 3\binaries\V3Performance-v0.3.1-...\V3Performance\Play.exe`），否则 `Play.exe` 无法在上级目录定位 `victoria3.exe`。请勿与其他同样占用 `binaries\version.dll` 的注入插件同时安装。
 
 **日常使用与卸载**
-- **正常启动**：保持 Steam 运行，双击 `Play.exe` 打开原版启动器，选择 Mod 播放集后开始游戏。
-- **跳过启动器**：运行 `Play.exe --direct` 或 `Play.exe --quick`，沿用当前 Mod 配置。可追加 `-continuelastsave`、`-debug_mode` 等游戏参数。
-- **通过 Steam 协议启用补丁**：运行 `Play.exe --steam`。
-- **启动自检**：从 `v0.4.2` 起，`Play.exe` 会检查所需 DLL。启动器异常退出或未打开时，可在弹窗中选择直接启动游戏。
+- **正常启动**。保持 Steam 运行，双击 `Play.exe`。当前源码构建会写入一次性凭证，并用 `steam://rungameid/529340` 请求 Steam 启动游戏。若出现 Paradox 启动器，请选择播放集，在 15 分钟内进入游戏。`v0.4.2` 发布包默认直接调用启动器，两版均可用 `Play.exe --steam` 走 Steam。
+- **跳过启动器**。`Play.exe --direct` 或 `Play.exe --quick` 直接启动 `victoria3.exe`，沿用已有 Mod 配置。游戏参数跟在后面，例如 `Play.exe --direct -continuelastsave`。
+- **带参数启动**。当前源码构建中，未指定模式的参数会传给 `launcher\dowser.exe`，也可用 `--launcher` 或 `--dowser` 显式选择它。固定 Steam 链接不传参。若 `--steam` 后还有参数，弹窗可选择保留参数直启游戏或取消。
+- **启动自检**：`Play.exe` 启动前会检查全部 5 个所需 DLL（含 Windows 11 智能应用控制识别）。
 - **临时停用**：不运行 `Play.exe`，直接从 Steam 库启动游戏。若刚用 `Play.exe` 打开启动器却未进入游戏，请先关闭启动器，等一次性启动凭证过期后再从 Steam 启动（凭证自生成起有效 15 分钟）。
 - **彻底卸载**：关闭游戏后删除 `binaries\version.dll` 与 `binaries\V3Performance\` 即可（源码构建用户可执行 `./deploy.ps1 -Uninstall`）。
 
@@ -96,7 +96,7 @@ Victoria 3\binaries\
 | `size_mismatch` / `sha256_mismatch` | 本机 `victoria3.exe` 与 Steam 正版 `1.15.3` 不一致（如其他小版本、测试分支、非 Steam 版或已改写 EXE）。 |
 | `open_failed` / `hash_failed` | 检查 `victoria3.exe` 的读取权限和文件占用情况，关闭占用程序后重试。 |
 | `prepare_*` / `mh_*` | 游戏启动后运行时签名校验或钩子挂载失败，可能与其他注入工具/覆盖层冲突。 |
-| 启动器异常退出 / 未弹出窗口 | `v0.4.2` 起 `Play.exe` 会在检测异常后自动弹窗提供「一键跳过启动器直接启动游戏」选项（也可手动运行 `Play.exe --direct`），并将退出码写入 `v3perf_error.log`。 |
+| Steam 请求后没有出现游戏或启动器 | `ok_steam_uri` 只表示系统接收了请求。先确认没有游戏在启动，再试 `Play.exe --direct`。当前源码构建也可用 `Play.exe --launcher`。 |
 
 参阅[详细排错指南](docs/TROUBLESHOOTING.md)。如果仍无法解决，请在 [GitHub Issues](https://github.com/NoFires/victoria3-performance-improvement/issues/new?template=bug_report.md) 描述复现步骤，附上发生时间和脱敏后的相关日志片段。未生成日志时请注明。
 
@@ -112,7 +112,7 @@ Victoria 3\binaries\
 <details>
 <summary><b>弹窗报「V3Memory.dll 没有被指定在 Windows 上运行（0xc0e90002）」或双击 Play.exe 没反应怎么办？</b></summary>
 
-先检查解压目录和 DLL 是否完整，再查看[日志中的错误原因](#报错排查与日志反馈)。`0xc0e90002` 通常与 Windows 11 智能应用控制有关。如果只有 Paradox 启动器无法打开，可以运行 `Play.exe --direct`。
+先检查解压目录和 DLL 是否完整，再查看[日志中的错误原因](#报错排查与日志反馈)。`0xc0e90002` 通常与 Windows 11 智能应用控制有关。若启动失败且弹窗提供直启选项，可选择直接启动，或运行 `Play.exe --direct`。
 
 </details>
 
@@ -175,8 +175,8 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。当前版
 
 | 文件 | 作用 |
 |---|---|
-| `version.dll` | 转发系统 17 个版本查询导出；仅在通过 `Play.exe` 启动 `victoria3.exe` 时加载优化模块 |
-| `V3Performance/Play.exe` | 零外部 DLL 静态依赖；启动前预检全部 5 个 DLL（含 Smart App Control 识别）、校验游戏版本、配置 mimalloc 环境变量并默认打开原版启动器（异常自动弹窗一键直启，支持 `--direct` / `--quick` / `--steam`，失败自动生成 `v3perf_error.log`） |
+| `version.dll` | 转发 17 个系统版本查询导出。按游戏继承的激活标记或有效的一次性凭证加载优化模块 |
+| `V3Performance/Play.exe` | 校验游戏版本和 5 个 DLL，按启动模式请求 Steam、调用 Paradox 启动器或直启游戏 |
 | `V3Performance/V3Performance.dll` | 二次校验游戏版本、启用 27 项优化特性并协调采样调度 |
 | `V3Performance/V3Scheduler.dll` | 动态匹配活跃线程与物理核心（Windows 首选处理器提示） |
 | `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验与 27 项核心引擎/渲染优化实现 |

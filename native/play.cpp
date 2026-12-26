@@ -184,11 +184,9 @@ std::int64_t current_utc_sec() noexcept {
     return v3::play_launch::filetime_to_unix_sec(u.QuadPart);
 }
 
-void set_env_if_unset(const wchar_t* name, const wchar_t* value) {
-    if (GetEnvironmentVariableW(name, nullptr, 0) == 0 &&
-        GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
-        SetEnvironmentVariableW(name, value);
-    }
+bool set_env_if_unset(const wchar_t* name, const wchar_t* value) {
+    return GetEnvironmentVariableW(name, nullptr, 0) == 0 &&
+           GetLastError() == ERROR_ENVVAR_NOT_FOUND && SetEnvironmentVariableW(name, value);
 }
 
 bool write_file_exact(const std::wstring& path, const std::string& data, DWORD& out_err) {
@@ -350,6 +348,24 @@ void report_and_show(const std::wstring& log_dir,
     MessageBoxW(nullptr, msg.c_str(), L"V3 Performance", MB_ICONERROR);
 }
 
+bool prepare_child_env(const v3::play_launch::LaunchPaths& paths, v3::play_launch::LaunchMode mode) {
+    if (!prepare_memory_env()) {
+        const DWORD err = GetLastError();
+        report_and_show(paths.play_dir.wstring(), "prepare_memory_failed", err, build_env_context(paths, mode),
+                        L"初始化 mimalloc 内存环境变量失败。",
+                        L"Failed to initialize mimalloc environment variables.");
+        return false;
+    }
+    if (!SetEnvironmentVariableW(L"V3PERF_ACTIVE", L"1")) {
+        const DWORD err = GetLastError();
+        report_and_show(paths.play_dir.wstring(), "set_active_env_failed", err, build_env_context(paths, mode),
+                        L"设置启动环境变量 V3PERF_ACTIVE 失败。",
+                        L"Failed to set V3PERF_ACTIVE environment variable.");
+        return false;
+    }
+    return true;
+}
+
 int launch_direct_game(const v3::play_launch::LaunchPaths& paths,
                        std::wstring_view passthrough_args,
                        const STARTUPINFOW& start,
@@ -363,6 +379,7 @@ int launch_direct_game(const v3::play_launch::LaunchPaths& paths,
     }
     std::wstring cmd = v3::play_launch::build_process_cmdline(paths.victoria3_exe, passthrough_args);
     PROCESS_INFORMATION child{};
+    if (!prepare_child_env(paths, v3::play_launch::LaunchMode::Direct)) return 1;
     if (!CreateProcessW(paths.victoria3_exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0,
                         nullptr, paths.bin_dir.c_str(), const_cast<LPSTARTUPINFOW>(&start), &child)) {
         const DWORD err = GetLastError();
@@ -389,22 +406,42 @@ int offer_direct_fallback_prompt(const v3::play_launch::LaunchPaths& paths,
                                  uint64_t ver_size,
                                  const std::wstring& log_path,
                                  const std::wstring& cause_zh,
-                                 const std::wstring& cause_en) {
+                                 const std::wstring& cause_en,
+                                 bool from_steam = false) {
+    const std::wstring header_zh = from_steam
+        ? L"无法通过 Steam 启动游戏。"
+        : L"Paradox 启动器未能正常打开。";
+    const std::wstring skip_zh = from_steam
+        ? L"是否跳过 Steam，直接启动游戏（保留当前已启用 Mod 与全部性能优化）？"
+        : L"是否跳过启动器，直接启动游戏（保留当前已启用 Mod 与全部性能优化）？";
+    const std::wstring header_en = from_steam
+        ? L"Could not launch Victoria 3 via Steam."
+        : L"Paradox Launcher did not start normally.";
+    const std::wstring skip_en = from_steam
+        ? L"Skip Steam and start Victoria 3 directly (keeps your active mod playset and all optimizations)?"
+        : L"Skip the launcher and start Victoria 3 directly (keeps your active mod playset and all optimizations)?";
     std::wstring msg =
-        L"Paradox 启动器未能正常打开。\n" + cause_zh +
-        L"\n\n是否跳过启动器，直接启动游戏（保留当前已启用 Mod 与全部性能优化）？\n"
+        header_zh + L"\n" + cause_zh +
+        L"\n\n" + skip_zh + L"\n"
         L"• 点击 [是(Y)]：直接启动 victoria3.exe\n"
-        L"• 点击 [否(N)]：取消\n\n"
-        L"Paradox Launcher did not start normally.\n" + cause_en +
-        L"\n\nSkip the launcher and start Victoria 3 directly (keeps your active mod playset and all optimizations)?\n"
+        L"• 点击 [否(N)]：取消\n\n" +
+        header_en + L"\n" + cause_en +
+        L"\n\n" + skip_en + L"\n"
         L"• [Yes]: Launch victoria3.exe directly\n"
         L"• [No]: Cancel";
     if (!log_path.empty()) {
         msg += L"\n\n诊断日志 / Log:\n" + log_path;
     }
+    if (token_written && !DeleteFileW(paths.armed_token.c_str())) {
+        const DWORD err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+            v3::diag::append_error_log(paths.play_dir.wstring(), "play_exe", "armed_token_cleanup_failed", err, "");
+            msg += L"\n\n未能清除启动凭证，15 分钟内再次启动游戏可能仍会启用优化。"
+                   L"\nCould not remove the activation token. Another launch within 15 minutes may enable optimizations.";
+        }
+    }
     const int choice = MessageBoxW(nullptr, msg.c_str(), L"V3 Performance",
                                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON1);
-    if (token_written) DeleteFileW(paths.armed_token.c_str());
     if (choice == IDYES) {
         if (!has_test_trace) {
             v3::diag::append_error_log(paths.play_dir.wstring(), "play_exe",
@@ -513,23 +550,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR arguments, int show) {
         }
     }
 
-    if (!prepare_memory_env()) {
-        const DWORD err = GetLastError();
-        std::string details = build_env_context(paths, parsed.mode);
-        report_and_show(paths.play_dir.wstring(), "prepare_memory_failed", err, details,
-                        L"初始化 mimalloc 内存环境变量失败。",
-                        L"Failed to initialize mimalloc environment variables.");
-        return 1;
-    }
-    if (!SetEnvironmentVariableW(L"V3PERF_ACTIVE", L"1")) {
-        const DWORD err = GetLastError();
-        std::string details = build_env_context(paths, parsed.mode);
-        report_and_show(paths.play_dir.wstring(), "set_active_env_failed", err, details,
-                        L"设置启动环境变量 V3PERF_ACTIVE 失败。",
-                        L"Failed to set V3PERF_ACTIVE environment variable.");
-        return 1;
-    }
-
     STARTUPINFOW start{};
     start.cb = sizeof(start);
     if (show == SW_HIDE) {
@@ -539,164 +559,209 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR arguments, int show) {
 
     const bool dowser_present = file_exists(paths.dowser_exe.wstring());
 
-    // Reserved quick-launch mode (--direct / --quick): directly launch victoria3.exe.
+    // Reserved quick-launch mode (--direct / --quick): directly launch victoria3.exe
+    // (SteamAppId/SteamGameId intentionally left unset to match double-clicking victoria3.exe).
     if (parsed.mode == v3::play_launch::LaunchMode::Direct) {
         return launch_direct_game(paths, parsed.passthrough_args, start,
                                   has_test_trace, dowser_present, ver_size, "direct");
     }
 
-    // Launcher (default) and Steam modes: set Steam app env and write one-shot .launch_armed token.
-    set_env_if_unset(L"SteamAppId", v3::play_launch::kSteamAppId);
-    set_env_if_unset(L"SteamGameId", v3::play_launch::kSteamAppId);
+    // The fixed Steam URI cannot forward game arguments. Do not arm an unused launch.
+    const bool via_steam = parsed.mode == v3::play_launch::LaunchMode::Steam;
+    if (v3::play_launch::needs_argument_fallback(parsed, dowser_present)) {
+        const auto log_path = log_launch_result(
+            paths, via_steam ? "steam" : "launcher", false, 0, false,
+            is_process_name_running(L"steam.exe"), "offer_direct_fallback_with_args");
+        return offer_direct_fallback_prompt(
+            paths, parsed.passthrough_args, start, has_test_trace, dowser_present, false, ver_size, log_path,
+            via_steam ? L"Steam 启动链接无法传递游戏参数。直接启动可保留这些参数。"
+                      : L"未找到 launcher\\dowser.exe。直接启动可保留游戏参数。",
+            via_steam ? L"The Steam launch link cannot forward game arguments. Direct launch keeps them."
+                      : L"Could not find launcher\\dowser.exe. Direct launch keeps the game arguments.",
+            via_steam);
+    }
+    if (!via_steam && dowser_present && !prepare_child_env(paths, parsed.mode)) return 1;
 
+    // Default Steam mode (--steam) and backup Launcher mode (--launcher / --dowser):
+    // write one-shot 15-minute .launch_armed token before handing off.
     DWORD token_err = 0;
     const bool token_written = write_armed_token(paths.armed_token, token_err);
     const bool steam_running_before = is_process_name_running(L"steam.exe");
 
-    if (parsed.mode == v3::play_launch::LaunchMode::Launcher) {
+    if (via_steam) {
+        if (!token_written) {
+            const std::string details = build_env_context(paths, parsed.mode);
+            const std::wstring log_path = v3::diag::append_error_log(
+                paths.play_dir.wstring(), "play_exe", "write_armed_token_failed", token_err, details);
+            wchar_t detail_zh[192]{};
+            wchar_t detail_en[192]{};
+            std::swprintf(detail_zh, 192,
+                          L"（无法写入一次性启动激活凭证 V3Performance\\.launch_armed，Win32 错误 %lu / 0x%08lX）",
+                          static_cast<unsigned long>(token_err),
+                          static_cast<unsigned long>(token_err));
+            std::swprintf(detail_en, 192,
+                          L"(Failed to write one-shot activation token V3Performance\\.launch_armed: Win32 error %lu / 0x%08lX)",
+                          static_cast<unsigned long>(token_err),
+                          static_cast<unsigned long>(token_err));
+            return offer_direct_fallback_prompt(
+                paths, parsed.passthrough_args, start, has_test_trace, dowser_present,
+                false, ver_size, log_path, detail_zh, detail_en, true);
+        }
+
         if (!has_test_trace) {
-            log_launch_attempt(paths, "launcher", dowser_present, token_written,
+            log_launch_attempt(paths, "steam", dowser_present, token_written,
                                ver_size, steam_running_before);
         }
-        if (dowser_present) {
-            std::wstring cmd =
-                v3::play_launch::build_process_cmdline(paths.dowser_exe, parsed.passthrough_args);
-            PROCESS_INFORMATION child{};
-            if (CreateProcessW(paths.dowser_exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0,
-                               nullptr, paths.dowser_dir.c_str(), &start, &child)) {
-                const DWORD wait_res = WaitForSingleObject(child.hProcess, 5000);
-                const bool exited = (wait_res == WAIT_OBJECT_0);
-                DWORD exit_code = 0;
-                if (exited) GetExitCodeProcess(child.hProcess, &exit_code);
-                CloseHandle(child.hThread);
-                CloseHandle(child.hProcess);
 
-                bool launcher_alive = false;
-                if (exited && exit_code == 0) {
-                    launcher_alive = is_launcher_or_game_running();
-                    for (int poll = 0; !launcher_alive && poll < 12; ++poll) {
-                        Sleep(250);
-                        launcher_alive = is_launcher_or_game_running();
-                    }
-                }
-                const bool steam_now = is_process_name_running(L"steam.exe");
-                const auto action = v3::play_launch::decide_post_dowser_action(
-                    exited, static_cast<std::uint32_t>(exit_code), launcher_alive);
-                const char* action_str = (action == v3::play_launch::PostDowserAction::Ok)
-                    ? (exited ? "ok_launcher_alive" : "ok_dowser_running")
-                    : "offer_direct_fallback";
-                std::wstring log_path;
-                if (!has_test_trace) {
-                    log_path = log_launch_result(paths, "launcher", exited, exit_code,
-                                                 launcher_alive, steam_now, action_str);
-                }
-                if (action == v3::play_launch::PostDowserAction::Ok) {
-                    return 0;
-                }
-                wchar_t detail_zh[192]{};
-                wchar_t detail_en[192]{};
-                if (exit_code != 0) {
-                    std::swprintf(detail_zh, 192, L"（dowser.exe 异常退出，退出码 %lu / 0x%08lX）",
-                                  static_cast<unsigned long>(exit_code),
-                                  static_cast<unsigned long>(exit_code));
-                    std::swprintf(detail_en, 192, L"(dowser.exe exited with code %lu / 0x%08lX)",
-                                  static_cast<unsigned long>(exit_code),
-                                  static_cast<unsigned long>(exit_code));
-                } else {
-                    std::swprintf(detail_zh, 192,
-                                  L"（dowser.exe 已退出但未检测到 Paradox Launcher / 游戏进程）");
-                    std::swprintf(detail_en, 192,
-                                  L"(dowser.exe exited 0 but no Paradox Launcher or game process was detected)");
-                }
-                return offer_direct_fallback_prompt(
-                    paths, parsed.passthrough_args, start, has_test_trace, dowser_present,
-                    token_written, ver_size, log_path, detail_zh, detail_en);
-            }
-
-            // ANY CreateProcessW(dowser.exe) failure: log & offer direct fallback (never dead-end!).
-            const DWORD create_err = GetLastError();
-            const bool steam_now = is_process_name_running(L"steam.exe");
-            const std::wstring log_path = log_launch_result(
-                paths, "launcher", true, 0, false, steam_now,
-                "offer_direct_fallback_create_failed", create_err);
-            wchar_t detail_zh[160]{};
-            wchar_t detail_en[160]{};
-            std::swprintf(detail_zh, 160,
-                          L"（启动 launcher\\dowser.exe 失败，Win32 错误 %lu / 0x%08lX）",
-                          static_cast<unsigned long>(create_err),
-                          static_cast<unsigned long>(create_err));
-            std::swprintf(detail_en, 160,
-                          L"(CreateProcessW on launcher\\dowser.exe failed: Win32 error %lu / 0x%08lX)",
-                          static_cast<unsigned long>(create_err),
-                          static_cast<unsigned long>(create_err));
-            return offer_direct_fallback_prompt(
-                paths, parsed.passthrough_args, start, has_test_trace, dowser_present,
-                token_written, ver_size, log_path, detail_zh, detail_en);
-        }
-
-        // dowser.exe not present: attempt steam:// fallback if token written, else offer direct launch.
-        if (token_written) {
-            DWORD steam_err = 0;
-            if (launch_steam_uri(show, steam_err)) {
-                if (!has_test_trace) {
-                    log_launch_result(paths, "launcher_fallback_steam", false, 0, false,
-                                      is_process_name_running(L"steam.exe"), "ok_steam_uri");
-                }
-                return 0;
-            }
-            const std::wstring log_path = log_launch_result(
-                paths, "launcher_fallback_steam", false, 0, false,
-                is_process_name_running(L"steam.exe"), "offer_direct_fallback_steam_failed", steam_err);
-            wchar_t detail_zh[160]{};
-            wchar_t detail_en[160]{};
-            std::swprintf(detail_zh, 160,
-                          L"（未找到 dowser.exe 且 Steam 协议启动失败，Win32 错误 %lu / 0x%08lX）",
+        DWORD steam_err = 0;
+        if (!launch_steam_uri(show, steam_err)) {
+            const std::string details = build_env_context(paths, parsed.mode);
+            const std::wstring log_path = v3::diag::append_error_log(
+                paths.play_dir.wstring(), "play_exe", "steam_uri_launch_failed", steam_err, details);
+            wchar_t detail_zh[192]{};
+            wchar_t detail_en[192]{};
+            std::swprintf(detail_zh, 192,
+                          L"（通过 Steam 协议 steam://rungameid/529340 启动失败，Win32 错误 %lu / 0x%08lX）",
                           static_cast<unsigned long>(steam_err),
                           static_cast<unsigned long>(steam_err));
-            std::swprintf(detail_en, 160,
-                          L"(dowser.exe missing and Steam URI launch failed: Win32 error %lu / 0x%08lX)",
+            std::swprintf(detail_en, 192,
+                          L"(ShellExecuteW on steam://rungameid/529340 failed: Win32 error %lu / 0x%08lX)",
                           static_cast<unsigned long>(steam_err),
                           static_cast<unsigned long>(steam_err));
             return offer_direct_fallback_prompt(
                 paths, parsed.passthrough_args, start, has_test_trace, dowser_present,
-                token_written, ver_size, log_path, detail_zh, detail_en);
+                token_written, ver_size, log_path, detail_zh, detail_en, true);
         }
 
-        const std::wstring log_path = log_launch_result(
-            paths, "launcher", false, 0, false, steam_running_before,
-            "offer_direct_fallback_no_dowser_no_token", token_err);
-        return offer_direct_fallback_prompt(
-            paths, parsed.passthrough_args, start, has_test_trace, dowser_present,
-            token_written, ver_size, log_path,
-            L"（未找到 launcher\\dowser.exe 且无法写入 .launch_armed）",
-            L"(launcher\\dowser.exe missing and could not write .launch_armed)");
+        if (!has_test_trace) {
+            log_launch_result(paths, "steam", false, 0, false,
+                              is_process_name_running(L"steam.exe"),
+                              "ok_steam_uri", 0, "steam_uri_ok=1\n");
+        }
+        return 0;
     }
 
-    // Explicit --steam mode.
+    // Backup Launcher mode (--launcher / --dowser): spawn launcher\dowser.exe directly.
     if (!has_test_trace) {
-        log_launch_attempt(paths, "steam", dowser_present, token_written,
+        log_launch_attempt(paths, "launcher", dowser_present, token_written,
                            ver_size, steam_running_before);
     }
-    if (!token_written) {
-        std::string details = build_env_context(paths, parsed.mode);
-        report_and_show(paths.play_dir.wstring(), "write_armed_token_failed", token_err, details,
-                        L"无法写入一次性启动激活凭证 V3Performance\\.launch_armed。\n请确认游戏目录可写，或使用 Play.exe --direct 直接启动。",
-                        L"Failed to write one-shot activation token V3Performance\\.launch_armed. Check directory permissions or use Play.exe --direct.");
-        return 1;
+    if (dowser_present) {
+        std::wstring cmd =
+            v3::play_launch::build_process_cmdline(paths.dowser_exe, parsed.passthrough_args);
+        PROCESS_INFORMATION child{};
+        const bool added_app_id = set_env_if_unset(L"SteamAppId", v3::play_launch::kSteamAppId);
+        const bool added_game_id = set_env_if_unset(L"SteamGameId", v3::play_launch::kSteamAppId);
+        const BOOL created = CreateProcessW(paths.dowser_exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0,
+                                            nullptr, paths.dowser_dir.c_str(), &start, &child);
+        const DWORD create_err = created ? 0 : GetLastError();
+        if (added_app_id) SetEnvironmentVariableW(L"SteamAppId", nullptr);
+        if (added_game_id) SetEnvironmentVariableW(L"SteamGameId", nullptr);
+        if (created) {
+            const DWORD wait_res = WaitForSingleObject(child.hProcess, 5000);
+            const bool exited = (wait_res == WAIT_OBJECT_0);
+            DWORD exit_code = 0;
+            if (exited) GetExitCodeProcess(child.hProcess, &exit_code);
+            CloseHandle(child.hThread);
+            CloseHandle(child.hProcess);
+
+            bool launcher_alive = false;
+            if (exited && exit_code == 0) {
+                launcher_alive = is_launcher_or_game_running();
+                for (int poll = 0; !launcher_alive && poll < 12; ++poll) {
+                    Sleep(250);
+                    launcher_alive = is_launcher_or_game_running();
+                }
+            }
+            const bool steam_now = is_process_name_running(L"steam.exe");
+            const auto action = v3::play_launch::decide_post_dowser_action(
+                exited, static_cast<std::uint32_t>(exit_code), launcher_alive);
+            const char* action_str = (action == v3::play_launch::PostDowserAction::Ok)
+                ? (exited ? "ok_launcher_alive" : "ok_dowser_running")
+                : "offer_direct_fallback";
+            std::wstring log_path;
+            if (!has_test_trace) {
+                log_path = log_launch_result(paths, "launcher", exited, exit_code,
+                                             launcher_alive, steam_now, action_str);
+            }
+            if (action == v3::play_launch::PostDowserAction::Ok) {
+                return 0;
+            }
+            wchar_t detail_zh[192]{};
+            wchar_t detail_en[192]{};
+            if (exit_code != 0) {
+                std::swprintf(detail_zh, 192, L"（dowser.exe 异常退出，退出码 %lu / 0x%08lX）",
+                              static_cast<unsigned long>(exit_code),
+                              static_cast<unsigned long>(exit_code));
+                std::swprintf(detail_en, 192, L"(dowser.exe exited with code %lu / 0x%08lX)",
+                              static_cast<unsigned long>(exit_code),
+                              static_cast<unsigned long>(exit_code));
+            } else {
+                std::swprintf(detail_zh, 192,
+                              L"（dowser.exe 已退出但未检测到 Paradox Launcher / 游戏进程）");
+                std::swprintf(detail_en, 192,
+                              L"(dowser.exe exited 0 but no Paradox Launcher or game process was detected)");
+            }
+            return offer_direct_fallback_prompt(
+                paths, parsed.passthrough_args, start, has_test_trace, dowser_present,
+                token_written, ver_size, log_path, detail_zh, detail_en);
+        }
+
+        // ANY CreateProcessW(dowser.exe) failure: log & offer direct fallback (never dead-end!).
+        const bool steam_now = is_process_name_running(L"steam.exe");
+        const std::wstring log_path = log_launch_result(
+            paths, "launcher", true, 0, false, steam_now,
+            "offer_direct_fallback_create_failed", create_err);
+        wchar_t detail_zh[160]{};
+        wchar_t detail_en[160]{};
+        std::swprintf(detail_zh, 160,
+                      L"（启动 launcher\\dowser.exe 失败，Win32 错误 %lu / 0x%08lX）",
+                      static_cast<unsigned long>(create_err),
+                      static_cast<unsigned long>(create_err));
+        std::swprintf(detail_en, 160,
+                      L"(CreateProcessW on launcher\\dowser.exe failed: Win32 error %lu / 0x%08lX)",
+                      static_cast<unsigned long>(create_err),
+                      static_cast<unsigned long>(create_err));
+        return offer_direct_fallback_prompt(
+            paths, parsed.passthrough_args, start, has_test_trace, dowser_present,
+            token_written, ver_size, log_path, detail_zh, detail_en);
     }
 
-    DWORD steam_err = 0;
-    if (!launch_steam_uri(show, steam_err)) {
-        DeleteFileW(paths.armed_token.c_str());
-        std::string details = build_env_context(paths, parsed.mode);
-        report_and_show(paths.play_dir.wstring(), "steam_uri_launch_failed", steam_err, details,
-                        L"无法通过 Steam 协议 (steam://rungameid/529340) 启动游戏。\n请确认已安装 Steam，或使用 Play.exe --direct 直接启动。",
-                        L"Could not launch via Steam URI (steam://rungameid/529340). Verify Steam is installed or use Play.exe --direct.");
-        return 1;
+    // dowser.exe not present in --launcher mode: attempt steam:// fallback if token written, else offer direct.
+    if (token_written) {
+        DWORD steam_err = 0;
+        if (launch_steam_uri(show, steam_err)) {
+            if (!has_test_trace) {
+                log_launch_result(paths, "launcher_fallback_steam", false, 0, false,
+                                  is_process_name_running(L"steam.exe"),
+                                  "ok_steam_uri", 0, "steam_uri_ok=1\n");
+            }
+            return 0;
+        }
+        const std::wstring log_path = log_launch_result(
+            paths, "launcher_fallback_steam", false, 0, false,
+            is_process_name_running(L"steam.exe"), "offer_direct_fallback_steam_failed", steam_err);
+        wchar_t detail_zh[160]{};
+        wchar_t detail_en[160]{};
+        std::swprintf(detail_zh, 160,
+                      L"（未找到 dowser.exe 且 Steam 协议启动失败，Win32 错误 %lu / 0x%08lX）",
+                      static_cast<unsigned long>(steam_err),
+                      static_cast<unsigned long>(steam_err));
+        std::swprintf(detail_en, 160,
+                      L"(dowser.exe missing and Steam URI launch failed: Win32 error %lu / 0x%08lX)",
+                      static_cast<unsigned long>(steam_err),
+                      static_cast<unsigned long>(steam_err));
+        return offer_direct_fallback_prompt(
+            paths, parsed.passthrough_args, start, has_test_trace, dowser_present,
+            token_written, ver_size, log_path, detail_zh, detail_en);
     }
-    if (!has_test_trace) {
-        log_launch_result(paths, "steam", false, 0, false,
-                          is_process_name_running(L"steam.exe"), "ok_steam_uri");
-    }
-    return 0;
+
+    const std::wstring log_path = log_launch_result(
+        paths, "launcher", false, 0, false, steam_running_before,
+        "offer_direct_fallback_no_dowser_no_token", token_err);
+    return offer_direct_fallback_prompt(
+        paths, parsed.passthrough_args, start, has_test_trace, dowser_present,
+        token_written, ver_size, log_path,
+        L"（未找到 launcher\\dowser.exe 且无法写入 .launch_armed）",
+        L"(launcher\\dowser.exe missing and could not write .launch_armed)");
 }
