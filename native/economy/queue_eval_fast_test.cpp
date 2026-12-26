@@ -598,6 +598,75 @@ void test_qev2_b_foreign_bucket_and_branch_a() {
     fake_env::reset();
 }
 
+void test_domestic_sum_across_queue_eviction() {
+    const void* vt[2] = {reinterpret_cast<const void*>(&FakeValidObj::ret_true),
+                         reinterpret_cast<const void*>(&FakeValidObj::ret_true)};
+    FakeBType bt;
+    bt.init(0u, nullptr);
+    qe::store_pod<const void* const*>(bt.raw, vt);
+    FakeState st;
+    st.init(88u, 10u);
+    qe::store_pod<const void* const*>(st.raw, vt);
+    FakeCountry inv;
+    inv.priv.resize(2);
+    inv.govt.resize(1);
+    for (auto& item : inv.priv) item.init(88u, bt.raw, 1u);
+    inv.govt[0].init(88u, bt.raw, 1u);
+    static qe::QueueCountIndex index{};
+    static qe::ForeignBucketIndex foreign{};
+    auto prepare = [&] {
+        inv.finalize();
+        qe::store_pod<std::uint32_t>(inv.raw + 0x18u, 10u);
+        index.reset_for_epoch(1, 1);
+    };
+    std::uint32_t count = 0, scans = 0;
+    bool foreign_scan = false;
+    auto evaluate = [&] {
+        return qe::try_eval_09649b0(inv.raw, bt.raw, st.raw, 1, 1, 1,
+                                    index, foreign, fake_env::get_country,
+                                    count, scans, foreign_scan);
+    };
+
+    // The single-queue path shares the index. Leave just one free slot.
+    FakeCountry filler[qe::kMaxCachedQueues - 1]{};
+    for (bool warm : {false, true}) {
+        prepare();
+        bool built = false;
+        for (auto& c : filler) {
+            assert(qe::try_eval_08c60a0(c.raw + 0xba0u, bt.raw, st.raw, 1, 1, index, count, built));
+            assert(built && count == 0u);
+        }
+        if (warm) {
+            assert(qe::try_eval_08c60a0(inv.raw + 0xba0u, bt.raw, st.raw, 1, 1, index, count, built));
+            assert(built && count == 2u);
+        }
+        assert(evaluate());
+        assert(count == 3u && scans == (warm ? 1u : 2u) && !foreign_scan);
+        assert(evaluate() && count == 3u && scans == 1u);
+        assert(evaluate() && count == 3u && scans == 0u);
+    }
+
+    // An almost full key table can also evict the first queue even with spare slots.
+    inv.priv.resize(qe::kQueueMapMaxLoad + 1);
+    for (std::size_t i = 2; i < inv.priv.size(); ++i)
+        inv.priv[i].init(static_cast<std::uint32_t>(i + 100), bt.raw, 1u);
+    prepare();
+    assert(evaluate() && count == 3u && scans == 2u);
+
+    // If the second queue cannot fit even on retry, the caller must fall back.
+    inv.priv.resize(2);
+    inv.govt.resize(qe::kQueueMapMaxLoad + 1);
+    for (std::size_t i = 1; i < inv.govt.size(); ++i)
+        inv.govt[i].init(static_cast<std::uint32_t>(i + 100), bt.raw, 1u);
+    prepare();
+    count = 999u;
+    assert(!evaluate() && count == 999u);
+    inv.govt.resize(1);
+    inv.finalize();
+    qe::store_pod<std::uint32_t>(inv.raw + 0x18u, 10u);
+    assert(evaluate() && count == 3u && scans == 2u);
+}
+
 // W7-QUEUE-2 (c): 0x08f72b0 all f04 cases 0..6 + >6 fallback + signed boundary + cmovb preservation
 void test_qev2_c_8f72b0_switch() {
     // f04 == 4 -> no write even when total_levels > f00 and f08 <= 0
@@ -696,6 +765,7 @@ int main() {
     test_f_sp_bypass_and_gates();
     test_qev2_a_queue_count_index();
     test_qev2_b_foreign_bucket_and_branch_a();
+    test_domestic_sum_across_queue_eviction();
     test_qev2_c_8f72b0_switch();
     test_qev_diag_snapshot_contract();
     std::printf("queue_eval_fast_test: ok\n");

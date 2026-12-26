@@ -53,7 +53,7 @@
 
 | 模块 | 关键 RVA | 核心 ABI / 结构说明 |
 |---|---|---|
-| `queue_eval_fast` | `0x0918e00`, `0x08f78f0`, `0x0dda1c0`, `0x1867ba0`, `0x08c60a0`, `0x09649b0`, `0x08f72b0` | `0x0dda1c0` 写 16B `DdaOut16 {i32 f00, i32 f04, i64 f08}`，**`flags_r9` 仅低 40 位有效，高 24 位为栈残留垃圾，必须掩码 `& 0xFFFFFFFFFFULL`**。`0x08f78f0` 翻转 `entry+0x40` 有效字节（返回点 `0x096e8ba` / `0x096ea8d`）。`0x08c60a0` 扫描 `[queue+0x60]`（长 `i32[+0x6c]`，步长 `0x48`）。`0x09649b0` 本国分支汇总 `inv+0xba0`+`inv+0xb28`，跨国分支以 4B 小端 FNV-1a 查找 `inv+0x290` Robin-Hood 表（`mask=i32[+0x29c]`, `max_probe=u8[+0x2a0]`, 步长 `0x28`）。`0x08f72b0` 跳转表位于 `0x08f76e0`（`f04` 0..6，超界回退原版）。 |
+| `queue_eval_fast` | `0x0918e00`, `0x08f78f0`, `0x0dda1c0`, `0x1867ba0`, `0x08c60a0`, `0x09649b0`, `0x08f72b0` | `0x0dda1c0` 写 16B `DdaOut16 {i32 f00, i32 f04, i64 f08}`，**`flags_r9` 仅低 40 位有效，高 24 位为栈残留垃圾，必须掩码 `& 0xFFFFFFFFFFULL`**。`0x08f78f0` 翻转 `entry+0x40` 有效字节（返回点 `0x096e8ba` / `0x096ea8d`）。`0x08c60a0` 扫描 `[queue+0x60]`（长 `i32[+0x6c]`，步长 `0x48`）。`0x09649b0` 本国分支先取私人队列（`inv+0xba0`）的计数，再为政府队列（`inv+0xb28`）建索引并求和。即使代号不变，队列槽满或键表接近上限也可能清空整张索引。第二次建索引失败时回退，不能返回部分结果。跨国分支以 4B 小端 FNV-1a 查找 `inv+0x290` Robin-Hood 表（`mask=i32[+0x29c]`, `max_probe=u8[+0x2a0]`, 步长 `0x28`）。`0x08f72b0` 跳转表位于 `0x08f76e0`（`f04` 0..6，超界回退原版）。 |
 | `state_trades_fast` | `0xde08e0`, `0x941960`, `0xdd6260` | `UpdateStateTrades` 作用域，`0xdd6260(state, out, good)` 写 `*out` 且 `RAX` 返回 `out`。 |
 | `market_delta_fast` | `0x10434d0`, `0xc89450` | 市场商品增量计算（调用点 `0x1043329` / `0x1043dfd`），需严格匹配有符号 64 位定点溢出与裁剪分支。 |
 | `migration_commit` | `0x15997f0`, `0x14ecae0`, `0x14ef070` | 市场遍历、州级迁移提交与份额计算。 |

@@ -163,7 +163,7 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 | 地图与 GUI | `diorama_opt_test`, `marker_diff_test`, `military_cache_test`, `gui_update_fast_test` | 4 | 近景 0 帧恢复、标记差量、2048 槽 TLS 军事缓存失效、UI 控件树跳帧与 `0x4bc` 邮戳保护 |
 | AI 与寻路 | `ai_fast_test`, `astar_fast_test`, `supply_astar_fast_test` | 3 | 定点 `isqrt` 逐位边界、A* 开放集与回退、补给双生 A* 与 `UpdateAI` 作用域缓存 |
 | 人口与迁移 | `pop_fast_test`, `pop_set_fast_test`, `cnpm_fast_test`, `growth_test`, `migration_test`, `migration_commit_test`, `population_test`, `pop_test` | 8 | 人口资质、IG/运动 `O(1)` 尾交换影子表、CNPM 归并确定性、迁移查找与提交缓存、离线人口模型核验 |
-| 经济与市场 | `state_trades_fast_test`, `market_delta_fast_test`, `queue_eval_fast_test` | 3 | 贸易按代失效 TLS 缓存、市场定点数溢出与裁剪、`0x08c60a0`/`0x09649b0` Robin-Hood 多投资方键隔离、`0x08f72b0` 全分支与 `QevDiagSnapshot` 契约 |
+| 经济与市场 | `state_trades_fast_test`, `market_delta_fast_test`, `queue_eval_fast_test` | 3 | 贸易缓存换代、市场定点数溢出与裁剪、国内两条队列跨缓存换代求和与超容回退、跨国投资方键隔离、`0x08f72b0` 全分支与 `QevDiagSnapshot` 契约 |
 | 内存与存档 | `task_pool_test`, `save_capacity_test` | 2 | 任务对象池并发安全、存档缓冲预留策略 |
 | 探针（仅 `-TaskTiming`） | `predictions_test` | +1 | `-DV3_PROFILE` 预测统计模型一致性 |
 | Python 离线单测 | `test_v3.py` (11) + `native/test_extract_pops.py` (2) | 13 | 版本校验、CSV 32–92 列向后兼容、轮转日志解析、海战令牌归一化比较、Mod 摘要校验、人口提取校验 |
