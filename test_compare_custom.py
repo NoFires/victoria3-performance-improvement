@@ -1,0 +1,193 @@
+"""Exercise the comparison CLI's data path with synthetic run folders only."""
+
+import datetime as dt
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import compare
+from benchmark_install import MODULES
+import v3
+
+
+def save(date):
+    header = f'meta_data={{\n\tgame_date={date}\n}}\n'
+    return (f'SAV0100abcdef12{len(header):08x}\n' + header +
+            'local_date_time={\n\tpacked_date_time=123\n}\npopulation=45\n').encode()
+
+
+def engine_row():
+    row = ['17', '100', '0000000140000000', '2', '1', '0', '10', '100', str(v3.TASK_MODE)] + ['0'] * 66
+    row[12:14] = ['120', '128']
+    row[32:35] = ['40', '50', '30']
+    return row
+
+
+def make_run(folder, tuned):
+    (folder / 'save games').mkdir(parents=True)
+    (folder / 'logs').mkdir()
+    source = folder / 'save games/input.v3'
+    source.write_bytes(save('1902.1.15'))
+    (folder / 'save games/autosave.v3').write_bytes(save('1902.7.1'))
+    (folder / 'input_settings.json').write_text('{"game":{"autosave":"halfyear"}}')
+    for name in ('input_content.json', 'content_load.json'):
+        (folder / name).write_text('{"enabledMods":[{"path":"mod/12345"}]}')
+    (folder / 'logs/debug.log').write_text('gfx_dx11_master_context.cpp Selected adapter:\n'
+                                           'Spawning 4 simulation worker threads\nDLC:\nExample DLC|dlc/one.dlc\nMod:\n'
+                                           'Example mod|1.0\nQuit: Quit from inside game\n')
+    ticks = ['0,Changing game speed to: 4']
+    for i in range(481):
+        date = dt.datetime(1902, 2, 1) + dt.timedelta(hours=6*i)
+        ticks.append(f'{i/(8 if tuned else 4)},Processing Tick: {date:%Y.%m.%d.%H}')
+    (folder / 'ticks.csv').write_text('\n'.join(ticks))
+    (folder / 'data.csv').write_text(''.join(f'{i},0,1048576,2097152\n' for i in range(120)))
+    files = {str(Path(name)): 'a'*64 for name in MODULES}
+    meta = dict(pid=17 if tuned else 13, custom_save=True, year=1902, month=1, exit_code=0,
+                command=['victoria3.exe', f'-userdir={folder}', '-debug_mode', '-handsoff',
+                         '-loadsave=input', '-run_until=1902.7.2'],
+                profile='tuned' if tuned else 'base', session_active=tuned,
+                allocator=v3.ALLOCATOR if tuned else {}, files_verified=files,
+                start='1902-02-01', end='1902-06-01', days=120, checkpoint='1902.7.1', until='1902.7.2',
+                exe_sha256=v3.EXE_HASH, save_sha256=v3.digest(source), mods_sha256='b'*64,
+                content_sha256=v3.digest(folder / 'input_content.json'),
+                settings_sha256=v3.digest(folder / 'input_settings.json'))
+    if tuned:
+        meta.update(task_mode=v3.TASK_MODE, queue_sha256='a'*64)
+        (folder / 'engine.csv').write_text(','.join(engine_row()))
+    (folder / 'run.json').write_text(json.dumps(meta))
+    return meta
+
+
+class CustomComparisonTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base, self.tuned = Path(temp.name) / 'base', Path(temp.name) / 'tuned'
+        self.left = make_run(self.base, False)
+        self.right = make_run(self.tuned, True)
+
+    def test_custom_save_in_known_war_year_preserves_all_simulation_fields(self):
+        result = compare.compare(self.base, self.tuned)
+        self.assertTrue(result['same_simulation'])
+        self.assertEqual(result['speedup'], 2.0)
+        self.assertEqual(result['tuned']['mods'], [('Example mod', '1.0')])
+        self.assertEqual(result['tuned']['dlc'], ['dlc/one.dlc'])
+        self.assertEqual(result['tuned']['qev_o1_hits'], 0)
+        auto = self.tuned / 'save games/autosave.v3'
+        auto.write_bytes(auto.read_bytes().replace(b'population=45', b'population=46'))
+        self.assertFalse(compare.compare(self.base, self.tuned)['same_simulation'])
+
+    def test_standard_without_mods(self):
+        for folder, meta in ((self.base, self.left), (self.tuned, self.right)):
+            for name in ('input_content.json', 'content_load.json'):
+                (folder / name).write_text('{"enabledMods":[]}')
+            log = folder / 'logs/debug.log'
+            log.write_text(log.read_text().replace('Example mod|1.0\n', ''))
+            meta.update(content_sha256=v3.digest(folder / 'input_content.json'))
+            (folder / 'run.json').write_text(json.dumps(meta))
+        self.assertTrue(compare.compare(self.base, self.tuned)['same_simulation'])
+
+    def test_archived_seven_file_runs_and_inconsistent_manifests(self):
+        notice = str(Path('V3Performance/MinHook-LICENSE.txt'))
+        files = self.right['files_verified']
+        legacy = files | {notice: 'b' * 64}
+        (self.tuned / 'run.json').write_text(json.dumps(self.right | dict(files_verified=legacy)))
+        old_base = self.left.copy()
+        del old_base['files_verified']
+        (self.base / 'run.json').write_text(json.dumps(old_base))
+        self.assertTrue(compare.compare(self.base, self.tuned)['same_simulation'])
+        (self.base / 'run.json').write_text(json.dumps(self.left | dict(files_verified=legacy)))
+        self.assertTrue(compare.compare(self.base, self.tuned)['same_simulation'])
+        for changed in (files, legacy | {notice: 'c' * 64}):
+            (self.tuned / 'run.json').write_text(json.dumps(self.right | dict(files_verified=changed)))
+            with self.assertRaisesRegex(ValueError, 'Installation changed'):
+                compare.compare(self.base, self.tuned)
+        for wrong in (None, [], legacy | {notice: None}, legacy | {notice: 'bad'},
+                      files | {'other.txt': 'b' * 64}, {k: v for k, v in legacy.items() if k != 'version.dll'}):
+            with self.subTest(manifest=wrong), self.assertRaisesRegex(ValueError, 'module hashes'):
+                compare.engine_proof(self.right | dict(files_verified=wrong), [engine_row()])
+
+    def test_mismatched_runs(self):
+        for key, value in dict(entry='custom', profile='base', custom_save=False,
+                               start='1902-02-02', days=60, mods_sha256='a'*64, save_sha256='d'*64,
+                               content_sha256='a'*64, settings_sha256='b'*64, visible=True).items():
+            (self.tuned / 'run.json').write_text(json.dumps(self.right | {key: value}))
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                compare.compare(self.base, self.tuned)
+
+    def test_baseline_must_be_inactive_and_install_unchanged(self):
+        for change in (dict(session_active=True), dict(files_verified=None),
+                       dict(files_verified=self.left['files_verified'] | {'version.dll': 'f'*64})):
+            (self.base / 'run.json').write_text(json.dumps(self.left | change))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                compare.compare(self.base, self.tuned)
+        (self.base / 'run.json').write_text(json.dumps(self.left))
+        (self.base / 'engine.csv').touch()
+        with self.assertRaisesRegex(ValueError, 'unexpectedly active'):
+            compare.compare(self.base, self.tuned)
+
+    def test_reconstruct_window_and_check_archived_files(self):
+        for key, value in dict(end='1902-06-02', days=119, until='1902.7.3', checkpoint='1902.6.1').items():
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                compare.inspect_run(self.base, self.left | {key: value})
+        for name in ('input_content.json', 'content_load.json', 'input_settings.json', 'save games/input.v3'):
+            path = self.base / name
+            original = path.read_bytes()
+            path.write_bytes(b'{}' if name.endswith('.json') else original + b'changed')
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                compare.inspect_run(self.base)
+            path.write_bytes(original)
+        log = self.base / 'logs/debug.log'
+        log.write_text(log.read_text().replace('Example mod', 'Another mod'))
+        with self.assertRaisesRegex(ValueError, 'Mod load differs'):
+            compare.compare(self.base, self.tuned)
+
+    def test_dlc_is_not_a_mod(self):
+        log = self.tuned / 'logs/debug.log'
+        original = log.read_text()
+        log.write_text(original.replace('dlc/one.dlc', 'dlc/two.dlc'))
+        with self.assertRaisesRegex(ValueError, 'DLC load differs'):
+            compare.compare(self.base, self.tuned)
+        log.write_text(original.replace('Example mod|1.0\n', ''))
+        with self.assertRaisesRegex(ValueError, 'Custom mod load'):
+            compare.inspect_run(self.tuned)
+
+    def test_reject_hidden_overrides_missing_workers_and_overlap(self):
+        args = self.left['command']
+        for arg in ('-run_until=1903.1.2', '-loadsave=other'):
+            with self.subTest(arg=arg), self.assertRaisesRegex(ValueError, 'command'):
+                compare.inspect_run(self.base, self.left | dict(command=[*args, arg]))
+        overlap = self.base / 'overlap.txt'
+        overlap.touch()
+        with self.assertRaisesRegex(ValueError, '重叠'):
+            compare.compare(self.base, self.tuned)
+        overlap.unlink()
+        for root in (self.base, self.tuned):
+            log = root / 'logs/debug.log'
+            log.write_text(log.read_text().replace('Spawning 4 simulation worker threads', ''))
+        with self.assertRaisesRegex(ValueError, 'worker count'):
+            compare.compare(self.base, self.tuned)
+
+    def test_custom_requires_active_engine(self):
+        row = engine_row()
+        for change in (dict(task_mode=0), dict(files_verified={}),
+                       dict(queue_sha256='e'*64), dict(custom_save=False)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                compare.engine_proof(self.right | change, [row])
+        for index, value in [(0, '18'), (3, '0'), (5, '1'), (8, '4'), (12, '0'), (60, 'bad')]:
+            bad = row.copy()
+            bad[index] = value
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                compare.engine_proof(self.right, [bad])
+        with self.assertRaises(ValueError):
+            compare.engine_proof(self.right, [row[:-1]])
+
+    def test_pinned_run_uses_original_feature_checks(self):
+        meta = self.right | dict(custom_save=False, task_mode=4 | 256)
+        row = engine_row()[:32]
+        row[8] = str(meta['task_mode'])
+        with self.assertRaisesRegex(ValueError, 'Migration copy path'):
+            compare.engine_proof(meta, [row])
+        row[19:21] = ['3', '2']
+        self.assertEqual(compare.engine_proof(meta, [row])['migration_skipped'], 2)

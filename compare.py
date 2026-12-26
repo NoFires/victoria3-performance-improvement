@@ -6,21 +6,45 @@ import json
 from pathlib import Path
 import re
 
-from benchmark import IW1920_MOD_NAME, VC1878_MOD_NAME, fixture_save, measure, state_digest, window, window_days
-from v3 import EXE_HASH, digest
+from benchmark import (DAYS, IW1920_MOD_NAME, VC1878_MOD_NAME, custom_plan, fixture_save,
+                       measure, state_digest, window, window_days)
+from benchmark_install import LEGACY_NOTICE, MODULES
+from benchmark_save import read_date
+from v3 import ALLOCATOR, EXE_HASH, TASK_MODE, digest
+
+
+def valid_hash(value):
+    return isinstance(value, str) and re.fullmatch('[a-f0-9]{64}', value) is not None
 
 
 def conditions(meta):
     args = meta['command'][1:]
     if sum(arg.startswith('-userdir=') for arg in args) != 1 or '-nographics' in args:
         raise ValueError('Expected an isolated, rendered game')
-    return [arg for arg in args if not arg.startswith('-userdir=')], meta.get('settings_sha256')
+    if meta.get('entry', 'standard') != 'standard':
+        raise ValueError('Expected a standard benchmark run')
+    plan = None
+    if 'custom_save' in meta and not isinstance(meta['custom_save'], bool):
+        raise ValueError('Invalid custom save marker')
+    if meta.get('custom_save') is True:
+        plan = tuple(meta.get(key) for key in
+                     ('save_sha256', 'content_sha256', 'start', 'end', 'days', 'checkpoint', 'until'))
+    return ([arg for arg in args if not arg.startswith('-userdir=')], meta.get('settings_sha256'),
+            plan, meta.get('visible', False))
 
 
 def engine_proof(meta, records):
     mode = meta.get('task_mode', 0)
-    if not records or int(records[0][0]) != meta['pid']:
+    custom = meta.get('custom_save') is True
+    if not records or not records[0] or int(records[0][0]) != meta['pid']:
         raise ValueError('Missing engine evidence or PID mismatch')
+    if custom:
+        # User-provided saves use the current production build and compact CSV layout.
+        if mode != TASK_MODE or any(len(row) != 75 or
+                                    not re.fullmatch(r'(?:0[xX])?[0-9a-fA-F]+', row[2]) or
+                                    any(not field.isdecimal() for field in row[:2] + row[3:])
+                                    for row in records):
+            raise ValueError('Unexpected custom benchmark mode or engine record format')
     retired_bits = ((1 << 47) | (1 << 48) | (1 << 51) | (1 << 56) |
                     (1 << 57) | (1 << 59))
     if not mode:
@@ -60,11 +84,10 @@ def engine_proof(meta, records):
         raise ValueError('Failed to verify active scheduler or allocator options')
     if mode:
         files = meta.get('files_verified', {})
-        expected = {'version.dll'} | {str(Path('V3Performance') / name) for name in (
-            'V3Performance.dll', 'V3TaskQueue.dll', 'V3Scheduler.dll', 'V3Memory.dll',
-            'Play.exe')}
-        legacy = expected | {str(Path('V3Performance/MinHook-LICENSE.txt'))}
-        if (set(files) not in (expected, legacy) or not all(re.fullmatch('[a-f0-9]{64}', h) for h in files.values())
+        expected = {str(name) for name in MODULES}
+        legacy = expected | {str(LEGACY_NOTICE)}
+        if (not isinstance(files, dict) or set(files) not in (expected, legacy)
+                or not all(map(valid_hash, files.values()))
                 or files[str(Path('V3Performance/V3TaskQueue.dll'))] != meta.get('queue_sha256')):
             raise ValueError('Incomplete or inconsistent installed module hashes')
         if any(int(r[8]) != mode for r in records):
@@ -74,7 +97,7 @@ def engine_proof(meta, records):
         if mode & (4 | 16384) and (out['waits'] <= 0 or out['pause_cap'] not in (32, 64, 128, 256, 512)):
             raise ValueError('Task wait path not verified')
         if mode & (256 | 2048):
-            if mode & (1 << 47):
+            if custom or mode & (1 << 47):
                 if not 0 <= out['migration_skipped'] <= int(last[19]):
                     raise ValueError('Migration copy path not verified')
             elif not 0 < out['migration_skipped'] <= int(last[19]):
@@ -90,48 +113,51 @@ def engine_proof(meta, records):
             out.update(save_compactions=count, buffer_bytes_avoided=old-new)
         if mode & 32768:
             out['modifier_changes'] = int(last[24])
-            if out['modifier_changes'] <= 0:
+            if not custom and out['modifier_changes'] <= 0:
                 raise ValueError('Modifier range adjustment not verified')
         if mode & 268435456:
             out.update(price_passes=int(last[25]), price_changes=int(last[26]))
-            if not 0 < out['price_changes'] <= out['price_passes']:
+            if not (0 if custom else 1) <= out['price_changes'] <= out['price_passes']:
                 raise ValueError('State pricing range adjustment not verified')
         if mode & 2147483648:
             out['market_changes'] = int(last[27])
-            if meta.get('year', 1894) != 1878 and out['market_changes'] <= 0:
+            if not custom and meta.get('year', 1894) != 1878 and out['market_changes'] <= 0:
                 raise ValueError('Market range adjustment not verified')
+        # A custom scenario may never exercise particular gameplay paths. Still
+        # parse the counters, without imposing the pinned saves' hit minimums.
+        required = 0 if custom else mode
         if len(last) >= 38:
             out.update(frames_paced=int(last[32]), frames_rendered=int(last[33]),
                        wake_hits=int(last[34]), labels_avoided=int(last[35]),
                        construction_changes=int(last[36]), diplo_fast_hits=int(last[37]))
             if mode & (1 << 32) and (out['frames_paced'] <= 0 or out['frames_rendered'] <= 0 or out['wake_hits'] <= 0):
                 raise ValueError('Smart pacing or session wakeup not verified')
-            if mode & (1 << 33) and out['labels_avoided'] <= 0:
+            if required & (1 << 33) and out['labels_avoided'] <= 0:
                 raise ValueError('Short label allocation avoidance not verified')
-            if mode & (1 << 34) and meta.get('year', 1894) != 1878 and out['construction_changes'] <= 0:
+            if required & (1 << 34) and meta.get('year', 1894) != 1878 and out['construction_changes'] <= 0:
                 raise ValueError('Construction range adjustment not verified')
-            if mode & (1 << 35) and out['diplo_fast_hits'] <= 0:
+            if required & (1 << 35) and out['diplo_fast_hits'] <= 0:
                 raise ValueError('Diplomacy fast path not verified')
         if len(last) >= 44:
             out.update(yield_fast_skips=int(last[38]), naval_opt_skips=int(last[39]),
                        map430_opt_skips=int(last[40]), marker_diff_hits=int(last[41]),
                        gui_cache_hits=int(last[42]), gui_cache_misses=int(last[43]))
-            if mode & (1 << 38) and out['yield_fast_skips'] <= 0:
+            if required & (1 << 38) and out['yield_fast_skips'] <= 0:
                 raise ValueError('Yield fast-skip path not verified')
-            if mode & (1 << 40) and (out['naval_opt_skips'] + out['map430_opt_skips']) <= 0:
+            if required & (1 << 40) and (out['naval_opt_skips'] + out['map430_opt_skips']) <= 0:
                 raise ValueError('Map diorama optimization not verified')
-            if mode & (1 << 41) and meta.get('year', 1894) not in (1878, 1920) and out['marker_diff_hits'] <= 0:
+            if required & (1 << 41) and meta.get('year', 1894) not in (1878, 1920) and out['marker_diff_hits'] <= 0:
                 raise ValueError('Marker diff fast path not verified')
         if len(last) >= 47:
             out.update(astar_fast_hits=int(last[44]), astar_fallbacks=int(last[45]),
                        qual_fast_hits=int(last[46]))
-            if mode & (1 << 43) and out['astar_fast_hits'] <= 0:
+            if required & (1 << 43) and out['astar_fast_hits'] <= 0:
                 raise ValueError('A* fast path not verified')
-            if mode & (1 << 44) and out['qual_fast_hits'] <= 0:
+            if required & (1 << 44) and out['qual_fast_hits'] <= 0:
                 raise ValueError('Pop qualification fast path not verified')
         if len(last) >= 48:
             out['direct_lookups'] = int(last[47])
-            if (mode & (1 << 45)) and not (mode & (1 << 47)) and out['direct_lookups'] <= 0:
+            if (required & (1 << 45)) and not (mode & (1 << 47)) and out['direct_lookups'] <= 0:
                 raise ValueError('Migration direct lookup not verified')
         if len(last) in (70, 75):
             # Compact post-prune layout: 8 promoted winners (70 cols) + bit 61 queue_eval_fast (75 cols).
@@ -146,26 +172,26 @@ def engine_proof(meta, records):
                        sup_sr_hits=int(last[64]), sup_sr_misses=int(last[65]),
                        pop_ig_hits=int(last[66]), pop_ig_fb=int(last[67]),
                        pop_mov_hits=int(last[68]), pop_mov_fb=int(last[69]))
-            if mode & (1 << 49) and (out['trade_treaty_hits'] + out['trade_cap_hits']) <= 0:
+            if required & (1 << 49) and (out['trade_treaty_hits'] + out['trade_cap_hits']) <= 0:
                 raise ValueError('State trades fast path not verified')
-            if mode & (1 << 50) and (out['mc_states'] + out['mc_ef070']) <= 0:
+            if required & (1 << 50) and (out['mc_states'] + out['mc_ef070']) <= 0:
                 raise ValueError('Migration commit fast path not verified')
-            if mode & (1 << 53) and (out['gui_upd_skips'] + out['gui_upd_runs']) <= 0:
+            if required & (1 << 53) and (out['gui_upd_skips'] + out['gui_upd_runs']) <= 0:
                 raise ValueError('GUI update skip path not verified')
             if mode & (1 << 54) and (out['cnpm_calls'] < 0 or (out['cnpm_calls'] > 0 and out['cnpm_pops'] <= 0)):
                 raise ValueError('CNPM fast path not verified')
-            if mode & (1 << 55) and (out['mkt_delta_10434d0_hits'] + out['mkt_delta_c89450_hits']) <= 0:
+            if required & (1 << 55) and (out['mkt_delta_10434d0_hits'] + out['mkt_delta_c89450_hits']) <= 0:
                 raise ValueError('Market delta fast path not verified')
-            if mode & (1 << 58) and (out['sup_astar_hits'] + out['sup_sr_hits'] + out['sup_sr_misses']) <= 0:
+            if required & (1 << 58) and (out['sup_astar_hits'] + out['sup_sr_hits'] + out['sup_sr_misses']) <= 0:
                 raise ValueError('Supply A* fast path not verified')
-            if mode & (1 << 60) and (out['pop_ig_hits'] + out['pop_ig_fb'] +
+            if required & (1 << 60) and (out['pop_ig_hits'] + out['pop_ig_fb'] +
                                      out['pop_mov_hits'] + out['pop_mov_fb']) <= 0:
                 raise ValueError('Pop set fast path not verified')
             if len(last) == 75:
                 out.update(qev_o1_hits=int(last[70]), qev_owner_scans=int(last[71]),
                            qev_dda_memo_hits=int(last[72]), qev_1867_hits=int(last[73]),
                            qev_valid_flips=int(last[74]))
-                if mode & (1 << 61) and (out['qev_o1_hits'] + out['qev_owner_scans'] +
+                if required & (1 << 61) and (out['qev_o1_hits'] + out['qev_owner_scans'] +
                                          out['qev_dda_memo_hits'] + out['qev_1867_hits']) <= 0:
                     raise ValueError('Queue eval fast path not verified')
             return out
@@ -232,22 +258,79 @@ def engine_proof(meta, records):
     return out
 
 
-def inspect_run(folder):
-    meta = json.loads((folder / 'run.json').read_text())
-    if meta.get('exit_code', 0) != 0:
+def custom_window(folder, meta):
+    """Reconstruct the plan from the archived input, never from a supplied pathname."""
+    date = read_date(folder / 'save games/input.v3')
+    start, end, checkpoint, until = custom_plan(date)
+    expected = dict(start=start.date().isoformat(), end=end.date().isoformat(), days=DAYS,
+                    checkpoint=checkpoint, until=until)
+    if (any(meta.get(k) != v for k, v in expected.items()) or
+            (meta.get('year', date.year), meta.get('month', date.month)) != (date.year, date.month)):
+        raise ValueError('Custom benchmark window does not match the input save')
+    args = meta['command'][1:]
+    if (any(args.count(flag) != 1 for flag in ('-debug_mode', '-handsoff', '-loadsave=input'))
+            or sum(arg.startswith('-loadsave=') for arg in args) != 1
+            or sum(arg.startswith('-run_until=') for arg in args) != 1
+            or meta['allocator'] not in ({}, ALLOCATOR)):
+        raise ValueError('Unexpected custom benchmark command or allocator')
+    hash_keys = ('save_sha256', 'content_sha256', 'mods_sha256', 'settings_sha256')
+    if (meta.get('profile') != ('tuned' if meta['allocator'] else 'base') or
+            not all(valid_hash(meta.get(k)) for k in hash_keys) or
+            digest(folder / 'input_settings.json') != meta['settings_sha256'] or
+            digest(folder / 'input_content.json') != meta['content_sha256']):
+        raise ValueError('Invalid custom benchmark profile or input hashes')
+    return date.year, date.month, start, checkpoint, until
+
+
+def custom_mods(folder, debug):
+    # Compare the archived playset to the one used in the run. Do not consult live
+    # mod directories, which can change after collection and may not be available.
+    content = json.loads((folder / 'input_content.json').read_text('utf-8-sig'))
+    if not isinstance(content, dict) or content != json.loads((folder / 'content_load.json').read_text('utf-8-sig')):
+        raise ValueError('Custom mod playset changed during the run')
+    enabled = content.get('enabledMods')
+    if not isinstance(enabled, list) or any(not isinstance(mod, dict) or not isinstance(mod.get('path'), str)
+                                           or not mod['path'] for mod in enabled):
+        raise ValueError('Invalid custom mod playset')
+    # The preceding DLC section uses the same Name|path syntax as the Mod list.
+    blocks = re.findall(r'^Mod:\s*?\n((?:[^|\r\n]+\|[^\r\n]+(?:\n|$))*)', debug, re.M)
+    if len(blocks) != 1:
+        raise ValueError('Missing or ambiguous Mod list in debug log')
+    mods = [tuple(line.split('|', 1)) for line in blocks[0].splitlines()]
+    if len(mods) != len(enabled) or any(mod.get('name') and mod['name'] != name
+                                         for mod, (name, _) in zip(enabled, mods)):
+        raise ValueError('Custom mod load not confirmed in debug log')
+    return mods
+
+
+def inspect_run(folder, meta=None):
+    if meta is None:
+        meta = json.loads((folder / 'run.json').read_text())
+    custom = meta.get('custom_save') is True
+    if meta.get('exit_code', None if custom else 0) != 0:
         raise ValueError('Game did not exit cleanly')
+    if not meta['allocator'] and (meta.get('session_active') or (folder / 'engine.csv').exists()):
+        raise ValueError('Patch unexpectedly active during the baseline')
     if (folder / 'mods-changed.txt').exists():
         raise ValueError('Mod files changed while testing')
-    year = meta.get('year', 1894)
-    month = meta.get('month', 1)
-    _, expected = fixture_save(year, month)
-    start, checkpoint, until = window(year, month)
+    if custom:
+        year, month, start, checkpoint, until = custom_window(folder, meta)
+        days = meta['days']
+        expected = meta['save_sha256']
+    else:
+        year = meta.get('year', 1894)
+        month = meta.get('month', 1)
+        _, expected = fixture_save(year, month)
+        start, checkpoint, until = window(year, month)
+        days = window_days(year, month)
     if (meta['exe_sha256'] != EXE_HASH or meta['save_sha256'] != expected or
             digest(folder / 'save games/input.v3') != expected or
             f'-run_until={until}' not in meta['command']):
         raise ValueError('Unexpected game build or input')
     debug = '\n'.join(p.read_text('utf8', errors='replace') for p in (folder / 'logs').glob('debug*.log'))
-    if year == 1878:
+    if custom:
+        mods = custom_mods(folder, debug)
+    elif year == 1878:
         mods = re.findall(r'^(' + re.escape(VC1878_MOD_NAME) + r')\|(.+)$', debug, re.M)
         if [m[0] for m in mods] != [VC1878_MOD_NAME]:
             raise ValueError('Required Victorian Century mod missing or unexpected')
@@ -265,19 +348,23 @@ def inspect_run(folder):
     for file in (folder / 'logs').glob('error*.log'):
         for line in file.read_text('utf8', errors='replace').splitlines():
             errors[re.sub(r'^\[\d+:\d+:\d+\]', '', line)] += 1
-    stats = measure(folder, start, days=window_days(year, month))
+    stats = measure(folder, start, days=days)
+    if custom:
+        stats['dlc'] = re.findall(r'^[^|\r\n]+\|([^\r\n]+\.dlc)$', debug, re.M)
     if 'gfx_vk_master_context.cpp' in debug and 'Selected device:' in debug:
         stats['renderer'] = 'Vulkan'
     elif 'gfx_dx11_master_context.cpp' in debug and 'Selected adapter:' in debug:
         stats['renderer'] = 'DX11'
     stats.update(pid=meta['pid'], run=folder.name, year=year, month=month, mods=mods,
                  mods_sha256=meta.get('mods_sha256'),
-                 workers=re.findall(r'Spawning (\d+ [a-z ]+) worker threads', debug),
+                 workers=re.findall(r'Spawning (\d+(?: [a-zA-Z][a-zA-Z -]*)?) worker threads', debug),
                  state_sha256=state_digest(folder / 'save games/autosave.v3', checkpoint),
                  missing_functions=sum(n for line, n in errors.items() if 'Could not find data system function' in line),
                  assertions=sum(n for line, n in errors.items() if 'Assertion failed:' in line))
     stats['simulation_sha256'] = stats['state_sha256']
-    if (year in (1902, 1908) and month == 1) or (year == 1878 and month == 10) or (year == 1920 and month == 7):
+    if custom:
+        stats.update({key: meta[key] for key in ('profile', 'start', 'end', 'days', 'checkpoint', 'save_sha256')})
+    elif (year in (1902, 1908) and month == 1) or (year == 1878 and month == 10) or (year == 1920 and month == 7):
         stats['simulation_sha256'] = state_digest(folder / 'save games/autosave.v3', checkpoint, war_check=True)
     if meta['allocator']:
         records = [row.split(',') for row in (folder / 'engine.csv').read_text().splitlines()]
@@ -286,20 +373,27 @@ def inspect_run(folder):
 
 
 def compare(base, candidate):
-    conditions_a, conditions_b = (conditions(json.loads((d / 'run.json').read_text()))
-                                  for d in (base, candidate))
-    if conditions_a != conditions_b:
-        raise ValueError('Different benchmark commands or settings')
-    a, before = inspect_run(base)
-    b, after = inspect_run(candidate)
+    left, right = (json.loads((d / 'run.json').read_text()) for d in (base, candidate))
+    if conditions(left) != conditions(right):
+        raise ValueError('Different benchmark commands, settings, inputs or windows')
+    # Historical baselines can omit the manifest. A bare baseline records {}.
+    installed = left.get('files_verified', {})
+    if not isinstance(installed, dict) or (installed and installed != right.get('files_verified')):
+        raise ValueError('Installation changed between runs')
+    a, before = inspect_run(base, left)
+    b, after = inspect_run(candidate, right)
     if not a.get('renderer') or a['renderer'] != b.get('renderer'):
         raise ValueError('Different or unverified graphics backends')
     if a['mods'] != b['mods'] or (base / 'content_load.json').read_bytes() != (candidate / 'content_load.json').read_bytes():
         raise ValueError('Mod load differs')
+    if a.get('dlc') != b.get('dlc'):
+        raise ValueError('DLC load differs')
     if 'max_ideal_cores' in a or 'max_ideal_cores' not in b:
         raise ValueError('Expected baseline then tuned run')
     if a['mods_sha256'] != b['mods_sha256']:
         raise ValueError('Different mod contents')
+    if left.get('custom_save') and not a['workers']:
+        raise ValueError('Missing worker count in custom run')
     if a['workers'] != b['workers']:
         raise ValueError('Different worker counts')
     return dict(baseline=a, tuned=b, same_save_state=a['state_sha256'] == b['state_sha256'],
@@ -315,7 +409,10 @@ if __name__ == '__main__':
     parser.add_argument('base', type=Path)
     parser.add_argument('tuned', type=Path)
     args = parser.parse_args()
-    result = compare(args.base, args.tuned)
+    try:
+        result = compare(args.base, args.tuned)
+    except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+        parser.exit(1, f'Cannot compare benchmark runs: {exc}\n')
     print(json.dumps(result, indent=2))
     if not result['same_simulation'] or result['added_errors'] or result['removed_errors']:
         raise SystemExit(1)
