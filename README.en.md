@@ -62,8 +62,7 @@ Victoria 3\binaries\
     ├── V3Performance.dll
     ├── V3Scheduler.dll
     ├── V3TaskQueue.dll
-    ├── V3Memory.dll
-    └── MinHook-LICENSE.txt
+    └── V3Memory.dll
 ```
 
 **Confirm activation.** Find the current session by `timestamp_utc` in `V3Performance\v3perf_error.log`. Look for `stage=runtime` and `reason=session_active` in the same entry.
@@ -140,5 +139,7 @@ Both profiling and production builds write to `dist`. Read the [upgrade instruct
 Scheduling and allocation work draws on [TrueMultiThreadingStellaris](https://github.com/tom63001/TrueMultiThreadingStellaris). Runtime hooks use [MinHook 1.3.4](https://github.com/TsudaKageyu/minhook/tree/v1.3.4).
 
 ## License
+
+Run `Play.exe --licenses` to read the project and third-party licenses without starting the game.
 
 [MIT + No Capture 1.1](LICENSE) is a source-available license with additional use restrictions. MinHook retains its [BSD-2-Clause license](third_party/minhook/LICENSE.txt).

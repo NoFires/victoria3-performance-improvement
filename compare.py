@@ -8,7 +8,7 @@ import re
 
 from benchmark import (DAYS, IW1920_MOD_NAME, VC1878_MOD_NAME, custom_plan, fixture_save,
                        measure, state_digest, window, window_days)
-from benchmark_install import MODULES
+from benchmark_install import LEGACY_NOTICE, MODULES
 from benchmark_save import read_date
 from v3 import ALLOCATOR, EXE_HASH, TASK_MODE, digest
 
@@ -85,7 +85,9 @@ def engine_proof(meta, records):
     if mode:
         files = meta.get('files_verified', {})
         expected = {str(name) for name in MODULES}
-        if (not isinstance(files, dict) or set(files) != expected or not all(map(valid_hash, files.values()))
+        legacy = expected | {str(LEGACY_NOTICE)}
+        if (not isinstance(files, dict) or set(files) not in (expected, legacy)
+                or not all(map(valid_hash, files.values()))
                 or files[str(Path('V3Performance/V3TaskQueue.dll'))] != meta.get('queue_sha256')):
             raise ValueError('Incomplete or inconsistent installed module hashes')
         if any(int(r[8]) != mode for r in records):
@@ -374,7 +376,9 @@ def compare(base, candidate):
     left, right = (json.loads((d / 'run.json').read_text()) for d in (base, candidate))
     if conditions(left) != conditions(right):
         raise ValueError('Different benchmark commands, settings, inputs or windows')
-    if left.get('files_verified') and left['files_verified'] != right.get('files_verified'):
+    # Historical baselines can omit the manifest. A bare baseline records {}.
+    installed = left.get('files_verified', {})
+    if not isinstance(installed, dict) or (installed and installed != right.get('files_verified')):
         raise ValueError('Installation changed between runs')
     a, before = inspect_run(base, left)
     b, after = inspect_run(candidate, right)

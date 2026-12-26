@@ -9,8 +9,9 @@ import v3
 MODULES = tuple(map(Path, (
     'version.dll', 'V3Performance/Play.exe', 'V3Performance/V3Performance.dll',
     'V3Performance/V3TaskQueue.dll', 'V3Performance/V3Memory.dll',
-    'V3Performance/V3Scheduler.dll', 'V3Performance/MinHook-LICENSE.txt',
+    'V3Performance/V3Scheduler.dll',
 )))
+LEGACY_NOTICE = Path('V3Performance/MinHook-LICENSE.txt')
 
 
 def resolve_exe(game_dir: Path | None) -> Path:
@@ -24,6 +25,15 @@ def resolve_exe(game_dir: Path | None) -> Path:
     if path.name.lower() != 'victoria3.exe' or not path.is_file():
         raise ValueError(f'指定的游戏路径中找不到 victoria3.exe：{game_dir}')
     return path
+
+
+def _present(path):
+    # A broken link counts as present so it cannot silently select a smaller package.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _file_hash(path):
@@ -41,18 +51,23 @@ def verify_install(exe: Path, *, tuned: bool) -> dict:
     """Allow an unmodified game only for the baseline. Never consume a pending token."""
     folder = exe.parent
     token = folder / 'V3Performance/.launch_armed'
-    if token.exists() or token.is_symlink():
+    if _present(token):
         raise ValueError('检测到 V3Performance/.launch_armed，已取消基准测试以免误激活或消耗启动凭证')
     host = folder / 'version.dll'
-    if not host.exists() and not host.is_symlink():
-        if tuned:
-            raise ValueError('优化组需要先安装标准版 version.dll')
+    if not _present(host):
+        if tuned or any(_present(folder / path) for path in (*MODULES[1:], LEGACY_NOTICE)):
+            raise ValueError('标准版安装不完整，缺少 version.dll')
         return {}
 
+    dist = v3.ROOT / 'dist'
+    # New launchers embed the notice. If either side has a separate copy, verify both.
+    modules = MODULES
+    if _present(dist / LEGACY_NOTICE) or _present(folder / LEGACY_NOTICE):
+        modules = (*MODULES, LEGACY_NOTICE)
     verified = {}
-    for path in MODULES:
+    for path in modules:
         installed = _file_hash(folder / path)
-        if installed != _file_hash(v3.ROOT / 'dist' / path):
+        if installed != _file_hash(dist / path):
             raise ValueError(f'已安装文件与正式构建不符：{path}')
         verified[str(path)] = installed
     return verified

@@ -88,6 +88,26 @@ class CustomComparisonTest(unittest.TestCase):
             (folder / 'run.json').write_text(json.dumps(meta))
         self.assertTrue(compare.compare(self.base, self.tuned)['same_simulation'])
 
+    def test_archived_seven_file_runs_and_inconsistent_manifests(self):
+        notice = str(Path('V3Performance/MinHook-LICENSE.txt'))
+        files = self.right['files_verified']
+        legacy = files | {notice: 'b' * 64}
+        (self.tuned / 'run.json').write_text(json.dumps(self.right | dict(files_verified=legacy)))
+        old_base = self.left.copy()
+        del old_base['files_verified']
+        (self.base / 'run.json').write_text(json.dumps(old_base))
+        self.assertTrue(compare.compare(self.base, self.tuned)['same_simulation'])
+        (self.base / 'run.json').write_text(json.dumps(self.left | dict(files_verified=legacy)))
+        self.assertTrue(compare.compare(self.base, self.tuned)['same_simulation'])
+        for changed in (files, legacy | {notice: 'c' * 64}):
+            (self.tuned / 'run.json').write_text(json.dumps(self.right | dict(files_verified=changed)))
+            with self.assertRaisesRegex(ValueError, 'Installation changed'):
+                compare.compare(self.base, self.tuned)
+        for wrong in (None, [], legacy | {notice: None}, legacy | {notice: 'bad'},
+                      files | {'other.txt': 'b' * 64}, {k: v for k, v in legacy.items() if k != 'version.dll'}):
+            with self.subTest(manifest=wrong), self.assertRaisesRegex(ValueError, 'module hashes'):
+                compare.engine_proof(self.right | dict(files_verified=wrong), [engine_row()])
+
     def test_mismatched_runs(self):
         for key, value in dict(entry='custom', profile='base', custom_save=False,
                                start='1902-02-02', days=60, mods_sha256='a'*64, save_sha256='d'*64,
@@ -97,7 +117,7 @@ class CustomComparisonTest(unittest.TestCase):
                 compare.compare(self.base, self.tuned)
 
     def test_baseline_must_be_inactive_and_install_unchanged(self):
-        for change in (dict(session_active=True),
+        for change in (dict(session_active=True), dict(files_verified=None),
                        dict(files_verified=self.left['files_verified'] | {'version.dll': 'f'*64})):
             (self.base / 'run.json').write_text(json.dumps(self.left | change))
             with self.subTest(change=change), self.assertRaises(ValueError):

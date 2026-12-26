@@ -8,7 +8,7 @@ Keep public, redacted architecture notes, research findings and plans in `docs/`
 
 ## 1. Modules and startup
 
-The release adds seven files under `<Victoria 3>\binaries\`. It leaves the original game files intact. A normal Steam launch without an activation flag or token only uses the proxy's forwarding functions.
+The release adds six files under `<Victoria 3>\binaries\`. It leaves the original game files intact. A normal Steam launch without an activation flag or token only uses the proxy's forwarding functions.
 
 ```text
 <Victoria 3>\binaries\
@@ -18,9 +18,10 @@ The release adds seven files under `<Victoria 3>\binaries\`. It leaves the origi
     ├── V3Performance.dll             # Build checks, crash handlers, monitoring and logs
     ├── V3TaskQueue.dll               # MinHook, 27 features and 12 Stage M1 diagnostic sites
     ├── V3Scheduler.dll               # Windows ideal-processor hints
-    ├── V3Memory.dll                  # mimalloc settings, snapshots and experimental pool
-    └── MinHook-LICENSE.txt           # BSD-2-Clause license
+    └── V3Memory.dll                  # mimalloc settings, snapshots and experimental pool
 ```
+
+The build embeds both license texts from the repository in `Play.exe` via `native/licenses.rc`. Run `Play.exe --licenses` to view them before game validation. Packaging verifies both resources. Historical seven-file benchmark records remain readable.
 
 ### 1.1 Launch sequence
 
