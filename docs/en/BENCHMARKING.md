@@ -48,3 +48,16 @@ The public CLI has no option to select a single experimental feature. A developm
 - **Save state.** `same_save_state` compares normalized state after removing variable header fields and local timestamp metadata. The simulation comparison also normalizes known tooltip tokens for applicable scenarios. Neither check establishes byte-for-byte file equality.
 - **Save compatibility and visuals.** Follow the [pre-submission checks](../../CONTRIBUTING.en.md) to test loading saves in both directions and compare the same scene with and without the patch.
 - **Long-term stability.** Report crashes, divergence, and missing control runs separately. The [century-long tests](../../RESULTS.en.md) and 120-day benchmarks answer different questions.
+
+## Read-only Speed 5 timer
+
+[tick_timer.py](../../tick_timer.py) measures an existing game or reads saved logs. It never starts, pauses or closes the game. Choose one command.
+
+```powershell
+python -B tick_timer.py --live
+python -B tick_timer.py --history "<logs>\dedicated_server.1.log" "<logs>\dedicated_server.log" --start 1894-02-01 --days 120
+```
+
+- Live mode requires one running game and a `dedicated_server.log` that records ticks. It looks under Windows Documents by default. Use `--log` to select another file. If the speed is unknown, switch to Speed 4 and back to 5. Timing starts on the first of the month following the first new Speed 5 tick. The 120-day window includes 481 timestamps. A pause, speed change or gap resets the window. The timer stops after ten minutes.
+- For history, pass one or more logs from the same session in chronological order. Timestamps have one-second resolution. Omit `--start` for the same next-month rule. `--days` defaults to 120. Both modes use 365-day game years.
+- `days_per_second` reports simulation speed. Live timing uses log arrival times, which may be affected by buffering. Filtered events, process resource samples and `results.json` stay in `.local/ticks_*/`. History only prints results. Neither mode verifies patch activation or simulation equivalence.
