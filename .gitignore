@@ -2,6 +2,7 @@
 .agents/
 .codex/
 dist/
+dist-plugin/
 handoff/
 __pycache__/
 *.pyc

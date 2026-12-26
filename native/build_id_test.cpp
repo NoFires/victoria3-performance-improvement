@@ -174,6 +174,9 @@ int main() {
         assert(is_v3perf_module_name("V3TaskQueue.dll"));
         assert(is_v3perf_module_name("v3performance.DLL"));
         assert(is_v3perf_module_name("version.dll"));
+        assert(!is_v3perf_module_name("version.dll", true));
+        assert(is_v3perf_module_name("v3performanceloader.DLL", true));
+        assert(is_v3perf_module_name("V3Performance.dll", true));
         assert(!is_v3perf_module_name("victoria3.exe"));
         assert(!is_v3perf_module_name("d3d11.dll"));
         assert(!is_v3perf_module_name(nullptr));

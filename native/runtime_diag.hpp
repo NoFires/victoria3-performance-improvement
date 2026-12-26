@@ -27,6 +27,7 @@ inline DiagSummaryFn g_diag_summary = nullptr;
 inline CaptureBackTraceFn g_capture_bt = nullptr;
 inline LPTOP_LEVEL_EXCEPTION_FILTER g_prev_uef = nullptr;
 inline PVOID g_veh_handle = nullptr;
+inline bool g_external_loader = false;
 
 inline std::atomic<bool> g_installed{false};
 inline std::atomic<bool> g_tasks_ready{false};
@@ -203,7 +204,7 @@ inline LONG WINAPI veh_handler(EXCEPTION_POINTERS* ep) {
     char mod[64]{};
     uintptr_t rva = 0;
     resolve_addr_module(ep->ExceptionRecord->ExceptionAddress, mod, rva);
-    bool involves_v3perf = is_v3perf_module_name(mod);
+    bool involves_v3perf = is_v3perf_module_name(mod, g_external_loader);
 
     void* frames[16]{};
     USHORT count = 0;
@@ -215,7 +216,7 @@ inline LONG WINAPI veh_handler(EXCEPTION_POINTERS* ep) {
                 char fmod[64]{};
                 uintptr_t frva = 0;
                 resolve_addr_module(frames[i], fmod, frva);
-                if (is_v3perf_module_name(fmod)) {
+                if (is_v3perf_module_name(fmod, g_external_loader)) {
                     involves_v3perf = true;
                     break;
                 }
@@ -251,6 +252,8 @@ inline void install(const std::wstring& primary_dir, uint64_t mode,
     detail::g_diag_summary = diag_summary;
     detail::g_crash_logged.store(false, std::memory_order_release);
     detail::g_exit_logged.store(false, std::memory_order_release);
+    // Resolve outside the exception handler. A third-party version.dll is not ours.
+    detail::g_external_loader = GetModuleHandleW(L"V3PerformanceLoader.dll") != nullptr;
 
     const std::wstring resolved = resolve_writable_log_path(primary_dir);
     if (!resolved.empty() && resolved.size() < (sizeof(detail::g_log_path) / sizeof(wchar_t))) {
@@ -303,6 +306,9 @@ inline void log_session_active(void* image_base, unsigned ideal_cores,
         static_cast<unsigned long>(GetCurrentProcessId()),
         image_base, static_cast<unsigned long long>(detail::g_mode), ideal_cores,
         mem_ready ? 1 : 0, mem_vals[0], mem_vals[1], mem_vals[2]);
+    if (detail::g_external_loader) {
+        pos = detail::append_fmt(buf, sizeof(buf), pos, "bootstrap=plugin_entry\n");
+    }
     const std::string extra = env_line(L"V3PERF_ACTIVATE_VIA", "activate_via") +
                               read_launcher_settings_fields(exe_dir) +
                               env_line(L"V3PERF_PACE_MS", "env_V3PERF_PACE_MS");
