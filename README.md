@@ -65,8 +65,7 @@ Victoria 3\binaries\
     ├── V3Performance.dll
     ├── V3Scheduler.dll
     ├── V3TaskQueue.dll
-    ├── V3Memory.dll
-    └── MinHook-LICENSE.txt
+    └── V3Memory.dll
 ```
 
 > [!IMPORTANT]
@@ -181,7 +180,6 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。当前版
 | `V3Performance/V3Scheduler.dll` | 动态匹配活跃线程与物理核心（Windows 首选处理器提示） |
 | `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验与 27 项核心引擎/渲染优化实现 |
 | `V3Performance/V3Memory.dll` | 配置 mimalloc 按需提交及回收延迟 |
-| `V3Performance/MinHook-LICENSE.txt` | MinHook 1.3.4（BSD-2-Clause）许可声明 |
 
 </details>
 
@@ -259,5 +257,7 @@ python -B -m unittest test_v3 native.test_extract_pops
 </details>
 
 ## 许可协议
+
+运行 `Play.exe --licenses` 可查看项目及第三方许可全文，无需启动游戏。
 
 本项目源码采用 **MIT + No Capture License（MITNC-1.1，`LicenseRef-MITNC-1.1`）**，详见 [LICENSE](LICENSE)（基于行为约束的源码可用协议，规定了「No Capture」使用条款，非 OSI 开源协议）。`third_party/minhook` 保留原有 BSD-2-Clause 许可，见 [MinHook LICENSE](third_party/minhook/LICENSE.txt)。

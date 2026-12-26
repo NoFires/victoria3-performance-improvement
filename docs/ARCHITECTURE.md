@@ -12,7 +12,7 @@
 
 ## 1. 模块组成与启动加载链
 
-发布包共 7 个文件，全部位于游戏目录 `<Victoria 3>\binaries\` 下，**不修改游戏本体任何磁盘文件**，也不影响从 Steam 直接启动的原版纯净运行：
+发布包共 6 个文件，全部位于游戏目录 `<Victoria 3>\binaries\` 下，**不修改游戏本体任何磁盘文件**，也不影响从 Steam 直接启动的原版纯净运行：
 
 ```text
 <Victoria 3>\binaries\
@@ -22,9 +22,10 @@
     ├── V3Performance.dll             # 主控引擎（版本校验、VEH/UEF、1s 监控与日志落盘）
     ├── V3TaskQueue.dll               # MinHook 挂钩核心（27 项优化 + Stage M1 12 处只读诊断）
     ├── V3Scheduler.dll               # Windows CPU-Set 软亲和提示（不改硬亲和）
-    ├── V3Memory.dll                  # mimalloc 环境/选项只读回读与实验对象池
-    └── MinHook-LICENSE.txt           # MinHook BSD-2-Clause 许可
+    └── V3Memory.dll                  # mimalloc 环境/选项只读回读与实验对象池
 ```
+
+许可原文由 `native/licenses.rc` 直接读取仓库中的 `LICENSE` 和 `third_party/minhook/LICENSE.txt`，作为资源嵌入 `Play.exe`。在仓库根目录构建，确保 `windres.exe` 能定位两份原文。运行 `Play.exe --licenses` 可在游戏校验前查看。打包时检查两份原文是否完整，旧版七文件基准仍可在 `compare.py` 中读取。
 
 ### 1.1 完整加载时序
 

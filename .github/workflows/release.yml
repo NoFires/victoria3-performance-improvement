@@ -94,8 +94,11 @@ jobs:
               'V3Performance/V3Scheduler.dll',
               'V3Performance/V3TaskQueue.dll',
               'V3Performance/V3Memory.dll',
-              'V3Performance/MinHook-LICENSE.txt',
           ]
+          launcher = (dist / 'V3Performance/Play.exe').read_bytes()
+          for notice in ('LICENSE', 'third_party/minhook/LICENSE.txt'):
+              if pathlib.Path(notice).read_bytes() not in launcher:
+                  raise ValueError(f'Missing embedded notice: {notice}')
           out_dir = pathlib.Path('release_out')
           out_dir.mkdir(exist_ok=True)
           zip_path = out_dir / zip_name

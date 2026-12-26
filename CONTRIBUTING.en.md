@@ -39,6 +39,8 @@ python -B -m unittest test_v3 native.test_extract_pops
 
 Source builds also produce `dist-plugin/`. Use it only with a trusted host that loads `binaries\plugins\V3PerformanceLoader.dll` early in `victoria3.exe` and keeps it loaded until the process exits. The presence of `version.dll` alone does not establish plugin support. This project neither installs nor configures a host. The standard release still uses `dist/`.
 
+Each output contains six files. The entry differs, and the five files under `V3Performance\` are identical. Run `V3Performance\Play.exe --licenses` to read the embedded project and MinHook licenses. Incremental builds remove the old `MinHook-LICENSE.txt` from both output directories. If both the old build and the installation contain this file, uninstall verifies it along with the other files before moving anything. If only the installation has a copy, uninstall leaves it in place.
+
 Build as above, skip the default deployment command and keep both output directories from the same build. Run the offline checks first. Close the game before deploying.
 
 ```powershell

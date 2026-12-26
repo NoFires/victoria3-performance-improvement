@@ -20,13 +20,16 @@ class BootstrapTest(unittest.TestCase):
     def test_layout(self):
         shared = {CORE / name for name in (
             'V3Performance.dll', 'Play.exe', 'V3Memory.dll', 'V3Scheduler.dll',
-            'V3TaskQueue.dll', 'MinHook-LICENSE.txt')}
+            'V3TaskQueue.dll')}
         for folder, entry in [('dist', Path('version.dll')), ('dist-plugin', PLUGIN)]:
             root = ROOT / folder
             self.assertEqual({p.relative_to(root) for p in root.rglob('*') if p.is_file()},
                              shared | {entry})
             for name in shared:
                 self.assertEqual((ROOT / 'dist' / name).read_bytes(), (root / name).read_bytes())
+            launcher = (root / CORE / 'Play.exe').read_bytes()
+            for notice in ('LICENSE', 'third_party/minhook/LICENSE.txt'):
+                self.assertTrue((ROOT / notice).read_bytes() in launcher, f'{folder} missing {notice}')
 
     def run_case(self, mode, active, *, env=None, age=None, consumed=False,
                  host='victoria3.exe', missing_core=False):

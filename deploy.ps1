@@ -30,7 +30,7 @@ if ($Plugin) {
 }
 $entry = Join-Path $bin $bootstrap
 $files = @($bootstrap, 'V3Performance\V3Performance.dll', 'V3Performance\V3Memory.dll',
-           'V3Performance\V3TaskQueue.dll', 'V3Performance\MinHook-LICENSE.txt',
+           'V3Performance\V3TaskQueue.dll',
            'V3Performance\V3Scheduler.dll', 'V3Performance\Play.exe')
 
 function Get-DeploymentHash([string]$Path) {
@@ -51,6 +51,10 @@ if ($Uninstall) {
     if ((Get-Item -LiteralPath $core -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "Refusing to remove files through a directory link: $core"
     }
+    # Older builds deployed a separate notice. Only move a verified matching copy.
+    $legacy = 'V3Performance\MinHook-LICENSE.txt'
+    if ((Test-Path -LiteralPath (Join-Path $release $legacy)) -and
+        (Test-Path -LiteralPath (Join-Path $bin $legacy))) { $files += $legacy }
     foreach ($file in $files) {
         $live = Join-Path $bin $file
         if ((Get-DeploymentHash $live) -ne (Get-DeploymentHash (Join-Path $release $file))) {

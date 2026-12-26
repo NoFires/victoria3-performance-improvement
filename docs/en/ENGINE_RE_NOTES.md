@@ -119,4 +119,4 @@ The [English results overview](../../RESULTS.en.md) and [original measurement ta
 
 ### 4.2 Century-long campaigns
 
-The [long-term results](../../RESULTS.md#百年稳定性测试与已知差异) record late-game divergence in the unmodded comparison. Victorian Century has no corresponding unpatched control run. Matching short-term hashes cannot establish long-term simulation equivalence.
+The [long-term results](../../RESULTS.en.md#long-run-stability-and-known-differences) record full 1836–1936 baseline-vs-v0.4.1 comparisons for both unmodded `1.15.3` (`1.557×`, `-24.2%` CPU cycles) and *Victorian Century* (`1.764×`, `-145.7 min`, `-32.6%` CPU cycles), all completing with zero crashes (`exit=0`), alongside late-century divergence in both campaigns (`same_sim=FALSE` at year 100). Matching short-term hashes cannot establish long-term simulation equivalence.
