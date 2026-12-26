@@ -4,9 +4,28 @@
 
 [测试结果](../RESULTS.md) · [构建与部署](../CONTRIBUTING.md) · [返回首页](../README.md)
 
-首页展示的是 **v0.4.1 在 DX11 下的五组 120 天实测**。[开发测试存档](save/README.md)通过 Git LFS 按需下载。仓库不提供游戏、Mod 副本或原始运行目录。只克隆仓库可以跑离线单测，无法直接重跑全部历史场景。
+## 用自己的存档跑一组对照
+
+自选存档无需历史场景的 `warm/` 目录。先按[贡献指南](../CONTRIBUTING.md)构建并部署标准版，保留与安装文件匹配的 `dist/`。关闭游戏并保持 Steam 运行。使用与存档匹配的 Mod 播放集启动过一次游戏后，确认游戏用户目录中有 `pdx_settings.json` 和 `content_load.json`。在仓库根目录运行以下命令，替换尖括号内的占位符。
+
+```powershell
+$game = '<Victoria 3>'
+$save = '<path-to-save.v3>'
+python -B benchmark.py base  --game-dir "$game" --save "$save"
+python -B benchmark.py tuned --game-dir "$game" --save "$save"
+python -B compare.py ".local/<base_run>" ".local/<tuned_run>"
+```
+
+- `--game-dir` 接受游戏根目录、`binaries` 或 `victoria3.exe`。脚本默认读取 Windows 文档目录下的游戏设置。可在两组命令中指定同一 `--user-dir "<Victoria 3 user directory>"` 或加上 `--visible` 显示窗口。运行中不要操作游戏。自选存档不能与固定场景参数混用。
+- `--save` 支持含有效日期的 `SAV0100` 文本存档和 `SAV0103` 二进制存档。脚本在独立目录内复制存档、设置和播放集，直接读取已安装的 Mod。工作区与输入目录应分开。两组按顺序运行，复用独立着色器缓存。若存在未消费的 `.launch_armed`，测试会停止并保留凭证。
+- 从存档日期的下月 1 日起计时 120 个游戏日，每年 365 天。测量结束后继续运行至下一个半年自动存档日的次日，以便校验状态。比如 1843 年 1 月档从 2 月 1 日计到 6 月 1 日，比较 7 月 1 日的存档。
+- 比较时使用两轮打印的目录，核对输入哈希、Mod、DLC、工作线程、渲染后端、窗口和引擎记录。自选档不会套用同年份历史档的海战令牌特例。个别优化可能没有触发，零命中不能证明其有效。原始存档、设置副本、绝对 Mod 路径和日志只留在本机 `.local/`，分享结果前请脱敏。
+
+离线验证可运行 `python -B -m unittest test_benchmark_save test_benchmark_install test_benchmark_custom test_compare_custom`。这些测试使用合成数据，不启动游戏。
 
 ## 场景与输入
+
+首页展示的是 **v0.4.1 在 DX11 下的五组 120 天实测**。[开发测试存档](save/README.md)通过 Git LFS 按需下载。仓库不提供游戏、Mod 副本或原始运行目录。只克隆仓库可以跑离线单测，无法直接重跑全部历史场景。
 
 下表列出 [benchmark.py](../benchmark.py) 当前支持的参数。每个参数都要分别用于 `base` 和 `tuned`。指定年份不能代替匹配的输入文件。
 
@@ -22,7 +41,7 @@
 
 ## 运行一组对照
 
-1. 使用 Windows x64、Steam 游戏 1.15.3、Python 3.11+ 和 `psutil`。确认 [v3.py](../v3.py) 中的 `EXE` 指向实际游戏文件，部署脚本的 `-GameDir` 不会修改这个路径。
+1. 使用 Windows x64、Steam 游戏 1.15.3、Python 3.11+ 和 `psutil`。若游戏不在 [v3.py](../v3.py) 的默认路径，两组均加上 `--game-dir "<Victoria 3>"`。
 2. 准备匹配的输入，按贡献指南部署正式版并保留相同的 `dist`。关闭游戏，确保没有未消费的启动凭证。脚本会移动并复用着色器缓存，依次运行各组，不要并发测试。
 3. 以 1894 档为例，在仓库根目录执行以下命令。记录每轮打印的运行目录，比较时将占位符换成对应路径。
 

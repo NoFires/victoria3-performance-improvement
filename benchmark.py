@@ -1,6 +1,7 @@
-"""Replay a pinned mid-game, wartime or late-game save in an isolated Victoria 3 user directory."""
+"""Replay a pinned fixture or local .v3 copy in an isolated Victoria 3 user directory."""
 
 import argparse
+from contextlib import contextmanager
 import csv
 import ctypes
 import datetime as dt
@@ -16,7 +17,9 @@ import time
 
 import psutil
 
-from v3 import ALLOCATOR, EXE, EXE_HASH, LOCAL, TASK_MODE, digest, launch
+from benchmark_install import resolve_exe, verify_install
+from benchmark_save import custom_window, read_date
+from v3 import ALLOCATOR, EXE_HASH, LOCAL, TASK_MODE, check_game, digest, launch
 
 INPUT_HASH = 'd2f452420f2614053acde7f2a2fd8181d83923050d000a1b78e6f1ec807aee39'
 START = dt.datetime(1894, 2, 1)
@@ -93,6 +96,20 @@ def window(year, month=1):
     start = dt.datetime(year, month + 1, 1)
     checkpoint = f'{year + 1}.1.1' if month in (7, 10) else f'{year}.7.1'
     return start, checkpoint, checkpoint[:-1] + '2'
+
+
+def custom_plan(date):
+    """Use the first half-yearly save strictly after the timed interval."""
+    start, end, _ = custom_window(date, DAYS)
+    year, month = (end.year, 7) if end.month < 7 else (end.year + 1, 1)
+    return start, end, f'{year}.{month}.1', f'{year}.{month}.2'
+
+
+def user_directory():
+    path = ctypes.create_unicode_buffer(260)
+    if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, path) != 0:
+        raise ValueError('无法定位文档目录，请用 --user-dir 指定游戏用户目录')
+    return Path(path.value) / 'Paradox Interactive/Victoria 3'
 
 
 def mod_digest(content):
@@ -288,15 +305,106 @@ def collect(game, folder, *, timeout=360):
             time.sleep(.01)
 
 
-def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year=None):
+@contextmanager
+def exclusive_run():
+    """Keep concurrent benchmark launches out of the shared shader cache."""
+    lock = LOCAL / 'benchmark.lock'
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_TEMPORARY', 0))
+    except FileExistsError as exc:
+        raise RuntimeError('工作区内已有基准测试运行，请按顺序进行对照') from exc
+    try:
+        yield
+    finally:
+        os.close(fd)  # Windows deletes O_TEMPORARY on close, even if the process exits.
+        if not hasattr(os, 'O_TEMPORARY'):
+            lock.unlink()
+
+
+def prepare_custom(save, user_dir, folder):
+    source = Path(save).expanduser().resolve(strict=True)
+    if source.suffix.lower() != '.v3' or not source.is_file():
+        raise ValueError('请选择一个 .v3 存档文件')
+    root = Path(user_dir or user_directory()).expanduser().resolve(strict=True)
+    content = json.loads((root / 'content_load.json').read_text('utf-8-sig'))
+    if not isinstance(content, dict) or not isinstance(content.get('enabledMods'), list):
+        raise ValueError('content_load.json 中缺少有效的 enabledMods 列表')
+    for mod in content['enabledMods']:
+        if not isinstance(mod, dict) or not isinstance(mod.get('path'), str) or not mod['path'].strip():
+            raise ValueError('播放集中的 Mod 缺少有效路径')
+        path = (root / mod['path']).resolve(strict=True)
+        if not path.is_dir():
+            raise ValueError('Mod 路径无效，无法复现该播放集')
+        mod['path'] = path.as_posix()
+    settings = json.loads((root / 'pdx_settings.json').read_text('utf-8-sig'))
+    if not isinstance(settings, dict) or any(not isinstance(settings.get(k, {}), dict) for k in ('game', 'Audio')):
+        raise ValueError('pdx_settings.json 的游戏或音频设置无效')
+    # Never reuse a live game directory or move an input as part of the shader cache.
+    work = folder.parent.resolve()
+    cache = work / 'custom-cache'
+    inputs = [root, source, *(Path(mod['path']) for mod in content['enabledMods'])]
+    if (folder.exists() or folder.resolve() != folder.absolute() or cache.resolve() != cache
+            or any(work.is_relative_to(p) or p.is_relative_to(cache) for p in inputs)):
+        raise ValueError('基准目录或着色器缓存与输入重叠，请使用独立的工作目录')
+    for data in (content, settings):
+        for key in list(data):
+            if key.casefold() == 'account':
+                del data[key]
+    settings.setdefault('game', {}).update(autosave='halfyear', save_on_exit=False)
+    settings.setdefault('Audio', {})['volume.bus:/'] = 0
+    expected = digest(source)
+    save_date = read_date(source)
+    start, end, checkpoint, until = custom_plan(save_date)
+    target = folder / 'save games/input.v3'
+    folder.mkdir(parents=True)
+    target.parent.mkdir()
+    shutil.copyfile(source, target)
+    if digest(target) != expected or digest(source) != expected:
+        raise ValueError('复制期间原存档发生变化，已取消本轮')
+    for name, dest, data in [('input_settings.json', 'pdx_settings.json', settings),
+                             ('input_content.json', 'content_load.json', content)]:
+        (folder / name).write_text(json.dumps(data, sort_keys=True), encoding='utf8')
+        shutil.copyfile(folder / name, folder / dest)
+    info = dict(custom_save=True, start=start.date().isoformat(), end=end.date().isoformat(),
+                days=DAYS, checkpoint=checkpoint, until=until, save_sha256=expected,
+                year=save_date.year, month=save_date.month, content_sha256=digest(folder / 'input_content.json'))
+    return info, content
+
+
+def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year=None,
+           game_dir=None, save=None, user_dir=None, visible=False):
     preparing = profile == 'seed1914'
     tuned = profile not in ('base', 'seed1914')
+    if save is not None and (navy_copy or late or war is not None or year is not None or preparing):
+        raise ValueError('自选存档不能与固定基准场景混用')
+    if user_dir is not None and save is None:
+        raise ValueError('--user-dir 仅适用于 --save')
     if year is not None and (year not in (1878, 1894, 1908, 1914, 1920) or late or preparing or war is not None):
         raise ValueError('不能同时设置多个基准存档')
     if war is not None and (war not in WAR_HASH or late or preparing):
         raise ValueError('不能同时设置多个基准存档')
     if preparing and (not navy_copy or vulkan or late):
         raise ValueError('生成 1914 年基准必须使用固定海军副本和默认后端')
+    exe = resolve_exe(game_dir)
+    check_game(exe)
+    install = verify_install(exe, tuned=tuned)
+    folder = LOCAL / (profile + dt.datetime.now().strftime('_%Y%m%d_%H%M%S_%f'))
+    if save is not None:
+        meta, content = prepare_custom(save, user_dir, folder)
+        fixture = LOCAL / 'custom-cache'
+        fixture.mkdir(exist_ok=True)
+    else:
+        meta, content = prepare_fixture(folder, preparing, navy_copy, late, war, year)
+        fixture = LOCAL / 'warm'
+    if 'mods_sha256' not in meta:
+        meta['mods_sha256'] = mod_digest(content)
+    meta.update(files_verified=install, profile=profile, visible=visible,
+                settings_sha256=digest(folder / 'pdx_settings.json'))
+    with exclusive_run():
+        return run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing)
+
+
+def prepare_fixture(folder, preparing, navy_copy, late, war, year):
     fixture = LOCAL / 'warm'
     year, month = ((1902, war) if war else
                    ((1878, 10) if year == 1878 else
@@ -304,7 +412,6 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
     save, expected = fixture_save(year, month)
     if digest(save) != expected:
         raise ValueError(f'不是本次验证的 {year} 年存档')
-    folder = LOCAL / (profile + time.strftime('_%Y%m%d_%H%M%S'))
     (folder / 'save games').mkdir(parents=True)
     shutil.copyfile(save, folder / 'save games/input.v3')
     if year == 1878:
@@ -335,34 +442,62 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
     settings['Audio']['volume.bus:/'] = 0
     settings_path = folder / 'pdx_settings.json'
     settings_path.write_text(json.dumps(settings))
-    settings_hash = digest(settings_path)
     until = '1914.1.2' if preparing else window(year, month)[2]
+    return dict(year=year, month=month, save_sha256=expected, until=until,
+                mods_sha256=mod_hash), content
+
+
+def session_log_snapshot(paths):
+    """Remember each file's identity and length without holding it open during rotation."""
+    snapshot = {}
+    for path in paths:
+        try:
+            with path.open('rb') as stream:
+                snapshot[path] = os.fstat(stream.fileno())
+        except FileNotFoundError:
+            snapshot[path] = None
+    return snapshot
+
+
+def session_evidence(snapshot, pid):
+    """Check only new runtime session records for this process."""
+    for path, before in snapshot.items():
+        try:
+            stream = path.open('rb')
+        except FileNotFoundError:
+            continue
+        with stream:
+            # Runtime startup can rotate an oversized log before writing session_active.
+            after = os.fstat(stream.fileno())
+            if before and os.path.samestat(before, after) and after.st_size >= before.st_size:
+                stream.seek(before.st_size)
+            data = stream.read().decode('utf8', errors='replace')
+        for record in re.split(r'(?m)^=====', data):
+            lines = set(record.splitlines())
+            if {f'pid={pid}', 'stage=runtime', 'reason=session_active'} <= lines:
+                return True
+    return False
+
+
+def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
+    until = meta['until']
     args = ['-userdir=' + folder.as_posix(), '-debug_mode', '-handsoff', '-run_until=' + until,
             '-loadsave=input', '-no_notifications', '-no_crash_reporter', '-only_log_asserts',
             '-noaudio', '-nofilewatcher']
     cache = fixture / ('shadercache-vulkan' if vulkan else 'shadercache')
     if vulkan:
         args.append('-vulkan')
+    if cache.resolve() != cache.absolute():
+        raise ValueError('着色器缓存不能指向其他目录')
+    if vulkan or meta.get('custom_save'):
         cache.mkdir(exist_ok=True)
+    logs = [exe.parent / 'V3Performance/v3perf_error.log', LOCAL / 'v3perf_error.log']
+    snapshot = session_log_snapshot(logs)
     cache.rename(folder / 'shadercache')
     game = None
     try:
-        exe = EXE
-        entry = exe.parent / 'version.dll'
-        if entry.exists() and digest(entry) != digest(LOCAL.parent / 'dist/version.dll'):
-            raise ValueError('游戏目录中存在其他引导')
-        if tuned and not entry.exists():
-            raise ValueError('优化组需要先安装')
-        modules = {}
-        if profile == 'tuned':
-            dist = LOCAL.parent / 'dist'
-            for file in dist.rglob('*'):
-                if file.is_file():
-                    rel = file.relative_to(dist)
-                    modules[str(rel)] = digest(file)
-                    if digest(exe.parent / rel) != modules[str(rel)]:
-                        raise ValueError(f'已安装文件与构建不符 {rel}')
-        game = launch(exe, tuned=tuned, test_args=args, trace=folder / 'engine.csv')
+        game = launch(exe, tuned=tuned, test_args=args, trace=folder / 'engine.csv',
+                      visible=meta['visible'])
         print(folder, game.pid, flush=True)
         try:
             command = game.cmdline()
@@ -373,55 +508,77 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
                 game.terminate()
                 game.wait()
             raise
-        meta = dict(pid=game.pid, command=command, allocator=ALLOCATOR if tuned else {},
-                    exe_sha256=digest(exe), year=year, month=month, save_sha256=expected, mods_sha256=mod_hash,
-                    settings_sha256=settings_hash)
-        if profile == 'tuned':
-            meta.update(task_mode=TASK_MODE, files_verified=modules,
-                        queue_sha256=modules[str(Path('V3Performance/V3TaskQueue.dll'))])
+        if meta.get('custom_save'):
+            # Keep local installation and user paths out of the comparison metadata.
+            command = [exe.name, '-userdir=<isolated>', *command[2:]]
+        meta.update(pid=game.pid, command=command, allocator=ALLOCATOR if tuned else {},
+                    exe_sha256=digest(exe))
+        if tuned:
+            meta.update(task_mode=TASK_MODE,
+                        queue_sha256=meta['files_verified'][str(Path('V3Performance/V3TaskQueue.dll'))])
         (folder / 'run.json').write_text(json.dumps(meta, indent=2))
         try:
             if preparing:
                 collect(game, folder, timeout=5400)
-            elif year == 1878:
+            elif meta.get('custom_save') or meta['year'] == 1878:
                 collect(game, folder, timeout=900)
-            elif year == 1920:
+            elif meta['year'] == 1920:
                 collect(game, folder, timeout=600)
             else:
                 collect(game, folder)
         except psutil.NoSuchProcess:
             pass
         meta['exit_code'] = game.wait()
-        (folder / 'run.json').write_text(json.dumps(meta, indent=2))
+        meta['session_active'] = session_evidence(snapshot, game.pid)
         if meta['exit_code'] != 0:
+            (folder / 'run.json').write_text(json.dumps(meta, indent=2))
             raise RuntimeError('本轮游戏异常退出')
-        if mod_hash != mod_digest(content):
+        if meta['mods_sha256'] != mod_digest(content):
             (folder / 'mods-changed.txt').write_text('Content changed during measurement.')
             raise RuntimeError('测试期间 Mod 文件有变动')
-        if tuned and not (folder / 'engine.csv').exists():
+        if not tuned and (meta['session_active'] or (folder / 'engine.csv').exists()):
+            raise RuntimeError('基线组意外启用了补丁，本轮作废')
+        if meta['files_verified'] != verify_install(exe, tuned=tuned):
+            raise RuntimeError('测试期间安装文件有变动')
+        if tuned and not (folder / 'engine.csv').is_file():
             raise RuntimeError('游戏没有生成原生调度记录')
+        (folder / 'run.json').write_text(json.dumps(meta, indent=2))
     finally:
         if game is None or game.poll() is not None:
             (folder / 'shadercache').rename(cache)
     return folder
 
 
+def run_and_measure(options):
+    directory = replay(**vars(options))
+    meta = json.loads((directory / 'run.json').read_text())
+    if meta.get('custom_save'):
+        start = dt.datetime.fromisoformat(meta['start'])
+        checkpoint = meta['checkpoint']
+        days = meta['days']
+    else:
+        start, checkpoint, _ = window(meta['year'], meta['month'])
+        days = window_days(meta['year'], meta['month'])
+    stats = measure(directory, start, days=days)
+    stats['state_sha256'] = state_digest(directory / 'save games/autosave.v3', checkpoint)
+    (directory / 'results.json').write_text(json.dumps(stats, indent=2))
+    print(stats)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('profile', choices=['base', 'tuned'])
     parser.add_argument('--navy-copy', action='store_true')
+    parser.add_argument('--game-dir', type=Path, help='游戏根目录、binaries 目录或 victoria3.exe')
+    parser.add_argument('--visible', action='store_true', help='显示自动基准游戏窗口，两组须使用相同选项')
+    parser.add_argument('--user-dir', type=Path, help='提供设置与 Mod 列表的只读来源，默认使用文档中的 Victoria 3')
     fixture = parser.add_mutually_exclusive_group()
+    fixture.add_argument('--save', type=Path, help='自选 .v3 存档，只操作隔离副本')
     fixture.add_argument('--year', type=int, choices=[1878, 1894, 1908, 1914, 1920], help='选择起始年份')
     fixture.add_argument('--late', action='store_true', help='使用 1914 年存档和固定海军 Mod 副本')
     fixture.add_argument('--war', type=int, choices=WAR_HASH, help='使用 1902 年指定月份的战争存档')
     options = parser.parse_args()
-    for key in list(os.environ):
-        if key.startswith(('MIMALLOC_', 'V3PERF_')):
-            os.environ.pop(key)
-    directory = replay(options.profile, options.navy_copy, late=options.late, war=options.war, year=options.year)
-    meta = json.loads((directory / 'run.json').read_text())
-    start, checkpoint, _ = window(meta['year'], meta['month'])
-    stats = measure(directory, start, days=window_days(meta['year'], meta['month']))
-    stats['state_sha256'] = state_digest(directory / 'save games/autosave.v3', checkpoint)
-    (directory / 'results.json').write_text(json.dumps(stats, indent=2))
-    print(stats)
+    try:
+        run_and_measure(options)
+    except (OSError, ValueError, RuntimeError, psutil.Error) as exc:
+        parser.exit(1, f'基准测试中止，未计入结果。{exc}\n')
