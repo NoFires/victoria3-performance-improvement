@@ -18,9 +18,13 @@ $entry = Join-Path $bin 'version.dll'
 $core = Join-Path $bin 'V3Performance'
 if (Get-Process -Name victoria3 -ErrorAction SilentlyContinue) { throw 'Victoria 3 is still running.' }
 $files = @('version.dll', 'V3Performance\V3Performance.dll', 'V3Performance\V3Memory.dll',
-           'V3Performance\V3TaskQueue.dll', 'V3Performance\MinHook-LICENSE.txt',
+           'V3Performance\V3TaskQueue.dll',
            'V3Performance\V3Scheduler.dll', 'V3Performance\Play.exe')
 if ($Uninstall) {
+    # Older builds deployed a separate notice. Only move a verified matching copy.
+    $legacy = 'V3Performance\MinHook-LICENSE.txt'
+    if ((Test-Path -LiteralPath (Join-Path $release $legacy)) -and
+        (Test-Path -LiteralPath (Join-Path $bin $legacy))) { $files += $legacy }
     $backup = Join-Path $PSScriptRoot ('.local\removed-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
     foreach ($file in $files) {
         $live = Join-Path $bin $file

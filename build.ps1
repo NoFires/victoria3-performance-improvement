@@ -43,9 +43,15 @@ if ($TaskTiming) {
                      'native/profiling/wall_profile.cpp')
 }
 Build-Target -shared native/scheduling/tasks.cpp native/scheduling/pace.cpp native/diag/mp_gui_diag.cpp native/map/diorama_opt.cpp native/map/marker_diff.cpp native/gui/military_cache.cpp native/gui/gui_update_fast.cpp native/population/parallel.cpp native/population/migration.cpp native/population/migration_commit.cpp native/population/cnpm_fast.cpp native/population/pop_fast.cpp native/population/pop_set_fast.cpp native/economy/state_trades_fast.cpp native/economy/market_delta_fast.cpp native/economy/queue_eval_fast.cpp native/memory/save_capacity.cpp native/ai/fast_paths.cpp native/ai/astar_fast.cpp native/ai/supply_astar_fast.cpp @traceFlags @traceSource -I "$mh\include" .local/memory.a .local/buffer.o .local/hook.o .local/trampoline.o .local/hde64.o -luser32 '-Wl,--out-implib,.local/tasks.a' -o "$out\V3TaskQueue.dll"
-Copy-Item -LiteralPath "$mh\LICENSE.txt" -Destination "$out\MinHook-LICENSE.txt"
+# Keep both notices in the launcher, including on an incremental rebuild.
+& "$toolchain\windres.exe" -I . -i native/licenses.rc -O coff -o .local/licenses.o
+if ($LASTEXITCODE -ne 0) { throw "License resource compilation failed" }
+$legacyNotice = Join-Path $out 'MinHook-LICENSE.txt'
+if (Test-Path -LiteralPath $legacyNotice) {
+    Remove-Item -LiteralPath $legacyNotice
+}
 Build-Target -shared native/engine.cpp @traceFlags .local/scheduler.a .local/memory.a .local/tasks.a -lcrypt32 -o "$out\V3Performance.dll"
-Build-Target -mwindows -municode native/play.cpp -lcrypt32 -o "$out\Play.exe"
+Build-Target -mwindows -municode native/play.cpp .local/licenses.o -lcrypt32 -o "$out\Play.exe"
 Build-Target -shared native/bootstrap/version.cpp -Wno-cast-function-type -o dist/version.dll
 
 Build-Target native/build_id_test.cpp -lcrypt32 -o .local/build_id_test.exe
