@@ -457,21 +457,25 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR arguments, int show) {
         return 1;
     }
 
-    // 5-DLL preflight check: verify version.dll + all 4 V3Performance\*.dll images before launch.
+    // Preflight the optional plugin when present, without changing the standard layout.
     struct RequiredDll {
         std::filesystem::path file;
         const char* label_utf8;
         const wchar_t* label_w;
     };
-    const RequiredDll required_dlls[5] = {
+    const RequiredDll required_dlls[] = {
         {paths.version_dll, "binaries/version.dll", L"binaries\\version.dll"},
         {paths.play_dir / L"V3Memory.dll", "V3Performance/V3Memory.dll", L"V3Performance\\V3Memory.dll"},
         {paths.play_dir / L"V3Scheduler.dll", "V3Performance/V3Scheduler.dll", L"V3Performance\\V3Scheduler.dll"},
         {paths.play_dir / L"V3TaskQueue.dll", "V3Performance/V3TaskQueue.dll", L"V3Performance\\V3TaskQueue.dll"},
         {paths.play_dir / L"V3Performance.dll", "V3Performance/V3Performance.dll", L"V3Performance\\V3Performance.dll"},
+        {paths.bin_dir / L"plugins" / L"V3PerformanceLoader.dll",
+         "plugins/V3PerformanceLoader.dll", L"plugins\\V3PerformanceLoader.dll"},
     };
+    constexpr size_t count = sizeof(required_dlls) / sizeof(required_dlls[0]);
+    const bool plugin = file_exists(required_dlls[count - 1].file.wstring());
     uint64_t ver_size = 0;
-    for (size_t i = 0; i < 5; ++i) {
+    for (size_t i = 0; i < (plugin ? count : count - 1); ++i) {
         const DllCheck dc = verify_dll_image(required_dlls[i].file);
         if (i == 0) ver_size = dc.size;
         if (!dc.ok) {

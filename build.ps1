@@ -47,9 +47,17 @@ Copy-Item -LiteralPath "$mh\LICENSE.txt" -Destination "$out\MinHook-LICENSE.txt"
 Build-Target -shared native/engine.cpp @traceFlags .local/scheduler.a .local/memory.a .local/tasks.a -lcrypt32 -o "$out\V3Performance.dll"
 Build-Target -mwindows -municode native/play.cpp -lcrypt32 -o "$out\Play.exe"
 Build-Target -shared native/bootstrap/version.cpp -Wno-cast-function-type -o dist/version.dll
+# Keep the optional adapter out of dist, including for benchmark.py's file checks.
+New-Item -ItemType Directory -Force -Path 'dist-plugin/plugins', 'dist-plugin/V3Performance' | Out-Null
+Build-Target -shared native/bootstrap/version.cpp -DV3_PLUGIN_ENTRY -Wno-cast-function-type '-Wl,--exclude-all-symbols' -o dist-plugin/plugins/V3PerformanceLoader.dll
+foreach ($name in 'Play.exe', 'V3Performance.dll', 'V3Scheduler.dll', 'V3Memory.dll', 'V3TaskQueue.dll', 'MinHook-LICENSE.txt') {
+    Copy-Item -LiteralPath (Join-Path $out $name) -Destination 'dist-plugin/V3Performance' -Force
+}
 
 Build-Target native/build_id_test.cpp -lcrypt32 -o .local/build_id_test.exe
 Build-Target native/diag/mp_gui_diag_test.cpp -o .local/mp_gui_diag_test.exe
+# Local fixture host for test_bootstrap.py. Never shipped.
+Build-Target native/bootstrap/entry_test.cpp -o .local/bootstrap_test.exe
 Build-Target native/play_test.cpp -o .local/play_test.exe
 Build-Target native/scheduling/integration.cpp .local/scheduler.a -o .local/scheduler_test.exe
 Build-Target native/scheduling/queue_test.cpp @traceFlags -o .local/queue_test.exe

@@ -49,6 +49,20 @@ python -B -m unittest test_v3 native.test_extract_pops
 > [!WARNING]
 > **切勿在 `victoria3.exe` 进程运行时执行 `./deploy.ps1` 或覆盖 `<Victoria 3>\binaries\` 下的任何 DLL。** 日常开发与单元测试应完全离线完成，待确认无游戏进程后再部署实机测试。
 
+### 已有第三方 version.dll 时使用插件入口
+
+源码构建还会生成独立的 `dist-plugin/`。仅当你已有可信的插件宿主，能在 `victoria3.exe` 启动早期加载 `binaries\plugins\V3PerformanceLoader.dll` 并保持加载至进程退出时，才选用此入口。仅凭存在 `version.dll` 无法判断宿主能力。项目不安装或配置宿主，标准发布包仍使用 `dist/`。
+
+按上方步骤构建，跳过默认部署命令。保留同一次构建的两个输出目录。先运行离线检查，再在游戏关闭时执行插件部署。
+
+```powershell
+python -B -m unittest test_bootstrap
+./test_deploy.ps1
+./deploy.ps1 -GameDir $gameDir -Plugin
+```
+
+仍使用 `V3Performance\Play.exe` 启动。按[排错指南](docs/TROUBLESHOOTING.md)核对本次运行记录。不要同时安装本项目的两个入口。升级或切换前，关闭游戏，在重新构建前用匹配的旧构建执行 `./deploy.ps1 -GameDir $gameDir -Plugin -Uninstall`。脚本逐一校验后只移走项目文件，保留第三方 `version.dll`、其他插件及日志。若有残留日志，请先备份并移出 `V3Performance` 目录再部署。
+
 ---
 
 ## 三、新增一项引擎优化的标准流程

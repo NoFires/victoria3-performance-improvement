@@ -35,6 +35,20 @@ python -B -m unittest test_v3 native.test_extract_pops
 ./deploy.ps1 -GameDir $gameDir
 ```
 
+### Optional plugin entry for an existing third-party version.dll
+
+Source builds also produce `dist-plugin/`. Use it only with a trusted host that loads `binaries\plugins\V3PerformanceLoader.dll` early in `victoria3.exe` and keeps it loaded until the process exits. The presence of `version.dll` alone does not establish plugin support. This project neither installs nor configures a host. The standard release still uses `dist/`.
+
+Build as above, skip the default deployment command and keep both output directories from the same build. Run the offline checks first. Close the game before deploying.
+
+```powershell
+python -B -m unittest test_bootstrap
+./test_deploy.ps1
+./deploy.ps1 -GameDir $gameDir -Plugin
+```
+
+Start through `V3Performance\Play.exe` as usual and check this session's log in the [troubleshooting guide](docs/en/TROUBLESHOOTING.md). Install only one project entry at a time. To upgrade or switch modes, close the game and run `./deploy.ps1 -GameDir $gameDir -Plugin -Uninstall` with the matching old build before rebuilding. The script verifies all hashes before moving the project files. It leaves the third-party `version.dll`, other plugins and logs in place. Back up any remaining logs outside `V3Performance` before reinstalling.
+
 ## Adding an optimization
 
 1. Confirm the exact [game build, ABI, layout and locks](docs/en/ENGINE_RE_NOTES.md). Check for conflicts with other hooks, including diagnostics and profiling.

@@ -1,4 +1,4 @@
-// Preserve the local Ironroad bootstrap's Windows version API forwarding.
+// Only the standard build provides version.dll exports.
 #include <windows.h>
 #include <winver.h>
 #include <cstdint>
@@ -12,6 +12,11 @@ enum : std::uintptr_t {
   kActivateByEnv = 1,
   kActivateByToken = 2,
 };
+
+#ifdef V3_PLUGIN_ENTRY
+constexpr const char* kStage = "plugin_entry";
+#else
+constexpr const char* kStage = "version_dll";
 
 HMODULE RealVersion() {
   static HMODULE mod = []() -> HMODULE {
@@ -30,6 +35,7 @@ T RealProc(const char* name) {
   HMODULE m = RealVersion();
   return m ? (T)GetProcAddress(m, name) : nullptr;
 }
+#endif
 
 std::int64_t CurrentUtcSec() noexcept {
   FILETIME ft{};
@@ -143,7 +149,7 @@ DWORD WINAPI StartPerformance(LPVOID param) {
     DWORD tok_err = 0;
     std::string tok_details;
     if (!ConsumeValidArmedToken(token_path, tok_err, tok_details)) {
-      v3::diag::append_error_log(perf_dir, "version_dll",
+      v3::diag::append_error_log(perf_dir, kStage,
                                  "armed_token_invalid_or_expired", tok_err, tok_details);
       return 0;
     }
@@ -170,7 +176,7 @@ DWORD WINAPI StartPerformance(LPVOID param) {
     const DWORD err = GetLastError();
     std::string details = "exe_path=" + v3::diag::wide_to_utf8(path) + "\n";
     details += "dll_path=" + v3::diag::wide_to_utf8(dll.c_str()) + "\n";
-    v3::diag::append_error_log(perf_dir, "version_dll", "load_v3performance_failed", err, details);
+    v3::diag::append_error_log(perf_dir, kStage, "load_v3performance_failed", err, details);
     return 0;
   }
   using Run = void (WINAPI*)();
@@ -178,7 +184,7 @@ DWORD WINAPI StartPerformance(LPVOID param) {
   if (!run) {
     const DWORD err = GetLastError();
     std::string details = "dll_path=" + v3::diag::wide_to_utf8(dll.c_str()) + "\n";
-    v3::diag::append_error_log(perf_dir, "version_dll", "missing_v3run_export", err, details);
+    v3::diag::append_error_log(perf_dir, kStage, "missing_v3run_export", err, details);
     return 0;
   }
   run();
@@ -186,6 +192,7 @@ DWORD WINAPI StartPerformance(LPVOID param) {
 }
 }  // namespace
 
+#ifndef V3_PLUGIN_ENTRY
 extern "C" {
 
 __declspec(dllexport) BOOL APIENTRY GetFileVersionInfoA(LPCSTR file, DWORD handle, DWORD len,
@@ -275,6 +282,7 @@ __declspec(dllexport) BOOL APIENTRY GetFileVersionInfoByHandle(DWORD flags, HAND
 }
 
 }  // extern "C"
+#endif
 
 
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
