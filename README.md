@@ -146,29 +146,33 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。当前版
 
 ## 核心优化一览
 
-共包含 **27 项生产特性**（完整位掩码见 [native/scheduling/features.hpp](native/scheduling/features.hpp)）：
+共包含 **27 项生产特性**（完整位掩码见 [native/scheduling/features.hpp](native/scheduling/features.hpp)，逐项位表与架构说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)）：
 
 | 类别 | 特性标识 | 优化内容 |
 |---|---|---|
+| **建造队列与周结算** | `queue_eval_fast` | 直击中后期及大型 Mod 每周建造队列与投资池校验的 `O(K × Q²)` 重复扫描；用 O(1) 队列计数索引、跨国投资分桶索引与无提示快路径缓存重复合法性查询，大幅压低过周峰值卡顿（如 *Cold War Project* 周峰值 `109.96 s → 15.91 s`），同时 100% 保持原版建造顺序与模拟结果 |
+| | `construction_grain` | 细分建造队列并行粒度，避免超长建造队列集中在少数工作线程形成长尾，不改变作业数与归并顺序 |
 | **渲染与调度** | `smart_pace`、`adaptive_pace` | 单机无操作五速自适应渲染节流（含重 tick 持续节流与开局 4 天确定性宽限期）、主/会话线程双向事件唤醒，操作/暂停 `< 1 ms` 即时恢复 |
 | | `gui_update_skip` | 无操作五速期间按每日节拍跳过重复 UI 控件树重算（不删任何画面/3D 模型，操作、焦点切换或脏标记变化当帧即刷新） |
 | | `yield_fast_skip`、`release_short_label` | 跳过 11 处无效自愿让锁构造，消除短标签堆分配 |
 | | `wait` | 按本机 `PAUSE` 耗时自适应校准任务等待轮询间隔 |
 | | `V3Scheduler.dll`、`V3Memory.dll` | 动态提示 Windows 将忙线程调度至可用物理核（不改硬亲和性）；启用 mimalloc 按需提交与平滑回收延迟 |
-| **经济与贸易** | `queue_eval_fast` | 用 O(1) 计数索引和缓存加快建造队列与投资池评估，减少每周结算耗时，保持原版建造顺序和结果 |
-| | `state_trades_fast` | 州贸易更新作用域内对只读市场贸易条约与商品成本查询启用线程本地缓存，退出作用域立即按代失效 |
+| **经济与贸易** | `state_trades_fast` | 州贸易更新作用域内对只读市场贸易条约与商品成本查询启用线程本地缓存，退出作用域立即按代失效 |
 | | `market_delta_fast` | 零堆分配内联市场商品增量评估，复用未变商品中间项并严格复现原版定点数溢出与裁剪语义 |
+| | `pricing_grain`、`market_grain` | 细分州价格与市场更新并行粒度，不改变作业数与归并顺序 |
 | **人口与政治** | `migration_commit_fast`、`migration_direct_lookup`、`copy_slots` | 经济迁移提交批处理与零拷贝直查，消除内循环双份哈希表分配、拷贝与逐州重复提交开销 |
 | | `pop_set_fast` | 为利益集团与政治运动人口集合移除维护精确影子索引，将 `O(N)` 线性扫描优化为 `O(1)` 原位尾交换并保持完全一致顺序 |
 | | `cnpm_fast` | 文化/政治运动生成评估的并行化与线程状态安全绑定，保持确定性归并顺序 |
 | | `pop_qual_fast` | 人口职业资格转移快路径，避免逐职业重复查询与拆分乘法 |
 | **AI 与寻路** | `astar_fast`、`supply_astar_fast` | 陆海补给与路径双套 A* 寻路世代标记数组、州通行缓存、`UpdateAI` 只读阶段补给路线缓存与精确堆比较 |
 | | `diplomacy_fast`、`fast_isqrt` | 消除外交动作筛选中的临时表分配，提供 MXCSR 精确 SSE2 整数开方 |
-| | `modifiers`、`pricing_grain`、`market_grain`、`construction_grain` | 细分修正节点、州价格、市场更新与建造队列并行粒度，不改变作业数与归并顺序 |
-| | `compact_save` | 预估压缩存档总长以降低写入期间的多余缓冲区扩容峰值 |
-| **地图与交互** | `map_diorama_opt` | 镜头远高于可视高度或处于实时战争迷雾时延后不可见实体同步，拉近即恢复 |
+| | `modifiers` | 细分修正节点并行粒度，不改变作业数与归并顺序 |
+| **地图、交互与存档** | `map_diorama_opt` | 镜头远高于可视高度或处于实时战争迷雾时延后不可见实体同步，拉近即恢复 |
 | | `marker_diff_fast` | 平坦标记数组等长无重叠且字节完全一致时直接短路 |
 | | `military_gui_cache` | 对 4 处未缓存军事编队只读 GUI 查询启用零堆分配线程本地缓存，命令或选择变化时立即失效 |
+| | `compact_save` | 预估压缩存档总长以降低写入期间的多余缓冲区扩容峰值 |
+
+- **启动自检与只读诊断（`v0.4.2`）**：`Play.exe` 启动前预检全部 5 个 DLL（含 Smart App Control 识别）并在启动异常时提供一键直启回退；内置 `mp_gui_diag` 只读遥测自动记录过周耗时拆解、卡顿峰值及 GUI/联机错误到 `v3perf_error.log`，零玩法改动、不计入上述 27 项特性位。
 
 <details>
 <summary><b>查看发布包文件清单</b></summary>
