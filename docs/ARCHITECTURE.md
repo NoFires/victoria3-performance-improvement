@@ -1,5 +1,7 @@
 # V3Performance 架构设计（Architecture）
 
+**简体中文** | [English](en/ARCHITECTURE.md)
+
 本文档面向外部贡献者与二次开发者，说明 **V3Performance（v0.4.2）** 的完整模块加载链、27 项生产特性位清单（含已淘汰位与避坑归档）、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
 
 > 目标版本：《维多利亚 3》Steam Windows x64 `1.15.3`（映像校验与底层 RVA 细节见 [ENGINE_RE_NOTES.md](ENGINE_RE_NOTES.md)，后续开发蓝图见 [ROADMAP_SPECS.md](ROADMAP_SPECS.md)）。
@@ -133,7 +135,7 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
      - 每 **1 秒** 轮询 `V3HasPendingDiagAlert()`：出现首例 OOS、`"Out of sync! Invalid command"`、Nakama/Steam 断线或 `>= 1500 ms` 卡顿（带 15 秒冷却）时立即写入 `diag_alert`。
      - 每 **60 秒** 计算纯模拟活动计数指纹（`task[0..18]` + `extra[0]` + `extra[2..21]` + `extra[24..42]`，刻意跳过空闲也会增长的 `frames_rendered` 与 `gui_upd_skips/runs`），仅当指纹变化时写入 `periodic_snapshot`，暂停或主菜单停留时 **0 刷屏**。
   3. **崩溃与正常退出**：VEH/UEF 捕获致命异常（使用 `g_crash_logged` 原子一次闩与 `static char buf[8192]` 避免 `STACK_OVERFLOW` 下爆栈），进程退出时 `log_session_exit()` 补记终态摘要。
-- **全量 62 项运行计数**（`format_runtime_counters`）：完整输出 `V3TaskStats[19]` 与 `V3ExtraStats[43]`（含全部 v0.4.x 新增计数 `trade_*`、`mc_*`、`gui_upd_*`、`cnpm_*`、`mkt_*`、`sup_*`、`pop_*`、`qev_*`）。
+- **运行计数**（`format_runtime_counters`）：读取 `V3TaskStats[19]` 和 `V3ExtraStats[43]` 共 62 个槽位，摘要输出 49 个字段，其中 6 个来自 task，43 个来自 extra（含全部 v0.4.x 新增计数 `trade_*`、`mc_*`、`gui_upd_*`、`cnpm_*`、`mkt_*`、`sup_*`、`pop_*`、`qev_*`）。
 
 ### 3.2 `native/diag/mp_gui_diag` 只读遥测引擎
 
@@ -155,7 +157,7 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 
 | 类别 | 测试目标（`build.ps1` / `unittest`） | 数量 | 覆盖重点 |
 |---|---|---:|---|
-| 启动器与诊断 | `build_id_test`, `mp_gui_diag_test`, `play_test` | 3 | PE 解析、43 项计数格式化、`v0.4.2` 日志快照、14 天/Top-8 排除暂停时间、FNV 日志去重与 `\Users\<user>\` 脱敏、8 线程并发、`.launch_armed` 令牌/时钟偏移、`dowser` 回退决策、Smart App Control 错误码 |
+| 启动器与诊断 | `build_id_test`, `mp_gui_diag_test`, `play_test` | 3 | PE 解析、运行计数格式化、`v0.4.2` 日志快照、14 天/Top-8 排除暂停时间、FNV 日志去重与 `\Users\<user>\` 脱敏、8 线程并发、`.launch_armed` 令牌/时钟偏移、`dowser` 回退决策、Smart App Control 错误码 |
 | 调度、等待与节流 | `scheduler_test`, `queue_test`, `pace_test`, `wait_test` | 4 | CPU-Set 排序、`feature::valid()` 互斥与 `player` 位掩码、96h 开局宽限期与自适应节流、校准等待策略 |
 | 地图与 GUI | `diorama_opt_test`, `marker_diff_test`, `military_cache_test`, `gui_update_fast_test` | 4 | 近景 0 帧恢复、标记差量、2048 槽 TLS 军事缓存失效、UI 控件树跳帧与 `0x4bc` 邮戳保护 |
 | AI 与寻路 | `ai_fast_test`, `astar_fast_test`, `supply_astar_fast_test` | 3 | 定点 `isqrt` 逐位边界、A* 开放集与回退、补给双生 A* 与 `UpdateAI` 作用域缓存 |

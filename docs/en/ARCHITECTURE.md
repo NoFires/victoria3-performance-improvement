@@ -1,0 +1,167 @@
+# V3Performance architecture
+
+[简体中文](../ARCHITECTURE.md) | **English** · [Home](../../README.en.md)
+
+This guide covers the v0.4.2 startup sequence, all 27 default features, retired experiments, runtime diagnostics and offline tests. It targets Victoria 3 **1.15.3 on Steam for Windows x64**. See the [engine notes](ENGINE_RE_NOTES.md) for image checks and relative virtual addresses (RVAs), the [roadmap](ROADMAP_SPECS.md) for proposals, and the [contribution guide](../../CONTRIBUTING.en.md) for development requirements.
+
+Keep public, redacted architecture notes, research findings and plans in `docs/`. Keep private test saves, raw logs, intermediate builds and local toolchain settings in the Git-ignored `.local/` directory.
+
+## 1. Modules and startup
+
+The release adds seven files under `<Victoria 3>\binaries\`. It leaves the original game files intact. A normal Steam launch without an activation flag or token only uses the proxy's forwarding functions.
+
+```text
+<Victoria 3>\binaries\
+├── version.dll                       # Forwards Windows version APIs
+└── V3Performance\
+    ├── Play.exe                      # Launcher and preflight checks
+    ├── V3Performance.dll             # Build checks, crash handlers, monitoring and logs
+    ├── V3TaskQueue.dll               # MinHook, 27 features and 12 Stage M1 diagnostic sites
+    ├── V3Scheduler.dll               # Windows ideal-processor hints
+    ├── V3Memory.dll                  # mimalloc settings, snapshots and experimental pool
+    └── MinHook-LICENSE.txt           # BSD-2-Clause license
+```
+
+### 1.1 Launch sequence
+
+```mermaid
+flowchart TD
+    A["Play.exe"] -->|"Check five DLLs, PE headers, SHA-256 and Windows loading policy"| B["Set MIMALLOC_* and V3PERF_ACTIVE=1"]
+    B -->|"--direct or --quick"| D["Start victoria3.exe directly"]
+    B -->|"Default or --steam"| T["Set Steam app variables and try to write a 900-second .launch_armed token"]
+    T -->|"Default"| C["Start launcher/dowser.exe and monitor for early exit"]
+    T -->|"--steam with token"| E["ShellExecute steam://rungameid/529340"]
+    C -->|"Missing dowser and token available"| E
+    C -->|"Launch failure or early exit without a live launcher or game"| F["Offer direct launch in a bilingual dialog"]
+    F -->|"Accept"| D
+    C --> G["victoria3.exe loads the local version.dll"]
+    D --> G
+    E --> G
+    G --> H{"DllMain sees V3PERF_ACTIVE=1 or a token file?"}
+    H -->|"No"| I["Forward 17 Windows version APIs only"]
+    H -->|"Yes"| J["CreateThread runs StartPerformance outside the loader lock"]
+    J -->|"No inherited activation and invalid token"| I
+    J -->|"Resolve activation, remove token, pin proxy and load engine"| K["V3Performance.dll calls V3Run"]
+    K -->|"Verify game size and SHA-256, install crash handlers and call V3StartTasks unless memory-only"| L["V3TaskQueue.dll prepares core hooks and optional mp_gui_diag hooks"]
+    K -->|"Monitor once per second"| M["V3ScheduleSample and V3MemorySnapshot. Check alerts and activity in player sessions."]
+```
+
+### 1.2 Module responsibilities and constraints
+
+| Module | Source | Behavior |
+|---|---|---|
+| `Play.exe` | `native/play.cpp`, `native/play_launch.hpp` | No static import of `V3Memory.dll` or separate MinGW runtime. Uses `CRYPT32.dll`, `KERNEL32.dll`, `USER32.dll` and UCRT. Sets `MIMALLOC_EAGER_COMMIT=0`, `MIMALLOC_DECOMMIT_DELAY=10` and `MIMALLOC_SEGMENT_DECOMMIT_DELAY=100`. Opens `version.dll` and four core DLLs, verifies nonzero sizes up to 64 MiB and x64 PE headers, computes SHA-256 with `CryptHashCertificate2` and checks `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)`. Reports possible Windows 11 Smart App Control blocks (Win32 `4551` / `0xC0E90002` and `577`) in English and Chinese. Waits up to 5 seconds for `dowser.exe` to exit, then checks for a surviving launcher or game for up to 3 seconds. Direct mode inherits activation without creating a token. |
+| `version.dll` | `native/bootstrap/version.cpp` | Forwards 17 exports to `%SystemRoot%\System32\version.dll`. Under the loader lock, `DllMain` checks activation with stack buffers, `GetEnvironmentVariableW` and `GetFileAttributesW`. Avoid heap allocation, CRT locks, file opens and `LoadLibrary` here. Outside the lock, `StartPerformance` removes any leftover token on inherited activation or reads, deletes and validates the one-shot token. An invalid token logs `reason=armed_token_invalid_or_expired`. On success the worker sets `V3PERF_ACTIVATE_VIA` to `env` or `token`, pins the proxy with `GET_MODULE_HANDLE_EX_FLAG_PIN` and loads `V3Performance.dll`. |
+| `V3Performance.dll` | `native/engine.cpp`, `native/build_id*.hpp`, `native/runtime_diag.hpp`, `native/diag_log.hpp` | Checks the size and SHA-256 of `victoria3.exe`, installs vectored and unhandled exception handlers (VEH/UEF), and invokes `V3StartTasks` outside memory-only mode. Samples CPU topology and memory every second. Player sessions also check for pending alerts each second and activity every 60 seconds. `DLL_PROCESS_DETACH` triggers `session_exit`. |
+| `V3TaskQueue.dll` | `native/scheduling/tasks.cpp` and subsystem implementations | Checks `v3::feature::valid(mode)` and verifies machine-code signatures, typically 24 bytes, before `MH_CreateHook`. Core preparation failure rolls back the batch with `MH_Uninitialize()`. `mp_gui_diag::prepare` skips individual failed diagnostic sites. `MH_EnableHook(MH_ALL_HOOKS)` activates the batch. Exports `V3StartTasks`, `V3TaskStats(19)`, `V3ExtraStats(43)`, `V3FormatDiagSummary` and `V3HasPendingDiagAlert`. |
+| `V3Scheduler.dll` | `native/scheduling/worker.cpp`, `topology.hpp` | Reads `GetProcessDefaultCpuSets` and `GetSystemCpuSetInformation`. Uses recent per-thread CPU cycle deltas to give active workers `SetThreadIdealProcessorEx` hints. Leaves hard affinity masks and explicit thread CPU sets unchanged. |
+| `V3Memory.dll` | `native/memory/options.cpp`, `task_objects.cpp` | Exposes `V3PrepareMemory`, `V3MemorySnapshot` (read-only checks of the mimalloc option table at `base+0x5436bb0` via `VirtualQuery` and `ReadProcessMemory`), `V3CommitSnapshot` (reads `base+0x5beb4c0`) and the experimental task object pool, `feature::pool`, disabled by default. |
+
+## 2. Feature bits
+
+[features.hpp](../../native/scheduling/features.hpp) defines `v3::feature::player = 3816307413915568132ULL`. The project tested candidate features in isolation and checked the default combination for simulation consistency across five saves.
+
+### 2.1 The 27 default features
+
+**SP only** indicates a single-player check, `[base + 0x5c9d578] == 0`. Source paths are relative to `native/`. TLS means thread-local storage.
+
+| Subsystem | Bit | Constant | Implementation | SP only | Mechanism |
+|---|---:|---|---|:---:|---|
+| Scheduling | 2 | `wait` | `scheduling/tasks.cpp`, `wait/` | No | Calibrates a short spin wait at `0x237d440` to reduce task wake-up jitter. |
+| Scheduling | 33 | `release_short_label` | `scheduling/pace.cpp` | No | Avoids building a fixed 19-byte label at a frequent voluntary lock release site (`0x147bb50`). |
+| Scheduling | 38 | `yield_fast_skip` | `scheduling/pace.cpp` | No | Skips no-op yields with `enabled=0, limited=1` and skips `0x147be00` when rendering is not requested. |
+| Pacing and UI | 32 | `smart_pace` | `scheduling/pace.cpp` | Yes | After 96 in-game hours, targets 50 ms between frames (20 Hz) at Speed 5 without input. Session wake events restore normal pacing on input or pause in under 1 ms. |
+| Pacing and UI | 52 | `adaptive_pace` | `scheduling/pace.cpp` | Yes | Requires bit 32. Gradually extends the frame interval up to 150 ms by default (`V3PERF_PACE_MAX_MS`) while expensive ticks run. |
+| Pacing and UI | 53 | `gui_update_skip` | `gui/gui_update_fast.cpp` | Yes | Requires bit 32. At Speed 5 without input, focus changes or dirty flags, traverses the widget tree at `0x38d6550` once every four ticks (one game day) and maintains the stamp at `0x4bc`. |
+| Pacing and UI | 42 | `military_gui_cache` | `gui/military_cache.cpp` | Yes | Adds a 2,048-slot TLS cache for four uncached military panel bindings (`0x1a86640/720/810/aa0`). Commands and selection changes invalidate it immediately. |
+| Memory and saves | 21 | `compact_save` | `memory/save_capacity.cpp` | Yes | Reserves buffer capacity for local saves to avoid repeated copying as large buffers grow. |
+| Population | 11 | `copy_slots` | `population/migration.cpp` | Yes | Reuses migration lookup buffers to avoid repeated allocations. |
+| Population | 45 | `migration_direct_lookup` | `population/migration.cpp` | Yes | Requires bit 11. Reads the original table directly during read-only migration queries, eliminating table copies. |
+| Population | 50 | `migration_commit_fast` | `population/migration_commit.cpp` | Yes | Caches country, culture, discrimination and destination scores in TLS during economic migration commits (`0x15997f0`, `0x14ecae0`, `0x14ef070`). |
+| Population | 44 | `pop_qual_fast` | `population/pop_fast.cpp` | Yes | Speeds up pop qualification calculations at `0xE7A330` and `0xE83730`. |
+| Population | 54 | `cnpm_fast` | `population/cnpm_fast.cpp` | Yes | Evaluates cultural and political movement generation in parallel at `0xe5edd0` with deterministic merging and a check on TLS slot 0. |
+| Population | 60 | `pop_set_fast` | `population/pop_set_fast.cpp` | Yes | Uses `SRWLOCK`-protected shadow indexes for interest group and movement pop sets (`0x0fb4c60/e10`, `0x0e65b10/cd0`) for O(1) swap-and-pop removal. |
+| Economy | 15 | `modifiers` | `population/parallel.cpp` | Yes | Tunes parallel task sizes for modifier updates. |
+| Economy | 28 | `pricing_grain` | `population/parallel.cpp` | Yes | Tunes the chunk size for parallel price updates. |
+| Economy | 31 | `market_grain` | `population/parallel.cpp` | Yes | Tunes the chunk size for parallel market updates. |
+| Economy | 34 | `construction_grain` | `population/parallel.cpp` | Yes | Tunes the chunk size for parallel construction updates. |
+| Economy | 49 | `state_trades_fast` | `economy/state_trades_fast.cpp` | Yes | Uses fixed-size TLS caches for `0x941960` and `0xdd6260` within `UpdateStateTrades` (`0xde08e0`), invalidated by generation. |
+| Economy | 55 | `market_delta_fast` | `economy/market_delta_fast.cpp` | Yes | Inlines market goods delta evaluation (`0x10434d0`, `0xc89450`) without heap allocation. Reproduces fixed-point overflow and clamping bit for bit. |
+| Economy | 61 | `queue_eval_fast` | `economy/queue_eval_fast.cpp` | Yes | Seven hooks within `0x0918e00` use O(1) TLS indexes for multinational queue counts, single-queue scans (`0x08c60a0`), cross-border investment buckets (`0x09649b0`) and checks without tooltips (`0x08f72b0`, `0x0dda1c0`, `0x1867ba0`). `0x08f78f0` tracks state changes incrementally. |
+| AI and paths | 35 | `diplomacy_fast` | `ai/fast_paths.cpp` | Yes | Speeds up AI diplomacy scoring and common relationship lookups. |
+| AI and paths | 36 | `fast_isqrt` | `ai/fast_paths.cpp` | No | Stateless, bit-exact integer square roots for fixed-point arithmetic. |
+| AI and paths | 43 | `astar_fast` | `ai/astar_fast.cpp` | Yes | Land and naval strategic A* uses an allocation-free TLS open set and passability cache at `0xCBEE30`, with helper `0x1528450`. |
+| AI and paths | 58 | `supply_astar_fast` | `ai/supply_astar_fast.cpp` | Yes | Accelerates both supply A* searches and caches passability and routes throughout `UpdateAI` (`0x165c4c0`, `0x16e1e40`). |
+| Map | 40 | `map_diorama_opt` | `map/diorama_opt.cpp` | Yes | Skips naval battle synchronization when no battle is active and skips `0x28b81a0` rebuilds at high altitude. Zooming in restores native rebuilds on the same frame. |
+| Map | 41 | `marker_diff_fast` | `map/marker_diff.cpp` | Yes | Compares map marker changes and avoids refreshing unchanged markers. |
+
+### 2.2 Diagnostic and experimental bits
+
+`v3::feature::valid()` rejects an empty mask, unknown bits and the following diagnostic modes in non-profiling builds. A build with `-DV3_PROFILE` supports them subject to these rules.
+
+- `timing` (7) is required for `render_budget`, `short_label`, `wake`, `observe_calls`, `trivial_action`, `observe_save`, `pulse_filter`, `fast_rate`, `country_grain`, `audit_lookup`, `direct_lookup`, `audit_distance`, `fast_distance` and `widget_counts`. It conflicts with `smart_pace`, `release_short_label`, `opt_probe`, `yield_fast_skip` and `smart_lock_gate`.
+- `observe_calls` conflicts with `construction_grain`, `diplomacy_fast` and `fast_isqrt`. It is required for `trivial_action`, `pulse_filter`, `fast_rate`, `country_grain`, `audit_distance`, `fast_distance` and `widget_counts`. The two distance modes are mutually exclusive.
+- `audit_lookup`, `direct_lookup` and the production `migration_direct_lookup` all require `copy_slots`. Select at most one. `observe_save` conflicts with `compact_save`.
+- Select at most one search mode (`observe_search`, `pause_search` or `adaptive_search`). None can run with `pricing_grain` or `market_grain`.
+- `opt_probe` (37) conflicts with `timing`, `wall_profile`, `map_diorama_opt` and `military_gui_cache`. `wall_profile` (46) conflicts with `timing` and `opt_probe` and skips inner probes that overlap active optimizations.
+
+Other switches outside the default mask include `batch` (0–1), `pool` (3), `growth` (4), `init_rows` (5), `memory_only` (6, standalone), `migration` (8), `quick_wait` (14, incompatible with `wait`) and `smart_lock_gate` (39, requires `smart_pace`).
+
+### 2.3 Retired experiments and negative results
+
+| Bit or experiment | Intended optimization | Outcome |
+|---|---|---|
+| 47, `migration_fast` | Earlier migration fast path | Removed after replacement by `migration_direct_lookup` (45) and `migration_commit_fast` (50). |
+| 48, `investment_fast` | Lock-free `0x1868f70` and a one-slot cache at `0x929a10` | Removed because gains fell below measurement noise. |
+| 51, `state_trades_inplace` | In-place `UpdateStateTrades` | Removed due to complex state interactions and no net benefit. |
+| 56, `investment_parallel_fast` | Parallel investment pool branch | Removed after benchmarks recorded zero executions of that branch. |
+| 57, `map_marker_idle_skip` | Skip idle map marker updates | Removed due to possible visual lag and overlap with `gui_update_skip` and `marker_diff_fast`. |
+| 59, `tariff_cache_fast` | Tariff cache | Removed after isolated runs showed no consistent net benefit. |
+| Former 61, `enqueue_eval_fast` | Cache enqueue evaluation | Increased time by 1.598 s in isolation. Removed and reassigned bit 61 to `queue_eval_fast`. |
+| 39, `smart_lock_gate` | Suppress unconditional lock release at `0x1480316` | Slower by 0.647 s in 1894 and 0.913 s in 1902. Still selectable, excluded from `player`. |
+| `pop_religion_dedup` / `pop_remove_sse2` | Deduplication and SSE2 removal | Removed after isolated 1902 regressions of 0.154 s and 0.496 s respectively. |
+| `vc_task_grain` / `invest_dedup` | Country chunk sizes and investment deduplication | In VC 1878, the longest tasks were inside individual countries or markets. Deduplication found only 103 matches. Both were removed. |
+
+## 3. Runtime diagnostics in v0.4.2
+
+`V3Performance\v3perf_error.log` covers activation, stalls, errors, multiplayer events, crashes and shutdown without additional configuration.
+
+### 3.1 Logging and rotation
+
+`native/diag_log.hpp` writes to `<Victoria 3>\binaries\V3Performance\v3perf_error.log` or, if unavailable, `%TEMP%\v3perf_error.log`. Logs exceeding 2 MiB (2,097,152 bytes) rotate to `v3perf_error.prev.log`.
+
+1. **Startup.** `native/play.cpp` records `launch_started`, `launch_attempt`, `launch_result`, `dll_corrupt_or_blocked` and `smart_app_control_blocked` as applicable. `native/bootstrap/version.cpp` reports invalid tokens or sets the activation source (environment or token). `V3Run()` logs `session_active`.
+2. **Player snapshots.** `native/engine.cpp` runs these checks only with `!record && mode != memory_only`, avoiding additional snapshot writes during `V3PERF_TEST_TRACE` benchmarks.
+   - Every second, `V3HasPendingDiagAlert()` checks for out-of-sync (OOS) events, `Out of sync! Invalid command`, Nakama or Steam disconnects and stalls of at least 1,500 ms. Pending events trigger a `diag_alert` snapshot. Stall alerts have a 15-second cooldown.
+   - Every 60 seconds, activity detection fingerprints `task[0..18]`, `extra[0]`, `extra[2..21]` and `extra[24..42]`. It excludes `frames_rendered` and `gui_upd_skips/runs`, which can advance during pauses and menus. Only a changed fingerprint triggers `periodic_snapshot`.
+3. **Crashes and shutdown.** In `native/runtime_diag.hpp`, VEH/UEF use the atomic `g_crash_logged` guard and `static char buf[8192]` to avoid duplicate reports and limit stack use during `STACK_OVERFLOW`. `log_session_exit()` records final state at process exit.
+
+**Counter format.** The runtime reads **62 slots** from `V3TaskStats[19]` and `V3ExtraStats[43]`. [format_runtime_counters](../../native/build_id_parse.hpp) emits **49 fields** from six task slots (`3, 4, 15, 17, 18, 0`) and all 43 extra slots, including `trade_*`, `mc_*`, `gui_upd_*`, `cnpm_*`, `mkt_*`, `sup_*`, `pop_*` and `qev_*`. The activity fingerprint uses a separate selection.
+
+### 3.2 Stage M1 read-only telemetry in `native/diag/mp_gui_diag`
+
+- **Hook coverage.** Eleven standard sites and one optional site at `0x167fca0` each have a 24-byte signature check. The last site is excluded when `timing` or `wall_profile` is active to avoid conflicts with `wall_profile.cpp`. `hooks_mask` records successful sites. An individual preparation failure skips that site without blocking `V3StartTasks`.
+- **Shared observers.** Three atomic `set_*_observer()` slots at `0x366bae0` (`xfer_start`), `0x3695090` (`hotjoin_ser`) and `0x3b6cb60` (`steam_send`) let Stage M3 reuse existing hooks.
+- **Crash handling.** Four non-nested leaf locks use `std::atomic_flag` and bounded `SpinGuard(flag, 2000)` acquisition. If a worker crashes holding a lock, `V3FormatDiagSummary` can skip the affected section after a short spin.
+- **Fixed-size storage.** The following buffers avoid heap allocation.
+  - `first_14_days[14]`, `top_8_slowest_days[8]` and a seven-bin histogram (under 250 ms to at least 15 s) exclude pauses and main-menu time. Daily records include `dur_ms`, `qev_0918_ms`, `inv_167fca0_ms`, `gfx_ms` and `sess_cmd_ms`.
+  - `queue_eval_fast::diag_snapshot()` aggregates release-build performance counter (QPC) timings for `on_0918e00` (calls, total and peak) plus `mp_bypass`, `tooltip_bypass` and `ungated_08c60a0/09649b0/0dda1c0` counts.
+  - `LogEntry[64]` deduplicates `CPdxLog::Log` via FNV-1a over `(file_basename_hash, line, cat, level)`. Input is capped at 65,536 bytes and copies at 191 bytes. It strips line breaks and replaces Windows user paths with `\Users\<user>\`.
+  - `FreezeEntry[32]` records `gfx`, `sess_cmd`, `hotjoin_ser` and `day_tick` stalls of at least 250 ms. `OosReport` stores up to 16 divergent checksum categories. `DisconnectEntry[8]` stores `fnv1a_32_u64` hashes of Steam IDs. `ClickDropEntry[16]` tracks silently dropped multiplayer clicks.
+- **Summary sections.** `V3FormatDiagSummary` emits `[diag_runtime]`, `[diag_days_first14]`, `[diag_days_top8]`, `[diag_qev_inv]`, `[diag_gui_pace]`, `[diag_mp]`, `[diag_freezes]` and `[diag_pdx_logs]`.
+
+## 4. Offline test matrix
+
+[build.ps1](../../build.ps1) compiles and runs 27 C++ tests in a normal build or 28 with `-TaskTiming`. The 13 Python tests run separately. Neither suite requires a running game or access to its installation directory.
+
+| Area | Test targets | Count | Coverage |
+|---|---|---:|---|
+| Launcher and diagnostics | `build_id_test`, `mp_gui_diag_test`, `play_test` | 3 | PE parsing, counter formatting including all 43 extra slots, v0.4.2 snapshots, pause exclusion from first 14 and slowest 8 days, FNV deduplication, `\Users\<user>\` redaction, eight-thread concurrency, `.launch_armed` and clock skew, `dowser` fallback and Smart App Control errors |
+| Scheduling, waiting and pacing | `scheduler_test`, `queue_test`, `pace_test`, `wait_test` | 4 | CPU set ordering, `feature::valid()` exclusions, `player` mask, 96-hour grace period, adaptive pacing and calibrated waits |
+| Map and UI | `diorama_opt_test`, `marker_diff_test`, `military_cache_test`, `gui_update_fast_test` | 4 | Same-frame restoration at close zoom, marker differences, 2,048-slot TLS cache invalidation, widget traversal skipping and `0x4bc` stamps |
+| AI and paths | `ai_fast_test`, `astar_fast_test`, `supply_astar_fast_test` | 3 | Bit-exact `isqrt` boundaries, A* open sets and fallback, both supply searches and `UpdateAI` caches |
+| Population and migration | `pop_fast_test`, `pop_set_fast_test`, `cnpm_fast_test`, `growth_test`, `migration_test`, `migration_commit_test`, `population_test`, `pop_test` | 8 | Qualifications, O(1) shadow indexes for interest groups and movements, deterministic CNPM merging, migration lookups and commits, offline population model |
+| Economy and markets | `state_trades_fast_test`, `market_delta_fast_test`, `queue_eval_fast_test` | 3 | Trade cache generations, fixed-point overflow and clamping, Robin Hood key isolation across investors at `0x08c60a0` and `0x09649b0`, all `0x08f72b0` branches and the `QevDiagSnapshot` contract |
+| Memory and saves | `task_pool_test`, `save_capacity_test` | 2 | Concurrent task object pooling and save buffer reservation |
+| Profiling only | `predictions_test` | +1 | Prediction model consistency under `-DV3_PROFILE` |
+| Python | `test_v3.py` (11), `native/test_extract_pops.py` (2) | 13 | Build checks, historical CSV formats spanning 32–92 columns, rotating logs, naval battle token normalization, Mod digests and population extraction |

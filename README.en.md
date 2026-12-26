@@ -1,0 +1,144 @@
+<div align="center">
+
+# V3 Performance
+
+[简体中文](README.md) | **English**
+
+**A native runtime performance patch for Victoria 3 1.15.3 on Steam (Windows x64)**
+
+[![Release](https://img.shields.io/github/v/release/NoFires/victoria3-performance-improvement?label=Release&color=blue)](https://github.com/NoFires/victoria3-performance-improvement/releases)
+[![Build](https://img.shields.io/github/actions/workflow/status/NoFires/victoria3-performance-improvement/release.yml?branch=main&label=Win64%20CI)](https://github.com/NoFires/victoria3-performance-improvement/actions/workflows/release.yml)
+[![License](https://img.shields.io/badge/License-MITNC--1.1-orange)](LICENSE)
+
+[Benchmarks](#benchmarks) · [Installation](#installation) · [Troubleshooting](#troubleshooting) · [Optimizations](#optimizations) · [Changelog](CHANGELOG.en.md) · [Development](#development)
+
+</div>
+
+V3 Performance uses MinHook to optimize thread scheduling, rendering at Speed 5 and simulation work at runtime. It targets late-game slowdowns, especially weekly construction updates in large modded campaigns.
+
+In five saves, Speed 5 ran **40%–180% faster** and used **21%–46% fewer CPU cycles**. In *Cold War Project*, the slowest weekly update took **15.91 seconds**, down from **109.96 seconds**.
+
+## Benchmarks
+
+These are **v0.4.1** results on the same machine with DX11 and default settings. Each run measured 120 game days after a month of warm-up. Both builds used the same autosave schedule per save, every six months for the first three rows and monthly for the last two.
+
+Values show **base → patched**. The lightweight save is a Great Britain campaign. The 1878 *Victorian Century* save came from a multiplayer campaign and was benchmarked in single-player.
+
+<!-- benchmarks:start -->
+
+| Save and mods | Elapsed (s) | Speedup | Game days/s | Weekly update day avg. (s) | Weekly update day peak (s) | CPU cycle change |
+|---|---:|---:|---:|---:|---:|---:|
+| **1894 · Lightweight save**<br>*Naval Treaty Expanded* + *Iron & Steam: Naval Overhaul* | `26.78 → 17.75` | **1.51×** | `4.48 → 6.76` | `0.483 → 0.362` | `0.568 → 0.438` | **-21.1%** |
+| **1902 · Multi-front war**<br>*Naval Treaty Expanded* + *Iron & Steam: Naval Overhaul* | `34.26 → 22.85` | **1.50×** | `3.50 → 5.25` | `0.598 → 0.441` | `0.653 → 0.494` | **-26.2%** |
+| **1920 · Late game with a major mod**<br>*工业与财富 / Industry & Wealth v3.0 DEV* | `50.99 → 36.45` | **1.40×** | `2.35 → 3.29` | `1.070 → 0.825` | `1.405 → 0.995` | **-20.7%** |
+| **1878 · Multiplayer save**<br>*Victorian Century* | `258.41 → 115.45` | **2.24×** | `0.46 → 1.04` | `4.912 → 2.148` | `6.928 → 3.463` | **-45.6%** |
+| **2009 · Modern-day scenario**<br>*Cold War Project v0.3.1* | `297.05 → 105.92` | **2.80×** | `0.40 → 1.13` | `14.102 → 3.869` | `109.960 → 15.911` | **-33.1%** |
+
+<!-- benchmarks:end -->
+
+All five simulation checks matched. The 1894 and 2009 saves also matched after normalizing save metadata. See [results and long-run limitations](RESULTS.en.md) and [how to reproduce the tests](docs/en/BENCHMARKING.md).
+
+## Design principles
+
+- **Preserve gameplay rules.** Keep AI decisions, economic calculations and random events governed by the original rules.
+- **Keep saves compatible in both directions.** With the same game version and mods, existing saves should load with the patch and saves made with it should load after removal.
+- **Avoid a substantial loss of visual quality.** Small differences are acceptable if the map, battles and interface remain legible. Idle Speed 5 reduces the refresh rate until you interact or pause.
+
+The patch runs in memory and leaves existing game files and saves intact. If the game build fails validation, `Play.exe` reports the problem and exits. If a core hook fails validation at runtime, the patch rolls back that batch of optimizations.
+
+## Installation
+
+1. Confirm that you have **Victoria 3 1.15.3 on Steam for Windows x64**.
+2. Download `V3Performance-*-win64-v3-1.15.3.zip` from [Releases](https://github.com/NoFires/victoria3-performance-improvement/releases). Check the archive against the same release’s `SHA256SUMS.txt`.
+3. Extract `version.dll` and the entire `V3Performance` folder directly into `Victoria 3\binaries\`. Avoid an extra folder level. If another plugin owns `version.dll`, do not overwrite it.
+4. Keep Steam running. Open `V3Performance\Play.exe`, choose your mod playset in the Paradox launcher and start the game.
+
+```text
+Victoria 3\binaries\
+├── victoria3.exe
+├── version.dll
+└── V3Performance\
+    ├── Play.exe
+    ├── V3Performance.dll
+    ├── V3Scheduler.dll
+    ├── V3TaskQueue.dll
+    ├── V3Memory.dll
+    └── MinHook-LICENSE.txt
+```
+
+**Confirm activation.** Find the current session by `timestamp_utc` in `V3Performance\v3perf_error.log`. Look for `stage=runtime` and `reason=session_active` in the same entry.
+
+| Action | How |
+|---|---|
+| Skip the launcher | Run `Play.exe --direct` or `Play.exe --quick`. The active playset stays selected. Additional game arguments such as `-continuelastsave` are forwarded. |
+| Activate through Steam | Run `Play.exe --steam`. |
+| Temporarily disable | Launch from your Steam library without running `Play.exe`. If you opened the launcher through the patch but never started the game, close it and let the one-use token expire. It lasts 15 minutes from creation. |
+| Uninstall | Exit the game and remove only the patch’s `version.dll` and `V3Performance` folder. For source deployments, see [uninstall instructions](CONTRIBUTING.en.md#build-and-deploy). |
+
+## Troubleshooting
+
+Open `V3Performance\v3perf_error.log` or, if the game folder is unwritable, `%TEMP%\v3perf_error.log`. Find `reason` for the affected session.
+
+| Symptom | First check |
+|---|---|
+| Game executable missing | Check that `victoria3.exe` sits one directory above `Play.exe`. |
+| Size or hash mismatch | Confirm the Steam build is 1.15.3. |
+| DLL missing or blocked, including `0xc0e90002` | Verify the archive and check Windows Security’s protection history. |
+| Launcher closes immediately | Try `Play.exe --direct`. Since v0.4.2, the launcher can also offer this fallback. |
+| Hook failure | Check for competing overlays or other injected modules. |
+
+See the [full troubleshooting guide](docs/en/TROUBLESHOOTING.md). To [report a problem](https://github.com/NoFires/victoria3-performance-improvement/issues/new?template=bug_report.md), include the time, steps to reproduce and a redacted log excerpt. Mention if no log was created.
+
+## FAQ
+
+**Will Speed 5 make the interface less responsive?**
+
+After the first four game days, idle single-player Speed 5 normally renders every 50 ms, up to 150 ms during heavy ticks. Static interface data refreshes once per game day. Input, opening a panel, pausing or returning to speeds 1–4 restores normal refresh behavior.
+
+| Variable | What it controls | Range | Default |
+|---|---|---|---|
+| `V3PERF_PACE_MS` | Base render interval | 0–100 ms | 50 ms |
+| `V3PERF_PACE_MAX_MS` | Heavy-tick limit | 50–250 ms | 150 ms |
+| `V3PERF_GUI_TICKS` | Static UI refresh interval | 1–8 ticks | 4 ticks |
+
+**What about mods and multiplayer?**
+
+Tests include Industry & Wealth, Victorian Century and Cold War Project. Mods that change the executable may fail validation. Testing focuses on single-player. Core scheduling, render pacing and major simulation shortcuts fall back to original behavior in multiplayer.
+
+**Why is memory use similar?**
+
+DX11 driver allocations, terrain and loading buffers still account for much of the memory footprint. Tests showed roughly 0.1%–2.0% lower memory use with the existing models and texture budget.
+
+## Optimizations
+
+The [default configuration](native/scheduling/features.hpp) enables **27 features**. The [architecture guide](docs/en/ARCHITECTURE.md) lists each feature bit, module and test.
+
+| Area | What changes |
+|---|---|
+| Rendering and scheduling | Pace idle frames, skip redundant UI work, tune waits and suggest available physical cores to Windows. |
+| Construction and trade | Cache queue counts and investment evaluations, reuse trade queries and update changed market inputs. |
+| Population and politics | Batch migration commits, index population sets and parallelize movement evaluation while preserving merge order. |
+| AI and supply | Reuse pathfinding storage and route queries, reduce temporary allocations and tune work distribution. |
+| Map, interface and saves | Defer invisible entities, cache military queries and reserve compressed save buffers. |
+
+## Development
+
+English guides cover the main workflows. The Chinese references hold the full experiment history and ongoing engineering notes. Use the language link at the top of each guide to switch.
+
+[Contributing](CONTRIBUTING.en.md) · [Architecture](docs/en/ARCHITECTURE.md) · [Engine notes and RVAs](docs/en/ENGINE_RE_NOTES.md) · [Roadmap](docs/en/ROADMAP_SPECS.md) · [Benchmarking](docs/en/BENCHMARKING.md)
+
+Use Windows x64, MSYS2 UCRT64 with GCC 13+, PowerShell and Python 3.11+. For a fresh production build and offline tests, run these commands from the repository root.
+
+```powershell
+python -m pip install psutil
+./build.ps1
+python -B -m unittest test_v3 native.test_extract_pops
+```
+
+Both profiling and production builds write to `dist`. Read the [upgrade instructions](CONTRIBUTING.en.md#build-and-deploy) before rebuilding an installed copy. [Benchmark saves](docs/save/README.md) use Git LFS and are optional for developers. The offline population kernel is experimental and excluded from runtime performance results.
+
+Scheduling and allocation work draws on [TrueMultiThreadingStellaris](https://github.com/tom63001/TrueMultiThreadingStellaris). Runtime hooks use [MinHook 1.3.4](https://github.com/TsudaKageyu/minhook/tree/v1.3.4).
+
+## License
+
+[MIT + No Capture 1.1](LICENSE) is a source-available license with additional use restrictions. MinHook retains its [BSD-2-Clause license](third_party/minhook/LICENSE.txt).

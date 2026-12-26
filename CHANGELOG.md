@@ -1,15 +1,20 @@
 # Changelog
 
-All notable changes to **V3 Performance** are documented in this file.
+**简体中文** | [English](CHANGELOG.en.md)
+
+本页按版本记录变更。英文页提供历次发布摘要。
 
 ## [Unreleased]
+
+- 首页和技术指南增加英文入口，补充基准复现范围、排错步骤和百年测试的已知差异。
+- 启动错误提示改为核对下载来源、文件校验值和系统保护记录。发布说明按标签从本文件提取。
 
 ## [v0.4.2] - 2026-12-26
 
 ### Added
 - **升级版 `v3perf_error.log` 与 Stage M1 `mp_gui_diag` 只读运行期诊断**：
   - 全链路启动与运行记录：`Play.exe` 记录 `launch_attempt`/`launch_result`，`version.dll` 标记 `V3PERF_ACTIVATE_VIA=env|token` 并在 `.launch_armed` 失效/过期时写入详细原因；`v3perf_error.log` 日志轮转阈值提升至 `2 MiB`。
-  - 完整 **43 项**核心优化计数汇总（含 `queue_eval_fast` `qev_*` 与 `gui_update_fast` `gui_upd_*` 等全部 v0.4.x 计数），在崩溃、每 60 秒活跃快照与进程退出时自动输出（基准测试 `V3PERF_TEST_TRACE` 模式下零额外盘写）。
+  - 运行摘要输出 **49 个字段**（6 个任务计数和 43 个扩展计数）（含 `queue_eval_fast` `qev_*` 与 `gui_update_skip` `gui_upd_*` 等全部 v0.4.x 计数），在崩溃、每 60 秒活跃快照与进程退出时自动输出（基准测试 `V3PERF_TEST_TRACE` 模式下零额外盘写）。
   - **Stage M1 `mp_gui_diag` 只读遥测（12 项只读观测点，零模拟/联机/画质改动）**：记录首 14 天逐日与 Top-8 最慢过周日耗时拆解（`qev_0918`、`inv_167fca0`、`gfx`、`sess`）、`CPdxLog::Log` 去重错误环（自动脱敏用户目录路径）、`>= 1.5 s` 卡顿与 OOS / 断线即时告警落盘、OOS 分类差异、Nakama/Steam 断线记录（SteamID 自动哈希脱敏）、静默联机点击丢失与房主进房统计。
 - **`Play.exe` 启动加固与防呆预检**：
   - 彻底解除 `Play.exe` 对 `V3Memory.dll` 的静态导入依赖（PE 导入表仅含 Windows 系统 DLL 与 UCRT）。
@@ -26,7 +31,7 @@ All notable changes to **V3 Performance** are documented in this file.
 - **后期每周建造队列卡顿优化（`queue_eval_fast`，默认启用共 27 项优化）**：为建筑建造队列与投资池评估引入 O(1) 队列计数索引、跨国投资分桶缓存与无提示评估快路径，显著消除中后期及大型 Mod 档每周建造队列刷新导致的卡顿（*Cold War Project* 2009 实测 31 天总耗时从 `62.62 s` 降至 `25.66 s` / **2.44×**，周峰值卡顿从 `21.04 s` 降至 `3.69 s` / **5.70×**；*Victorian Century* 1878 实测进一步提升至 `55.64 s` / **1.08 天/秒**），100% 保持原版模拟与存档完全一致。
 
 ### Changed
-- **`Play.exe` 默认打开原版 Steam / Paradox 启动器**：双击 `Play.exe` 现在默认拉起原版启动器，方便玩家直接调整 Mod 播放集与存档，启动游戏后自动启用补丁（采用限时自动失效的启动授权机制，直接从 Steam 启动游戏仍保持 100% 原版无注入）。
+- **`Play.exe` 默认打开原版 Steam / Paradox 启动器**：双击 `Play.exe` 现在默认拉起原版启动器，方便玩家直接调整 Mod 播放集与存档，启动游戏后自动启用补丁。未进入游戏时，启动凭证可能保留 15 分钟，详见[停用说明](README.md#安装与使用)。
 - **新增命令行启动选项**：支持 `Play.exe --direct` / `--quick`（跳过启动器直接启动游戏并透传后续参数）与 `Play.exe --steam`（通过 Steam 协议拉起）。
 
 ## [v0.4.0] - 2026-12-26

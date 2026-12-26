@@ -1,6 +1,8 @@
 # 后续开发路线与 Gate-1 工程蓝图（Roadmap & Implementation Specs）
 
-本文档收录已经过静态 PE 核验（`victoria3.exe` 1.15.3 `e7fe351a...`）与架构安全审核（Gate 1）的四个后续演进方向。所有蓝图均严格遵守项目四条铁律：**零画质/3D 降级、零玩法与磁盘改动、零确定性漂移、严格 24B PE 签名与零个人隐私泄露**。
+**简体中文** | [English](en/ROADMAP_SPECS.md)
+
+本文列出针对 `victoria3.exe` 1.15.3（`e7fe351a...`）的后续优化与联机方案。各方案的评审状态见对应章节，M3B 的增量同步协议仍待独立评审。所有方案均须遵守[贡献指南](../CONTRIBUTING.md)中的三项核心要求、工程技术规范和提交前检查要求。
 
 ---
 
@@ -142,11 +144,11 @@
 2. **脚本化交互序列**：
    - **面板开关与切换压测**：周期性打开/切换军事编队（触发 `0x1a86640/720/810/aa0`）、建造队列、市场、政治/利益集团与外交面板。
    - **悬停与 Tooltip 压测**：在州建筑列表、战线与海域节点（SeaNode）上连续移动鼠标，主动触发 `gui_ctx+0x1c4 > 0` 与 `tooltip_bypass`，验证提示框刷新无残影、无卡死。
-   - **镜头远近景切换压测**：从全球远景拉近至高密度城市/海峡近景并拉回，核验 `map430_opt_skips` 在拉近后立即定格（0 帧延迟恢复 3D 重建）且截图无白模/缺模。
+   - **镜头远近景切换压测**：从全球远景拉近至高密度城市/海峡近景并拉回，核验 `map430_skips` 在拉近后立即定格（0 帧延迟恢复 3D 重建）且截图无白模/缺模。
    - **速度与暂停切换**：在五速推进与暂停之间高频切换，结合 `WM_NULL` 探针测量主线程消息响应延迟（验收门槛 `< 50 ms`）。
 3. **自动验收断言（解析 `v3perf_error.log` 退出快照）**：
    - 进程退出码 `0`，零 `runtime_crash`，零 `astar_fallback_detected` / `mimalloc_opts_mismatch`；
    - `[diag_freezes]` 中 `gfx` 卡顿为 0（或无 `>= 1500 ms` 告警）；
-   - `gui_hits > 0`、`gui_upd_runs > 0`、`gui_upd_skips > 0` 且 `tooltip_max > 0`；
+   - `gui_hits > 0`、`gui_upd_runs > 0`、`gui_upd_skips > 0` 且 `[diag_gui_pace]` 中的 `tt_max > 0`；
    - 联机/LAN 压测场景下 `ClickDropEntry` 异常丢点击为 0、OOS 计数为 0；
    - 日志中经正则扫描确认 0 个人用户路径或明文 SteamID 泄露。

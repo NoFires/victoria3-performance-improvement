@@ -1,0 +1,55 @@
+# V3 Performance 排错指南
+
+**简体中文** | [English](en/TROUBLESHOOTING.md) · [首页](../README.md)
+
+适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。下文的日志字段以补丁 v0.4.2 为准。
+
+## 如何确认补丁已生效
+
+1. 保持 Steam 运行，双击 `Victoria 3\binaries\V3Performance\Play.exe`，从启动器进入游戏。
+2. 打开 `Victoria 3\binaries\V3Performance\v3perf_error.log`。如果目录不可写，检查 `%TEMP%\v3perf_error.log`。
+3. 按 `timestamp_utc`（世界协调时）找到本次启动记录。**同一条记录出现 `stage=runtime` 和 `reason=session_active`，表示补丁已进入运行状态。** 只有 `launch_attempt` 或 `launch_result` 时，还不能确认补丁生效。
+
+正常启动也会写入日志。若本次没有运行记录，先检查是否直接从 Steam 库启动，再按下表查看同一时段的 `reason`。若没有生成日志，记下弹窗原文和启动方式即可。
+
+## 核对下载与安装
+
+- 关闭游戏。在[发布页](https://github.com/NoFires/victoria3-performance-improvement/releases)下载同一版本的 Windows ZIP 和 `SHA256SUMS.txt`。在下载目录打开 PowerShell，将下面的文件名替换为实际名称。
+
+  ```powershell
+  Get-FileHash -Algorithm SHA256 -LiteralPath '.\V3Performance-v0.4.2-win64-v3-1.15.3.zip'
+  ```
+
+- 将输出的 `Hash` 与校验文件中 **ZIP 文件名对应的一行** 比较，忽略大小写。若不一致，停止安装并重新下载。校验文件也列出了各个 DLL 的哈希值，切勿用 ZIP 的哈希值核对 DLL。
+- `binaries\` 下应并列放置 `victoria3.exe`、`version.dll` 和 `V3Performance\`。如果其他插件已占用 `version.dll`，请勿覆盖。目录结构见[安装与使用](../README.md#安装与使用)。
+
+## 启动与加载错误
+
+| 现象或日志字段 | 处理方法 |
+|---|---|
+| 启动器没有弹出或异常退出 | 保持 Steam 运行，在 `V3Performance\` 目录打开 PowerShell，运行 `.\Play.exe --direct`。它沿用当前 Mod 播放集，仅跳过启动器。 |
+| `exe_not_found` 或 `create_process_failed` | 确认已完整解压，并检查 `Play.exe` 上一级目录中的 `victoria3.exe` 能否从 Steam 正常启动。 |
+| `size_mismatch` 或 `sha256_mismatch` | 游戏 EXE 与补丁支持的版本不符。核对 Steam 分支、游戏版本及修改 EXE 的插件。 |
+| `open_failed` 或 `hash_failed` | 检查游戏文件的读取权限及占用情况。关闭游戏和占用文件的程序后重试。 |
+| `smart_app_control_blocked` 或 `0xc0e90002` | 查看 Windows 安全中心的保护历史记录，核对来源和文件哈希。仍被拦截时保留系统防护，记录文件名和错误码并反馈。 |
+| `dll_corrupt_or_blocked`、`load_v3performance_failed` 或 `missing_v3run_export` | 查看 `dll_name`、`dll_subreason` 和 `dll_win32_error`（如有），检查缺失、隔离或混用不同版本的文件。核对 ZIP 后完整解压同一版本。 |
+| `armed_token_invalid_or_expired` | 关闭启动器，重新运行 `Play.exe` 并在 15 分钟内进入游戏。 |
+| `write_armed_token_failed` 或 `steam_uri_launch_failed` | 检查补丁目录是否可写、Steam 是否运行，再试 `.\Play.exe --direct`。 |
+| `prepare_*`、`mh_*` 或 `v3start_tasks_failed` | 查看同次启动中最早的失败记录，核对游戏版本和其他 DLL 插件。反馈时附上失败模块及其前后的日志。 |
+
+## 游戏内问题
+
+先保留原存档，使用副本测试。对照时保持游戏版本、Mod 播放集及加载顺序相同。要停用补丁，请退出游戏，直接从 Steam 库启动。若刚用 `Play.exe` 打开启动器却未进入游戏，请先关闭启动器，等一次性凭证过期（自生成起 15 分钟）再启动。
+
+| 现象 | 如何定位 |
+|---|---|
+| 读档失败或进度异常 | 记录该档保存时及读取时是否启用补丁。若能读入旧档，启用补丁另存为新档，再停用补丁读取新档。不要覆盖唯一存档。 |
+| 五速画面不流畅或界面不刷新 | 单机五速无操作时会降低刷新频率。移动鼠标、暂停或切回 1～4 速，确认刷新是否恢复。若仍异常，记录游戏速度、镜头距离、界面和自定义 `V3PERF_*` 设置。 |
+| 周结算卡顿或闪退 | 记录游戏内日期、实际发生时间与时区、是否自动存档，查找附近的 `reason=diag_alert` 或 `stage=runtime_crash`。说明停用补丁后能否复现。 |
+| 联机不同步（OOS）、进房慢或断线 | 说明房主与客户端各自的补丁状态、Mod 配置和发生阶段。核对双方游戏版本，尽可能对照双方均停用补丁的情况。联机时部分优化会自动停用。 |
+
+## 提交反馈
+
+在[问题模板](https://github.com/NoFires/victoria3-performance-improvement/issues/new?template=bug_report.md)填写复现步骤、预期和实际结果。只附相关时间段的日志。若当前文件缺少事发记录，也可查看同目录下的 `v3perf_error.prev.log`。
+
+提交前检查日志和截图，遮盖用户名、个人路径、SteamID、聊天内容和其他玩家信息。保留版本、时间、错误码及模块名。无需公开完整存档或整份日志。

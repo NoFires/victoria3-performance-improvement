@@ -1,0 +1,33 @@
+# Release highlights
+
+[简体中文](CHANGELOG.md) | **English** · [Home](README.en.md)
+
+The [release log](CHANGELOG.md) holds the full history. These highlights cover changes through v0.4.2.
+
+## v0.4.2 · 2026-12-26
+
+The launcher now checks all five DLLs before startup, reports blocked or invalid files and offers direct launch if the Paradox launcher fails. Runtime logs include activation, slow frames, weekly updates, GUI errors, multiplayer desync and disconnect diagnostics. The main license changed to [MIT + No Capture 1.1](LICENSE). MinHook keeps its original license.
+
+## v0.4.1 · 2026-12-26
+
+Construction and investment queue lookups now reuse indexed counts. The default launcher supports playset selection, direct launch and Steam launch. See [measured results](RESULTS.en.md).
+
+## v0.4.0 · 2026-12-26
+
+Eight additions cover trade, migration, frame pacing, UI refresh, political movements, market calculations, supply routes and population sets. Added crash reports, activation records and exit summaries.
+
+## v0.3.1 · 2026-12-24
+
+Added structured startup logs, Windows builds and releases, and custom deployment paths. Fixed version checks, a 64-bit forwarding signature and several multiplayer fallbacks.
+
+## v0.3.0 · 2026-12-24
+
+Added pathfinding, qualifications and migration optimizations. Improved pacing during long ticks and tested four save scenarios.
+
+## v0.2.0 · 2026-12-23
+
+Added lock, distant entity, marker and military UI optimizations.
+
+## v0.1.0 · 2026-12-20
+
+First release for Victoria 3 1.15.3, with a launcher, runtime bootstrap, physical-core scheduling hints, memory settings and Speed 5 pacing.

@@ -1,0 +1,43 @@
+"""Build GitHub release notes from the matching Chinese changelog entry."""
+import argparse
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def render(tag, archive, repo):
+    if not re.fullmatch(r"v\d+\.\d+\.\d+(?:-[\w.-]+)?", tag):
+        raise ValueError(f"Unexpected release tag: {tag}")
+    log = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    entries = re.split(r"(?m)^## ", log)
+    matches = [e for e in entries if e.startswith(f"[{tag}] ")]
+    if len(matches) != 1:
+        raise ValueError(f"Expected exactly one CHANGELOG entry for {tag}")
+    body = matches[0].partition("\n")[2].split("\n[v", 1)[0].strip()
+    if not body:
+        raise ValueError(f"Empty release notes for {tag}")
+    base = f"https://github.com/{repo}/blob/{tag}"
+    body = re.sub(r"\]\((?!https?://|#)([^)\s]+)\)", rf"]({base}/\1)", body)
+    return f"""[中文安装指南]({base}/README.md#安装与使用) · [English installation guide]({base}/README.en.md#installation)
+
+下载 `{archive}`，使用同一版本的 `SHA256SUMS.txt` 核对压缩包。将 `version.dll` 和 `V3Performance/` 解压到游戏的 `binaries/`，保持 Steam 运行并打开 `V3Performance/Play.exe`。
+
+Verify the ZIP against `SHA256SUMS.txt`. Extract both entries directly into `binaries/` and run `V3Performance/Play.exe` with Steam open.
+
+## {tag}
+
+{body}
+
+[测试结果]({base}/RESULTS.md) · [Benchmarks and limitations]({base}/RESULTS.en.md) · [Troubleshooting]({base}/docs/en/TROUBLESHOOTING.md)
+"""
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tag")
+    parser.add_argument("archive")
+    parser.add_argument("repo")
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    args.output.write_text(render(args.tag, args.archive, args.repo), encoding="utf-8")

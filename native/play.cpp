@@ -483,16 +483,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR arguments, int show) {
             if (v3::play_launch::is_smart_app_control_error(static_cast<std::uint32_t>(dc.win32_error))) {
                 std::wstring zh =
                     std::wstring(L"文件 ") + required_dlls[i].label_w +
-                    L" 已被 Windows 11「智能应用控制 (Smart App Control)」拦截（错误 0xc0e90002 / Win32 " +
-                    err_hex + L"），文件本身并未损坏。\n\n解决方法：\n"
-                    L"1. 请先尝试右键压缩包「属性」勾选「解除锁定」后重新解压。\n"
-                    L"2. 若仍拦截，请打开「Windows 安全中心 → 应用和浏览器控制 → 智能应用控制设置」将其关闭（注：关闭后需重置系统才能重新开启）。";
+                    L" 被 Windows 应用控制策略拦截（Win32 " + err_hex +
+                    L"）。\n请核对下载来源和同版本 SHA256SUMS.txt，查看 Windows 安全中心的保护历史记录。"
+                    L"若仍无法启动，请反馈错误码和相关日志。";
                 std::wstring en =
-                    std::wstring(L"Blocked by Windows 11 Smart App Control / App Control policy (0xc0e90002 / Win32 ") +
-                    err_hex + L"): " + required_dlls[i].label_w +
-                    L". The file itself is not corrupted.\n"
-                    L"Try right-clicking the downloaded zip -> Properties -> Unblock and re-extracting, "
-                    L"or turn off Smart App Control in Windows Security -> App & browser control -> Smart App Control settings.";
+                    std::wstring(L"Windows application control blocked ") + required_dlls[i].label_w +
+                    L" (Win32 " + err_hex +
+                    L").\nVerify the download source and the release's SHA256SUMS.txt. Check Windows Security protection history. "
+                    L"If the problem persists, report the error code and relevant log entries.";
                 report_and_show(paths.play_dir.wstring(), "smart_app_control_blocked",
                                 dc.win32_error, details, zh, en);
                 return 1;
@@ -502,13 +500,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR arguments, int show) {
                 L"\n（文件缺失、0 字节损坏、PE 结构无效，或被 Windows Defender / 360 / 火绒等安全软件隔离/阻止；Win32 错误 " +
                 err_hex + L"）\n\n解决方法：\n"
                 L"1. 请勿在压缩包预览窗口中直接双击运行；请使用 7-Zip 或 WinRAR 重新完整解压到 Victoria 3\\binaries\\ 目录。\n"
-                L"2. 若解压后仍报此错，请将 Victoria 3\\binaries\\V3Performance\\ 加入杀毒软件白名单后重新解压。";
+                L"2. 核对同版本 SHA256SUMS.txt 并查看安全软件的保护历史记录。";
             std::wstring en =
                 std::wstring(L"Required patch DLL is missing, corrupted, or blocked: ") +
                 required_dlls[i].label_w + L" (Win32 error " + err_hex +
                 L").\nThis is typically caused by incomplete archive extraction, running inside a zip preview, "
                 L"or antivirus quarantine (Windows Defender / 360 / Huorong).\n"
-                L"Please re-extract the archive with 7-Zip/WinRAR into Victoria 3\\binaries\\ and whitelist V3Performance\\.";
+                L"Check the release hashes in SHA256SUMS.txt and your protection history. Extract the full verified archive.";
             report_and_show(paths.play_dir.wstring(), "dll_corrupt_or_blocked",
                             dc.win32_error, details, zh, en);
             return 1;

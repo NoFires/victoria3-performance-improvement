@@ -1,0 +1,61 @@
+# Contributing to V3 Performance
+
+[简体中文](CONTRIBUTING.md) | **English** · [Home](README.en.md)
+
+## Core requirements
+
+1. **Preserve gameplay rules.** Keep AI decisions, economic results and random number sequences consistent.
+2. **Keep saves compatible both ways.** With the same game and mod setup, the game should load existing saves with the patch and load saves made with the patch after it is disabled.
+3. **Avoid substantial visual degradation.** Small differences are acceptable if maps, battles and UI remain legible.
+
+## Engineering requirements
+
+- Apply optimizations in memory. Leave existing files and saves untouched.
+- Before enabling a change by default, run the standard 120-day comparison. [compare.py](compare.py) must report `same_simulation: true` and empty `added_errors` and `removed_errors` objects.
+- Until a simulation shortcut passes real two-client tests without desyncs, check the multiplayer flag at `[base + 0x5c9d578]` and use original behavior in multiplayer.
+- Verify each hook’s entry or call-site signature before enabling it. Prefer 24 bytes. Roll back the batch on core hook failure. Optional `mp_gui_diag` hooks can fail individually.
+- Share approved [benchmark saves](docs/save/README.md) through Git LFS only.
+- Keep machine-specific paths, usernames, Steam IDs, private fixtures and raw logs out of commits. Use placeholders in documentation.
+
+## Build and deploy
+
+Use Windows x64, PowerShell, MSYS2 UCRT64 with GCC 13+ (C++20) and Python 3.11+ (CI uses 3.12). The build searches `-Toolchain`, `V3_TOOLCHAIN`, `.local/toolchain.txt`, `PATH` and the default UCRT64 folder, in that order.
+
+**Upgrading or uninstalling?** Close the game first. Before rebuilding, set `$gameDir` to the installed binaries directory and run `./deploy.ps1 -GameDir $gameDir -Uninstall` with the matching old `dist`. The script verifies hashes and moves files to a local backup. Check for leftover logs and back them up. Installation refuses to overwrite an existing `version.dll` or `V3Performance` directory.
+
+**Fresh installation or reinstall.** Both builds write to `dist`. Build the profiling version first and production last. Stop if a step fails.
+
+```powershell
+$gameDir = '<Victoria 3>\binaries'  # Replace with the actual path
+python -m pip install psutil
+./build.ps1 -TaskTiming
+./build.ps1
+python -B -m unittest test_v3 native.test_extract_pops
+# Stop here for offline testing. Close the game before deployment.
+./deploy.ps1 -GameDir $gameDir
+```
+
+## Adding an optimization
+
+1. Confirm the exact [game build, ABI, layout and locks](docs/en/ENGINE_RE_NOTES.md). Check for conflicts with other hooks, including diagnostics and profiling.
+2. Add a bit in [features.hpp](native/scheduling/features.hpp). Keep retired bits 47, 48, 51, 56, 57 and 59 reserved. Declare dependencies and exclusions in `valid()` and add compile-time checks in [queue_test.cpp](native/scheduling/queue_test.cpp).
+3. Keep hot paths free of heap allocations. Fall back on invalid inputs, errors or reentry. Isolate portable logic, test boundaries, concurrency and multiplayer fallback, and register tests in [build.ps1](build.ps1). Resolve warnings even though `-Werror` is off.
+4. Follow the [benchmark guide](docs/en/BENCHMARKING.md). Verify the actual mode in `engine.csv` before attributing gains. Standard commands clear experiment variables. Compare base, default and candidate under the same conditions.
+5. Promote only repeatable improvements with matching simulation and error checks. Update `feature::player`, `TASK_MODE` in [v3.py](v3.py), tests and comparison tools. Preserve historical CSV compatibility.
+
+## Before submitting
+
+- **Simulation** — describe the affected logic and provide comparison results.
+- **Save handling** — load an old save with the patch, save separately, disable the patch, reload and continue. Hashes alone cannot verify this.
+- **Rendering** — compare the same scene at different zoom levels and in motion. Check legibility and normal refresh after idle Speed 5, input and pause.
+- **Code** — run both builds and Python tests. Exclude generated files, game data and local paths.
+- **Documentation** — update the relevant Chinese reference with reusable findings and verification steps. English guides summarize the workflows. Update affected instructions when they change. Keep raw benchmark tables in [RESULTS.md](RESULTS.md).
+
+```powershell
+python -m pip install -r scripts/docs-requirements.txt
+python scripts/check_docs.py
+```
+
+[Architecture](docs/en/ARCHITECTURE.md) · [Roadmap](docs/en/ROADMAP_SPECS.md) · [Results](RESULTS.en.md) · [Troubleshooting](docs/en/TROUBLESHOOTING.md)
+
+Contributions are published under the [project license](LICENSE). MinHook retains its [BSD-2-Clause license](third_party/minhook/LICENSE.txt).

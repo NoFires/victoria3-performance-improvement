@@ -1,23 +1,22 @@
 # 贡献指南（Contributing to V3 Performance）
 
-欢迎为 **V3 Performance**（《维多利亚 3》`1.15.3` Windows x64 运行时性能优化项目）提交代码、逆向分析、测试或文档改进。在动手修改前，请务必阅读以下开发铁律、构建测试流程与技术文档。
+**简体中文** | [English](CONTRIBUTING.en.md)
 
----
+欢迎提交代码、测试结果、引擎分析或文档改进。以下三项要求适用于所有优化方案。
 
-## 一、四项开发铁律（Iron Laws）
+## 一、核心要求
 
-1. **绝不删 3D 模型、绝不降画质**
-   - 必须完整保留陆军兵模、海军舰队与 1.15 模块化舰船挂件、城市建筑、地形与原版纹理流预算。
-   - 任何渲染侧优化都只能跳过不可见实体或冗余重算，且在镜头拉近、视角移动或玩家操作时当帧即时恢复。
-2. **零玩法改动、零原文件修改**
-   - 所有优化均仅在运行时内存中生效，禁止修改磁盘上的 `victoria3.exe`、`.gui`、`.txt`、`defines` 或玩家存档。
-   - 禁止通过篡改游戏规则、跳过合法 AI/经济计算或修改随机数序列换取帧率。
-3. **零模拟确定性漂移与联机安全**
-   - 生产优化合入默认配置前，必须在标准化 120 天基准场景中证明 `same_simulation = TRUE` 且报错零增减（`added_errors == 0`、`removed_errors == 0`）。
-   - 未经真实双端联机零 OOS 验证的模拟快路径，必须检查多人联机标志 `[base + 0x5c9d578] == 0`，进入联机时自动无损回退原版。
-4. **严格 24 字节 PE 签名校验与零隐私泄漏**
-   - 每个 MinHook 挂钩点启用前必须校验精确的入口/调用点机器码签名（推荐 24 字节），签名不符或挂载部分失败时必须完整回滚并安全回退原版，绝不猜测偏移。
-   - **禁止提交任何本机隐私或环境路径**：源码、测试、注释、文档与日志模板中一律不得出现个人用户名、个人绝对盘符路径、本机工具安装目录、原始 SteamID 或 `.local/` 运行归档路径；示例路径统一使用 `<Victoria 3>\binaries\`、`<path-to-python>`、`%TEMP%` 等通用占位符。
+1. **不改玩法规则**。保持原有的 AI 决策规则、经济计算结果和随机数序列。
+2. **不破坏存档兼容性**。在相同游戏版本和 Mod 配置下，启用补丁后游戏应能读取原有存档，停用后也应能读取启用期间保存的进度。
+3. **不显著降低画面质量**。允许轻微视觉差异，地图、战场和界面上的关键信息应保持清晰可辨。
+
+### 工程技术规范
+
+- 优化仅在运行时生效，不改写游戏原文件或玩家存档。
+- 合入默认配置前，按标准流程完成 120 个游戏日的对比测试。[compare.py](compare.py) 输出的 `same_simulation` 必须为 `true`，`added_errors` 和 `removed_errors` 均须为空对象（`{}`）。
+- 未经真实双端联机零 OOS 验证的模拟快路径，必须检查多人联机标志 `[base + 0x5c9d578] == 0`，进入联机时自动无损回退原版。
+- 启用 MinHook 挂钩前必须校验入口或调用点的机器码签名（推荐 24 字节），禁止猜测偏移。核心挂钩准备失败时回滚整批优化。可选的 `mp_gui_diag` 诊断挂钩逐项校验，失败时跳过对应项。
+- **保护隐私与本机环境信息**：源码、测试、注释、文档与日志模板中一律不得出现个人用户名、个人绝对盘符路径、本机工具安装目录、原始 SteamID 或可识别个人的本地归档路径；示例路径统一使用 `<Victoria 3>\binaries\`、`<path-to-python>`、`%TEMP%` 等通用占位符。
 
 ---
 
@@ -27,25 +26,24 @@
 
 - **操作系统**：Windows x64（Windows 10 / 11）
 - **C++ 工具链**：MSYS2 UCRT64（`g++` 13+，支持 C++20）
-- **脚本环境**：PowerShell 7+（或 Windows PowerShell 5.1）与 Python 3.10+（运行 Python 单元测试与基准工具需安装 `psutil`）
+- **脚本环境**：PowerShell 7+（或 Windows PowerShell 5.1）与 Python 3.11+，CI 使用 3.12（运行 Python 单元测试与基准工具需安装 `psutil`）
 
 `build.ps1` 会按 `-Toolchain` 参数、`$env:V3_TOOLCHAIN`、`.local/toolchain.txt`、`PATH` 与默认 `C:\msys64\ucrt64\bin` 依次自动定位 UCRT64 工具链，请勿在提交文件中硬编码工具链路径。
 
 ### 常用命令
 
+**升级或卸载**时先关闭游戏，保留与已安装文件完全匹配的旧版 `dist`。指定同一游戏目录运行 `./deploy.ps1 -GameDir $gameDir -Uninstall`，其中 `$gameDir` 为实际的 `binaries` 路径。脚本校验哈希后将文件移到本地备份目录。若旧目录仍有日志，请先备份并检查剩余内容。安装程序不会覆盖已有的 `version.dll` 或 `V3Performance` 目录。
+
+**初装或升级后重装**时按以下顺序执行。两次构建共用 `dist`，所以先验证诊断版，最后生成正式版。任一步失败时先排查原因，不要部署。
+
 ```powershell
-# 1. 构建生产 Release 版并自动运行全部 27 项离线 C++ 单元测试
-./build.ps1
-
-# 2. 构建剖析探针版（-DV3_PROFILE）并自动运行全部 28 项离线 C++ 单元测试
+$gameDir = '<Victoria 3>\binaries'  # 替换为实际路径
+python -m pip install psutil
 ./build.ps1 -TaskTiming
-
-# 3. 运行全部 13 项 Python 单元测试
+./build.ps1
 python -B -m unittest test_v3 native.test_extract_pops
-
-# 4. 部署到本地游戏目录 / 彻底卸载（切勿在 victoria3.exe 运行期间执行！）
-./deploy.ps1 -GameDir '<Victoria 3>\binaries'
-./deploy.ps1 -Uninstall
+# 仅需离线验证时到此为止
+./deploy.ps1 -GameDir $gameDir
 ```
 
 > [!WARNING]
@@ -64,12 +62,13 @@ python -B -m unittest test_v3 native.test_extract_pops
 3. **零堆分配热路径实现与离线单测**
    - 将纯逻辑/索引/状态机抽离到无 Win32 依赖的头文件，热路径禁止堆分配且所有异常/越界/重入情况均回退原函数。
    - 编写独立的 `native/<subsystem>/<feature>_test.cpp`，覆盖边界条件、回退路径、联机标志旁路与多线程并发安全，并将其接入 [build.ps1](build.ps1) 的自动编译与运行列表。
-   - 确保编译选项 `-std=c++20 -O3 -Wall -Wextra -Werror` 零警告。
+   - 默认构建使用 `-std=c++20 -O3 -Wall -Wextra`。提交前应消除警告，脚本未启用 `-Werror`。
 4. **标准化 120 天实机 A/B 与确定性核验**
-   - 先使用 `V3PERF_TASK_TEST` 单独隔离验证新特性位，采用项目统一口径（跳过首月预热、连续测量 120 个游戏日）对比原版与当前默认组合的耗时、CPU 周期、`same_simulation` 哈希与日志报错增减。
+   - 先按[基准测试指南](docs/BENCHMARKING.md#单项优化实验)隔离新特性，在 `engine.csv` 核对实际模式。常规启动和公开基准命令会清理实验变量，不能直接用于单项验证。
+   - 固定输入，跳过首月预热，连续测量 120 个游戏日。比较原版、当前默认组合及候选组合的耗时、CPU 周期、模拟结果哈希和错误差异。
    - 无明确净收益或引入确定性差异的实验方案一律不晋升至 `feature::player`。
 5. **晋升默认配置与同步更新**
-   - 确认稳定正收益与 100% 确定性一致后，将新位加入 `feature::player`，同步更新 [v3.py](v3.py)（`TASK_MODE`）、[native/scheduling/queue_test.cpp](native/scheduling/queue_test.cpp)、[compare.py](compare.py) / [test_v3.py](test_v3.py)（保持历史 CSV 列数向后兼容），并补充 [README.md](README.md)、[RESULTS.md](RESULTS.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+   - 确认性能提升稳定且通过模拟一致性和报错检查后，将新位加入 `feature::player`，同步更新 [v3.py](v3.py)（`TASK_MODE`）、[native/scheduling/queue_test.cpp](native/scheduling/queue_test.cpp)、[compare.py](compare.py) / [test_v3.py](test_v3.py)（保持历史 CSV 列数向后兼容），并补充 [README.md](README.md)、[RESULTS.md](RESULTS.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -78,22 +77,38 @@ python -B -m unittest test_v3 native.test_extract_pops
 ### 目录职责约定（`docs/` vs `.local/`）
 
 - **`docs/`（入库维护）**：统一沉淀与更新项目公开知识，包括模块架构、逆向 RVA / 偏移 / ABI / 锁顺序记录、已否决路线与避坑清单，以及后续阶段路线图与 Gate-1 技术契约；**所有内容必须严格脱敏，禁止包含任何本机路径或个人隐私**。
+- **[`docs/save/`](docs/save/README.md)**：可公开分享的开发测试存档通过 Git LFS 按需下载。
 - **`.local/`（本地忽略）**：仅用于存放本地测试存档、实机压测原始日志、临时构建中间产物与本机工具链配置（已由 `.gitignore` 忽略，永不提交入库）。
 
 ### 文档索引
 
+- [基准测试与复现](docs/BENCHMARKING.md) · [故障排查](docs/TROUBLESHOOTING.md)
+- 中文为默认语言。根目录文档对应 `*.en.md`，`docs/` 对应 `docs/en/`。可复用经验只写一次，补到相应中文文档。英文指南按需更新受影响的操作步骤，无须逐条翻译实验笔记。历史数据统一保存于 [RESULTS.md](RESULTS.md)，英文页概述结论并链接到原表。
+
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**：模块加载链、27 项生产特性位清单、已淘汰实验复盘、诊断系统设计与测试矩阵。
 - **[docs/ENGINE_RE_NOTES.md](docs/ENGINE_RE_NOTES.md)**：Victoria 3 `1.15.3` 已验证 RVA / 偏移 / ABI / 锁顺序、踩坑记录与基准测试方法。
-- **[docs/ROADMAP_SPECS.md](docs/ROADMAP_SPECS.md)**：已完成 PE 复核的后续优化与联机阶段设计蓝图（`W8-INV-SCORE`、联机 `M2` / `M3A` / `M3B` 与交互式 GUI 压力测试）。
-- **[RESULTS.md](RESULTS.md)**：统一 5 × 120 天实测基准、100 年长程验证与历史单点隔离数据。
+- **[docs/ROADMAP_SPECS.md](docs/ROADMAP_SPECS.md)**：后续优化与联机方案及评审状态（`W8-INV-SCORE`、联机 `M2` / `M3A` / `M3B` 与交互式 GUI 压力测试）。
+- **[RESULTS.md](RESULTS.md)**：统一 5 × 120 天实测基准、[百年稳定性与已知差异](RESULTS.md#百年稳定性测试与已知差异)与历史单点隔离数据。
 
 ---
 
+发布时在 `CHANGELOG.md` 增加与 `kPatchVersion` 和标签一致的版本段（例如 `## [v0.4.2] - 2026-12-26`）。发布流程从该段生成说明，英文更新摘要可按需整理。
+
+两版首页共用 `RESULTS.md` 的五组实测表。在第一列按 `**年份 · 中文名称** / English name（Mod 名称，测试窗口…）` 填写场景。更新数据后运行 `python scripts/check_docs.py --sync` 并检查差异。文档检查使用 Python 3.11+，在项目根目录运行以下命令。
+
+```powershell
+python -m pip install -r scripts/docs-requirements.txt
+python scripts/check_docs.py
+```
+
 ## 五、提交前检查与许可协议
 
-提交 Pull Request 前，请确认：
-- `./build.ps1`、`./build.ps1 -TaskTiming` 与 `python -B -m unittest test_v3 native.test_extract_pops` 全部通过；
-- 不包含任何 `.local/`、`dist/`、构建产物、临时存档或本机个人路径；
-- 变更已同步更新相关文档或测试。
+提交前请说明改动的用途和影响，并按改动范围检查：
+
+- **玩法与模拟**：说明优化涉及哪些计算，附上模拟一致性验证结果。
+- **存档**：涉及存档读写时，保持游戏版本和 Mod 配置不变。启用补丁载入旧档并另存，停用后读取新档并继续游玩。模拟结果或存档状态哈希一致不能替代这项验证。
+- **画面**：涉及渲染时，对比同一场景的远景、近景和镜头移动效果，说明可见差异。检查地图、战场和界面信息是否清晰，以及五速无操作后恢复操作或暂停时刷新是否正常。
+- **代码**：确认 `./build.ps1`、`./build.ps1 -TaskTiming` 与 `python -B -m unittest test_v3 native.test_extract_pops` 全部通过。
+- **所有提交**：更新相关文档或测试，排除 `.local/`、`dist/`、构建产物、临时存档和个人路径。
 
 本项目源码采用 **MIT + No Capture License（MITNC-1.1，`LicenseRef-MITNC-1.1`）**，详见 [LICENSE](LICENSE)。提交贡献即表示同意您的代码按该项目许可条款发布；`third_party/minhook` 维持原有 BSD-2-Clause 许可不变。
