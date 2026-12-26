@@ -17,6 +17,28 @@ extern "C" __declspec(dllimport) BOOL WINAPI V3CommitSnapshot(unsigned long long
 extern "C" __declspec(dllimport) BOOL WINAPI V3StartTasks(uint64_t, BOOL);
 extern "C" __declspec(dllimport) void WINAPI V3TaskStats(unsigned long long*);
 extern "C" __declspec(dllimport) void WINAPI V3ExtraStats(unsigned long long*);
+extern "C" __declspec(dllimport) size_t WINAPI V3FormatDiagSummary(char*, size_t, BOOL);
+extern "C" __declspec(dllimport) BOOL WINAPI V3HasPendingDiagAlert();
+
+namespace {
+uint64_t snapshot_fingerprint(const unsigned long long task[19],
+                              const unsigned long long extra[43]) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_u64 = [&](unsigned long long v) noexcept {
+        for (int b = 0; b < 8; ++b) {
+            h ^= static_cast<uint64_t>((v >> (b * 8)) & 0xffULL);
+            h *= 1099511628211ULL;
+        }
+    };
+    for (int i = 0; i < 19; ++i) mix_u64(task[i]);
+    // Hash simulation/activity counters only (skip extra[1] frames_rendered and
+    // extra[22..23] gui_upd_skips/gui_upd_runs, which tick while idle/paused).
+    mix_u64(extra[0]);
+    for (int i = 2; i <= 21; ++i) mix_u64(extra[i]);
+    for (int i = 24; i <= 42; ++i) mix_u64(extra[i]);
+    return h;
+}
+} // namespace
 
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
@@ -66,7 +88,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
             return;
         }
     }
-    v3::diag::runtime::install(log_dir, mode, &V3TaskStats, &V3ExtraStats);
+    v3::diag::runtime::install(log_dir, mode, &V3TaskStats, &V3ExtraStats, &V3FormatDiagSummary);
     if (mode != v3::feature::memory_only && !V3StartTasks(mode, record)) {
         char buf[128]{};
         std::snprintf(buf, sizeof(buf), "mode=%llu\nrecord=%d\n",
@@ -84,6 +106,9 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
     bool logged_astar_fb = false;
     unsigned zero_core_streak = 0;
     unsigned sample_tick = 0;
+    unsigned periodic_ticks = 0;
+    uint64_t last_snap_fp = 0;
+    bool has_snap_fp = false;
     for (;;) {
         // Isolated probes change one path at a time. A regular Play launch
         // combines the selected task work with live CPU topology updates.
@@ -136,6 +161,36 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
                                   ok ? 1 : 0, chk[0], chk[1], chk[2]);
                     v3::diag::runtime::log_runtime_warning("mimalloc_opts_mismatch", wbuf);
                     logged_mem_warn = true;
+                }
+            }
+        }
+        if (!record && mode != v3::feature::memory_only) {
+            if (!has_snap_fp) {
+                unsigned long long task[19]{};
+                unsigned long long extra[43]{};
+                V3TaskStats(task);
+                V3ExtraStats(extra);
+                last_snap_fp = snapshot_fingerprint(task, extra);
+                has_snap_fp = true;
+            }
+            if (V3HasPendingDiagAlert()) {
+                v3::diag::runtime::log_diag_snapshot("diag_alert", FALSE);
+                unsigned long long task[19]{};
+                unsigned long long extra[43]{};
+                V3TaskStats(task);
+                V3ExtraStats(extra);
+                last_snap_fp = snapshot_fingerprint(task, extra);
+                periodic_ticks = 0;
+            } else if (++periodic_ticks >= 60u) {
+                periodic_ticks = 0;
+                unsigned long long task[19]{};
+                unsigned long long extra[43]{};
+                V3TaskStats(task);
+                V3ExtraStats(extra);
+                const uint64_t fp = snapshot_fingerprint(task, extra);
+                if (fp != last_snap_fp) {
+                    v3::diag::runtime::log_diag_snapshot("periodic_snapshot", FALSE);
+                    last_snap_fp = fp;
                 }
             }
         }

@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <winver.h>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include "../diag_log.hpp"
 #include "../play_launch.hpp"
@@ -46,24 +47,57 @@ void SetEnvIfUnset(const wchar_t* name, const wchar_t* value) noexcept {
   }
 }
 
-bool ConsumeValidArmedToken(const std::wstring& token_path) {
+bool ConsumeValidArmedToken(const std::wstring& token_path,
+                            DWORD& out_err,
+                            std::string& out_details) {
+  out_err = 0;
+  out_details.clear();
   char buf[256]{};
   DWORD got = 0;
   HANDLE f = CreateFileW(token_path.c_str(), GENERIC_READ,
                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (f == INVALID_HANDLE_VALUE) return false;
+  if (f == INVALID_HANDLE_VALUE) {
+    out_err = GetLastError();
+    out_details = "detail=open_failed\n";
+    return false;
+  }
   const BOOL ok = ReadFile(f, buf, sizeof(buf) - 1, &got, nullptr);
+  const DWORD read_err = ok ? 0 : GetLastError();
   CloseHandle(f);
   // One-shot token: always delete immediately so expired/used tokens never re-trigger.
   DeleteFileW(token_path.c_str());
-  if (!ok || got == 0) return false;
+  if (!ok || got == 0) {
+    out_err = read_err;
+    char line[96]{};
+    std::snprintf(line, sizeof(line), "detail=read_failed_or_empty\nbytes_read=%lu\n",
+                  static_cast<unsigned long>(got));
+    out_details = line;
+    return false;
+  }
 
   std::int64_t token_sec = 0;
   if (!v3::play_launch::parse_armed_token(std::string_view(buf, got), token_sec)) {
+    char line[96]{};
+    std::snprintf(line, sizeof(line), "detail=parse_failed\nbytes_read=%lu\n",
+                  static_cast<unsigned long>(got));
+    out_details = line;
     return false;
   }
-  return v3::play_launch::is_armed_token_valid(token_sec, CurrentUtcSec());
+  const std::int64_t now_sec = CurrentUtcSec();
+  if (!v3::play_launch::is_armed_token_valid(token_sec, now_sec)) {
+    char line[192]{};
+    std::snprintf(line, sizeof(line),
+                  "detail=%s\ntoken_utc_sec=%lld\nnow_utc_sec=%lld\nage_sec=%lld\nwindow_sec=%lld\n",
+                  now_sec < token_sec ? "future_skew" : "expired",
+                  static_cast<long long>(token_sec),
+                  static_cast<long long>(now_sec),
+                  static_cast<long long>(now_sec - token_sec),
+                  static_cast<long long>(v3::play_launch::kArmedWindowSec));
+    out_details = line;
+    return false;
+  }
+  return true;
 }
 
 // Loader-lock-safe stack-only check for DllMain (no heap allocation, no CRT locks, no file open).
@@ -106,12 +140,20 @@ DWORD WINAPI StartPerformance(LPVOID param) {
   const std::wstring token_path = perf_dir + L"\\" + v3::play_launch::kArmedTokenName;
 
   if (mode == kActivateByToken) {
-    if (!ConsumeValidArmedToken(token_path)) return 0;
+    DWORD tok_err = 0;
+    std::string tok_details;
+    if (!ConsumeValidArmedToken(token_path, tok_err, tok_details)) {
+      v3::diag::append_error_log(perf_dir, "version_dll",
+                                 "armed_token_invalid_or_expired", tok_err, tok_details);
+      return 0;
+    }
     SetEnvironmentVariableW(L"V3PERF_ACTIVE", L"1");
+    SetEnvironmentVariableW(L"V3PERF_ACTIVATE_VIA", L"token");
     SetEnvIfUnset(L"MIMALLOC_EAGER_COMMIT", L"0");
     SetEnvIfUnset(L"MIMALLOC_DECOMMIT_DELAY", L"10");
     SetEnvIfUnset(L"MIMALLOC_SEGMENT_DECOMMIT_DELAY", L"100");
   } else {
+    SetEnvironmentVariableW(L"V3PERF_ACTIVATE_VIA", L"env");
     // Also consume any leftover one-shot token when launched via inherited V3PERF_ACTIVE=1
     // (e.g., Play.exe -> fresh dowser.exe -> victoria3.exe), so a later vanilla Steam run stays clean.
     DeleteFileW(token_path.c_str());

@@ -4,6 +4,22 @@ All notable changes to **V3 Performance** are documented in this file.
 
 ## [Unreleased]
 
+## [v0.4.2] - 2026-12-26
+
+### Added
+- **升级版 `v3perf_error.log` 与 Stage M1 `mp_gui_diag` 只读运行期诊断**：
+  - 全链路启动与运行记录：`Play.exe` 记录 `launch_attempt`/`launch_result`，`version.dll` 标记 `V3PERF_ACTIVATE_VIA=env|token` 并在 `.launch_armed` 失效/过期时写入详细原因；`v3perf_error.log` 日志轮转阈值提升至 `2 MiB`。
+  - 完整 **43 项**核心优化计数汇总（含 `queue_eval_fast` `qev_*` 与 `gui_update_fast` `gui_upd_*` 等全部 v0.4.x 计数），在崩溃、每 60 秒活跃快照与进程退出时自动输出（基准测试 `V3PERF_TEST_TRACE` 模式下零额外盘写）。
+  - **Stage M1 `mp_gui_diag` 只读遥测（12 项只读观测点，零模拟/联机/画质改动）**：记录首 14 天逐日与 Top-8 最慢过周日耗时拆解（`qev_0918`、`inv_167fca0`、`gfx`、`sess`）、`CPdxLog::Log` 去重错误环（自动脱敏用户目录路径）、`>= 1.5 s` 卡顿与 OOS / 断线即时告警落盘、OOS 分类差异、Nakama/Steam 断线记录（SteamID 自动哈希脱敏）、静默联机点击丢失与房主进房统计。
+- **`Play.exe` 启动加固与防呆预检**：
+  - 彻底解除 `Play.exe` 对 `V3Memory.dll` 的静态导入依赖（PE 导入表仅含 Windows 系统 DLL 与 UCRT）。
+  - 新增 **5-DLL 启动前预检**（`binaries\version.dll` 与 `V3Performance\{V3Memory,V3Scheduler,V3TaskQueue,V3Performance}.dll` 存在性、非零体积、x64 PE32+ 头、SHA-256 及 `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)` 镜像校验），针对 **Windows 11「智能应用控制（Smart App Control）」拦截（`0xc0e90002` / Win32 `4551`/`577`）**提供专属中英文弹窗指引。
+  - 修复 `dowser.exe` 启动后静默退出的问题：等待退出码并在退出码为 `0` 时探测 `bootstrapper-v2.exe` / `Paradox Launcher.exe` / `victoria3.exe` 存活；若启动器异常退出或未拉起，自动弹出中英文对话框提供「一键跳过启动器直接启动游戏（保留当前已启用 Mod 与全部性能优化）」回退选项。
+- **外部贡献者文档中心**：新增 [CONTRIBUTING.md](CONTRIBUTING.md) 以及 `docs/` 下的架构说明（[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)）、引擎逆向参考（[docs/ENGINE_RE_NOTES.md](docs/ENGINE_RE_NOTES.md)）与后续路线图蓝图（[docs/ROADMAP_SPECS.md](docs/ROADMAP_SPECS.md)）。
+
+### Changed
+- **许可证升级至 `MITNC-1.1`（`MIT + No Capture License`）**：将项目主许可由 `MITNC-1.0` 升级至最新的行为约束型 `MITNC-1.1`（`LicenseRef-MITNC-1.1`）；`third_party/minhook` 维持原有 BSD-2-Clause 许可。
+
 ## [v0.4.1] - 2026-12-26
 
 ### Added
@@ -61,6 +77,7 @@ All notable changes to **V3 Performance** are documented in this file.
 - 初始发布，面向 Victoria 3 `1.15.3`（Windows x64）提供 `version.dll` 转发引导、`Play.exe` 启动器、物理核首选调度、mimalloc 按需提交配置、`smart_pace` 等 11 项核心优化。
 - 许可证切换为 `MITNC-1.0`（MIT + NO CLAUDE License）。
 
+[v0.4.2]: https://github.com/NoFires/victoria3-performance-improvement/compare/v0.4.1...v0.4.2
 [v0.4.1]: https://github.com/NoFires/victoria3-performance-improvement/compare/v0.4.0...v0.4.1
 [v0.4.0]: https://github.com/NoFires/victoria3-performance-improvement/compare/v0.3.1...v0.4.0
 [v0.3.1]: https://github.com/NoFires/victoria3-performance-improvement/compare/v0.3.0...v0.3.1

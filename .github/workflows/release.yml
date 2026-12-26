@@ -125,13 +125,19 @@ jobs:
           $sumsPath = "release_out/SHA256SUMS.txt"
           $template = @'
           ### 安装与使用 / Quick Install
-          1. 下载 `__ZIP_NAME__`，将 `version.dll` 与 `V3Performance/` **直接**解压到 `Victoria 3\binaries\` 目录（与 `victoria3.exe` 同级，不要多套一层压缩包文件夹）。
-          2. 保持 Steam 运行，双击 `Victoria 3\binaries\V3Performance\Play.exe` 打开原版启动器并启用优化（如需跳过启动器直启可使用 `Play.exe --direct` / `--quick`）。
+          1. 下载 `__ZIP_NAME__`，将 `version.dll` 与 `V3Performance/` **直接**解压到 `<Victoria 3>\binaries\` 目录（与 `victoria3.exe` 同级，不要多套一层压缩包文件夹）。
+          2. 保持 Steam 运行，双击 `<Victoria 3>\binaries\V3Performance\Play.exe` 打开原版启动器并启用优化（如需跳过启动器直启可使用 `Play.exe --direct` / `--quick`；直接从 Steam 启动游戏仍保持 100% 原版无注入）。
+          3. **Windows 11「智能应用控制」`0xc0e90002` 提示速查 / Smart App Control Tip**：若启动时提示 DLL 被系统拦截（错误 `0xc0e90002`，文件本身未损坏），请先右键压缩包 →「属性」勾选「解除锁定」并用 7-Zip/WinRAR 重新解压；若仍被拦截，请在「Windows 安全中心 → 应用和浏览器控制 → 智能应用控制设置」中关闭该功能。
 
-          ### 变更内容 / What's New
-          - **新增后期每周建造队列卡顿优化（`queue_eval_fast`，默认启用共 27 项优化）**：大幅缓解中后期及大型 Mod 档每周建造队列刷新导致的卡顿，100% 保持原版模拟与存档完全一致。
-          - **统一 5 × 120 天实测成绩（DX11 默认开箱，均跳过首月预热）**：全场景提速 **1.40×–2.80×**、CPU 周期下降 **20.7%–45.6%**、5/5 模拟完全一致（零新增报错）。其中 *Cold War Project v0.3.1*（2009，`120d`）总耗时 **`297.05 s -> 105.92 s`（`2.80×`）**、周峰值卡顿 **`109.96 s -> 15.91 s`（`6.91×`）**（读档首周四 `20.40 s -> 3.74 s` / `5.45×`）；*Victorian Century*（1878，`120d`）总耗时 **`258.41 s -> 115.45 s`（`2.24×`，`1.04 d/s`）**；1894 / 1902 / 1920 分别为 **`1.51×` / `1.50×` / `1.40×`**。完整 5 档对比见 [实测报告](https://github.com/NoFires/victoria3-performance-improvement/blob/main/RESULTS.md)。
-          - **`Play.exe` 默认打开原版启动器**：双击默认拉起原版 Steam / Paradox 启动器管理 Mod 与存档，同时提供 `--direct` / `--quick` 跳过启动器直启并透传参数，以及 `--steam` 启动模式；直接从 Steam 启动仍保持 100% 原版无注入。
+          ### 变更内容 / What's New (`v0.4.2`)
+          - **`Play.exe` 启动加固与防呆预检**：彻底移除对 `V3Memory.dll` 的静态导入依赖；启动前对全部 5 个补丁 DLL 执行完整性、PE32+ 与镜像加载预检，针对 Windows 11 智能应用控制（`0xc0e90002`）提供专属中英文弹窗指引；拉起 `dowser.exe` 后自动检测退出码与启动器/游戏进程存活，异常时提供「一键跳过启动器直接启动游戏（保留已启用 Mod 与全部优化）」回退选项。
+          - **升级版 `v3perf_error.log` 与 Stage M1 `mp_gui_diag` 只读诊断**：零画质/模拟/联机行为改动，自动记录启动激活链、全量 **43 项**优化计数（含 `qev_*` 与 `gui_upd_*`）、活跃期每 60 秒快照与 `>= 1.5 s` 卡顿 / OOS / 断线即时落盘、首 14 天与 Top-8 过周日耗时拆解、去重 `CPdxLog::Log` 错误环（自动脱敏用户路径与 SteamID）。
+          - **核心性能实测亮点（27 项默认优化，DX11 默认开箱）**：
+            - **统一 5 × 120 天标准实测**：全场景提速 **`1.40×–2.80×`**、CPU 周期下降 **`20.7%–45.6%`**、5/5 模拟完全一致（*Cold War Project* 2009 `297.05 -> 105.92 s` / **`2.80×`**、周峰值 `109.96 -> 15.91 s` / **`6.91×`**；*Victorian Century* 1878 `258.41 -> 115.45 s` / **`2.24×`**；1894 / 1902 / 1920 分别为 **`1.51×` / `1.50×` / `1.40×`**）。
+            - **纯原版百年完整战役（`1836–1936`，`36,469` 天）**：总耗时 **`158.22 -> 101.65 min`（`1.56×` 提速，节省 `56.6` 分钟）**、CPU 周期下降 **`24.2%`**。
+          - **文档与许可证升级**：新增贡献者文档中心（`CONTRIBUTING.md` 及 `docs/` 架构、逆向笔记与路线图蓝图），项目主许可升级至 **`MITNC-1.1`**（`MIT + No Capture License`）。
+
+          完整对比数据见 [RESULTS.md](https://github.com/NoFires/victoria3-performance-improvement/blob/main/RESULTS.md)，版本记录见 [CHANGELOG.md](https://github.com/NoFires/victoria3-performance-improvement/blob/main/CHANGELOG.md)。
 
           **完整性校验**：可通过附件 `SHA256SUMS.txt` 核对压缩包与全部 7 个文件的 SHA-256 哈希。
           '@

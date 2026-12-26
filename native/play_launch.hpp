@@ -19,6 +19,25 @@ enum class LaunchMode {
     Steam,     // --steam: launch steam://rungameid/529340
 };
 
+enum class PostDowserAction {
+    Ok,
+    OfferDirectFallback,
+};
+
+constexpr PostDowserAction decide_post_dowser_action(
+    bool exited, std::uint32_t exit_code, bool launcher_or_game_alive) noexcept {
+    if (!exited) return PostDowserAction::Ok;
+    if (exit_code != 0u) return PostDowserAction::OfferDirectFallback;
+    return launcher_or_game_alive ? PostDowserAction::Ok : PostDowserAction::OfferDirectFallback;
+}
+
+// Win32 error codes for Windows 11 Smart App Control / Code Integrity policy blocks:
+// 4551 (0x11C7) = ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION (NTSTATUS 0xC0E90002)
+// 577  (0x0241) = ERROR_INVALID_IMAGE_HASH
+constexpr bool is_smart_app_control_error(std::uint32_t win32_err) noexcept {
+    return win32_err == 4551u || win32_err == 577u;
+}
+
 struct ParsedArgs {
     LaunchMode mode = LaunchMode::Launcher;
     std::wstring passthrough_args;

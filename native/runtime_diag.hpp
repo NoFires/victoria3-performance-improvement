@@ -13,6 +13,7 @@
 namespace v3::diag::runtime {
 
 using StatsFn = void (WINAPI*)(unsigned long long*);
+using DiagSummaryFn = size_t (WINAPI*)(char*, size_t, BOOL);
 using CaptureBackTraceFn = USHORT (WINAPI*)(ULONG, ULONG, PVOID*, PULONG);
 
 namespace detail {
@@ -22,6 +23,7 @@ inline uint64_t g_mode = 0;
 inline ULONGLONG g_start_tick = 0;
 inline StatsFn g_task_stats = nullptr;
 inline StatsFn g_extra_stats = nullptr;
+inline DiagSummaryFn g_diag_summary = nullptr;
 inline CaptureBackTraceFn g_capture_bt = nullptr;
 inline LPTOP_LEVEL_EXCEPTION_FILTER g_prev_uef = nullptr;
 inline PVOID g_veh_handle = nullptr;
@@ -95,6 +97,23 @@ inline size_t append_counter_snapshot(char* buf, size_t cap, size_t pos) noexcep
     return pos;
 }
 
+inline size_t append_diag_summary(char* buf, size_t cap, size_t pos, BOOL reset_window) noexcept {
+    if (!g_tasks_ready.load(std::memory_order_acquire) || !g_diag_summary) {
+        return pos;
+    }
+    if (!buf || pos + 1 >= cap) return pos;
+    const size_t avail = cap - pos;
+    size_t n = g_diag_summary(buf + pos, avail, reset_window);
+    if (n >= avail) n = avail - 1;
+    pos += n;
+    buf[pos] = '\0';
+    if (n > 0 && buf[pos - 1] != '\n' && pos + 1 < cap) {
+        buf[pos++] = '\n';
+        buf[pos] = '\0';
+    }
+    return pos;
+}
+
 inline void log_crash_report(const char* source, EXCEPTION_POINTERS* ep,
                              void* const* frames, USHORT frame_count) noexcept {
     if (!ep || !ep->ExceptionRecord) return;
@@ -111,7 +130,7 @@ inline void log_crash_report(const char* source, EXCEPTION_POINTERS* ep,
     resolve_addr_module(rec->ExceptionAddress, mod, rva);
 
     // Guarded by g_crash_logged exchange above; static avoids stack pressure on STACK_OVERFLOW.
-    static char buf[4096]{};
+    static char buf[8192]{};
     size_t pos = 0;
     pos = append_fmt(
         buf, sizeof(buf), pos,
@@ -170,6 +189,7 @@ inline void log_crash_report(const char* source, EXCEPTION_POINTERS* ep,
         }
     }
     pos = append_counter_snapshot(buf, sizeof(buf), pos);
+    pos = append_diag_summary(buf, sizeof(buf), pos, FALSE);
     pos = append_fmt(buf, sizeof(buf), pos, "============================================\n\n");
     write_raw(buf, pos);
 }
@@ -221,12 +241,16 @@ inline LONG WINAPI uef_handler(EXCEPTION_POINTERS* ep) {
 } // namespace detail
 
 inline void install(const std::wstring& primary_dir, uint64_t mode,
-                    StatsFn task_stats, StatsFn extra_stats) {
+                    StatsFn task_stats, StatsFn extra_stats,
+                    DiagSummaryFn diag_summary = nullptr) {
     if (detail::g_installed.exchange(true, std::memory_order_acq_rel)) return;
     detail::g_mode = mode;
     detail::g_start_tick = GetTickCount64();
     detail::g_task_stats = task_stats;
     detail::g_extra_stats = extra_stats;
+    detail::g_diag_summary = diag_summary;
+    detail::g_crash_logged.store(false, std::memory_order_release);
+    detail::g_exit_logged.store(false, std::memory_order_release);
 
     const std::wstring resolved = resolve_writable_log_path(primary_dir);
     if (!resolved.empty() && resolved.size() < (sizeof(detail::g_log_path) / sizeof(wchar_t))) {
@@ -249,6 +273,7 @@ inline void uninstall() noexcept {
     }
     SetUnhandledExceptionFilter(detail::g_prev_uef);
     detail::g_prev_uef = nullptr;
+    detail::g_diag_summary = nullptr;
     detail::g_tasks_ready.store(false, std::memory_order_release);
 }
 
@@ -278,7 +303,8 @@ inline void log_session_active(void* image_base, unsigned ideal_cores,
         static_cast<unsigned long>(GetCurrentProcessId()),
         image_base, static_cast<unsigned long long>(detail::g_mode), ideal_cores,
         mem_ready ? 1 : 0, mem_vals[0], mem_vals[1], mem_vals[2]);
-    const std::string extra = read_launcher_settings_fields(exe_dir) +
+    const std::string extra = env_line(L"V3PERF_ACTIVATE_VIA", "activate_via") +
+                              read_launcher_settings_fields(exe_dir) +
                               env_line(L"V3PERF_PACE_MS", "env_V3PERF_PACE_MS");
     if (!extra.empty()) {
         pos = detail::append_fmt(buf, sizeof(buf), pos, "%s", extra.c_str());
@@ -311,13 +337,39 @@ inline void log_runtime_warning(const char* reason, const char* details) noexcep
     detail::write_raw(buf, pos);
 }
 
+inline void log_diag_snapshot(const char* reason, BOOL reset_window = FALSE) noexcept {
+    if (!detail::g_installed.load(std::memory_order_acquire) || !detail::g_log_path[0]) return;
+    SYSTEMTIME st{};
+    GetSystemTime(&st);
+    const ULONGLONG uptime_ms = detail::g_start_tick ? (GetTickCount64() - detail::g_start_tick) : 0ULL;
+    char buf[8192]{};
+    size_t pos = 0;
+    pos = detail::append_fmt(
+        buf, sizeof(buf), pos,
+        "===== V3Performance Runtime Snapshot (%s) =====\n"
+        "timestamp_utc=%04u-%02u-%02uT%02u:%02u:%02uZ\n"
+        "pid=%lu\nuptime_ms=%llu\nstage=runtime\nreason=%s\nmode=%llu\n",
+        kPatchVersion,
+        static_cast<unsigned>(st.wYear), static_cast<unsigned>(st.wMonth),
+        static_cast<unsigned>(st.wDay), static_cast<unsigned>(st.wHour),
+        static_cast<unsigned>(st.wMinute), static_cast<unsigned>(st.wSecond),
+        static_cast<unsigned long>(GetCurrentProcessId()),
+        static_cast<unsigned long long>(uptime_ms),
+        reason ? reason : "snapshot",
+        static_cast<unsigned long long>(detail::g_mode));
+    pos = detail::append_counter_snapshot(buf, sizeof(buf), pos);
+    pos = detail::append_diag_summary(buf, sizeof(buf), pos, reset_window);
+    pos = detail::append_fmt(buf, sizeof(buf), pos, "===============================================\n\n");
+    detail::write_raw(buf, pos);
+}
+
 inline void log_session_exit() noexcept {
     if (!detail::g_installed.load(std::memory_order_acquire) || !detail::g_log_path[0]) return;
     if (detail::g_exit_logged.exchange(true, std::memory_order_acq_rel)) return;
     SYSTEMTIME st{};
     GetSystemTime(&st);
     const ULONGLONG uptime_ms = detail::g_start_tick ? (GetTickCount64() - detail::g_start_tick) : 0ULL;
-    char buf[2048]{};
+    static char buf[8192]{};
     size_t pos = 0;
     pos = detail::append_fmt(
         buf, sizeof(buf), pos,
@@ -333,6 +385,7 @@ inline void log_session_exit() noexcept {
         detail::g_crash_logged.load(std::memory_order_acquire) ? "process_exit_after_crash" : "session_exit",
         static_cast<unsigned long long>(detail::g_mode));
     pos = detail::append_counter_snapshot(buf, sizeof(buf), pos);
+    pos = detail::append_diag_summary(buf, sizeof(buf), pos, FALSE);
     pos = detail::append_fmt(buf, sizeof(buf), pos, "===========================================\n\n");
     detail::write_raw(buf, pos);
 }

@@ -18,6 +18,7 @@
 #include <string>
 #include "../scheduling/features.hpp"
 #include "../economy/queue_eval_fast.hpp"
+#include "../diag/mp_gui_diag.hpp"
 #include "wall_profile.hpp"
 
 namespace v3::wall_profile {
@@ -416,6 +417,7 @@ Byte* image = nullptr;
 long long qpf = 0;
 long long prepare_qpc = 0;
 bool inner_hooked = false;
+bool inner_skip_167fca0 = false;
 bool ui_skip_38cfe00 = false;
 bool w4_skip_0cc14c0 = false;
 bool w5_skip_0918e00 = false;
@@ -1188,10 +1190,13 @@ bool install_inner_hooks(Byte* base) {
     using H_15F9BF0 = InnerHook<ST_I_15F9BF0, P, P, P, P, P>;
     using H_15F8460 = InnerHook<ST_I_15F8460, P, P, P, P, P>;
 
+    inner_skip_167fca0 = v3::mp_gui_diag::is_167fca0_hooked();
+    const bool ok_167fca0 = inner_skip_167fca0 || hook_fn(0x167fca0, H_167FCA0::run, H_167FCA0::orig);
+
     return hook_fn(0x1575070, H_1575070::run, H_1575070::orig) &&
            hook_fn(0x14ee2b0, H_14EE2B0::run, H_14EE2B0::orig) &&
            hook_fn(0x15997f0, H_15997F0::run, H_15997F0::orig) &&
-           hook_fn(0x167fca0, H_167FCA0::run, H_167FCA0::orig) &&
+           ok_167fca0 &&
            hook_fn(0x166b2d0, H_166B2D0::run, H_166B2D0::orig) &&
            hook_fn(0x164d390, H_164D390::run, H_164D390::orig) &&
            hook_fn(0x0da5a40, H_DA5A40::run, H_DA5A40::orig) &&
@@ -1986,8 +1991,8 @@ void flush(const wchar_t* path) {
     FILE* f = _wfopen(tmp.c_str(), L"w");
     if (!f) return;
 
-    std::fprintf(f, "# wall_profile qpf=%lld inner_hooks=%d ui_skip_38cfe00=%d w4_skip_0cc14c0=%d w5_skip_0918e00=%d w6_skip_qev2=%d win=%llu,%llu task_ovf=%llu gap_ovf=%llu cmd_ovf=%llu cnpm_country_ovf=%llu cnpm_type_ovf=%llu\n",
-                 qpf, inner_hooked ? 1 : 0, ui_skip_38cfe00 ? 1 : 0, w4_skip_0cc14c0 ? 1 : 0, w5_skip_0918e00 ? 1 : 0, w6_skip_qev2 ? 1 : 0, win_start, win_end,
+    std::fprintf(f, "# wall_profile qpf=%lld inner_hooks=%d inner_skip_167fca0=%d ui_skip_38cfe00=%d w4_skip_0cc14c0=%d w5_skip_0918e00=%d w6_skip_qev2=%d win=%llu,%llu task_ovf=%llu gap_ovf=%llu cmd_ovf=%llu cnpm_country_ovf=%llu cnpm_type_ovf=%llu\n",
+                 qpf, inner_hooked ? 1 : 0, inner_skip_167fca0 ? 1 : 0, ui_skip_38cfe00 ? 1 : 0, w4_skip_0cc14c0 ? 1 : 0, w5_skip_0918e00 ? 1 : 0, w6_skip_qev2 ? 1 : 0, win_start, win_end,
                  task_overflow.load(std::memory_order_relaxed),
                  gap_overflow.load(std::memory_order_relaxed),
                  cmd_overflow.load(std::memory_order_relaxed),

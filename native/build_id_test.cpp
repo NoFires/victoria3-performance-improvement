@@ -31,7 +31,7 @@ void WINAPI mock_task_stats(unsigned long long* out) {
 }
 
 void WINAPI mock_extra_stats(unsigned long long* out) {
-    for (int i = 0; i < 16; ++i) out[i] = 0;
+    for (int i = 0; i < 43; ++i) out[i] = 0;
     out[0] = 1200;
     out[1] = 300;
     out[2] = 250;
@@ -48,6 +48,47 @@ void WINAPI mock_extra_stats(unsigned long long* out) {
     out[13] = 1;
     out[14] = 12345;
     out[15] = 99999;
+    out[16] = 101; // trade_treaty_hits
+    out[17] = 102; // trade_cap_hits
+    out[18] = 201; // mc_states
+    out[19] = 202; // mc_fallbacks
+    out[20] = 203; // mc_moves
+    out[21] = 204; // mc_ef070
+    out[22] = 301; // gui_upd_skips
+    out[23] = 302; // gui_upd_runs
+    out[24] = 401; // cnpm_calls
+    out[25] = 402; // cnpm_pops
+    out[26] = 501; // mkt_10434d0_hits
+    out[27] = 502; // mkt_10434d0_fb
+    out[28] = 503; // mkt_c89450_hits
+    out[29] = 504; // mkt_c89450_fb
+    out[30] = 601; // sup_astar_hits
+    out[31] = 602; // sup_astar_fb
+    out[32] = 603; // sup_sr_hits
+    out[33] = 604; // sup_sr_misses
+    out[34] = 701; // pop_ig_hits
+    out[35] = 702; // pop_ig_fb
+    out[36] = 703; // pop_mov_hits
+    out[37] = 704; // pop_mov_fb
+    out[38] = 801; // qev_o1_hits
+    out[39] = 802; // qev_owner_scans
+    out[40] = 803; // qev_dda_memo
+    out[41] = 804; // qev_1867_hits
+    out[42] = 805; // qev_valid_flips
+}
+
+unsigned g_mock_diag_calls = 0;
+BOOL g_last_diag_reset = FALSE;
+
+size_t WINAPI mock_diag_summary(char* buf, size_t cap, BOOL reset_window) {
+    ++g_mock_diag_calls;
+    g_last_diag_reset = reset_window;
+    if (!buf || cap == 0) return 0;
+    const int n = std::snprintf(buf, cap,
+                                "diag_section=mp_gui_diag\nday0_dur_ms=142\nreset_window=%d\n",
+                                reset_window ? 1 : 0);
+    if (n <= 0) return 0;
+    return static_cast<size_t>(n) >= cap ? (cap - 1) : static_cast<size_t>(n);
 }
 } // namespace
 #endif
@@ -137,17 +178,33 @@ int main() {
         assert(!is_v3perf_module_name("d3d11.dll"));
         assert(!is_v3perf_module_name(nullptr));
 
+        assert(std::strcmp(kPatchVersion, "v0.4.2") == 0);
+
         unsigned long long task[19]{};
-        unsigned long long extra[16]{};
+        unsigned long long extra[43]{};
         task[0] = 1; task[3] = 99; task[4] = 256; task[15] = 7; task[17] = 8; task[18] = 9;
         extra[0] = 100; extra[1] = 25; extra[12] = 44; extra[13] = 2; extra[14] = 333; extra[15] = 555;
-        char buf[512]{};
+        extra[16] = 11; extra[17] = 12; extra[18] = 13; extra[19] = 14; extra[20] = 15; extra[21] = 16;
+        extra[22] = 22; extra[23] = 23; extra[24] = 24; extra[25] = 25;
+        extra[26] = 26; extra[27] = 27; extra[28] = 28; extra[29] = 29;
+        extra[30] = 30; extra[31] = 31; extra[32] = 32; extra[33] = 33;
+        extra[34] = 34; extra[35] = 35; extra[36] = 36; extra[37] = 37;
+        extra[38] = 38; extra[39] = 39; extra[40] = 40; extra[41] = 41; extra[42] = 42;
+        char buf[1024]{};
         const size_t n = format_runtime_counters(buf, sizeof(buf), task, extra);
         assert(n > 0 && n < sizeof(buf));
         assert(std::strstr(buf, "frames_paced=100") != nullptr);
         assert(std::strstr(buf, "astar_hits=44 astar_fallbacks=2") != nullptr);
         assert(std::strstr(buf, "direct_lookups=555") != nullptr);
         assert(std::strstr(buf, "pause_cap=256") != nullptr);
+        assert(std::strstr(buf, "trade_treaty_hits=11 trade_cap_hits=12") != nullptr);
+        assert(std::strstr(buf, "mc_states=13 mc_fallbacks=14 mc_moves=15 mc_ef070=16") != nullptr);
+        assert(std::strstr(buf, "gui_upd_skips=22 gui_upd_runs=23") != nullptr);
+        assert(std::strstr(buf, "cnpm_calls=24 cnpm_pops=25") != nullptr);
+        assert(std::strstr(buf, "mkt_10434d0_hits=26 mkt_10434d0_fb=27 mkt_c89450_hits=28 mkt_c89450_fb=29") != nullptr);
+        assert(std::strstr(buf, "sup_astar_hits=30 sup_astar_fb=31 sup_sr_hits=32 sup_sr_misses=33") != nullptr);
+        assert(std::strstr(buf, "pop_ig_hits=34 pop_ig_fb=35 pop_mov_hits=36 pop_mov_fb=37") != nullptr);
+        assert(std::strstr(buf, "qev_o1_hits=38 qev_owner_scans=39 qev_dda_memo=40 qev_1867_hits=41 qev_valid_flips=42") != nullptr);
     }
 
 #ifdef _WIN32
@@ -202,24 +259,41 @@ int main() {
         assert(!std::filesystem::exists(log_path));
         assert(std::filesystem::exists(dir / L"v3perf_error.prev.log"));
 
-        // Verify runtime session + warning + exit logging
-        runtime::install(dir.wstring(), 12345ULL, &mock_task_stats, &mock_extra_stats);
+        // Verify runtime session + warning + periodic/alert snapshots + exit logging with DiagSummaryFn
+        g_mock_diag_calls = 0;
+        g_last_diag_reset = FALSE;
+        SetEnvironmentVariableW(L"V3PERF_ACTIVATE_VIA", L"token");
+        runtime::install(dir.wstring(), 12345ULL, &mock_task_stats, &mock_extra_stats, &mock_diag_summary);
         runtime::mark_tasks_ready();
         const int mem_vals[3] = {0, 10, 100};
         runtime::log_session_active(reinterpret_cast<void*>(0x140000000ULL), 8, true, mem_vals, dir.wstring());
         runtime::log_runtime_warning("astar_fallback_detected", "astar_hits=600\nastar_fallbacks=1\n");
+        runtime::log_diag_snapshot("periodic_snapshot", FALSE);
+        assert(g_mock_diag_calls == 1 && g_last_diag_reset == FALSE);
+        runtime::log_diag_snapshot("diag_alert", TRUE);
+        assert(g_mock_diag_calls == 2 && g_last_diag_reset == TRUE);
         runtime::log_session_exit();
+        assert(g_mock_diag_calls == 3 && g_last_diag_reset == FALSE);
         runtime::uninstall();
+        SetEnvironmentVariableW(L"V3PERF_ACTIVATE_VIA", nullptr);
 
         std::ifstream ifs(dir / L"v3perf_error.log");
         std::stringstream ss;
         ss << ifs.rdbuf();
         const std::string text = ss.str();
+        assert(text.find("(v0.4.2)") != std::string::npos);
         assert(text.find("reason=session_active") != std::string::npos);
+        assert(text.find("activate_via=token") != std::string::npos);
         assert(text.find("mimalloc_opts=0,10,100") != std::string::npos);
         assert(text.find("reason=astar_fallback_detected") != std::string::npos);
+        assert(text.find("reason=periodic_snapshot") != std::string::npos);
+        assert(text.find("reason=diag_alert") != std::string::npos);
+        assert(text.find("diag_section=mp_gui_diag") != std::string::npos);
+        assert(text.find("reset_window=1") != std::string::npos);
         assert(text.find("reason=session_exit") != std::string::npos);
         assert(text.find("direct_lookups=99999") != std::string::npos);
+        assert(text.find("gui_upd_skips=301 gui_upd_runs=302") != std::string::npos);
+        assert(text.find("qev_o1_hits=801 qev_owner_scans=802 qev_dda_memo=803 qev_1867_hits=804 qev_valid_flips=805") != std::string::npos);
 
         std::filesystem::remove_all(dir, ec);
     }

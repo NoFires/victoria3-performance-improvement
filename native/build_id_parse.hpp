@@ -9,7 +9,7 @@
 
 namespace v3::diag {
 
-constexpr const char* kPatchVersion = "v0.4.0";
+constexpr const char* kPatchVersion = "v0.4.2";
 constexpr uint64_t kExpectedExeSize = 100431480ULL;
 constexpr const char* kExpectedExeSha256 =
     "e7fe351a1428a6fc402c3c3369e682671a3483c76cebc1969df50c84e8056a25";
@@ -149,18 +149,30 @@ inline bool is_v3perf_module_name(const char* basename) noexcept {
 
 inline size_t format_runtime_counters(char* out, size_t cap,
                                       const unsigned long long task[19],
-                                      const unsigned long long extra[16]) noexcept {
+                                      const unsigned long long extra[43]) noexcept {
     if (!out || cap == 0 || !task || !extra) return 0;
     const int n = std::snprintf(
         out, cap,
         "frames_paced=%llu frames_rendered=%llu wake_hits=%llu labels_avoided=%llu yield_skips=%llu\n"
         "astar_hits=%llu astar_fallbacks=%llu qual_hits=%llu diplo_hits=%llu direct_lookups=%llu\n"
         "naval_skips=%llu map430_skips=%llu marker_hits=%llu gui_hits=%llu gui_misses=%llu\n"
-        "waits=%llu pause_cap=%llu mod_changes=%llu price_changes=%llu market_changes=%llu constr_changes=%llu save_compacts=%llu\n",
+        "waits=%llu pause_cap=%llu mod_changes=%llu price_changes=%llu market_changes=%llu constr_changes=%llu save_compacts=%llu\n"
+        "trade_treaty_hits=%llu trade_cap_hits=%llu mc_states=%llu mc_fallbacks=%llu mc_moves=%llu mc_ef070=%llu\n"
+        "gui_upd_skips=%llu gui_upd_runs=%llu cnpm_calls=%llu cnpm_pops=%llu\n"
+        "mkt_10434d0_hits=%llu mkt_10434d0_fb=%llu mkt_c89450_hits=%llu mkt_c89450_fb=%llu "
+        "sup_astar_hits=%llu sup_astar_fb=%llu sup_sr_hits=%llu sup_sr_misses=%llu\n"
+        "pop_ig_hits=%llu pop_ig_fb=%llu pop_mov_hits=%llu pop_mov_fb=%llu "
+        "qev_o1_hits=%llu qev_owner_scans=%llu qev_dda_memo=%llu qev_1867_hits=%llu qev_valid_flips=%llu\n",
         extra[0], extra[1], extra[2], extra[3], extra[6],
         extra[12], extra[13], extra[14], extra[5], extra[15],
         extra[7], extra[8], extra[9], extra[10], extra[11],
-        task[3], task[4], task[15], task[17], task[18], extra[4], task[0]);
+        task[3], task[4], task[15], task[17], task[18], extra[4], task[0],
+        extra[16], extra[17], extra[18], extra[19], extra[20], extra[21],
+        extra[22], extra[23], extra[24], extra[25],
+        extra[26], extra[27], extra[28], extra[29],
+        extra[30], extra[31], extra[32], extra[33],
+        extra[34], extra[35], extra[36], extra[37],
+        extra[38], extra[39], extra[40], extra[41], extra[42]);
     if (n <= 0) return 0;
     return static_cast<size_t>(n) >= cap ? (cap - 1) : static_cast<size_t>(n);
 }

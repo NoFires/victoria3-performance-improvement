@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 namespace qe = v3::queue_eval_fast;
@@ -648,6 +649,42 @@ void test_qev2_c_8f72b0_switch() {
     }
 }
 
+void test_qev_diag_snapshot_contract() {
+    qe::QevDiagSnapshot snap{};
+    assert(snap.on_0918e00_calls == 0ULL);
+    assert(snap.on_0918e00_qpc_total == 0ULL);
+    assert(snap.on_0918e00_qpc_max == 0ULL);
+    assert(snap.mp_bypass_calls == 0ULL);
+    assert(snap.tooltip_bypass_calls == 0ULL);
+    assert(snap.ungated_08c60a0_calls == 0ULL);
+    assert(snap.ungated_09649b0_calls == 0ULL);
+    assert(snap.ungated_0dda1c0_calls == 0ULL);
+    static_assert(sizeof(qe::QevDiagSnapshot) == 8u * sizeof(std::uint64_t));
+    static_assert(std::is_trivially_copyable_v<qe::QevDiagSnapshot>);
+    static_assert(std::is_same_v<decltype(&qe::diag_snapshot),
+                                 void (*)(qe::QevDiagSnapshot&) noexcept>);
+    static_assert(std::is_same_v<decltype(&qe::qev_0918_qpc_total),
+                                 std::uint64_t (*)() noexcept>);
+
+    snap.on_0918e00_calls = 11ULL;
+    snap.on_0918e00_qpc_total = 22ULL;
+    snap.on_0918e00_qpc_max = 33ULL;
+    snap.mp_bypass_calls = 44ULL;
+    snap.tooltip_bypass_calls = 55ULL;
+    snap.ungated_08c60a0_calls = 66ULL;
+    snap.ungated_09649b0_calls = 77ULL;
+    snap.ungated_0dda1c0_calls = 88ULL;
+    const qe::QevDiagSnapshot copy = snap;
+    assert(copy.on_0918e00_calls == 11ULL);
+    assert(copy.on_0918e00_qpc_total == 22ULL);
+    assert(copy.on_0918e00_qpc_max == 33ULL);
+    assert(copy.mp_bypass_calls == 44ULL);
+    assert(copy.tooltip_bypass_calls == 55ULL);
+    assert(copy.ungated_08c60a0_calls == 66ULL);
+    assert(copy.ungated_09649b0_calls == 77ULL);
+    assert(copy.ungated_0dda1c0_calls == 88ULL);
+}
+
 } // namespace
 
 int main() {
@@ -660,6 +697,7 @@ int main() {
     test_qev2_a_queue_count_index();
     test_qev2_b_foreign_bucket_and_branch_a();
     test_qev2_c_8f72b0_switch();
+    test_qev_diag_snapshot_contract();
     std::printf("queue_eval_fast_test: ok\n");
     return 0;
 }

@@ -59,6 +59,15 @@ alignas(64) std::atomic<unsigned long long> g_dda_memo_hits{0};
 alignas(64) std::atomic<unsigned long long> g_f1867ba0_hits{0};
 alignas(64) std::atomic<unsigned long long> g_valid_flips{0};
 
+alignas(64) std::atomic<std::uint64_t> g_diag_0918_calls{0};
+alignas(64) std::atomic<std::uint64_t> g_diag_0918_qpc_total{0};
+alignas(64) std::atomic<std::uint64_t> g_diag_0918_qpc_max{0};
+alignas(64) std::atomic<std::uint64_t> g_diag_mp_bypass{0};
+alignas(64) std::atomic<std::uint64_t> g_diag_tooltip_bypass{0};
+alignas(64) std::atomic<std::uint64_t> g_diag_ungated_08c60a0{0};
+alignas(64) std::atomic<std::uint64_t> g_diag_ungated_09649b0{0};
+alignas(64) std::atomic<std::uint64_t> g_diag_ungated_0dda1c0{0};
+
 thread_local InvScopeState tl_scope{};
 thread_local MultiOwnerCountIndex tl_count_index{};
 thread_local QueueCountIndex tl_queue_index{};
@@ -68,6 +77,17 @@ thread_local F1867ba0Cache<kF1867ba0MemoSlots> tl_1867ba0_memo{};
 thread_local std::uint64_t tl_pending_dda628 = 0;
 thread_local std::uint64_t tl_pending_dda_memo = 0;
 thread_local std::uint64_t tl_pending_1867ba0 = 0;
+thread_local std::uint64_t tl_pending_mp_bypass = 0;
+thread_local std::uint64_t tl_pending_tooltip_bypass = 0;
+thread_local std::uint64_t tl_pending_ungated_08c60a0 = 0;
+thread_local std::uint64_t tl_pending_ungated_09649b0 = 0;
+thread_local std::uint64_t tl_pending_ungated_0dda1c0 = 0;
+
+std::uint64_t qpc_now() noexcept {
+    LARGE_INTEGER li{};
+    QueryPerformanceCounter(&li);
+    return static_cast<std::uint64_t>(li.QuadPart);
+}
 
 #ifdef V3_PROFILE
 struct ProfTimer {
@@ -84,12 +104,6 @@ struct ProfTimer {
         }
     }
 };
-
-std::uint64_t qpc_now() noexcept {
-    LARGE_INTEGER li{};
-    QueryPerformanceCounter(&li);
-    return static_cast<std::uint64_t>(li.QuadPart);
-}
 
 alignas(64) ProfTimer g_prof_0918e00{};
 alignas(64) ProfTimer g_prof_dda628_o1{};
@@ -145,24 +159,44 @@ bool matches(const unsigned char* base, std::size_t rva, const char (&bytes)[N])
     return std::memcmp(base + rva, bytes, N - 1) == 0;
 }
 
-inline void record_hit(std::atomic<unsigned long long>& global, std::uint64_t& pending) noexcept {
+template <typename T>
+inline void record_hit(std::atomic<T>& global, std::uint64_t& pending) noexcept {
     if ((++pending & kHitFlushMask) == 0) {
-        global.fetch_add(kHitFlushMask + 1, std::memory_order_relaxed);
+        global.fetch_add(static_cast<T>(kHitFlushMask + 1), std::memory_order_relaxed);
+        pending = 0;
+    }
+}
+
+inline void flush_pending(std::atomic<std::uint64_t>& global, std::uint64_t& pending) noexcept {
+    if (pending != 0) {
+        global.fetch_add(pending, std::memory_order_relaxed);
         pending = 0;
     }
 }
 
 void WINAPI on_0918e00(void* country) {
-#ifdef V3_PROFILE
     const std::uint64_t t0 = qpc_now();
+#ifdef V3_PROFILE
     const std::uint64_t evicts_before = tl_count_index.evict_resets;
 #endif
     {
         InvScopeGuard guard(tl_scope);
         orig_0918e00(country);
     }
+    const std::uint64_t t1 = qpc_now();
+    const std::uint64_t dt = (t1 >= t0) ? (t1 - t0) : 0ULL;
+    g_diag_0918_calls.fetch_add(1, std::memory_order_relaxed);
+    g_diag_0918_qpc_total.fetch_add(dt, std::memory_order_relaxed);
+    std::uint64_t prev_max = g_diag_0918_qpc_max.load(std::memory_order_relaxed);
+    while (dt > prev_max && !g_diag_0918_qpc_max.compare_exchange_weak(
+               prev_max, dt, std::memory_order_relaxed, std::memory_order_relaxed)) {
+    }
+    if (!tl_scope.active()) {
+        flush_pending(g_diag_mp_bypass, tl_pending_mp_bypass);
+        flush_pending(g_diag_tooltip_bypass, tl_pending_tooltip_bypass);
+    }
 #ifdef V3_PROFILE
-    g_prof_0918e00.record(qpc_now() - t0);
+    g_prof_0918e00.record(dt);
     const std::uint64_t evicts_delta = tl_count_index.evict_resets - evicts_before;
     if (evicts_delta > 0) {
         g_count_index_resets.fetch_add(evicts_delta, std::memory_order_relaxed);
@@ -172,9 +206,11 @@ void WINAPI on_0918e00(void* country) {
 
 std::uint16_t WINAPI on_08f78f0(unsigned char* entry, std::uint32_t edx_queued,
                                 std::int32_t r8d_rem_slots, void* r9_tooltip) {
-    if (tl_scope.active() && entry != nullptr) {
+    if (tl_scope.active()) {
         const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
-        if (mp_flag == 0) {
+        if (mp_flag != 0) {
+            record_hit(g_diag_mp_bypass, tl_pending_mp_bypass);
+        } else if (entry != nullptr) {
             const auto ret_rva = static_cast<std::uintptr_t>(
                 reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
                 reinterpret_cast<std::uintptr_t>(image));
@@ -280,6 +316,11 @@ DdaOut16* WINAPI on_0dda1c0(const unsigned char* state_rcx, DdaOut16* out_rdx,
         if (gate_dda1c0(true, mp_flag, state_rcx, out_rdx, btype_r8, tooltip_arg5)) {
             return eval_dda1c0_core(state_rcx, out_rdx, btype_r8, flags_r9);
         }
+        if (mp_flag != 0) {
+            record_hit(g_diag_mp_bypass, tl_pending_mp_bypass);
+        } else if (tooltip_arg5 != nullptr) {
+            record_hit(g_diag_tooltip_bypass, tl_pending_tooltip_bypass);
+        }
 #ifdef V3_PROFILE
         if (mp_flag == 0 && tooltip_arg5 != nullptr) {
             g_miss_tooltip_nonnull.fetch_add(1, std::memory_order_relaxed);
@@ -291,6 +332,8 @@ DdaOut16* WINAPI on_0dda1c0(const unsigned char* state_rcx, DdaOut16* out_rdx,
         g_prof_orig_dda1c0.record(qpc_now() - t_orig);
         return res;
 #endif
+    } else {
+        record_hit(g_diag_ungated_0dda1c0, tl_pending_ungated_0dda1c0);
     }
     return orig_0dda1c0(state_rcx, out_rdx, btype_r8, flags_r9, tooltip_arg5);
 }
@@ -298,9 +341,11 @@ DdaOut16* WINAPI on_0dda1c0(const unsigned char* state_rcx, DdaOut16* out_rdx,
 std::uint32_t WINAPI on_08c60a0(const unsigned char* queue_rcx,
                                 const unsigned char* btype_rdx,
                                 const unsigned char* state_r8) {
-    if (tl_scope.active() && queue_rcx != nullptr && btype_rdx != nullptr && state_r8 != nullptr) {
+    if (tl_scope.active()) {
         const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
-        if (mp_flag == 0) {
+        if (mp_flag != 0) {
+            record_hit(g_diag_mp_bypass, tl_pending_mp_bypass);
+        } else if (queue_rcx != nullptr && btype_rdx != nullptr && state_r8 != nullptr) {
             std::uint32_t out_count = 0u;
             bool scanned = false;
             if (try_eval_08c60a0(queue_rcx, btype_rdx, state_r8,
@@ -313,6 +358,8 @@ std::uint32_t WINAPI on_08c60a0(const unsigned char* queue_rcx,
                 return out_count;
             }
         }
+    } else {
+        record_hit(g_diag_ungated_08c60a0, tl_pending_ungated_08c60a0);
     }
     return orig_08c60a0(queue_rcx, btype_rdx, state_r8);
 }
@@ -320,9 +367,11 @@ std::uint32_t WINAPI on_08c60a0(const unsigned char* queue_rcx,
 std::uint32_t WINAPI on_09649b0(const unsigned char* investor_rcx,
                                 const unsigned char* btype_rdx,
                                 const unsigned char* state_r8) {
-    if (tl_scope.active() && investor_rcx != nullptr && btype_rdx != nullptr && state_r8 != nullptr) {
+    if (tl_scope.active()) {
         const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
-        if (mp_flag == 0) {
+        if (mp_flag != 0) {
+            record_hit(g_diag_mp_bypass, tl_pending_mp_bypass);
+        } else if (investor_rcx != nullptr && btype_rdx != nullptr && state_r8 != nullptr) {
             std::uint32_t out_count = 0u;
             std::uint32_t q_scans = 0u;
             bool f_scanned = false;
@@ -338,6 +387,8 @@ std::uint32_t WINAPI on_09649b0(const unsigned char* investor_rcx,
                 return out_count;
             }
         }
+    } else {
+        record_hit(g_diag_ungated_09649b0, tl_pending_ungated_09649b0);
     }
     return orig_09649b0(investor_rcx, btype_rdx, state_r8);
 }
@@ -365,6 +416,10 @@ void WINAPI on_08f72b0(const unsigned char* state_rcx,
                     return;
                 }
             }
+        } else if (mp_flag != 0) {
+            record_hit(g_diag_mp_bypass, tl_pending_mp_bypass);
+        } else if (tooltip_arg6 != nullptr) {
+            record_hit(g_diag_tooltip_bypass, tl_pending_tooltip_bypass);
         }
     }
     orig_08f72b0(state_rcx, btype_rdx, r8d_total_levels, r9d_rem_slots, err_arg5, tooltip_arg6);
@@ -399,6 +454,11 @@ void WINAPI on_1867ba0(const void* btype_rcx, const void* rdx_unused, const void
                 tl_1867ba0_memo.store(dda_ep, btype_rcx, state_r8, in_err, *err_arg6);
             }
             return;
+        }
+        if (mp_flag != 0) {
+            record_hit(g_diag_mp_bypass, tl_pending_mp_bypass);
+        } else if (tooltip_arg7 != nullptr) {
+            record_hit(g_diag_tooltip_bypass, tl_pending_tooltip_bypass);
         }
 #ifdef V3_PROFILE
         const std::uint64_t t0 = qpc_now();
@@ -514,6 +574,25 @@ void stats(unsigned long long* out) {
     out[2] = g_dda_memo_hits.load(std::memory_order_relaxed) + tl_pending_dda_memo;
     out[3] = g_f1867ba0_hits.load(std::memory_order_relaxed) + tl_pending_1867ba0;
     out[4] = g_valid_flips.load(std::memory_order_relaxed);
+}
+
+void diag_snapshot(QevDiagSnapshot& out) noexcept {
+    out.on_0918e00_calls = g_diag_0918_calls.load(std::memory_order_relaxed);
+    out.on_0918e00_qpc_total = g_diag_0918_qpc_total.load(std::memory_order_relaxed);
+    out.on_0918e00_qpc_max = g_diag_0918_qpc_max.load(std::memory_order_relaxed);
+    out.mp_bypass_calls = g_diag_mp_bypass.load(std::memory_order_relaxed) + tl_pending_mp_bypass;
+    out.tooltip_bypass_calls =
+        g_diag_tooltip_bypass.load(std::memory_order_relaxed) + tl_pending_tooltip_bypass;
+    out.ungated_08c60a0_calls =
+        g_diag_ungated_08c60a0.load(std::memory_order_relaxed) + tl_pending_ungated_08c60a0;
+    out.ungated_09649b0_calls =
+        g_diag_ungated_09649b0.load(std::memory_order_relaxed) + tl_pending_ungated_09649b0;
+    out.ungated_0dda1c0_calls =
+        g_diag_ungated_0dda1c0.load(std::memory_order_relaxed) + tl_pending_ungated_0dda1c0;
+}
+
+std::uint64_t qev_0918_qpc_total() noexcept {
+    return g_diag_0918_qpc_total.load(std::memory_order_relaxed);
 }
 
 #ifdef V3_PROFILE

@@ -9,6 +9,7 @@
 #include <cwchar>
 #include "features.hpp"
 #include "pace.hpp"
+#include "../diag/mp_gui_diag.hpp"
 
 #ifdef V3_PROFILE
 #include "../profiling/wall_profile.hpp"
@@ -164,9 +165,40 @@ void WINAPI on_command(void* cmd, unsigned id, int nested) {
 #ifdef V3_PROFILE
     const long long wp_cmd_t0 = v3::wall_profile::on_command_enter();
 #endif
+    const uint8_t mp_role = image ? __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) : 0u;
+    bool has_serial_before = false;
+    uint32_t serial_before = 0;
+    int32_t cmd_tick_hours = 0;
+    if (mp_role != 0u && !nested && image) {
+        const auto* app = load<const unsigned char*>(image + 0x5c70d70);
+        const auto* logic = app ? load<const unsigned char*>(app + 0x608) : nullptr;
+        if (logic) {
+            cmd_tick_hours = load<int32_t>(logic + 8);
+            const auto* svec = load<const uint32_t*>(logic + 0x108);
+            const uint32_t slen = load<uint32_t>(logic + 0x114);
+            if (svec && slen > 0u) {
+                serial_before = __atomic_load_n(svec, __ATOMIC_ACQUIRE);
+                has_serial_before = true;
+            }
+        }
+    }
     cmd_epoch.fetch_add(1, std::memory_order_release);
     orig_command(cmd, id, nested);
     cmd_epoch.fetch_add(1, std::memory_order_release);
+    if (has_serial_before && image) {
+        const auto* app = load<const unsigned char*>(image + 0x5c70d70);
+        const auto* logic = app ? load<const unsigned char*>(app + 0x608) : nullptr;
+        if (logic) {
+            const auto* svec = load<const uint32_t*>(logic + 0x108);
+            const uint32_t slen = load<uint32_t>(logic + 0x114);
+            if (svec && slen > 0u) {
+                const uint32_t serial_after = __atomic_load_n(svec, __ATOMIC_ACQUIRE);
+                if (serial_after == serial_before) {
+                    v3::mp_gui_diag::on_mp_click_drop(id, cmd_tick_hours);
+                }
+            }
+        }
+    }
 #ifdef V3_PROFILE
     v3::wall_profile::on_command_exit(id, nested, wp_cmd_t0);
 #endif
@@ -206,7 +238,8 @@ void WINAPI on_sleep(const int64_t* ms) {
 
 void WINAPI on_graphics(unsigned char* p) {
     if (__builtin_return_address(0) != image + 0x36ace86 || !p) return orig_graphics(p);
-    const bool single_player = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0;
+    const uint8_t mp_role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
+    const bool single_player = mp_role == 0u;
     const auto* app = load<const unsigned char*>(p + 0x28);
     const bool in_game = app && load<int32_t>(app + 0x588) == 4;
     const auto* logic = app ? load<const unsigned char*>(app + 0x608) : nullptr;
@@ -216,10 +249,11 @@ void WINAPI on_graphics(unsigned char* p) {
     const bool first_start_pending = !logic || load<uint8_t>(logic + 0x150) != 0;
     const bool raw_running = __atomic_load_n(image + 0x5c9d6db, __ATOMIC_RELAXED) != 0 &&
                              pause_obj && load<uint8_t>(pause_obj + 0x20) == 0;
+    const bool sim_running = raw_running && !first_start_pending;
     const bool warmup_done = warmup_tracker.update_and_ready(
         in_game, raw_running, first_start_pending, tick_date);
     past_startup_grace_atomic.store(warmup_done, std::memory_order_release);
-    const bool running = raw_running && !first_start_pending && warmup_done;
+    const bool running = sim_running && warmup_done;
     const long long now = qpc_now();
     const long long ld = last_dispatch_qpc.load(std::memory_order_relaxed);
     const bool recent_input = (single_player && in_game && running && speed == 4 && ld > 0)
@@ -248,6 +282,8 @@ void WINAPI on_graphics(unsigned char* p) {
     };
     if (should_pace(state)) {
         frames_paced.fetch_add(1, std::memory_order_relaxed);
+        v3::mp_gui_diag::on_graphics_sample(now, hz, in_game, sim_running, speed, mp_role,
+                                            tick_date, recent_input, active, warmup_done, 0LL);
         const unsigned skips = in_flight ? 0u : idle_skips.fetch_add(1, std::memory_order_relaxed);
         const unsigned wait_ms = compute_wait_ms(now, last_render_qpc, eff_pace_ticks, hz, in_flight, skips);
         if (wait_ms > 0 && wake_main)
@@ -268,6 +304,8 @@ void WINAPI on_graphics(unsigned char* p) {
     last_render_qpc = done;
     last_render_qpc_atomic.store(done, std::memory_order_release);
     frames_rendered.fetch_add(1, std::memory_order_relaxed);
+    v3::mp_gui_diag::on_graphics_sample(done, hz, in_game, sim_running, speed, mp_role,
+                                        tick_date, recent_input, active, warmup_done, last_gfx_ticks);
 }
 
 inline unsigned char* init_inactive_yield(unsigned char* p) noexcept {

@@ -8,9 +8,9 @@
 [![Release](https://img.shields.io/github/v/release/NoFires/victoria3-performance-improvement?label=Release&color=blue)](https://github.com/NoFires/victoria3-performance-improvement/releases)
 [![Build](https://img.shields.io/github/actions/workflow/status/NoFires/victoria3-performance-improvement/release.yml?branch=main&label=Win64%20CI)](https://github.com/NoFires/victoria3-performance-improvement/actions/workflows/release.yml)
 [![Game](https://img.shields.io/badge/Victoria%203-1.15.3%20Steam%20Win64-informational)](#安装与使用)
-[![License](https://img.shields.io/badge/License-MITNC--1.0-orange)](LICENSE)
+[![License](https://img.shields.io/badge/License-MITNC--1.1-orange)](LICENSE)
 
-[实测成绩](#实测性能提升) · [安装与使用](#安装与使用) · [报错排查与日志反馈](#报错排查与日志反馈) · [优化一览](#核心优化一览) · [更新日志](CHANGELOG.md) · [开发者指南](#开发者指南)
+[实测成绩](#实测性能提升) · [安装与使用](#安装与使用) · [报错排查与日志反馈](#报错排查与日志反馈) · [优化一览](#核心优化一览) · [更新日志](CHANGELOG.md) · [开发者指南](#开发者指南) · [贡献指南](CONTRIBUTING.md)
 
 </div>
 
@@ -62,29 +62,49 @@ Victoria 3\binaries\
 > 请勿多套一层压缩包文件夹（例如 `Victoria 3\binaries\V3Performance-v0.3.1-...\V3Performance\Play.exe`），否则 `Play.exe` 无法在上级目录定位 `victoria3.exe`。请勿与其他同样占用 `binaries\version.dll` 的注入插件同时安装。
 
 **日常使用与卸载**
-- **默认打开启动器（v0.4.1 起）**：双击 `Play.exe` 默认打开原版 Steam / Paradox 启动器，可自由调整 Mod 播放集与存档，点击开始游戏后补丁自动生效。
+- **默认打开启动器（v0.4.1+）**：双击 `Play.exe` 默认打开原版 Steam / Paradox 启动器，可自由调整 Mod 播放集与存档，点击开始游戏后补丁自动生效。
+- **启动前自检与一键直启回退（v0.4.2+）**：`Play.exe` 不再静态依赖 `V3Memory.dll`，启动前会自动预检 `version.dll` 与 `V3Performance\` 下全部核心 DLL 的完整性与系统拦截状态；若原版启动器异常退出或未能拉起，会自动弹窗说明原因并支持一键跳过启动器直接启动游戏（沿用当前已启用 Mod 与全部优化），不会再静默无反应。
 - **命令行直启与参数透传**：预留 `Play.exe --direct`（或 `Play.exe --quick`）跳过启动器直接启动游戏并原样透传其余游戏参数（如 `-continuelastsave`、`-debug_mode`）；如需通过 Steam 协议拉起可使用 `Play.exe --steam`。
 - **临时回退原版**：直接从 Steam 正常启动游戏即可，保持 100% 原版无注入。
 - **彻底卸载**：关闭游戏后删除 `binaries\version.dll` 与 `binaries\V3Performance\` 即可（源码构建用户可执行 `./deploy.ps1 -Uninstall`）。
 
 ## 报错排查与日志反馈
 
-从 **`v0.3.1`** 起，任何启动校验失败、文件缺失、权限/占用问题或运行时挂钩异常都会自动写入诊断日志，并在报错弹窗中给出具体原因与日志路径：
+> [!TIP]
+> **Windows 11 弹窗提示「`V3Memory.dll` 没有被指定在 Windows 上运行，错误状态 `0xc0e90002`」？**  
+> 这不是文件损坏，而是 Windows 11 **「智能应用控制（Smart App Control）」** 拦截了未签名 DLL。解决步骤：  
+> 1. 右键刚下载的 `.zip` 压缩包 → **属性** → 勾选底部的 **「解除锁定」** → 确定，然后用 7-Zip / WinRAR 重新解压覆盖到 `Victoria 3\binaries\`；  
+> 2. 若仍被拦截，打开 **Windows 安全中心 → 应用和浏览器控制 → 智能应用控制设置** 将其关闭（注意：Windows 11 关闭该功能后需重置系统才能重新开启）。
 
-- **默认日志路径**：`Victoria 3\binaries\V3Performance\v3perf_error.log`
+从 **`v0.4.2`** 起，诊断日志已全面升级（单份 **`v3perf_error.log`** 即可定位绝大多数启动、卡顿、GUI 与联机问题）：自动记录启动与激活链、全量 43 项优化计数、开局前 14 天逐日与最慢 8 天（Top-8 过周峰值）分项耗时拆解、GUI / 引擎去重错误环、联机不同步（OOS）差异类别与掉线事件，并在活跃游玩期间每 60 秒自动追加快照、遇到 `>= 1.5 s` 严重卡顿或联机异常时即时落盘（超过 2 MiB 自动轮转至 `v3perf_error.prev.log`，全程自动脱敏 Windows 用户名路径与 SteamID）。
+
+- **默认日志路径**：`<Victoria 3>\binaries\V3Performance\v3perf_error.log`
 - **备用日志路径**（当游戏目录无写权限时自动回退）：`%TEMP%\v3perf_error.log`
 
-| 日志中的 `reason` | 含义与自查方式 |
+| 日志中的 `reason` / 现象 | 含义与自查方式 |
 |---|---|
+| `smart_app_control_blocked`（`0xc0e90002` / Win32 `4551`、`577`） | 被 Windows 11「智能应用控制（Smart App Control）」策略拦截。按上方提示对压缩包「解除锁定」后重新解压，或在 Windows 安全中心关闭智能应用控制。 |
+| `dll_corrupt_or_blocked` | `version.dll` 或 `V3Performance\` 下 4 个核心 DLL 之一缺失、0 字节、解压残缺或被杀毒软件（Defender / 360 / 火绒等）隔离；日志已记录实际大小与 SHA-256，重新用 7-Zip/WinRAR 解压或将 `V3Performance\` 加入杀毒白名单即可。 |
 | `exe_not_found` | 未在 `Play.exe` 上级目录找到 `victoria3.exe`，通常是解压多套了一层目录，请对照上方目录树调整。 |
 | `version_dll_missing` | `binaries\` 下缺少 `version.dll`，请将压缩包内的 `version.dll` 一并解压到 `binaries\`。 |
+| `armed_token_invalid_or_expired` | `Play.exe` 写入的限时启动授权令牌（有效期 15 分钟）已过期或损坏，重新双击 `Play.exe` 启动即可。 |
 | `size_mismatch` / `sha256_mismatch` | 本机 `victoria3.exe` 与 Steam 正版 `1.15.3` 不一致（如其他小版本、测试分支、非 Steam 版或已改写 EXE）。 |
 | `open_failed` / `hash_failed` | `victoria3.exe` 被杀毒软件/其他进程独占锁定或权限不足，尝试关闭占用程序或添加杀毒白名单。 |
 | `prepare_*` / `mh_*` | 游戏启动后运行时签名校验或钩子挂载失败，可能与其他注入工具/覆盖层冲突。 |
+| 启动器异常退出 / 未弹出窗口 | `v0.4.2` 起 `Play.exe` 会在检测异常后自动弹窗提供「一键跳过启动器直接启动游戏」选项（也可手动运行 `Play.exe --direct`），并将退出码写入 `v3perf_error.log`。 |
 
-如果以上自查仍无法解决，请直接前往 [GitHub Issues](https://github.com/NoFires/victoria3-performance-improvement/issues/new?template=bug_report.md) 提交反馈，并将 **`v3perf_error.log`** 全文贴上（日志仅包含路径、版本、文件大小/SHA-256、PE 头信息与错误码，不含任何账号隐私）。
+如果以上自查仍无法解决，请直接前往 [GitHub Issues](https://github.com/NoFires/victoria3-performance-improvement/issues/new?template=bug_report.md) 提交反馈，并将 **`v3perf_error.log`** 全文贴上（日志已自动脱敏用户目录名与 SteamID，不含任何账号隐私）。
 
 ## 常见问题（FAQ）
+
+<details>
+<summary><b>弹窗报「V3Memory.dll 没有被指定在 Windows 上运行（0xc0e90002）」或双击 Play.exe 没反应怎么办？</b></summary>
+
+1. **报错 `0xc0e90002`**：由 Windows 11「智能应用控制（Smart App Control）」拦截未签名 DLL 引起，文件本身正常。请先右键 `.zip` 压缩包 → **属性** → 勾选 **「解除锁定」** 后用 7-Zip / WinRAR 重新解压；若仍拦截，需在 **Windows 安全中心 → 应用和浏览器控制 → 智能应用控制设置** 中关闭。
+2. **报错缺失/损坏 DLL 或杀软拦截**：从 **`v0.4.2`** 起 `Play.exe` 已移除对 `V3Memory.dll` 的静态导入，启动前会逐一预检全部 5 个 DLL 并明确告知是哪个文件缺失、损坏还是被系统/杀软拦截。
+3. **双击 `Play.exe` 后 Paradox 启动器未弹出**：从 **`v0.4.2`** 起 `Play.exe` 会自动等待并检测 `dowser.exe` 退出码与启动器进程，一旦检测到启动器失败会弹窗提供 **「一键直接启动游戏」** 选项；也可在命令行直接运行 `Play.exe --direct` 跳过启动器启动。
+
+</details>
 
 <details>
 <summary><b>五速画面会不会卡？点击菜单或暂停会不会延迟？</b></summary>
@@ -140,7 +160,7 @@ DX11 下的高私有提交量主要来自 Windows WDDM 显卡驱动后备提交�
 | 文件 | 作用 |
 |---|---|
 | `version.dll` | 转发系统 17 个版本查询导出；仅在通过 `Play.exe` 启动 `victoria3.exe` 时加载优化模块 |
-| `V3Performance/Play.exe` | 校验游戏版本、配置 mimalloc 环境变量并默认打开原版启动器（支持 `--direct` / `--quick` / `--steam`，失败自动生成 `v3perf_error.log`） |
+| `V3Performance/Play.exe` | 零外部 DLL 静态依赖；启动前预检全部 5 个 DLL（含 Smart App Control 识别）、校验游戏版本、配置 mimalloc 环境变量并默认打开原版启动器（异常自动弹窗一键直启，支持 `--direct` / `--quick` / `--steam`，失败自动生成 `v3perf_error.log`） |
 | `V3Performance/V3Performance.dll` | 二次校验游戏版本、启用 27 项优化特性并协调采样调度 |
 | `V3Performance/V3Scheduler.dll` | 动态匹配活跃线程与物理核心（Windows 首选处理器提示） |
 | `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验与 27 项核心引擎/渲染优化实现 |
@@ -150,6 +170,18 @@ DX11 下的高私有提交量主要来自 Windows WDDM 显卡驱动后备提交�
 </details>
 
 ## 开发者指南
+
+### 文档导航
+
+| 文档 | 内容说明 |
+|---|---|
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 贡献指南、四项开发铁律、环境搭建、测试命令与新增优化的标准流程 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 模块加载链、27 项生产特性位表、已淘汰实验复盘、诊断系统与离线测试矩阵 |
+| [docs/ENGINE_RE_NOTES.md](docs/ENGINE_RE_NOTES.md) | Victoria 3 `1.15.3` 关键 RVA / 结构偏移 / ABI / 锁顺序、已排除陷阱与基准口径 |
+| [docs/ROADMAP_SPECS.md](docs/ROADMAP_SPECS.md) | 已通过 Gate-1 PE 复核的后续优化与联机阶段实现蓝图（`W8-INV-SCORE` / `M2` / `M3A` / `M3B`） |
+| [RESULTS.md](RESULTS.md) | 统一 5 × 120 天标准化实测表、100 年长程验证与历代隔离筛选记录 |
+
+> **目录约定**：`docs/` 统一用于沉淀与更新脱敏后的项目公开知识；`.local/` 仅保存本地测试存档、压测原始日志与本机配置（已由 `.gitignore` 忽略，永不入库）。
 
 <details>
 <summary><b>展开源码构建、测试复现与 Victoria 3 1.15.3 RVA 清单</b></summary>
@@ -162,7 +194,7 @@ DX11 下的高私有提交量主要来自 Windows WDDM 显卡驱动后备提交�
 # 关闭游戏后卸载旧版、构建常规版并部署（非默认 Steam 路径可传 -GameDir）
 ./deploy.ps1 -Uninstall
 ./build.ps1
-./deploy.ps1 -GameDir 'C:\Program Files (x86)\Steam\steamapps\common\Victoria 3\binaries'
+./deploy.ps1 -GameDir '<Victoria 3>\binaries'
 
 # 编入剖析探针版本（仅用于诊断，会改变运行开销，不用于常规游玩）
 ./build.ps1 -TaskTiming
@@ -213,4 +245,4 @@ python -B compare.py .local/<base_run> .local/<tuned_run>
 
 ## 许可协议
 
-本项目源码采用 **MIT + NO CLAUDE License（MITNC-1.0 / MITNA，`LicenseRef-MITNC-1.0`）**，详见 [LICENSE](LICENSE)（因针对特定主体设限，属源码可用协议而非 OSI 开源协议）。`third_party/minhook` 保留原有 BSD-2-Clause 许可，见 [MinHook LICENSE](third_party/minhook/LICENSE.txt)。
+本项目源码采用 **MIT + No Capture License（MITNC-1.1，`LicenseRef-MITNC-1.1`）**，详见 [LICENSE](LICENSE)（基于行为约束的源码可用协议，规定了「No Capture」使用条款，非 OSI 开源协议）。`third_party/minhook` 保留原有 BSD-2-Clause 许可，见 [MinHook LICENSE](third_party/minhook/LICENSE.txt)。

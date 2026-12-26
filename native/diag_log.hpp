@@ -58,7 +58,7 @@ inline bool write_bytes_append(const std::wstring& path, const std::string& cont
     return write_bytes_append(path, content.data(), content.size());
 }
 
-inline void rotate_log_if_large(const std::wstring& path, uint64_t max_bytes = 262144ULL) {
+inline void rotate_log_if_large(const std::wstring& path, uint64_t max_bytes = 2097152ULL) {
     if (path.empty()) return;
     WIN32_FILE_ATTRIBUTE_DATA info{};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) return;

@@ -1182,10 +1182,23 @@ inline bool try_eval_dda628_o1(const unsigned char* state_rcx,
     return true;
 }
 
+struct QevDiagSnapshot {
+    std::uint64_t on_0918e00_calls = 0;
+    std::uint64_t on_0918e00_qpc_total = 0;
+    std::uint64_t on_0918e00_qpc_max = 0;
+    std::uint64_t mp_bypass_calls = 0;
+    std::uint64_t tooltip_bypass_calls = 0;
+    std::uint64_t ungated_08c60a0_calls = 0;
+    std::uint64_t ungated_09649b0_calls = 0;
+    std::uint64_t ungated_0dda1c0_calls = 0;
+};
+
 bool prepare(unsigned char* base, bool enabled);
 // out[0] = dda628_o1_hits, out[1] = owner_scans, out[2] = dda_memo_hits,
 // out[3] = f1867ba0_hits,  out[4] = valid_flips
 void stats(unsigned long long* out);
+void diag_snapshot(QevDiagSnapshot& out) noexcept;
+std::uint64_t qev_0918_qpc_total() noexcept;
 #ifdef V3_PROFILE
 void dump_profile(std::FILE* f) noexcept;
 #endif

@@ -9,6 +9,7 @@
 #include <cwchar>
 #include "gui_update_fast.hpp"
 #include "../scheduling/pace.hpp"
+#include "../diag/mp_gui_diag.hpp"
 
 namespace v3::gui_update_fast {
 namespace {
@@ -140,6 +141,7 @@ void WINAPI on_update_ctx(unsigned char* gui_ctx) {
     }
 
     const GuiUpdateInput pre = sample_state(gui_ctx);
+    const uint32_t pre_tt = load<uint32_t>(gui_ctx + 0x1c4);
     const bool skip = should_skip_widget_walk(pre, tl_cache, gui_tick_span);
     const uint16_t old_stamp = load<uint16_t>(gui_ctx + 0x4bc);
 
@@ -152,14 +154,19 @@ void WINAPI on_update_ctx(unsigned char* gui_ctx) {
         ran = tl_ran_walks;
     }
 
+    const uint32_t post_tt = load<uint32_t>(gui_ctx + 0x1c4);
+    const uint32_t tt_cnt = pre_tt > post_tt ? pre_tt : post_tt;
+
     if (skip && skipped == 2u) {
         // Auditor guard #80a: preserve widget visit stamp when both 0x38d6550 walks are skipped.
         store<uint16_t>(gui_ctx + 0x4bc, old_stamp);
         skip_count.fetch_add(1, std::memory_order_relaxed);
+        v3::mp_gui_diag::on_gui_update_sample(tt_cnt, pre.dirty_150, pre.focus_same, pre.recent_input, true);
         return;
     }
 
     run_count.fetch_add(1, std::memory_order_relaxed);
+    v3::mp_gui_diag::on_gui_update_sample(tt_cnt, pre.dirty_150, pre.focus_same, pre.recent_input, false);
     if (ran == 2u) {
         const GuiUpdateInput post = sample_state(gui_ctx);
         if (should_record_after_run(post, ran, pre.tick_date)) {

@@ -9,6 +9,7 @@
 #include "queue.hpp"
 #include "features.hpp"
 #include "../diag_log.hpp"
+#include "../diag/mp_gui_diag.hpp"
 #include "../wait/policy.hpp"
 
 bool prepare_save(unsigned char*, unsigned);
@@ -284,6 +285,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         MH_Uninitialize();
         return FALSE;
     }
+    // Stage M1 read-only diagnostic hooks: graceful per-hook degrade, never fails V3StartTasks.
+    v3::mp_gui_diag::prepare(image, mode);
     const MH_STATUS enable_st = MH_EnableHook(MH_ALL_HOOKS);
     if (enable_st != MH_OK) {
         log_task_fail("mh_enable_failed", mode, static_cast<int>(enable_st));
@@ -341,4 +344,12 @@ extern "C" __declspec(dllexport) void WINAPI V3ExtraStats(unsigned long long* ou
     v3::supply_astar_fast::stats(out + 30);
     v3::pop_set_fast::stats(out + 34);
     v3::queue_eval_fast::stats(out + 38);
+}
+
+extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, size_t cap, BOOL reset_window) {
+    return v3::mp_gui_diag::format_summary(buf, cap, reset_window != FALSE);
+}
+
+extern "C" __declspec(dllexport) BOOL WINAPI V3HasPendingDiagAlert() {
+    return v3::mp_gui_diag::has_pending_alert() ? TRUE : FALSE;
 }

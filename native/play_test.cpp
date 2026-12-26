@@ -114,6 +114,36 @@ int main() {
         assert(!is_armed_token_valid(t0, 0));
     }
 
-    std::puts("play_test: CLI parsing, paths, FILETIME, .launch_armed token/expiry/skew OK");
+    // 4. Post-dowser launch decision table (all 4 behavioral branches).
+    {
+        // Case A: dowser still running after wait timeout -> Ok regardless of other args.
+        assert(decide_post_dowser_action(false, 0u, false) == PostDowserAction::Ok);
+        assert(decide_post_dowser_action(false, 0u, true) == PostDowserAction::Ok);
+        assert(decide_post_dowser_action(false, 1603u, false) == PostDowserAction::Ok);
+        assert(decide_post_dowser_action(false, 1u, true) == PostDowserAction::Ok);
+
+        // Case B: dowser exited with non-zero code -> OfferDirectFallback even if another process exists.
+        assert(decide_post_dowser_action(true, 1u, false) == PostDowserAction::OfferDirectFallback);
+        assert(decide_post_dowser_action(true, 1603u, false) == PostDowserAction::OfferDirectFallback);
+        assert(decide_post_dowser_action(true, 0xC0000135u, true) == PostDowserAction::OfferDirectFallback);
+
+        // Case C: dowser exited 0 AND launcher/game is alive -> Ok.
+        assert(decide_post_dowser_action(true, 0u, true) == PostDowserAction::Ok);
+
+        // Case D: dowser exited 0 AND no launcher/game alive -> OfferDirectFallback.
+        assert(decide_post_dowser_action(true, 0u, false) == PostDowserAction::OfferDirectFallback);
+    }
+
+    // 5. Smart App Control / Code Integrity Win32 error detection (4551 / 577).
+    {
+        assert(is_smart_app_control_error(4551u));
+        assert(is_smart_app_control_error(577u));
+        assert(!is_smart_app_control_error(0u));
+        assert(!is_smart_app_control_error(5u));
+        assert(!is_smart_app_control_error(193u));
+        assert(!is_smart_app_control_error(225u));
+    }
+
+    std::puts("play_test: CLI parsing, paths, FILETIME, .launch_armed token/expiry/skew, post-dowser, SAC OK");
     return 0;
 }
