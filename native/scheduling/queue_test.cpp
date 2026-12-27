@@ -63,7 +63,14 @@ static_assert(!v3::feature::valid(1ULL << 51));
 static_assert(!v3::feature::valid(1ULL << 56));
 static_assert(!v3::feature::valid(1ULL << 57));
 static_assert(!v3::feature::valid(1ULL << 59));
-static_assert(!v3::feature::valid(1ULL << 62));
+static_assert(!(v3::feature::player & v3::feature::trade_tls));
+static_assert(!v3::feature::valid(v3::feature::trade_tls));
+static_assert(!v3::feature::valid(v3::feature::state_trades_fast | v3::feature::trade_tls));
+static_assert(v3::feature::valid(v3::feature::player | v3::feature::trade_tls));
+static_assert(!v3::feature::valid(v3::feature::player | v3::feature::trade_tls | v3::feature::pool));
+static_assert(v3::feature::sample_scheduler(v3::feature::player | v3::feature::trade_tls, true));
+static_assert(v3::feature::sample_scheduler(v3::feature::player, false));
+static_assert(!v3::feature::sample_scheduler(v3::feature::player, true));
 #ifdef V3_PROFILE
 static_assert(v3::feature::valid(v3::feature::wall_profile));
 static_assert(v3::feature::valid(v3::feature::player | v3::feature::wall_profile));

@@ -8,6 +8,7 @@
 #include <cstring>
 #include "queue.hpp"
 #include "features.hpp"
+#include "../economy/state_trades_fast.hpp"
 #include "../diag_log.hpp"
 #include "../diag/mp_gui_diag.hpp"
 #include "../wait/policy.hpp"
@@ -45,10 +46,6 @@ unsigned long long direct_lookup_count() noexcept;
 void stats(unsigned long long*);
 }
 namespace v3::migration_commit {
-bool prepare(unsigned char*, bool);
-void stats(unsigned long long*);
-}
-namespace v3::state_trades_fast {
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
 }
@@ -255,7 +252,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         !v3::migration::prepare(image, mode, record)) failed_module = "prepare_migration";
     if (!failed_module && !v3::migration_commit::prepare(image, (mode & feature::migration_commit_fast) != 0))
         failed_module = "prepare_migration_commit";
-    if (!failed_module && !v3::state_trades_fast::prepare(image, (mode & feature::state_trades_fast) != 0))
+    if (!failed_module && !v3::state_trades_fast::prepare(
+            image, (mode & feature::state_trades_fast) != 0, (mode & feature::trade_tls) != 0))
         failed_module = "prepare_state_trades_fast";
     if (!failed_module && !v3::gui_update_fast::prepare(image, (mode & feature::gui_update_skip) != 0))
         failed_module = "prepare_gui_update_fast";

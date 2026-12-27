@@ -106,6 +106,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
 #ifdef V3_PROFILE
     const auto profile = std::wstring(trace) + L".timings";
 #endif
+    const bool schedule = v3::feature::sample_scheduler(mode, length != 0);
     bool logged_session = false;
     bool logged_mem_warn = false;
     bool logged_zero_cores = false;
@@ -118,7 +119,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
     for (;;) {
         // Isolated probes change one path at a time. A regular Play launch
         // combines the selected task work with live CPU topology updates.
-        const unsigned active = length ? 0 : V3ScheduleSample();
+        const unsigned active = schedule ? V3ScheduleSample() : 0;
         if (!logged_session) {
             int init_vals[3]{};
             const BOOL init_ready = V3MemorySnapshot(init_vals);
@@ -134,7 +135,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
             }
             logged_session = true;
         }
-        if (!length) {
+        if (schedule) {
             if (active == 0) {
                 if (++zero_core_streak == 5 && !logged_zero_cores) {
                     v3::diag::runtime::log_runtime_warning(

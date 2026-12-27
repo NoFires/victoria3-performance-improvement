@@ -61,6 +61,7 @@ constexpr uint64_t market_delta_fast = 1ULL << 55;
 constexpr uint64_t supply_astar_fast = 1ULL << 58;
 constexpr uint64_t pop_set_fast = 1ULL << 60;
 constexpr uint64_t queue_eval_fast = 1ULL << 61;
+constexpr uint64_t trade_tls = 1ULL << 62;
 constexpr uint64_t search = observe_search | pause_search | adaptive_search;
 constexpr uint64_t player = wait | copy_slots | modifiers | compact_save |
                             pricing_grain | market_grain |
@@ -71,6 +72,12 @@ constexpr uint64_t player = wait | copy_slots | modifiers | compact_save |
                             state_trades_fast | migration_commit_fast | adaptive_pace |
                             gui_update_skip | cnpm_fast | market_delta_fast |
                             supply_astar_fast | pop_set_fast | queue_eval_fast;
+
+// Retain live scheduling for one-variable player comparisons. Other
+// explicit test masks still isolate their selected paths as before.
+constexpr bool sample_scheduler(uint64_t mode, bool explicit_mask) {
+    return !explicit_mask || mode == (player | trade_tls);
+}
 
 constexpr bool valid(uint64_t mode) {
     constexpr uint64_t needs_timer = render_budget | short_label | wake | observe_calls |
@@ -86,7 +93,7 @@ constexpr bool valid(uint64_t mode) {
                                astar_fast | pop_qual_fast | migration_direct_lookup |
                                state_trades_fast | migration_commit_fast | adaptive_pace |
                                gui_update_skip | cnpm_fast | market_delta_fast |
-                               supply_astar_fast | pop_set_fast | queue_eval_fast;
+                               supply_astar_fast | pop_set_fast | queue_eval_fast | trade_tls;
     if (mode == memory_only) return true;
     if (!mode || (mode & ~(tasks | diagnostic))) return false;
     if ((mode & needs_timer) && !(mode & timing)) return false;
@@ -94,6 +101,7 @@ constexpr bool valid(uint64_t mode) {
     if ((mode & timing) && (mode & (smart_pace | release_short_label | opt_probe |
                                       yield_fast_skip | smart_lock_gate))) return false;
     if ((mode & smart_lock_gate) && !(mode & smart_pace)) return false;
+    if ((mode & trade_tls) && mode != (player | trade_tls)) return false;
     if ((mode & adaptive_pace) && !(mode & smart_pace)) return false;
     if ((mode & gui_update_skip) && !(mode & smart_pace)) return false;
     if ((mode & opt_probe) && (mode & (map_diorama_opt | military_gui_cache))) return false;

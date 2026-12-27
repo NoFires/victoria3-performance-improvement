@@ -108,6 +108,8 @@ flowchart TD
 
 Other switches outside the default mask include `batch` (0–1), `pool` (3), `growth` (4), `init_rows` (5), `memory_only` (6, standalone), `migration` (8), `quick_wait` (14, incompatible with `wait`) and `smart_lock_gate` (39, requires `smart_pace`).
 
+Bit 62 (`trade_tls`) selects a variant of the existing bit 49 trade hooks at setup. Each thread remembers the address of its own slot array alongside the pending hit counter. Reading statistics alone never allocates a slot array. Keys, epoch invalidation, multiplayer fallback and 64-hit reporting batches stay unchanged. Only `player | trade_tls` is valid for this experiment. The experiment retains live CPU scheduling.
+
 ### 2.3 Retired experiments and negative results
 
 | Bit or experiment | Intended optimization | Outcome |
@@ -153,7 +155,7 @@ Other switches outside the default mask include `batch` (0–1), `pool` (3), `gr
 
 ## 4. Offline test matrix
 
-[build.ps1](../../build.ps1) compiles and runs 27 C++ tests in a normal build or 28 with `-TaskTiming`. The 13 Python tests run separately. Neither suite requires a running game or access to its installation directory.
+[build.ps1](../../build.ps1) compiles and runs 27 C++ tests in a normal build or 28 with `-TaskTiming`. The 15 Python tests run separately. Neither suite requires a running game or access to its installation directory.
 
 | Area | Test targets | Count | Coverage |
 |---|---|---:|---|
@@ -165,4 +167,4 @@ Other switches outside the default mask include `batch` (0–1), `pool` (3), `gr
 | Economy and markets | `state_trades_fast_test`, `market_delta_fast_test`, `queue_eval_fast_test` | 3 | Trade cache generations, fixed-point overflow and clamping, Robin Hood key isolation across investors at `0x08c60a0` and `0x09649b0`, all `0x08f72b0` branches and the `QevDiagSnapshot` contract |
 | Memory and saves | `task_pool_test`, `save_capacity_test` | 2 | Concurrent task object pooling and save buffer reservation |
 | Profiling only | `predictions_test` | +1 | Prediction model consistency under `-DV3_PROFILE` |
-| Python | `test_v3.py` (11), `native/test_extract_pops.py` (2) | 13 | Build checks, historical CSV formats spanning 32–92 columns, rotating logs, naval battle token normalization, Mod digests and population extraction |
+| Python | `test_v3.py` (13), `native/test_extract_pops.py` (2) | 15 | Trade TLS pairing and hit counters, build checks, historical CSV formats spanning 32–92 columns, rotating logs, naval battle token normalization, Mod digests and population extraction |

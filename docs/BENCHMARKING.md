@@ -38,7 +38,24 @@ python -B compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 普通命令运行默认组合。`benchmark.py` 启动时清除外部 `V3PERF_*`，`Play.exe` 也会清除实验设置。只在终端设置 `V3PERF_TASK_TEST` 无法完成单项实验。
 
-当前公开命令行没有单独选择实验特性的参数。开发测试入口须在启动游戏进程时同时传入 `V3PERF_TEST_TRACE` 和 `V3PERF_TASK_TEST`，并从 `engine.csv` 核对实际模式与预期掩码。未确认模式时，不把默认组合的收益归给单项优化。
+### 地区贸易缓存的线程本地存储访问
+
+位 62 `trade_tls` 默认关闭。使用同一正式构建、相同存档和设置。以 1894 年 120 天场景为例，先对照原版检查模拟和报错，再直接比较两组优化版以分离这一项的影响。
+
+```powershell
+python -B benchmark.py base --year 1894
+python -B benchmark.py tuned --year 1894
+python -B benchmark.py tuned --year 1894 --trade-tls
+python -B compare.py "<原版目录>" "<默认目录>"
+python -B compare.py "<原版目录>" "<贸易实验目录>"
+python -B compare.py "<默认目录>" "<贸易实验目录>" --trade-tls
+```
+
+两组优化版都保留实时 CPU 调度，`engine.csv` 均为 75 列。实验组的 `run.json` 必须有 `"trade_tls": true`，每行第 9 列必须为 `8427993432342956036`。不要仅凭历史记录的掩码认定实验生效。
+
+- 分别看第 49、50 列在计时窗口内的增量。两列只统计命中，缺少查询总数，不能用来计算命中率。按 64 次一批汇总的数值会受工作线程分配影响。归因前核对两端相邻采样，确保没有把预热期的增长算进计时段。
+- 在使用模拟 TLS 的 MinGW 构建上，检查编译器生成的命中分支。地址已经保存后应只执行一次 `__emutls_get_address`。首次查询仍需定位槽表。查找失败时，额外的指针读取和判断可能抵消收益。
+- 交错复测时，同时报告整段耗时和相同贸易更新日期的耗时。单日还包含其他任务，只有单独的任务计时才能用来报告贸易任务自身的耗时。短窗口、单次对照和合成查询均不足以证明全局提速。
 
 ### 如何排查实验没有生效
 

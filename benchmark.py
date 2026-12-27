@@ -16,7 +16,7 @@ import time
 
 import psutil
 
-from v3 import ALLOCATOR, EXE, EXE_HASH, LOCAL, TASK_MODE, digest, launch
+from v3 import ALLOCATOR, EXE, EXE_HASH, LOCAL, TASK_MODE, TRADE_TLS_MODE, digest, launch
 
 INPUT_HASH = 'd2f452420f2614053acde7f2a2fd8181d83923050d000a1b78e6f1ec807aee39'
 START = dt.datetime(1894, 2, 1)
@@ -288,7 +288,9 @@ def collect(game, folder, *, timeout=360):
             time.sleep(.01)
 
 
-def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year=None):
+def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year=None, trade_tls=False):
+    if trade_tls and profile != 'tuned':
+        raise ValueError('--trade-tls 仅适用于 tuned')
     preparing = profile == 'seed1914'
     tuned = profile not in ('base', 'seed1914')
     if year is not None and (year not in (1878, 1894, 1908, 1914, 1920) or late or preparing or war is not None):
@@ -362,7 +364,7 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
                     modules[str(rel)] = digest(file)
                     if digest(exe.parent / rel) != modules[str(rel)]:
                         raise ValueError(f'已安装文件与构建不符 {rel}')
-        game = launch(exe, tuned=tuned, test_args=args, trace=folder / 'engine.csv')
+        game = launch(exe, tuned=tuned, test_args=args, trace=folder / 'engine.csv', trade_tls=trade_tls)
         print(folder, game.pid, flush=True)
         try:
             command = game.cmdline()
@@ -377,8 +379,10 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
                     exe_sha256=digest(exe), year=year, month=month, save_sha256=expected, mods_sha256=mod_hash,
                     settings_sha256=settings_hash)
         if profile == 'tuned':
-            meta.update(task_mode=TASK_MODE, files_verified=modules,
+            meta.update(task_mode=TRADE_TLS_MODE if trade_tls else TASK_MODE, files_verified=modules,
                         queue_sha256=modules[str(Path('V3Performance/V3TaskQueue.dll'))])
+        if trade_tls:
+            meta['trade_tls'] = True
         (folder / 'run.json').write_text(json.dumps(meta, indent=2))
         try:
             if preparing:
@@ -410,15 +414,19 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('profile', choices=['base', 'tuned'])
     parser.add_argument('--navy-copy', action='store_true')
+    parser.add_argument('--trade-tls', action='store_true', help='仅 tuned，测试地区贸易缓存的线程本地存储访问优化')
     fixture = parser.add_mutually_exclusive_group()
     fixture.add_argument('--year', type=int, choices=[1878, 1894, 1908, 1914, 1920], help='选择起始年份')
     fixture.add_argument('--late', action='store_true', help='使用 1914 年存档和固定海军 Mod 副本')
     fixture.add_argument('--war', type=int, choices=WAR_HASH, help='使用 1902 年指定月份的战争存档')
     options = parser.parse_args()
+    if options.trade_tls and options.profile != 'tuned':
+        parser.error('--trade-tls 仅适用于 tuned')
     for key in list(os.environ):
         if key.startswith(('MIMALLOC_', 'V3PERF_')):
             os.environ.pop(key)
-    directory = replay(options.profile, options.navy_copy, late=options.late, war=options.war, year=options.year)
+    directory = replay(options.profile, options.navy_copy, late=options.late, war=options.war,
+                       year=options.year, trade_tls=options.trade_tls)
     meta = json.loads((directory / 'run.json').read_text())
     start, checkpoint, _ = window(meta['year'], meta['month'])
     stats = measure(directory, start, days=window_days(meta['year'], meta['month']))

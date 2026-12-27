@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 
 from benchmark import IW1920_MOD_NAME, VC1878_MOD_NAME, fixture_save, measure, state_digest, window, window_days
-from v3 import EXE_HASH, digest
+from v3 import ALLOCATOR, EXE_HASH, TASK_MODE, TRADE_TLS_MODE, digest
 
 
 def conditions(meta):
@@ -17,13 +17,41 @@ def conditions(meta):
     return [arg for arg in args if not arg.startswith('-userdir=')], meta.get('settings_sha256')
 
 
-def engine_proof(meta, records):
+def _trade_candidate(meta):
+    # A previous experiment used the same bit. Never infer this run from a mask alone.
+    mode = meta.get('task_mode', 0)
+    if type(mode) is not int or not 0 <= mode < 1 << 64:
+        raise ValueError('Invalid task mask')
+    marker = meta.get('trade_tls', False)
+    if marker is not bool(mode & (1 << 62)) or (marker and mode != TRADE_TLS_MODE):
+        raise ValueError('Missing trade TLS marker or invalid mode')
+    return marker
+
+
+def _verify_trade_hits(records):
+    # Sampled independently, in batches of 64. Check each cumulative counter.
+    for i in (48, 49):
+        previous = 0
+        for row in records:
+            if not re.fullmatch('[0-9]{1,20}', row[i]) or not previous <= int(row[i]) < 1 << 64:
+                raise ValueError('Invalid trade hit counter')
+            previous = int(row[i])
+        if not previous:
+            raise ValueError('Both trade paths require recorded hits')
+
+
+def engine_proof(meta, records, *, trade_pair=False):
     mode = meta.get('task_mode', 0)
     if not records or int(records[0][0]) != meta['pid']:
         raise ValueError('Missing engine evidence or PID mismatch')
     retired_bits = ((1 << 47) | (1 << 48) | (1 << 51) | (1 << 56) |
                     (1 << 57) | (1 << 59))
-    if not mode:
+    trade_candidate = _trade_candidate(meta)
+    if trade_candidate or trade_pair:
+        if mode not in (TASK_MODE, TRADE_TLS_MODE):
+            raise ValueError('Unexpected trade experiment mode')
+        valid_sizes = (75,)
+    elif not mode:
         valid_sizes = (8,)
     elif mode >> 61:
         valid_sizes = (92,) if (mode & retired_bits) else (75, 92)
@@ -56,7 +84,7 @@ def engine_proof(meta, records):
     last = records[-1]
     out = dict(max_ideal_cores=max(int(r[3]) for r in records),
                image_base=records[0][2], memory_readback=last[4:8])
-    if not out['max_ideal_cores'] or out['memory_readback'] != ['1', '0', '10', '100']:
+    if out['max_ideal_cores'] <= 0 or out['memory_readback'] != ['1', '0', '10', '100']:
         raise ValueError('Failed to verify active scheduler or allocator options')
     if mode:
         files = meta.get('files_verified', {})
@@ -69,6 +97,8 @@ def engine_proof(meta, records):
             raise ValueError('Incomplete or inconsistent installed module hashes')
         if any(int(r[8]) != mode for r in records):
             raise ValueError('Unexpected scheduler mode')
+        if trade_candidate or trade_pair:
+            _verify_trade_hits(records)
         out.update(task_mode=mode, waits=int(last[12]), pause_cap=int(last[13]),
                    migration_skipped=int(last[20]), copied_tables=int(last[21]))
         if mode & (4 | 16384) and (out['waits'] <= 0 or out['pause_cap'] not in (32, 64, 128, 256, 512)):
@@ -232,7 +262,7 @@ def engine_proof(meta, records):
     return out
 
 
-def inspect_run(folder):
+def inspect_run(folder, *, trade_pair=False):
     meta = json.loads((folder / 'run.json').read_text())
     if meta.get('exit_code', 0) != 0:
         raise ValueError('Game did not exit cleanly')
@@ -279,24 +309,40 @@ def inspect_run(folder):
     stats['simulation_sha256'] = stats['state_sha256']
     if (year in (1902, 1908) and month == 1) or (year == 1878 and month == 10) or (year == 1920 and month == 7):
         stats['simulation_sha256'] = state_digest(folder / 'save games/autosave.v3', checkpoint, war_check=True)
+    if (_trade_candidate(meta) or trade_pair) and meta['allocator'] != ALLOCATOR:
+        raise ValueError('Expected standard allocator for trade TLS run')
     if meta['allocator']:
         records = [row.split(',') for row in (folder / 'engine.csv').read_text().splitlines()]
-        stats.update(engine_proof(meta, records))
+        stats.update(engine_proof(meta, records, trade_pair=trade_pair))
     return stats, errors
 
 
-def compare(base, candidate):
-    conditions_a, conditions_b = (conditions(json.loads((d / 'run.json').read_text()))
-                                  for d in (base, candidate))
-    if conditions_a != conditions_b:
+def compare(base, candidate, *, trade_tls=False):
+    left, right = (json.loads((d / 'run.json').read_text()) for d in (base, candidate))
+    marked = _trade_candidate(right)
+    if _trade_candidate(left) or (trade_tls and not marked):
+        raise ValueError('Expected default tuned run then a marked trade TLS candidate')
+    if marked:
+        if any(type(m.get('exit_code')) is not int or m['exit_code'] != 0 for m in (left, right)):
+            raise ValueError('Trade TLS comparison requires two clean exits')
+        if not left.get('settings_sha256') or right['allocator'] != ALLOCATOR:
+            raise ValueError('Missing benchmark settings or unexpected allocator')
+    if conditions(left) != conditions(right):
         raise ValueError('Different benchmark commands or settings')
-    a, before = inspect_run(base)
-    b, after = inspect_run(candidate)
+    a, before = inspect_run(base, trade_pair=trade_tls)
+    b, after = inspect_run(candidate, trade_pair=trade_tls)
     if not a.get('renderer') or a['renderer'] != b.get('renderer'):
         raise ValueError('Different or unverified graphics backends')
     if a['mods'] != b['mods'] or (base / 'content_load.json').read_bytes() != (candidate / 'content_load.json').read_bytes():
         raise ValueError('Mod load differs')
-    if 'max_ideal_cores' in a or 'max_ideal_cores' not in b:
+    if trade_tls:
+        if (a.get('task_mode'), b.get('task_mode')) != (TASK_MODE, TRADE_TLS_MODE):
+            raise ValueError('Expected default tuned run then trade TLS run')
+        if left['allocator'] != ALLOCATOR or not a['workers'] or not a['mods_sha256']:
+            raise ValueError('Missing workers, mod digest or standard allocator')
+        if left['files_verified'] != right['files_verified'] or left['save_sha256'] != right['save_sha256']:
+            raise ValueError('Different installed modules or input save')
+    elif 'max_ideal_cores' in a or 'max_ideal_cores' not in b:
         raise ValueError('Expected baseline then tuned run')
     if a['mods_sha256'] != b['mods_sha256']:
         raise ValueError('Different mod contents')
@@ -310,12 +356,18 @@ def compare(base, candidate):
                 added_errors=after-before, removed_errors=before-after)
 
 
-if __name__ == '__main__':
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('base', type=Path)
     parser.add_argument('tuned', type=Path)
-    args = parser.parse_args()
-    result = compare(args.base, args.tuned)
+    parser.add_argument('--trade-tls', action='store_true', help='依次比较默认 tuned 与贸易缓存 TLS 实验')
+    args = parser.parse_args(argv)
+    result = compare(args.base, args.tuned, trade_tls=args.trade_tls)
     print(json.dumps(result, indent=2))
     if not result['same_simulation'] or result['added_errors'] or result['removed_errors']:
-        raise SystemExit(1)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

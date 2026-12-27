@@ -139,6 +139,33 @@ static void test_collisions_and_return_out() {
     assert(simulate_hit(first->a, first->b, &target) == nullptr);
 }
 
+static void test_thread_cache() {
+    using Local = st::ThreadCache<std::int64_t, 4>;
+    std::atomic<unsigned long long> published{0};
+    const int key = 0;
+    auto check = [&](int worker) {
+        assert(Local::view.pending == 0 && !Local::view.cache);
+        auto& direct = Local::get<false>();
+        assert(!Local::view.cache);
+        std::int64_t value = 0;
+        assert(!direct.lookup(1, &key, &key, value));
+        direct.store(1, &key, &key, worker);
+        for (int i = 1; i <= 129; ++i) {
+            auto& cached = Local::get<true>();
+            assert(&cached == &direct);
+            assert(cached.lookup(1, &key, &key, value) && value == worker);
+            assert(!cached.lookup(2, &key, &key, value));
+            Local::record_hit(published);
+            assert(Local::view.pending == static_cast<unsigned>(i % 64));
+        }
+    };
+    std::thread a(check, 1), b(check, 2);
+    a.join();
+    b.join();
+    assert(published.load() == 256);
+    assert(Local::view.pending == 0 && !Local::view.cache);
+}
+
 static void test_multithread_concurrency() {
     st::ScopeState scope;
     std::atomic<bool> stop{false};
@@ -206,7 +233,8 @@ int main() {
     test_gates();
     test_epoch_invalidation();
     test_collisions_and_return_out();
+    test_thread_cache();
     test_multithread_concurrency();
-    std::puts("PASS state_trades_fast gates, epoch invalidation, collisions, and 8-thread concurrency");
+    std::puts("PASS state_trades_fast gates, epoch invalidation, collisions, per-thread counters, and 8-thread concurrency");
     return 0;
 }
