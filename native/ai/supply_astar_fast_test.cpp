@@ -61,6 +61,16 @@ static_assert(offsetof(FakeNode, prov) == 6 && offsetof(FakeNode, meta) == 8 &&
 } // namespace
 
 int main() {
+#ifdef V3_PROFILE
+    assert(ai_elapsed_us(20, 70, 10000000, 1, 1) == 5);
+    assert(ai_elapsed_us(20, 20, 10000000, 1, 1) == 0);
+    assert(ai_elapsed_us(0, 70, 10000000, 1, 1) < 0);
+    assert(ai_elapsed_us(70, 20, 10000000, 1, 1) < 0);
+    assert(ai_elapsed_us(20, 70, 0, 1, 1) < 0);
+    assert(ai_elapsed_us(20, INT64_MAX, 1, 1, 1) < 0);
+    assert(ai_elapsed_us(20, 70, 10000000, 1, 2) < 0);
+#endif
+
     // 1. Caller return-address gating.
     assert(is_cbe060_caller_ret(rva_ret_cbcefd));
     assert(is_cbe060_caller_ret(rva_ret_cbd01f));

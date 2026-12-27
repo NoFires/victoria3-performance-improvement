@@ -68,6 +68,13 @@ inline bool is_cbe060_caller_ret(std::uintptr_t ret_rva) noexcept {
 }
 
 #ifdef V3_PROFILE
+inline std::int64_t ai_elapsed_us(std::int64_t begin, std::int64_t end, std::uint64_t frequency,
+                                  std::uint64_t gen_before, std::uint64_t gen_after) noexcept {
+    if (begin <= 0 || end < begin || !frequency || gen_before != gen_after) return -1;
+    const long double us = static_cast<long double>(end - begin) * 1000000.0L / frequency;
+    return us < 0x1p63L ? static_cast<std::int64_t>(us) : -1;
+}
+
 // The country pair and epoch are fixed for one search. Reuse only the probe index, never a result.
 struct SearchPassProbe {
     using Cache = astar_fast::EpochStatePassCache;
