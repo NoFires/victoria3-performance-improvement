@@ -14,7 +14,7 @@ using namespace v3::growth;
 static void test_grains() {
     int scheduler = 0;
     for (int w : {1, 2, 3, 4, 8, 13, 16, 32}) {
-        for (int n : {0, 1, 31, 32, 63, 64, 128, 191, 192, 193, 623, 624, 1024, 1025, 1279, 4096, 10001, 100000}) {
+        for (int n : {0, 1, 31, 32, 35, 36, 63, 64, 107, 108, 128, 191, 192, 193, 623, 624, 1024, 1025, 1279, 4096, 10001, 100000}) {
             const int old = std::max(1, n / (3 * w));
             const Desc d{&scheduler, 1, 0, n, w, old, 1};
             const int grain = new_grain(d);
@@ -29,6 +29,13 @@ static void test_grains() {
             const int nodes = modifier_grain(d);
             assert(nodes == (w > 1 && n <= 1024 && old >= 16 ? old / 2 : old));
             assert(std::min(w, (n + old - 1) / old) == std::min(w, (n + nodes - 1) / nodes));
+            const int ranges = refined_grain(d, countries, 1);
+            const int dirty = refined_grain(d, nodes, 8);
+            assert(ranges == (countries == old ? old : n / w / 12));
+            assert(dirty == (nodes == old ? old : std::max(8, n / w / 12)));
+            assert(refined_grain(d, markets, 1) == markets);
+            for (int size : {ranges, dirty})
+                assert(std::min(w, (n + size - 1) / size) == std::min(w, (n + old - 1) / old));
             int next = 0;
             for (int start = 0; start < n; start += grain) {
                 for (int i = start; i < std::min(n, start + grain); ++i) {
@@ -50,6 +57,8 @@ static void test_grains() {
         assert(modifier_grain(d) == d.grain);
         assert(country_grain(d) == d.grain);
         assert(country_grain(d, true) == d.grain);
+        assert(refined_grain(d, country_grain(d), 1) == d.grain);
+        assert(refined_grain(d, modifier_grain(d), 8) == d.grain);
     }
 }
 

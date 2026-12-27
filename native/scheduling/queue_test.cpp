@@ -110,6 +110,7 @@ static_assert(!v3::feature::valid(v3::feature::copy_slots | v3::feature::migrati
 static_assert(v3::feature::valid(v3::feature::market_grain | v3::feature::timing | v3::feature::observe_calls));
 static_assert(v3::feature::valid(v3::feature::widget_counts | v3::feature::timing | v3::feature::observe_calls));
 static_assert(v3::feature::valid(v3::feature::adaptive_search | v3::feature::copy_slots));
+static_assert(!v3::feature::valid(v3::feature::player | v3::feature::pause_search));
 static_assert(!v3::feature::valid(v3::feature::adaptive_search | v3::feature::pricing_grain));
 static_assert(!v3::feature::valid(v3::feature::observe_search | v3::feature::market_grain));
 static_assert(v3::feature::valid(v3::feature::fast_distance | v3::feature::observe_calls | v3::feature::timing));
@@ -135,6 +136,12 @@ static_assert(!v3::feature::valid(v3::feature::timing));
 #include <vector>
 
 int main() {
+#ifdef V3_PROFILE
+    for (unsigned mode : {1u, 2u, 3u, 0u}) {
+        v3::feature::schedule_mode.store(mode);
+        assert(v3::feature::combined_schedule() == (mode == 3));
+    }
+#endif
     using namespace v3::join_transfer;
     Config cfg{1024000, 1, 1, 1};
     assert(!tune(cfg, 2, 2) && cfg.chunk == 1024000);

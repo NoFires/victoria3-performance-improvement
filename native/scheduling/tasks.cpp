@@ -22,6 +22,9 @@ void stats(unsigned long long*);
 void modifier_stats(unsigned long long*);
 void price_stats(unsigned long long*);
 void construction_stats(unsigned long long*);
+#ifdef V3_PROFILE
+unsigned long long schedule_changes() noexcept;
+#endif
 }
 namespace v3::pace {
 bool prepare(unsigned char*, uint64_t);
@@ -49,6 +52,9 @@ void stats(unsigned long long*);
 namespace v3::migration_commit {
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
+#ifdef V3_PROFILE
+unsigned long long schedule_skips() noexcept;
+#endif
 }
 namespace v3::state_trades_fast {
 bool prepare(unsigned char*, bool);
@@ -73,6 +79,10 @@ void stats(unsigned long long*);
 namespace v3::cnpm_fast {
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
+#ifdef V3_PROFILE
+void init_schedule(std::uint64_t, bool);
+std::size_t pool_summary(char*, std::size_t);
+#endif
 }
 namespace v3::market_delta_fast {
 bool prepare(unsigned char*, bool);
@@ -249,6 +259,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_mp_resync_guard";
 #ifdef V3_PROFILE
     v3::mp_unlock::init(mode, record != FALSE);
+    v3::cnpm_fast::init_schedule(mode, record != FALSE);
     if (!failed_module && !prepare_search(image, low_mode)) failed_module = "prepare_search";
     if (!failed_module && (mode & feature::timing) && !prepare_profile(image, low_mode)) failed_module = "prepare_profile";
     if (!failed_module && (mode & feature::opt_probe) && !prepare_opt_probe(image, mode)) failed_module = "prepare_opt_probe";
@@ -364,7 +375,7 @@ extern "C" __declspec(dllexport) void WINAPI V3TaskStats(unsigned long long* out
     v3::growth::modifier_stats(out + 14);
     v3::growth::price_stats(out + 16);
 #ifdef V3_PROFILE
-    search_stats(out + 16);
+    if (!v3::feature::combined_schedule()) search_stats(out + 16);
 #endif
 }
 
@@ -445,6 +456,20 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
     }
 #ifndef V3_PROFILE
     if (unlock) n += v3::region_order::summary(buf + n, cap - n);
+#else
+    n += v3::cnpm_fast::pool_summary(buf + n, cap - n);
+    if (v3::feature::combined_schedule()) {
+        unsigned long long search[3]{};
+        search_stats(search);
+        wrote = std::snprintf(buf + n, cap - n,
+            "[diag_schedule] range_changes=%llu sorted_skips=%llu empty_retries=%llu\n",
+            v3::growth::schedule_changes(), v3::migration_commit::schedule_skips(), search[0]);
+        if (wrote < 0 || static_cast<size_t>(wrote) >= cap - n) {
+            buf[n] = '\0';
+            return n;
+        }
+        n += static_cast<size_t>(wrote);
+    }
 #endif
     n += v3::mp_gui_diag::format_summary(buf + n, cap - n, reset_window != FALSE);
 #ifdef V3_PROFILE

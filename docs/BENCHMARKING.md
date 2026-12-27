@@ -40,6 +40,12 @@ python -B compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 当前公开命令行没有单独选择实验特性的参数。开发测试入口须在启动游戏进程时同时传入 `V3PERF_TEST_TRACE` 和 `V3PERF_TASK_TEST`，并从 `engine.csv` 核对实际模式与预期掩码。未确认模式时，不把默认组合的收益归给单项优化。
 
+**单机组合调度。** 用同一份 `-TaskTiming` 构建，在游戏子进程同时传入 `V3PERF_TEST_TRACE`、`V3PERF_TASK_TEST=3816307413915568132` 和 `V3PERF_SCHEDULE`。用 `0` 做对照，用 `3` 一次启用全部候选，按同档 120 日比较吞吐、模拟结果和错误差异。`1`（仅线程池扩容）和 `2`（扩容及共享游标）只用于定位问题。缺省、非法值、未显式选择玩家掩码或关闭追踪时不启用。Release 不读取该选项，联机回退原路径。
+
+核对 `engine.csv` 第 9 列及同一 PID 退出摘要。`[diag_cnpm_pool]` 的 `requested`、`assigned` 分别累计请求和可分配人数（含调用者），`skipped` 累计收尾时未入场的助手。`batches`、`rows` 仅统计进入池的批次和筛选后行数。`helper_blocks`、`small_helper_blocks` 和 `stolen` 分别记录助手完成的块、其中原串行小批次的块、跨范围领取的块。`wait_ms` 为调用者结束计算至汇合的累计墙钟，包含预热。
+
+组合模式另看 `[diag_schedule]`。`range_changes` 统计较默认配置进一步细分的批次，`sorted_skips` 统计至少两项且已排好序的迁移候选列表，`empty_retries` 统计原生工作线程空取后执行两次 `PAUSE` 的次数。各项为零时不能宣称对应优化已命中。空取计数单列，保留 CSV 原有价格和市场统计。
+
 **`v0.4.3` 正式包核验**。普通 `Play.exe` 和 Release 基准在实际掩码等于 `3816307413915568132` 时，均使用原有 27 位和三项自动优化。核对本次 PID 的 `[diag_mp_unlock] mask=0x60 ship_hook=1`、`[diag_region_order] enabled=1`，再看 `[ship_queue_batch]`、`[diag_join_combat]` 和区域批次计数的增量。单机、房主和客户端均可命中造船与军事编队区域排序。只有房主在其他玩家加入时才会命中重建优化。区域 `batches` 记录通过检查的非空批次，`moved` 记录实际前移的项数。正式包的 `saved=0` 表示没有写出原始样本，不能据此判断排序是否执行。
 
 建议各端使用同一份正式包。旧版 VC 1878 双机在第 264 次校验（1878 年 12 月 6 日 06 时）出现人口等 7 类差异，当时军事编队记录仍相同。不可将军编一致当作整局同步。正式包不启用 M3A 的 ZIP 压缩和网络传输实验，不含原始编队样本和实验计时探针。下列分项对照使用同一份 `-TaskTiming` 产物显式选择，不能直接与同数值掩码的正式包配对归因。

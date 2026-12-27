@@ -7,8 +7,15 @@
 #include <cstring>
 #include <limits>
 #include <vector>
+#ifdef V3_PROFILE
+#include "../scheduling/features.hpp"
+#endif
 
 namespace v3::migration_commit {
+
+#ifdef V3_PROFILE
+inline std::atomic<unsigned long long> sorted_skips{};
+#endif
 
 // Victoria 3 1.15.3 RVAs and layout constants (base 0x140000000).
 constexpr std::uintptr_t rva_market_walk = 0x15997f0;
@@ -762,6 +769,14 @@ inline bool compute_ef070_into_vec(const CommitEnv& env, MarketCache& mc,
     const auto culture_id = load_u<std::uint32_t>(culture + off_culture_id);
     const auto src_attr = load_u<std::int64_t>(src_state + off_state_attraction);
 
+    // Exact 0x14ef3c5..0x14ef3d6 stable-sort order: (score > signed, dst_id < unsigned).
+    const auto precedes = [](const SortedDst& a, const SortedDst& b) noexcept {
+        if (a.score != b.score) return a.score > b.score;
+        return a.dst_id < b.dst_id;
+    };
+#ifdef V3_PROFILE
+    bool ordered = feature::combined_schedule();
+#endif
     // Precompute sort score ONCE per unique (dst_id, culture_id) across the entire market.
     mc.sorted_dsts.clear();
     mc.sorted_dsts.reserve(static_cast<std::size_t>(dst_count));
@@ -778,15 +793,22 @@ inline bool compute_ef070_into_vec(const CommitEnv& env, MarketCache& mc,
         }
         // Preserve score-cache insertions. Stable sorting a subsequence keeps every surviving tie.
         if (dst_attr <= src_attr) continue;
-        mc.sorted_dsts.push_back(SortedDst{dst, score, dst_id});
+        const SortedDst item{dst, score, dst_id};
+#ifdef V3_PROFILE
+        if (ordered && !mc.sorted_dsts.empty() && precedes(item, mc.sorted_dsts.back()))
+            ordered = false;
+#endif
+        mc.sorted_dsts.push_back(item);
     }
 
-    // Exact 0x14ef3c5..0x14ef3d6 stable-sort order: (score > signed, dst_id < unsigned).
-    std::stable_sort(mc.sorted_dsts.begin(), mc.sorted_dsts.end(),
-                     [](const SortedDst& a, const SortedDst& b) noexcept {
-                         if (a.score != b.score) return a.score > b.score;
-                         return a.dst_id < b.dst_id;
-                     });
+#ifdef V3_PROFILE
+    if (ordered) {
+        if (mc.sorted_dsts.size() >= 2) sorted_skips.fetch_add(1, std::memory_order_relaxed);
+    } else
+#endif
+    {
+        std::stable_sort(mc.sorted_dsts.begin(), mc.sorted_dsts.end(), precedes);
+    }
 
     bool have_src_meta = false;
     bool src_discrim = false;

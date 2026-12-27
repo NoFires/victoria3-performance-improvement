@@ -42,6 +42,13 @@ constexpr int country_grain(const Desc& d, bool market = false) noexcept {
     return market ? 1 : d.grain / 3;
 }
 
+// Only refine an accepted dispatch. Its original grain is rows per worker / 3.
+constexpr int refined_grain(const Desc& d, int current, int minimum) noexcept {
+    const int grain = d.grain / 4;
+    if (current == d.grain || current <= minimum || grain >= current) return current;
+    return grain < minimum ? minimum : grain;
+}
+
 // Both price wrappers store their callback in the caller's home space. Check the
 // exact stack layout before reading that slot. Exclude forced rebuilds.
 inline bool price_job(uintptr_t image, uintptr_t ret, const Desc* d,

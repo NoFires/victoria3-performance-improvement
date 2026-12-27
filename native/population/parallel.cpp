@@ -24,6 +24,20 @@ std::atomic<unsigned long long> runs{}, changes{}, initialized{}, elapsed{};
 std::atomic<unsigned long long> modifier_runs{}, modifier_changes{};
 std::atomic<unsigned long long> price_runs{}, price_changes{}, market_changes{};
 std::atomic<unsigned long long> construction_changes{};
+#ifdef V3_PROFILE
+std::atomic<unsigned long long> refined_batches{};
+#endif
+
+int scheduled_grain([[maybe_unused]] const Desc& d, int current, [[maybe_unused]] int minimum) noexcept {
+#ifdef V3_PROFILE
+    if (feature::combined_schedule()) {
+        const int grain = refined_grain(d, current, minimum);
+        if (grain < current) refined_batches.fetch_add(1, std::memory_order_relaxed);
+        return grain;
+    }
+#endif
+    return current;
+}
 
 template<unsigned Index, unsigned CallerRva>
 struct ConstructionDispatch {
@@ -38,7 +52,7 @@ struct ConstructionDispatch {
         const int grain = country_grain(*d, false);
         if (grain == d->grain) return target(d, job, a, b, source);
         Desc copy = *d;
-        copy.grain = grain;
+        copy.grain = scheduled_grain(*d, grain, 1);
         construction_changes.fetch_add(1, std::memory_order_relaxed);
         target(&copy, job, a, b, source);
     }
@@ -56,7 +70,7 @@ void WINAPI dispatch_prices(const Desc* d, const void* job, uintptr_t a, uintptr
     const int grain = country_grain(*d, market);
     if (grain == d->grain) return prices(d, job, a, b, source);
     auto copy = *d;
-    copy.grain = grain;
+    copy.grain = market ? grain : scheduled_grain(*d, grain, 1);
     (market ? market_changes : price_changes).fetch_add(1, std::memory_order_relaxed);
     prices(&copy, job, a, b, source);
 }
@@ -71,7 +85,7 @@ void WINAPI dispatch_modifiers(const Desc* d, const void* job, uintptr_t a, uint
     const auto grain = modifier_grain(*d);
     if (grain == d->grain) return modifiers(d, job, a, b, source);
     auto copy = *d;
-    copy.grain = grain;
+    copy.grain = scheduled_grain(*d, grain, 8);
     modifier_changes.fetch_add(1, std::memory_order_relaxed);
     // The callback takes ownership of the original job, never a copy of it.
     modifiers(&copy, job, a, b, source);
@@ -202,4 +216,10 @@ void modifier_stats(unsigned long long* out) {
 void construction_stats(unsigned long long* out) {
     out[0] = construction_changes.load(std::memory_order_relaxed);
 }
+
+#ifdef V3_PROFILE
+unsigned long long schedule_changes() noexcept {
+    return refined_batches.load(std::memory_order_relaxed);
+}
+#endif
 } // namespace v3::growth

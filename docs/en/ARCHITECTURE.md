@@ -180,7 +180,7 @@ Other switches outside the default mask include `batch` (0–1), `pool` (3), `gr
 
 ## 4. Offline test matrix
 
-[build.ps1](../../build.ps1) runs 32 C++ tests in a normal build or 36 with `-TaskTiming`. Run the 29 base Python tests, 37 multiplayer script tests and 11 formation comparison tests separately. The tests do not require a running game.
+[build.ps1](../../build.ps1) runs 34 C++ tests in a normal build or 38 with `-TaskTiming`. Both include `auto_resync_test` and the profiling build of `cnpm_pool_test`. Run the 29 base Python tests, 37 multiplayer script tests and 11 formation comparison tests separately. The tests do not require a running game.
 
 | Area | Test targets | Count | Coverage |
 |---|---|---:|---|
@@ -188,7 +188,7 @@ Other switches outside the default mask include `batch` (0–1), `pool` (3), `gr
 | Scheduling, waiting and pacing | `scheduler_test`, `queue_test`, `pace_test`, `wait_test` | 4 | CPU set ordering, `feature::valid()` exclusions, `player` mask, 96-hour grace period, adaptive pacing and calibrated waits |
 | Map and UI | `diorama_opt_test`, `marker_diff_test`, `military_cache_test`, `gui_update_fast_test` | 4 | Same-frame restoration at close zoom, marker differences, 2,048-slot TLS cache invalidation, widget traversal skipping and `0x4bc` stamps |
 | AI and paths | `ai_fast_test`, `astar_fast_test`, `supply_astar_fast_test`, `ship_queue_batch_fast_test` | 4 | Ship queue deduplication and refresh scope, bit-exact `isqrt` boundaries, A* open sets and fallback, both supply searches and `UpdateAI` caches |
-| Population and migration | `pop_fast_test`, `pop_set_fast_test`, `cnpm_fast_test`, `growth_test`, `migration_test`, `migration_commit_test`, `population_test`, `pop_test` | 8 | Qualifications, O(1) shadow indexes for interest groups and movements, deterministic CNPM merging, migration lookups and commits, offline population model |
+| Population and migration | `pop_fast_test`, `pop_set_fast_test`, `cnpm_fast_test`, `cnpm_pool_test`, `growth_test`, `migration_test`, `migration_commit_test`, `population_test`, `pop_test` | 9 | Qualifications, O(1) shadow indexes for interest groups and movements, CNPM pool growth, work stealing, late helpers and deterministic merging, migration lookups and commits, offline population model |
 | Economy and markets | `state_trades_fast_test`, `market_delta_fast_test`, `queue_eval_fast_test` | 3 | Trade cache generations, fixed-point overflow and clamping, Robin Hood key isolation across investors at `0x08c60a0` and `0x09649b0`, domestic queue totals across same-epoch eviction and fallback on capacity limits, all `0x08f72b0` branches and the `QevDiagSnapshot` contract |
 | Memory and saves | `task_pool_test`, `save_capacity_test` | 2 | Concurrent task object pooling and save buffer reservation |
 | Session lifecycle | `session_reset_test` | 1 | Signature rejection, rollback, cross-thread invalidation and exception unwinding |

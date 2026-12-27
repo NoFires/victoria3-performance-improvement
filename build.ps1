@@ -116,12 +116,15 @@ Build-Target native/ai/ship_queue_batch_fast_test.cpp -o .local/ship_queue_batch
 Build-Target native/population/pop_fast_test.cpp -o .local/pop_fast_test.exe
 Build-Target native/population/pop_set_fast_test.cpp -o .local/pop_set_fast_test.exe
 Build-Target native/population/cnpm_fast_test.cpp -o .local/cnpm_fast_test.exe
+Build-Target native/population/cnpm_pool_test.cpp -DV3_PROFILE -I "$mh\include" -o .local/cnpm_pool_test.exe
+& .local\cnpm_pool_test.exe
+if ($LASTEXITCODE -ne 0) { throw "CNPM pool test failed" }
 Build-Target native/wait/test.cpp -o .local/wait_test.exe
 Build-Target native/memory/task_pool_test.cpp -o .local/task_pool_test.exe
 Build-Target native/memory/save_capacity_test.cpp -o .local/save_capacity_test.exe
 Build-Target native/population/growth_test.cpp -o .local/growth_test.exe
 Build-Target native/population/migration_test.cpp -o .local/migration_test.exe
-Build-Target native/population/migration_commit_test.cpp -o .local/migration_commit_test.exe
+Build-Target native/population/migration_commit_test.cpp @traceFlags -o .local/migration_commit_test.exe
 Build-Target native/economy/state_trades_fast_test.cpp @traceFlags -o .local/state_trades_fast_test.exe
 Build-Target native/economy/market_delta_fast_test.cpp @traceFlags -o .local/market_delta_fast_test.exe
 Build-Target native/economy/queue_eval_fast_test.cpp @traceFlags -o .local/queue_eval_fast_test.exe

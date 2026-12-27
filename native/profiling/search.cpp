@@ -17,7 +17,19 @@ using Park = uintptr_t (WINAPI*)(Byte*);
 Search original_search;
 Park original_park;
 Byte* image;
+Byte* multiplayer;
 unsigned fixed_delay, retry_limit;
+
+constexpr uint64_t search_mode(uint64_t mode, bool combined) {
+    return combined ? v3::feature::pause_search : mode & v3::feature::search;
+}
+static_assert(search_mode(v3::feature::player, false) == 0);
+static_assert(search_mode(v3::feature::player, true) == v3::feature::pause_search);
+static_assert(search_mode(v3::feature::adaptive_search, false) == v3::feature::adaptive_search);
+
+bool bypass() {
+    return multiplayer && __atomic_load_n(multiplayer, __ATOMIC_ACQUIRE) != 0;
+}
 
 using Counter = std::atomic<unsigned long long>;
 static_assert(Counter::is_always_lock_free);
@@ -38,7 +50,7 @@ Counter& marker(Byte* slot) {
     return marks[(reinterpret_cast<uintptr_t>(slot) >> 5) & 127].serial;
 }
 uintptr_t WINAPI park(Byte* slot) {
-    if (__builtin_return_address(0) == image + 0x3e2112a)
+    if (!bypass() && __builtin_return_address(0) == image + 0x3e2112a)
         marker(slot).fetch_add(1, std::memory_order_relaxed);
     return original_park(slot);
 }
@@ -51,7 +63,7 @@ bool empty_ring(Byte* head) {
 }
 
 Byte WINAPI search(Byte* worker, void** out) {
-    if (__builtin_return_address(0) != image + 0x3e216f6 || !worker || !out)
+    if (bypass() || __builtin_return_address(0) != image + 0x3e216f6 || !worker || !out)
         return original_search(worker, out);
     auto* pool = read<Byte*>(worker);
     const auto tier = read<unsigned>(worker + 0x3c);
@@ -67,6 +79,7 @@ Byte WINAPI search(Byte* worker, void** out) {
     auto& mark = marker(slots + index * 0xa0);
     const auto before = mark.load(std::memory_order_relaxed);
     const auto keep_running = original_search(worker, out);
+    if (bypass()) return keep_running;
     auto& row = counts[tier][index];
     if (keep_running && *out) {
         row.delay.store(0, std::memory_order_relaxed);
@@ -96,7 +109,9 @@ Byte WINAPI search(Byte* worker, void** out) {
 } // namespace
 
 bool prepare_search(unsigned char* base, unsigned mode) {
-    if (!(mode & v3::feature::search)) return true;
+    const bool combined = v3::feature::combined_schedule();
+    const auto selected = search_mode(mode, combined);
+    if (!selected) return true;
     const auto check = [base]<size_t N>(unsigned rva, const char (&bytes)[N]) {
         return !std::memcmp(base + rva, bytes, N - 1);
     };
@@ -112,9 +127,10 @@ bool prepare_search(unsigned char* base, unsigned mode) {
         !check(0x3e21092, "\x41\x0f\xb6\x46\x13\x3c\x02\x75\x16") ||
         !check(0x3e210c3, "\x8b\x46\x40\x85\xc0\x0f\x8f\x95\x00\x00\x00")) return false;
     image = base;
-    fixed_delay = (mode & v3::feature::pause_search) ? 2 : 0;
-    if (mode & v3::feature::adaptive_search)
-        retry_limit = v3::wait::retry_cap(v3::wait::calibrate().pause_ns);
+    multiplayer = combined ? base + 0x5c9d578 : nullptr;
+    fixed_delay = (selected & v3::feature::pause_search) ? 2 : 0;
+    retry_limit = (selected & v3::feature::adaptive_search)
+        ? v3::wait::retry_cap(v3::wait::calibrate().pause_ns) : 0;
     return MH_CreateHook(base + 0x3e1f490, reinterpret_cast<void*>(park),
                          reinterpret_cast<void**>(&original_park)) == MH_OK &&
            MH_CreateHook(base + 0x3e20ff0, reinterpret_cast<void*>(search),
@@ -122,7 +138,6 @@ bool prepare_search(unsigned char* base, unsigned mode) {
 }
 
 void search_stats(unsigned long long* out) {
-    // Only a search experiment uses the price counters for worker retries.
     if (!image) return;
     out[0] = out[1] = out[2] = 0;
     for (const auto& tier : counts)

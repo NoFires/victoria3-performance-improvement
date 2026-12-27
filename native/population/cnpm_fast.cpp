@@ -7,6 +7,9 @@
 #include <cstring>
 #include <vector>
 #include "cnpm_fast.hpp"
+#ifdef V3_PROFILE
+#include "../ai/mp_unlock.hpp"
+#endif
 
 namespace v3::cnpm_fast {
 namespace {
@@ -47,11 +50,31 @@ std::uintptr_t image_base = 0;
 std::atomic<unsigned long long> calls_fast{};
 std::atomic<unsigned long long> pops_fast{};
 
+#ifdef V3_PROFILE
+// 0: original pool, 1: grow only, 2: shared ranges, 3: steal within this batch.
+constexpr unsigned blocks_per_worker = 4;
+using feature::schedule_mode;
+std::atomic<bool> trace_pool{};
+struct PoolStats {
+    std::atomic<unsigned long long> batches{}, rows{}, requested{}, assigned{}, blocks{},
+        helper_blocks{}, small_helper_blocks{}, stolen{}, skipped{}, wait_ticks{};
+} pool_stats;
+thread_local bool in_eval = false;
+struct EvalGuard {
+    EvalGuard() { in_eval = true; }
+    ~EvalGuard() { in_eval = false; }
+};
+#endif
+
 // Read main exe TLS block (slot 0, verified against [base + rva_tls_index] == 0).
 inline unsigned char* game_tls_block() noexcept {
+#ifdef V3_CNPM_POOL_TEST
+    return test_tls_block();
+#else
     void** slots = nullptr;
     asm volatile("movq %%gs:0x58, %0" : "=r"(slots));
     return (slots && slots[0]) ? static_cast<unsigned char*>(slots[0]) : nullptr;
+#endif
 }
 
 inline void pin_ctrl(void* ctrl) noexcept {
@@ -143,7 +166,15 @@ struct WorkItem {
     const HoistedEvalCtx* hc = nullptr;
     TlsContext tls_snap{};
     unsigned workers = 0;
+#ifdef V3_PROFILE
+    unsigned queues = 0, admitted = 0;
+    bool open = false;
+    bool retry[max_workers]{};
+    std::atomic<unsigned> next[max_workers]{};
+    Accum6 partials[blocks_per_worker * max_workers]{};
+#else
     Accum6 partials[max_workers]{};
+#endif
     std::atomic<unsigned> remaining{0};
     unsigned generation = 0;
 };
@@ -165,24 +196,19 @@ public:
     }
 
     bool ensure_started(unsigned desired_total) {
-        if (started_.load(std::memory_order_acquire)) return num_helpers_ > 0;
-        if (InterlockedCompareExchange(&init_lock_, 1, 0) != 0) {
-            while (!started_.load(std::memory_order_acquire)) YieldProcessor();
-            return num_helpers_ > 0;
+        // Only the holder of busy_ can grow the pool, between completed batches.
+#ifdef V3_PROFILE
+        if (started_ && !schedule_mode.load(std::memory_order_relaxed)) return num_helpers_ > 0;
+#else
+        if (started_) return num_helpers_ > 0;
+#endif
+        for (unsigned i = num_helpers_ + 1; i < desired_total && i < max_workers; ++i) {
+            auto& arg = worker_args_[num_helpers_];
+            arg = {this, num_helpers_ + 1, job_.generation};
+            HANDLE h = CreateThread(nullptr, 0, worker_entry, &arg, 0, nullptr);
+            if (h) handles_[num_helpers_++] = h;
         }
-        const unsigned helpers = (desired_total > 1) ? (desired_total - 1) : 0;
-        unsigned created = 0;
-        for (unsigned i = 0; i < helpers && i < max_workers - 1; ++i) {
-            worker_args_[i].pool = this;
-            // run() waits for helpers 1..created, even if an earlier CreateThread failed.
-            worker_args_[i].tid = created + 1;
-            HANDLE h = CreateThread(nullptr, 0, worker_entry, &worker_args_[i], 0, nullptr);
-            if (h) {
-                handles_[created++] = h;
-            }
-        }
-        num_helpers_ = created;
-        started_.store(true, std::memory_order_release);
+        started_ = true;
         return num_helpers_ > 0;
     }
 
@@ -191,9 +217,21 @@ public:
         Accum6 out{};
         if (total_workers <= 1 || num_helpers_ == 0) return out;
         const unsigned w = (total_workers <= num_helpers_ + 1) ? total_workers : (num_helpers_ + 1);
-        for (unsigned i = 0; i < w; ++i) job_.partials[i] = Accum6{};
-
+        unsigned blocks = w;
         AcquireSRWLockExclusive(&lock_);
+#ifdef V3_PROFILE
+        const auto mode = schedule_mode.load(std::memory_order_relaxed);
+        job_.queues = mode == 3 ? w : mode == 2 ? 1u : 0u;
+        job_.admitted = 0;
+        job_.open = true;
+        if (job_.queues) {
+            blocks = blocks_per_worker * w;
+            for (unsigned i = 0; i < job_.queues; ++i)
+                job_.next[i].store(i * blocks / job_.queues, std::memory_order_relaxed);
+        }
+        const bool trace = trace_pool.load(std::memory_order_relaxed);
+        LARGE_INTEGER start{}, end{};
+#endif
         job_.pops = pops;
         job_.count = n;
         job_.hc = &hc;
@@ -204,16 +242,42 @@ public:
         WakeAllConditionVariable(&work_cv_);
         ReleaseSRWLockExclusive(&lock_);
 
-        // Execute chunk 0 on calling simulation thread (already has caller's native TLS).
+        // The caller participates with its own TLS.
         exec_chunk(0, false);
 
+#ifdef V3_PROFILE
+        if (trace) QueryPerformanceCounter(&start);
+#endif
         AcquireSRWLockExclusive(&lock_);
+#ifdef V3_PROFILE
+        // All ranges are claimed. Late helpers must never dereference this batch.
+        if (job_.queues) {
+            job_.open = false;
+            job_.remaining.fetch_sub(w - 1 - job_.admitted, std::memory_order_acq_rel);
+        }
+#endif
         while (job_.remaining.load(std::memory_order_acquire) != 0) {
             SleepConditionVariableSRW(&done_cv_, &lock_, INFINITE, 0);
         }
         ReleaseSRWLockExclusive(&lock_);
 
-        for (unsigned i = 0; i < w; ++i) out.add(job_.partials[i]);
+#ifdef V3_PROFILE
+        if (trace) {
+            QueryPerformanceCounter(&end);
+            pool_stats.batches.fetch_add(1, std::memory_order_relaxed);
+            pool_stats.rows.fetch_add(n, std::memory_order_relaxed);
+            pool_stats.requested.fetch_add(total_workers, std::memory_order_relaxed);
+            pool_stats.assigned.fetch_add(w, std::memory_order_relaxed);
+            pool_stats.blocks.fetch_add(blocks, std::memory_order_relaxed);
+            pool_stats.skipped.fetch_add(w - 1 - job_.admitted, std::memory_order_relaxed);
+            pool_stats.wait_ticks.fetch_add(end.QuadPart - start.QuadPart, std::memory_order_relaxed);
+        }
+        if (mode == 1) {
+            for (unsigned i = 1; i < w; ++i)
+                if (job_.retry[i]) exec_chunk(i, false);
+        }
+#endif
+        for (unsigned i = 0; i < blocks; ++i) out.add(job_.partials[i]);
         return out;
     }
 
@@ -221,40 +285,78 @@ private:
     struct WorkerArg {
         WorkerPool* pool = nullptr;
         unsigned tid = 0;
+        unsigned generation = 0;
     };
 
     void exec_chunk(unsigned tid, bool bind_tls) {
         const unsigned w = job_.workers;
         if (tid >= w) return;
         const std::size_t n = job_.count;
-        const std::size_t base_chunk = n / w;
-        const std::size_t rem = n % w;
-        const std::size_t begin = tid * base_chunk + (tid < rem ? tid : rem);
-        const std::size_t end = begin + base_chunk + (tid < rem ? 1u : 0u);
-        Accum6& acc = job_.partials[tid];
         const HoistedEvalCtx& hc = *job_.hc;
         void* const* pops = job_.pops;
-
-        TlsBindGuard tls_guard(bind_tls ? game_tls_block() : nullptr, job_.tls_snap);
-        for (std::size_t i = begin; i < end; ++i) {
-            eval_pop_hoisted(acc, pops[i], hc);
+        auto* tls = bind_tls ? game_tls_block() : nullptr;
+#ifdef V3_PROFILE
+        if (bind_tls && schedule_mode.load(std::memory_order_relaxed)) {
+            job_.retry[tid] = !tls || !tls[tls_off_dyn_init];
+            if (job_.retry[tid]) return;
         }
+#endif
+        TlsBindGuard tls_guard(tls, job_.tls_snap);
+        auto compute = [&](unsigned block, unsigned count) {
+            const std::size_t size = n / count, rem = n % count;
+            const std::size_t begin = block * size + (block < rem ? block : rem);
+            const std::size_t end = begin + size + (block < rem);
+            Accum6 acc{};
+            for (std::size_t i = begin; i < end; ++i) eval_pop_hoisted(acc, pops[i], hc);
+            job_.partials[block] = acc;
+        };
+#ifdef V3_PROFILE
+        unsigned done = 0, stolen = 0;
+        const auto queues = job_.queues;
+        const auto blocks = blocks_per_worker * w;
+        for (unsigned p = 0; p < queues; ++p) {
+            const unsigned owner = (tid + p) % queues;
+            const unsigned stop = (owner + 1) * blocks / queues;
+            for (;;) {
+                const auto block = job_.next[owner].fetch_add(1, std::memory_order_relaxed);
+                if (block >= stop) break;
+                compute(block, blocks);
+                ++done;
+                if (p) ++stolen;
+            }
+        }
+        if (trace_pool.load(std::memory_order_relaxed)) {
+            if (bind_tls) pool_stats.helper_blocks.fetch_add(queues ? done : 1, std::memory_order_relaxed);
+            if (bind_tls && n < min_parallel_pops)
+                pool_stats.small_helper_blocks.fetch_add(done, std::memory_order_relaxed);
+            if (stolen) pool_stats.stolen.fetch_add(stolen, std::memory_order_relaxed);
+        }
+        if (queues) return;
+#endif
+        compute(tid, w);
     }
 
     static DWORD WINAPI worker_entry(LPVOID param) {
         auto* arg = static_cast<WorkerArg*>(param);
         WorkerPool* self = arg->pool;
-        unsigned seen_gen = 0;
+        unsigned seen_gen = arg->generation;
         for (;;) {
             AcquireSRWLockExclusive(&self->lock_);
             while (self->job_.generation == seen_gen) {
                 SleepConditionVariableSRW(&self->work_cv_, &self->lock_, INFINITE, 0);
             }
             seen_gen = self->job_.generation;
-            const unsigned w = self->job_.workers;
+            bool assigned = arg->tid < self->job_.workers;
+#ifdef V3_PROFILE
+            assigned = assigned && self->job_.open;
+            if (assigned) ++self->job_.admitted;
+#endif
             ReleaseSRWLockExclusive(&self->lock_);
 
-            if (arg->tid < w) {
+            if (assigned) {
+#ifdef V3_PROFILE
+                EvalGuard guard;
+#endif
                 self->exec_chunk(arg->tid, true);
                 if (self->job_.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     AcquireSRWLockExclusive(&self->lock_);
@@ -272,8 +374,7 @@ private:
     WorkerArg worker_args_[max_workers - 1]{};
     HANDLE handles_[max_workers - 1]{};
     unsigned num_helpers_ = 0;
-    LONG init_lock_ = 0;
-    std::atomic<bool> started_{false};
+    bool started_ = false;
     std::atomic<bool> busy_{false};
 };
 
@@ -290,6 +391,14 @@ unsigned hw_thread_count() noexcept {
         return si.dwNumberOfProcessors > 0 ? static_cast<unsigned>(si.dwNumberOfProcessors) : 1u;
     }();
     return cached;
+}
+
+unsigned batch_workers(std::size_t rows, unsigned hw) noexcept {
+#ifdef V3_PROFILE
+    if (hw > 1 && rows >= min_chunk_pops && rows < min_parallel_pops && feature::combined_schedule())
+        return 2;
+#endif
+    return choose_workers(rows, hw);
 }
 
 // Snapshot the calling simulation thread's read-only game TLS context.
@@ -344,6 +453,11 @@ std::int64_t* WINAPI on_cnpm_eval(unsigned char* mov_type, std::int64_t* out,
         load_u<std::int32_t>(image + rva_db_init_flag) == 0) {
         return orig_cnpm_eval(mov_type, out, country, flag);
     }
+#ifdef V3_PROFILE
+    if (in_eval && schedule_mode.load(std::memory_order_relaxed))
+        return orig_cnpm_eval(mov_type, out, country, flag);
+    EvalGuard guard;
+#endif
 
     const unsigned char* g_ptr = load_u<const unsigned char*>(image + rva_ctx_global);
     if (!g_ptr) return orig_cnpm_eval(mov_type, out, country, flag);
@@ -483,7 +597,7 @@ std::int64_t* WINAPI on_cnpm_eval(unsigned char* mov_type, std::int64_t* out,
     hc.support_cap_mul = load_u<std::int64_t>(image + rva_support_cap_mul);
 
     Accum6 sum{};
-    const unsigned workers = choose_workers(eval_count, hw_thread_count());
+    const unsigned workers = batch_workers(eval_count, hw_thread_count());
     bool ran_parallel = false;
     if (workers > 1) {
         WorkerPool* wp = pool();
@@ -582,6 +696,38 @@ bool prepare(unsigned char* base, bool enabled) {
     return MH_CreateHook(base + rva_cnpm_eval, reinterpret_cast<void*>(on_cnpm_eval),
                          reinterpret_cast<void**>(&orig_cnpm_eval)) == MH_OK;
 }
+
+#ifdef V3_PROFILE
+void init_schedule(std::uint64_t mode, bool record) {
+    trace_pool.store(false, std::memory_order_relaxed);
+    schedule_mode.store(0, std::memory_order_relaxed);
+    if (!record || mode != feature::player) return;
+    wchar_t mask[22]{}, option[2]{};
+    std::uint64_t selected = 0;
+    const auto n = GetEnvironmentVariableW(L"V3PERF_TASK_TEST", mask, 22);
+    if (!n || n >= 22 || !mp_unlock::parse_unlock_env_digits(mask, selected, 21) ||
+        selected != mode || GetEnvironmentVariableW(L"V3PERF_SCHEDULE", option, 2) != 1 ||
+        option[0] < L'0' || option[0] > L'3') return;
+    schedule_mode.store(option[0] - L'0', std::memory_order_relaxed);
+    trace_pool.store(true, std::memory_order_release);
+}
+
+std::size_t pool_summary(char* buf, std::size_t cap) {
+    if (!buf || !cap || !trace_pool.load(std::memory_order_acquire)) return 0;
+    const auto& s = pool_stats;
+    LARGE_INTEGER hz{};
+    QueryPerformanceFrequency(&hz);
+    const auto n = std::snprintf(buf, cap,
+        "[diag_cnpm_pool] mode=%u batches=%llu rows=%llu requested=%llu assigned=%llu blocks=%llu "
+        "helper_blocks=%llu small_helper_blocks=%llu stolen=%llu skipped=%llu wait_ms=%.3f\n",
+        schedule_mode.load(), s.batches.load(), s.rows.load(), s.requested.load(), s.assigned.load(),
+        s.blocks.load(), s.helper_blocks.load(), s.small_helper_blocks.load(), s.stolen.load(), s.skipped.load(),
+        hz.QuadPart ? 1000.0 * s.wait_ticks.load() / hz.QuadPart : 0.0);
+    if (n >= 0 && static_cast<std::size_t>(n) < cap) return static_cast<std::size_t>(n);
+    buf[0] = '\0';
+    return 0;
+}
+#endif
 
 void stats(unsigned long long* out) {
     if (!out) return;

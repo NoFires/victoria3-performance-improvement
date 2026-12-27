@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <thread>
 #include <unordered_map>
@@ -812,7 +813,7 @@ void test_math_primitives() {
     assert(rng1[0] == 23u);
 }
 
-void run_differential_scenario(std::uint32_t salt) {
+void run_differential_scenario(std::uint32_t salt, [[maybe_unused]] bool check_skips = false) {
     TestWorld w;
     tls_tracker = &w.alloc;
     const auto alloc_addr = reinterpret_cast<std::uintptr_t>(&w.alloc);
@@ -1040,6 +1041,39 @@ void run_differential_scenario(std::uint32_t salt) {
                shares[1].dst == same_id.raw && shares[2].dst == s3.raw);
         compute(s2);
         assert(shares.empty() && total == 0);
+#ifdef V3_PROFILE
+        if (check_skips) {
+            auto check = [&](std::initializer_list<const unsigned char*> input, bool skip) {
+                dst.count = static_cast<std::int32_t>(input.size());
+                std::copy(input.begin(), input.end(), rows);
+                auto evaluate = [&](unsigned mode) {
+                    v3::feature::schedule_mode.store(mode);
+                    assert(compute_ef070_into_vec(env, mc, cu1.raw, s1.raw, 500,
+                        reinterpret_cast<const unsigned char*>(&dst), accept_map.bytes, total, mc.dst_shares_scratch));
+                };
+                const auto start = sorted_skips.load();
+                evaluate(0);
+                assert(sorted_skips.load() == start);
+                const auto expected = shares;
+                const auto expected_total = total;
+                const auto calls = w.mult_calls;
+                evaluate(3);
+                assert(sorted_skips.load() == start + skip && w.mult_calls == calls);
+                assert(total == expected_total && shares.size() == expected.size());
+                for (std::size_t i = 0; i < shares.size(); ++i) {
+                    assert(shares[i].dst == expected[i].dst && shares[i].share == expected[i].share);
+                }
+            };
+            check({}, false);
+            check({s5.raw, s1.raw}, false);
+            check({s2.raw}, false);
+            check({same_id.raw, s2.raw}, true);
+            check({s3.raw, s2.raw}, false);
+            check({s4.raw, s2.raw, s5.raw, same_id.raw, s3.raw}, true);
+            check({s3.raw, same_id.raw, s2.raw, s4.raw}, false);
+            check({s2.raw, s3.raw, s4.raw}, false);
+        }
+#endif
         mc.end_market();
         w.state_by_ptr.erase(same_id.raw);
     }
@@ -1149,7 +1183,7 @@ void test_fallbacks() {
 
 int main() {
     test_math_primitives();
-    run_differential_scenario(0);
+    run_differential_scenario(0, true);
     test_fallbacks();
 
     std::array<std::thread, 8> threads;

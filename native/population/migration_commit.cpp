@@ -421,6 +421,12 @@ bool prepare(unsigned char* base, bool enabled) {
     return true;
 }
 
+#ifdef V3_PROFILE
+unsigned long long schedule_skips() noexcept {
+    return sorted_skips.load(std::memory_order_relaxed);
+}
+#endif
+
 void stats(unsigned long long* out) {
     if (!out) return;
     out[0] = states_fast.load(std::memory_order_relaxed);

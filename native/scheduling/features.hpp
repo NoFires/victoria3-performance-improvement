@@ -1,10 +1,20 @@
 #pragma once
 
 #include <cstdint>
+#ifdef V3_PROFILE
+#include <atomic>
+#endif
 
 // Stable selection bits for comparisons of individual 1.15.3 engine paths.
 // These select implementations, never the number of game workers.
 namespace v3::feature {
+#ifdef V3_PROFILE
+inline std::atomic<unsigned> schedule_mode{};
+inline bool combined_schedule() noexcept {
+    return schedule_mode.load(std::memory_order_relaxed) == 3;
+}
+#endif
+
 constexpr uint64_t batch = 3; // 1 observes, 2 coalesces, 3 considers the shared ring.
 constexpr uint64_t wait = 4;
 constexpr uint64_t pool = 8;
