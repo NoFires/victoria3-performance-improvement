@@ -32,6 +32,23 @@ static HANDLE create_helper(LPSECURITY_ATTRIBUTES sa, SIZE_T stack, LPTHREAD_STA
 
 static thread_local bool caller;
 static bool missing_tls;
+static thread_local HANDLE signal_on_wait, signal_on_done;
+
+static BOOL test_sleep(PCONDITION_VARIABLE cv, PSRWLOCK lock, DWORD ms, ULONG flags) {
+    if (signal_on_wait) {
+        assert(SetEvent(signal_on_wait));
+        signal_on_wait = nullptr;
+    }
+    return SleepConditionVariableSRW(cv, lock, ms, flags);
+}
+
+static void test_wake_all(PCONDITION_VARIABLE cv) {
+    WakeAllConditionVariable(cv);
+    if (signal_on_done) {
+        assert(SetEvent(signal_on_done));
+        signal_on_done = nullptr;
+    }
+}
 
 inline unsigned char* test_tls_block() noexcept {
     static thread_local unsigned char tls[0x8700];
@@ -51,7 +68,11 @@ static BOOL test_counter(LARGE_INTEGER* out) {
 #define V3_CNPM_POOL_TEST
 #define CreateThread create_helper
 #define QueryPerformanceCounter test_counter
+#define SleepConditionVariableSRW test_sleep
+#define WakeAllConditionVariable test_wake_all
 #include "cnpm_fast.cpp"
+#undef WakeAllConditionVariable
+#undef SleepConditionVariableSRW
 #undef QueryPerformanceCounter
 #undef CreateThread
 
@@ -71,10 +92,12 @@ struct Pop {
 WorkerPool* active_pool;
 HANDLE offloaded, caller_started;
 HANDLE stalled, rescued;
-bool stall_caller;
+bool stall_caller, hold_until_join;
+unsigned long long expected_prefix;
 unsigned generation;
 std::atomic<unsigned> participants;
-constexpr std::int64_t wealth[]{120000, 30000}, strength = 70000;
+constexpr std::int64_t wealth[]{120000, 30000};
+std::int64_t strength = 70000;
 
 std::uint8_t WINAPI can_pol(void* p) {
     static thread_local unsigned seen;
@@ -92,12 +115,15 @@ std::uint8_t WINAPI can_pol(void* p) {
             if (caller == stall_caller) {
                 assert(SetEvent(stalled));
                 assert(WaitForSingleObject(rescued, 5000) == WAIT_OBJECT_0);
+                if (hold_until_join && !caller) assert(pool_stats.early_partials == expected_prefix);
             } else assert(WaitForSingleObject(stalled, 5000) == WAIT_OBJECT_0);
         }
     }
     if (stalled && load_u<std::int32_t>(static_cast<Pop*>(p)->data + 0x50) == (stall_caller ? 5 : 69)) {
         assert(caller != stall_caller);
-        assert(SetEvent(rescued));
+        if (!hold_until_join) assert(SetEvent(rescued));
+        else if (caller) signal_on_wait = rescued;
+        else signal_on_done = rescued;
     }
     assert(!static_cast<Pop*>(p)->visited.exchange(true));
     return 1;
@@ -140,15 +166,18 @@ void check(unsigned mode, unsigned n, unsigned expected = 0, bool heavy = false,
     }
     assert(got.d_pop == ref.d_pop && got.d_wealth == ref.d_wealth && got.d_pol == ref.d_pol);
     assert(got.n_pop == ref.n_pop && got.n_wealth == ref.n_wealth && got.n_pol == ref.n_pol);
+    if (hold_until_join) assert(got.d_pol == INT64_MIN);
     assert(participants > 0 && participants <= requested);
     if (expected) assert(participants == expected);
     else if (missing_tls) assert(participants == 1);
     else if (mode < 2) assert(participants == (mode == 0 ? 2u : requested));
 }
 
-void check_assistance() {
+void check_assistance(bool hold = false) {
     // Two queues, four blocks each, four slices of four rows per block.
-    // Stall one owner's first row until the other starts its second slice.
+    // On the second pass, delay rescue to the caller's sleep or the helper's final wake.
+    hold_until_join = hold;
+    if (hold) strength = INT64_C(1) << 56;
     for (bool block_caller : {false, true}) {
         stall_caller = block_caller;
         stalled = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -157,13 +186,23 @@ void check_assistance() {
         const auto before = pool_stats.assisted.load();
         const auto from_caller = pool_stats.caller_assisted.load();
         const auto splits = pool_stats.split.load();
+        const auto early = pool_stats.early_batches.load();
+        const auto skipped = pool_stats.join_skips.load();
+        expected_prefix = pool_stats.early_partials.load() + (block_caller ? 0 : 16);
         check(3, 128, 2, true);
+        if (hold) {
+            assert(pool_stats.early_batches == early + !block_caller);
+            assert(pool_stats.early_partials == expected_prefix);
+            assert(pool_stats.join_skips == skipped + block_caller);
+        }
         assert(pool_stats.assisted.load() > before && pool_stats.split.load() == splits + 8);
         assert((pool_stats.caller_assisted.load() > from_caller) == !block_caller);
         CloseHandle(stalled);
         CloseHandle(rescued);
         stalled = rescued = nullptr;
     }
+    strength = 70000;
+    hold_until_join = false;
 }
 
 void check_selection() {
@@ -193,7 +232,7 @@ int main() {
         return load_u<std::int32_t>(static_cast<Pop*>(p)->data + 0x50);
     };
     native_pop_wealth = [](void*) { return wealth; };
-    native_pop_pol_str = [](void*) { return &strength; };
+    native_pop_pol_str = [](void*) -> const std::int64_t* { return &strength; };
     native_calc_support = [](void*, std::int64_t* out, void* p, void*, std::int32_t id, void**, void*, void*) {
         assert(static_cast<Pop*>(p)->support_calls++ == static_cast<unsigned>(id));
         *out = 100000;
@@ -235,6 +274,7 @@ int main() {
             const auto skipped = pool_stats.skipped.load();
             check(mode, 64, 1);
             assert(pool_stats.skipped.load() == skipped + 1);
+            assert(!pool_stats.join_skips && !pool_stats.early_batches);
             assert(SetEvent(gate));
         } else check(mode, 64);
         check(mode, 256);
@@ -260,11 +300,13 @@ int main() {
             check(mode, 513, 0, false, 3);
             check(mode, 513, 0, false, 12);
             assert(pool_stats.assigned.load() == assigned + 12 + 3 + 12);
-            check_assistance();
+            check_assistance(true);
         }
         for (unsigned i = 0; i < 64; ++i) {
             missing_tls = mode && i % 4 == 2;
+            const auto early = pool_stats.early_batches.load();
             check(mode, i % 2 ? 97u : 513u, 0, (i & 4) != 0);
+            if (missing_tls) assert(pool_stats.early_batches == early);
         }
         assert((pool_stats.stolen.load() > 0) == (mode == 3));
         if (mode != 3) assert(!pool_stats.feedback_samples && !pool_stats.feedback_rejected);
@@ -278,6 +320,7 @@ int main() {
     assert(std::strstr(buf, "weighted=36 ") && std::strstr(buf, "caller_assisted="));
     assert(std::strstr(buf, "last_budget=") && !std::strstr(buf, "last_budget=0"));
     assert(std::strstr(buf, "feedback_samples=") && std::strstr(buf, "feedback_splits="));
+    assert(std::strstr(buf, "early_partials=") && std::strstr(buf, "join_skips="));
     assert(pool_summary(buf, 4) == 0 && !buf[0]);
     std::puts("PASS CNPM worker growth, weighted nested ranges, two-way assistance, TLS and exact reduction");
 }

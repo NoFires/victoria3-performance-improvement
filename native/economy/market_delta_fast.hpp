@@ -4,6 +4,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#ifdef V3_PROFILE
+#include "../scheduling/session_reset.hpp"
+#endif
 
 namespace v3::market_delta_fast {
 
@@ -200,13 +203,137 @@ struct NeedDeltaOut {
     std::int64_t sum_new_raw;         // +0x28
 };
 
+#ifdef V3_PROFILE
+struct NeedHistory {
+    struct Input {
+        std::int64_t orig, state, delta;
+        std::int32_t index;
+        std::int16_t price;
+        bool operator==(const Input&) const = default;
+    };
+    struct Limits {
+        std::int64_t max, min, weight;
+        bool operator==(const Limits&) const = default;
+    };
+    static_assert(sizeof(Limits) == 24);
+    struct Row {
+        Input input;
+        std::int64_t orig, next;
+        Limits limits;
+        std::int64_t orig_clamped, next_clamped;
+    };
+    static constexpr int capacity = 16;
+    Row rows[capacity];
+    std::uint64_t session, orig_sum, next_sum;
+    std::int64_t divisor;
+    int count;
+    unsigned fixed_mask;
+};
+static_assert(sizeof(NeedHistory) <= 1536);
+#endif
+
 struct ScratchBuf {
     std::int64_t orig_w[kTlsScratchCap];
     std::int64_t new_w[kTlsScratchCap];
 #ifdef V3_PROFILE
     std::uint64_t sparse[4]{}; // Unchanged, one change, multiple changes, fixed-clamp rows.
+    std::uint64_t incremental[5]{};
+    NeedHistory history{};
 #endif
 };
+
+#ifdef V3_PROFILE
+// The target is matched against the current row on every pass. No game pointers survive a call.
+inline bool eval_previous_need(NeedDeltaOut* out, const unsigned char* good,
+                               const unsigned char* entries, int count, int previous_count,
+                               int goods_count, const MapView& orig, const MapView& state,
+                               const MapView& delta, std::int64_t divisor, ScratchBuf& scratch) noexcept {
+    auto& h = scratch.history;
+    const auto session = session_reset::generation();
+    const bool warm = previous_count == count && h.session == session && h.divisor == divisor;
+    std::uint64_t orig_sum = warm ? h.orig_sum : 0;
+    std::uint64_t next_sum = warm ? h.next_sum : 0;
+    unsigned reused = 0, changes = 0;
+    for (int i = 0; i < count; ++i) {
+        const auto* sub = load_pod<const unsigned char*>(entries + i * 0x28 + 0x20);
+        if (!sub) return false;
+        const auto g = load_pod<std::int32_t>(sub + 0x10);
+        const bool valid = g >= 0 && g < goods_count;
+        const NeedHistory::Input input{valid ? orig.get_checked(g) : 0, valid ? state.get_checked(g) : 0,
+                                       valid ? delta.get_checked(g) : 0, g, load_pod<std::int16_t>(sub + 0x44)};
+        auto& row = h.rows[i];
+        if (warm && row.input == input) {
+            reused |= 1u << i;
+        } else {
+            if (warm) {
+                orig_sum -= static_cast<std::uint64_t>(row.orig);
+                next_sum -= static_cast<std::uint64_t>(row.next);
+            }
+            row.input = input;
+            const auto term = input.state == 0 && divisor != 0 ? 0 : fixed_div_100k(input.state, divisor);
+            const auto diff = static_cast<std::uint64_t>(input.orig) - static_cast<std::uint64_t>(term);
+            const auto weight = [&](std::uint64_t v) {
+                const auto p = price_product(static_cast<std::int64_t>(v), input.price);
+                return p > 0 ? p : 0;
+            };
+            row.orig = weight(diff);
+            row.next = input.delta ? weight(diff + static_cast<std::uint64_t>(input.delta)) : row.orig;
+            orig_sum += static_cast<std::uint64_t>(row.orig);
+            next_sum += static_cast<std::uint64_t>(row.next);
+        }
+        changes += row.orig != row.next;
+    }
+    const bool same_sums = warm && orig_sum == h.orig_sum && next_sum == h.next_sum;
+    const auto so = static_cast<std::int64_t>(orig_sum);
+    const auto sn = static_cast<std::int64_t>(next_sum);
+    std::uint64_t to = 0, tn = 0, co = 0, cn = 0;
+    unsigned normalized = 0, fixed_mask = 0;
+    if (so > 0 && sn > 0) {
+        for (int i = 0; i < count; ++i) {
+            const auto* entry = entries + i * 0x28;
+            const auto limits = load_pod<NeedHistory::Limits>(entry + 8);
+            auto& row = h.rows[i];
+            if (same_sums && (reused & (1u << i)) && row.limits == limits) {
+                ++normalized;
+                fixed_mask |= h.fixed_mask & (1u << i);
+            } else {
+                row.limits = limits;
+                const auto lo = fixed_mul_100k(limits.weight, limits.min);
+                const auto hi = fixed_mul_100k(limits.weight, limits.max);
+                if (lo == hi) fixed_mask |= 1u << i;
+                const auto scale = [&](std::int64_t w, std::int64_t sum) {
+                    if (lo == hi) return lo;
+                    return clamp_exact(w ? fixed_mul_100k(fixed_div_100k(w, sum), limits.weight) : 0, lo, hi);
+                };
+                row.orig_clamped = scale(row.orig, so);
+                row.next_clamped = so == sn && row.orig == row.next ? row.orig_clamped : scale(row.next, sn);
+            }
+            co += static_cast<std::uint64_t>(row.orig_clamped);
+            cn += static_cast<std::uint64_t>(row.next_clamped);
+            if (load_pod<const unsigned char*>(entry + 0x20) == good) {
+                to += static_cast<std::uint64_t>(row.orig_clamped);
+                tn += static_cast<std::uint64_t>(row.next_clamped);
+            }
+        }
+    }
+    if (session != session_reset::generation()) return false;
+    h.session = session;
+    h.count = count;
+    h.divisor = divisor;
+    h.orig_sum = orig_sum;
+    h.next_sum = next_sum;
+    h.fixed_mask = fixed_mask;
+    ++scratch.sparse[changes < 2 ? changes : 2];
+    scratch.sparse[3] += __builtin_popcount(fixed_mask);
+    ++scratch.incremental[0];
+    scratch.incremental[1] += __builtin_popcount(reused);
+    scratch.incremental[2] += normalized;
+    scratch.incremental[3] += warm && !same_sums && so > 0 && sn > 0;
+    *out = {static_cast<std::int64_t>(to), static_cast<std::int64_t>(tn),
+            static_cast<std::int64_t>(co), static_cast<std::int64_t>(cn), so, sn};
+    return true;
+}
+#endif
 
 // Pure zero-alloc exact replica of 0x10434d0(out, good, need, delta, orig, state_s).
 // Eliminates CGoodsMap copy + 0x148b030 merge + 2 heap arrays + 4*N 0x1489980 calls
@@ -224,6 +351,12 @@ inline bool eval_10434d0_fast(NeedDeltaOut* out,
                               ScratchBuf* tls_scratch) noexcept {
 #ifndef V3_PROFILE
     static_assert(!Sparse);
+#else
+    int previous_count = 0;
+    if (Sparse && tls_scratch) {
+        previous_count = tls_scratch->history.count;
+        tls_scratch->history.count = 0; // Failed or interrupted calls cannot publish partially updated rows.
+    }
 #endif
     if (!out || !good || !need || !delta || !orig || !state_s || !goods_mgr) {
         return false;
@@ -263,6 +396,12 @@ inline bool eval_10434d0_fast(NeedDeltaOut* out,
         !load_map_view(delta, delta_view)) {
         return false;
     }
+
+#ifdef V3_PROFILE
+    if (Sparse && tls_scratch && count <= NeedHistory::capacity)
+        return eval_previous_need(out, good, need_arr, count, previous_count, goods_count,
+                                  orig_view, state_view, delta_view, global_div, *tls_scratch);
+#endif
 
     std::int64_t stack_orig[kStackScratchCap];
     std::int64_t stack_new[kStackScratchCap];
@@ -350,7 +489,10 @@ inline bool eval_10434d0_fast(NeedDeltaOut* out,
     if constexpr (Sparse) {
         sum_new_raw += sum_orig_raw;
 #ifdef V3_PROFILE
-        if (tls_scratch) ++tls_scratch->sparse[!any_changed ? 0 : (dense_start == count ? 1 : 2)];
+        if (tls_scratch) {
+            ++tls_scratch->incremental[4];
+            ++tls_scratch->sparse[!any_changed ? 0 : (dense_start == count ? 1 : 2)];
+        }
 #endif
     }
     const std::int64_t s_orig = static_cast<std::int64_t>(sum_orig_raw);

@@ -69,7 +69,9 @@ struct alignas(64) Cursor {
 };
 struct alignas(64) Partial {
     Accum6 sum{};
+    std::atomic<bool> ready{};
 };
+static_assert(sizeof(Partial) == 64);
 using feature::schedule_mode;
 std::atomic<bool> trace_pool{};
 struct PoolStats {
@@ -77,7 +79,8 @@ struct PoolStats {
     std::atomic<unsigned long long> batches{}, rows{}, requested{}, assigned{}, blocks{},
         helper_blocks{}, small_helper_blocks{}, stolen{}, skipped{}, wait_ticks{},
         weighted{}, split{}, assisted{}, caller_assisted{},
-        feedback_samples{}, feedback_splits{}, feedback_rejected{}, batch_ticks{}, tail_ticks{};
+        feedback_samples{}, feedback_splits{}, feedback_rejected{}, batch_ticks{}, tail_ticks{},
+        early_batches{}, early_partials{}, join_skips{};
 } pool_stats;
 thread_local bool in_eval = false;
 struct EvalGuard {
@@ -202,6 +205,9 @@ struct WorkItem {
 class WorkerPool {
 public:
     WorkerPool() noexcept {
+#ifdef V3_CNPM_POOL_TEST
+        job_.generation = UINT32_MAX - 1; // Force generation wrap on the second dispatch.
+#endif
         InitializeSRWLock(&lock_);
         InitializeConditionVariable(&work_cv_);
         InitializeConditionVariable(&done_cv_);
@@ -300,24 +306,49 @@ public:
         exec_chunk(0, false);
 
 #ifdef V3_PROFILE
+        const unsigned count = blocks * job_.slices;
+        unsigned merged = 0;
+        auto merge = [&](Partial& part) {
+            out.add(part.sum);
+            if (mode == 3) part.ready.store(false, std::memory_order_relaxed);
+        };
+        // Consume the published prefix once. The first gap still requires the lifetime join.
+        if (mode == 3 && job_.remaining.load(std::memory_order_acquire) && begin.QuadPart > 0 &&
+            session == session_reset::generation() &&
+            (!image || !__atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE))) {
+            while (merged < count && job_.partials[merged].ready.load(std::memory_order_acquire))
+                merge(job_.partials[merged++]);
+            if (merged && merged < count) {
+                pool_stats.early_batches.fetch_add(1, std::memory_order_relaxed);
+                pool_stats.early_partials.fetch_add(merged, std::memory_order_relaxed);
+            }
+        }
+        // Before closing admission, zero means all w-1 slots completed. Any late entrant
+        // would receive tid == w, so leave open untouched until the next locked dispatch.
+        const bool joined = mode == 3 && job_.remaining.load(std::memory_order_acquire) == 0;
         if (trace) QueryPerformanceCounter(&start);
+#else
+        constexpr bool joined = false;
 #endif
-        AcquireSRWLockExclusive(&lock_);
+        if (!joined) {
+            AcquireSRWLockExclusive(&lock_);
 #ifdef V3_PROFILE
-        // All ranges are claimed. Late helpers must never dereference this batch.
-        if (job_.queues) {
-            job_.open = false;
-            job_.remaining.fetch_sub(w - 1 - job_.admitted, std::memory_order_acq_rel);
-        }
+            if (job_.queues) {
+                job_.open = false;
+                const auto skipped = w - 1 - job_.admitted;
+                if (skipped) job_.remaining.fetch_sub(skipped, std::memory_order_acq_rel);
+            }
 #endif
-        while (job_.remaining.load(std::memory_order_acquire) != 0) {
-            SleepConditionVariableSRW(&done_cv_, &lock_, INFINITE, 0);
+            while (job_.remaining.load(std::memory_order_acquire) != 0) {
+                SleepConditionVariableSRW(&done_cv_, &lock_, INFINITE, 0);
+            }
+            ReleaseSRWLockExclusive(&lock_);
         }
-        ReleaseSRWLockExclusive(&lock_);
 
 #ifdef V3_PROFILE
         if (trace) {
             QueryPerformanceCounter(&end);
+            if (joined) pool_stats.join_skips.fetch_add(1, std::memory_order_relaxed);
             pool_stats.batches.fetch_add(1, std::memory_order_relaxed);
             pool_stats.rows.fetch_add(n, std::memory_order_relaxed);
             pool_stats.requested.fetch_add(total_workers, std::memory_order_relaxed);
@@ -332,7 +363,7 @@ public:
             for (unsigned i = 1; i < w; ++i)
                 if (job_.retry[i]) exec_chunk(i, false);
         }
-        for (unsigned i = 0; i < blocks * job_.slices; ++i) out.add(job_.partials[i].sum);
+        for (; merged < count; ++merged) merge(job_.partials[merged]);
         if (history) {
             LARGE_INTEGER finish{};
             bool valid = QueryPerformanceCounter(&finish) && begin.QuadPart > 0 &&
@@ -394,6 +425,7 @@ private:
             for (std::size_t i = begin; i < end; ++i) eval_pop_hoisted(acc, pops[i], hc);
 #ifdef V3_PROFILE
             job_.partials[block].sum = acc;
+            if (job_.queues > 1) job_.partials[block].ready.store(true, std::memory_order_release);
 #else
             job_.partials[block] = acc;
 #endif
@@ -866,14 +898,16 @@ std::size_t pool_summary(char* buf, std::size_t cap) {
         "[diag_cnpm_pool] mode=%u batches=%llu rows=%llu requested=%llu assigned=%llu blocks=%llu "
         "helper_blocks=%llu small_helper_blocks=%llu stolen=%llu skipped=%llu wait_ms=%.3f "
         "weighted=%llu split=%llu assisted=%llu caller_assisted=%llu last_budget=%u "
-        "feedback_samples=%llu feedback_splits=%llu feedback_rejected=%llu batch_ms=%.3f tail_ms=%.3f\n",
+        "feedback_samples=%llu feedback_splits=%llu feedback_rejected=%llu batch_ms=%.3f tail_ms=%.3f "
+        "early_batches=%llu early_partials=%llu join_skips=%llu\n",
         schedule_mode.load(), s.batches.load(), s.rows.load(), s.requested.load(), s.assigned.load(),
         s.blocks.load(), s.helper_blocks.load(), s.small_helper_blocks.load(), s.stolen.load(), s.skipped.load(),
         hz.QuadPart ? 1000.0 * s.wait_ticks.load() / hz.QuadPart : 0.0,
         s.weighted.load(), s.split.load(), s.assisted.load(), s.caller_assisted.load(), s.last_budget.load(),
         s.feedback_samples.load(), s.feedback_splits.load(), s.feedback_rejected.load(),
         hz.QuadPart ? 1000.0 * s.batch_ticks.load() / hz.QuadPart : 0.0,
-        hz.QuadPart ? 1000.0 * s.tail_ticks.load() / hz.QuadPart : 0.0);
+        hz.QuadPart ? 1000.0 * s.tail_ticks.load() / hz.QuadPart : 0.0,
+        s.early_batches.load(), s.early_partials.load(), s.join_skips.load());
     if (n >= 0 && static_cast<std::size_t>(n) < cap) return static_cast<std::size_t>(n);
     buf[0] = '\0';
     return 0;

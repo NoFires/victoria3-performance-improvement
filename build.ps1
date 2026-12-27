@@ -39,6 +39,9 @@ if ($TaskTiming) {
     Build-Target native/profiling/schedule_trace_test.cpp @traceFlags -o .local/schedule_trace_test.exe
     & .local\schedule_trace_test.exe
     if ($LASTEXITCODE -ne 0) { throw "Schedule trace test failed" }
+    Build-Target native/scheduling/dependency_join_test.cpp @traceFlags -I "$mh\include" -o .local/dependency_join_test.exe
+    & .local\dependency_join_test.exe
+    if ($LASTEXITCODE -ne 0) { throw "Dependency join test failed" }
     Build-Target native/memory/join_deflate_test.cpp native/memory/join_deflate.cpp @traceFlags -I "$mh\include" -lcrypt32 -o .local/join_deflate_test.exe
     & .local\join_deflate_test.exe
     if ($LASTEXITCODE -ne 0) { throw "Join compression test failed" }
@@ -61,7 +64,7 @@ if ($TaskTiming) {
                      'native/profiling/dispatch.cpp', 'native/profiling/search.cpp',
                      'native/profiling/calls.cpp', 'native/profiling/stages.cpp',
                      'native/profiling/ai.cpp', 'native/profiling/opt_probe.cpp',
-                     'native/profiling/wall_profile.cpp',
+                     'native/profiling/wall_profile.cpp', 'native/scheduling/dependency_join.cpp',
                      'native/ai/updateai_commit_probe.cpp', 'native/scheduling/join_transfer.cpp', '-lcrypt32')
 } else {
     Build-Target native/memory/join_rebuild_test.cpp -I "$mh\include" -o .local/join_rebuild_test.exe

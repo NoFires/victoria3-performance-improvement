@@ -532,6 +532,91 @@ void test_10434d0_exact_and_edges() {
 }
 
 #ifdef V3_PROFILE
+void test_incremental_weights() {
+    std::vector<FakeGood> goods(4);
+    FakeGoodsMap orig, state, delta;
+    orig.init_alloc(4);
+    state.init_alloc(4);
+    delta.init_alloc(4);
+    FakeNeed need;
+    need.entries.resize(4);
+    for (int i = 0; i < 4; ++i) {
+        goods[i].init(i, 1);
+        orig.set_entry(i, 100000);
+        need.entries[i].init(100000, 0, 100000, goods[i == 3 ? 2 : i].raw);
+    }
+    FakeGoodsMgr mgr;
+    mgr.init(goods);
+    ScratchBuf scratch{};
+    std::int64_t divisor = 100000;
+    const auto check = [&](int target = 2) {
+        need.finalize();
+        NeedDeltaOut out{};
+        const auto* good = goods[target].raw;
+        assert(eval_10434d0_fast<true>(&out, good, need.raw, delta.raw, orig.raw, state.raw,
+                                      mgr.raw, divisor, &scratch));
+        assert_out_eq(out, oracle_10434d0(good, need, delta, orig, state, 4, divisor));
+        return out;
+    };
+    const auto both = check();
+    assert(scratch.incremental[0] == 1 && scratch.incremental[1] == 0);
+    FakeGood alias;
+    alias.init(2, 1);
+    need.entries[3].init(100000, 0, 100000, alias.raw);
+    assert(check().target_orig_clamped * 2 == both.target_orig_clamped);
+    assert(scratch.incremental[1] == 4 && scratch.incremental[2] == 4);
+    delta.set_entry(1, 10000);
+    check();
+    assert(scratch.incremental[1] == 7 && scratch.incremental[2] == 4 && scratch.incremental[3] == 1);
+    need.entries[2].init(30000, 30000, 100000, goods[2].raw);
+    check();
+    assert(scratch.incremental[1] == 11 && scratch.incremental[2] == 7);
+    std::swap(need.entries[0], need.entries[1]);
+    check(1);
+    assert(scratch.incremental[1] == 13 && scratch.incremental[2] == 9);
+    assert(scratch.sparse[3] == 2);
+    ++v3::session_reset::g_session_gen;
+    check();
+    assert(scratch.incremental[1] == 13 && scratch.incremental[2] == 9);
+    orig.set_entry(0, std::numeric_limits<std::int64_t>::max());
+    assert(check().sum_orig_raw < 0);
+    orig.set_entry(0, 100000);
+    assert(check().sum_orig_raw == 400000);
+    need.entries[3].init(0, 0, 0, nullptr);
+    NeedDeltaOut invalid{};
+    assert(!eval_10434d0_fast<true>(&invalid, goods[0].raw, need.raw, delta.raw, orig.raw, state.raw,
+                                   mgr.raw, divisor, &scratch));
+    assert(scratch.history.count == 0);
+    need.entries[3] = need.entries[1];
+    need.entries.resize(NeedHistory::capacity, need.entries[3]);
+    check();
+    assert(scratch.history.count == NeedHistory::capacity);
+    need.entries.push_back(need.entries[0]);
+    check();
+    assert(scratch.history.count == 0 && scratch.incremental[4] == 1);
+    need.entries.pop_back();
+
+    std::mt19937_64 rng(0x10434d0);
+    for (int i = 0; i < 2000; ++i) {
+        const auto g = static_cast<int>(rng() % 4);
+        const auto j = rng() % need.entries.size();
+        const auto value = static_cast<std::int64_t>(rng());
+        switch (i % 10) {
+            case 0: orig.set_entry(g, value); break;
+            case 1: state.set_entry(g, value); break;
+            case 2: delta.set_entry(g, value); break;
+            case 3: divisor = (rng() & 1) ? value : 0; break;
+            case 4: goods[g].init(g, static_cast<std::int16_t>(value)); break;
+            case 5: need.entries[j].init(100000, value, 200000, goods[g].raw); break;
+            case 6: std::swap(need.entries[j], need.entries[g]); break;
+            case 7: need.entries[j] = need.entries[g]; break;
+            case 8: ++v3::session_reset::g_session_gen; break;
+            default: break;
+        }
+        check(g);
+    }
+}
+
 void test_sparse_weights() {
     std::vector<FakeGood> goods(3);
     for (int i = 0; i < 3; ++i) goods[i].init(i, 1);
@@ -946,6 +1031,7 @@ int main() {
     test_10434d0_exact_and_edges();
 #ifdef V3_PROFILE
     test_sparse_weights();
+    test_incremental_weights();
 #endif
     test_10434d0_fallbacks();
     test_c89450_fast();

@@ -95,6 +95,7 @@ void stats(unsigned long long*);
 #ifdef V3_PROFILE
 unsigned long long schedule_changes() noexcept;
 void sparse_stats(unsigned long long*) noexcept;
+void incremental_stats(unsigned long long*) noexcept;
 #endif
 }
 namespace v3::supply_astar_fast {
@@ -126,6 +127,10 @@ void search_stats(unsigned long long*);
 bool prepare_opt_probe(unsigned char*, uint64_t);
 namespace v3::wall_profile {
 bool prepare(unsigned char*, bool, bool, uint64_t);
+}
+namespace v3::dependency_join {
+bool prepare(unsigned char*);
+void stats(unsigned long long*) noexcept;
 }
 #endif
 extern "C" __declspec(dllimport) BOOL WINAPI V3OpenTaskPool();
@@ -282,6 +287,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_mp_resync_guard";
 #ifdef V3_PROFILE
     v3::mp_unlock::init(mode, record != FALSE);
+    if (!failed_module && feature::combined_schedule() && !v3::dependency_join::prepare(image))
+        failed_module = "prepare_dependency_join";
     if (!failed_module && !prepare_search(image, low_mode)) failed_module = "prepare_search";
     if (!failed_module && (mode & feature::timing) && !prepare_profile(image, low_mode)) failed_module = "prepare_profile";
     if (!failed_module && (mode & feature::opt_probe) && !prepare_opt_probe(image, mode)) failed_module = "prepare_opt_probe";
@@ -482,16 +489,22 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
     n += v3::cnpm_fast::pool_summary(buf + n, cap - n);
     n += v3::schedule_trace::format(buf + n, cap - n);
     if (v3::feature::combined_schedule()) {
-        unsigned long long search[3]{}, sparse[4]{};
+        unsigned long long search[3]{}, sparse[4]{}, incremental[5]{}, groups[4]{};
         search_stats(search);
         v3::market_delta_fast::sparse_stats(sparse);
+        v3::market_delta_fast::incremental_stats(incremental);
+        v3::dependency_join::stats(groups);
         wrote = std::snprintf(buf + n, cap - n,
             "[diag_schedule] range_changes=%llu sorted_skips=%llu empty_retries=%llu "
             "order_reuses=%llu direct_prices=%llu sparse_zero=%llu sparse_one=%llu "
-            "sparse_many=%llu equal_limits=%llu supply_reuses=%llu\n",
+            "sparse_many=%llu equal_limits=%llu supply_reuses=%llu "
+            "history_batches=%llu weight_reuses=%llu norm_reuses=%llu renormalized=%llu oversized=%llu "
+            "paired_groups=%llu sibling_claims=%llu ready_groups=%llu ready_handles=%llu\n",
             v3::growth::schedule_changes(), v3::migration_commit::schedule_skips(), search[0],
             v3::migration_commit::schedule_reuses(), v3::market_delta_fast::schedule_changes(),
-            sparse[0], sparse[1], sparse[2], sparse[3], v3::supply_astar_fast::schedule_reuses());
+            sparse[0], sparse[1], sparse[2], sparse[3], v3::supply_astar_fast::schedule_reuses(),
+            incremental[0], incremental[1], incremental[2], incremental[3], incremental[4],
+            groups[0], groups[1], groups[2], groups[3]);
         if (wrote < 0 || static_cast<size_t>(wrote) >= cap - n) {
             buf[n] = '\0';
             return n;

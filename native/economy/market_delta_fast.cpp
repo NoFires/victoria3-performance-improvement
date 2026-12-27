@@ -64,6 +64,7 @@ thread_local PriceHits tl_price_hits{};
 #ifdef V3_PROFILE
 alignas(64) std::atomic<unsigned long long> direct_prices{};
 alignas(64) std::atomic<unsigned long long> sparse_totals[4]{};
+alignas(64) std::atomic<unsigned long long> incremental_totals[5]{};
 #endif
 
 template <std::size_t N>
@@ -92,6 +93,7 @@ NeedDeltaOut* WINAPI on_10434d0(NeedDeltaOut* out,
 #ifdef V3_PROFILE
     const bool sparse = !mp_flag && feature::combined_schedule();
     if (sparse) eval = &eval_10434d0_fast<true>;
+    else if (mp_flag) tl_scratch.history.count = 0;
 #endif
     if (v3::mp_unlock::enabled_for_role(v3::mp_unlock::kUnlockMarketDelta, mp_flag)) {
         mp_flag = 0;
@@ -109,6 +111,11 @@ NeedDeltaOut* WINAPI on_10434d0(NeedDeltaOut* out,
                     if (tl_scratch.sparse[i])
                         sparse_totals[i].fetch_add(tl_scratch.sparse[i], std::memory_order_relaxed);
                     tl_scratch.sparse[i] = 0;
+                }
+                for (unsigned i = 0; i < 5; ++i) {
+                    if (tl_scratch.incremental[i])
+                        incremental_totals[i].fetch_add(tl_scratch.incremental[i], std::memory_order_relaxed);
+                    tl_scratch.incremental[i] = 0;
                 }
             }
 #endif
@@ -233,6 +240,11 @@ void stats(unsigned long long* out) {
 }
 
 #ifdef V3_PROFILE
+void incremental_stats(unsigned long long* out) noexcept {
+    if (!out) return;
+    for (unsigned i = 0; i < 5; ++i) out[i] = incremental_totals[i].load(std::memory_order_relaxed);
+}
+
 void sparse_stats(unsigned long long* out) noexcept {
     if (!out) return;
     for (unsigned i = 0; i < 4; ++i) out[i] = sparse_totals[i].load(std::memory_order_relaxed);
