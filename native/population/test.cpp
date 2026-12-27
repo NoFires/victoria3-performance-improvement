@@ -54,8 +54,13 @@ int main() {
     HANDLE process = GetCurrentProcess();
     assert(GetProcessAffinityMask(process, &mask, &system));
     if (mask) {
-        const auto expected = std::min(8, std::popcount(mask));
-        verify(32768, std::min(4, std::popcount(mask)));
+        const auto available = std::popcount(mask);
+        const auto expected = std::min(8, available);
+        verify(3 * 4096, 1);
+        verify(3 * 4096 + 1, std::min(2, available));
+        verify(7 * 4096, std::min(3, available));
+        verify(7 * 4096 + 1, std::min(4, available));
+        verify(32768, std::min(4, available));
         verify(input.size(), expected);
         assert(SetProcessAffinityMask(process, mask & -mask));
         verify(input.size(), 1);
@@ -65,7 +70,7 @@ int main() {
     verify(1, 1);
     v3_population_destroy(automatic);
 
-    for (uint32_t threads : {1u, 4u}) {
+    for (uint32_t threads : {1u, 2u, 4u}) {
         auto* batch = v3_population_create(threads);
         assert(batch && thread_count() == initial);
         std::vector<V3Pop> rows(32768, {0, 2, 3, 1});

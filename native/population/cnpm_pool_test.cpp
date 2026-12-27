@@ -1,3 +1,6 @@
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -90,7 +93,7 @@ std::uint8_t WINAPI can_pol(void* p) {
     return 1;
 }
 
-void check(unsigned mode, unsigned n, unsigned expected = 0, bool heavy = false) {
+void check(unsigned mode, unsigned n, unsigned expected = 0, bool heavy = false, unsigned hw = 8) {
     static Pop rows[513]{};
     static unsigned char type[0x41]{};
     void* pops[513];
@@ -115,7 +118,7 @@ void check(unsigned mode, unsigned n, unsigned expected = 0, bool heavy = false)
     snap.prev_ctx = ++generation;
     store_u(test_tls_block() + tls_off_prev_ctx, snap.prev_ctx);
     participants = 0;
-    const unsigned requested = batch_workers(n, stalled ? 2 : 8, hc.other_count);
+    const unsigned requested = batch_workers(n, stalled ? 2 : hw, hc.other_count);
     assert(active_pool->try_acquire());
     assert(active_pool->ensure_started(requested));
     const auto got = active_pool->run(pops, n, hc, snap, requested);
@@ -195,7 +198,17 @@ int main() {
         assert(batch_workers(63, 8, 0) == (mode == 3 ? 2u : 1u));
         assert(batch_workers(96, 8, 0) == 3);
         assert(batch_workers(96, 8, 1) == (mode == 3 ? 6u : 3u));
-        assert(batch_workers(513, 16, 20) == 8);
+        assert(batch_workers(513, 16, 20) == (mode == 3 ? 16u : 8u));
+        if (mode == 3) {
+            assert(batch_workers(4096, 0, 1) == 1);
+            for (unsigned budget : {1u, 2u, 3u, 6u, 12u, 24u, 48u, 64u, 96u}) {
+                assert(batch_workers(4096, budget, 1) == std::min(budget, pool_capacity));
+                assert(batch_workers(96, budget, 0) == std::min(budget, 3u));
+            }
+            assert(hw_thread_count(1) == 1);
+            const unsigned budget = hw_thread_count(512);
+            assert(budget >= 1 && budget <= pool_capacity && budget == pool_stats.last_budget.load());
+        }
         active_pool = new WorkerPool(); // Helpers live until process exit.
         if (mode == 1) {
             creations = 0;
@@ -224,6 +237,12 @@ int main() {
             CloseHandle(offloaded);
             offloaded = nullptr;
             check_assistance();
+            const auto assigned = pool_stats.assigned.load();
+            check(mode, 513, 0, false, 12);
+            check(mode, 513, 0, false, 3);
+            check(mode, 513, 0, false, 12);
+            assert(pool_stats.assigned.load() == assigned + 12 + 3 + 12);
+            check_assistance();
         }
         for (unsigned i = 0; i < 64; ++i) {
             missing_tls = mode && i % 4 == 2;
@@ -234,8 +253,9 @@ int main() {
     char buf[512]{};
     const auto written = pool_summary(buf, sizeof(buf));
     assert(written && written == std::strlen(buf));
-    assert(std::strstr(buf, "[diag_cnpm_pool] mode=3 batches=272 "));
-    assert(std::strstr(buf, "weighted=34 ") && std::strstr(buf, "caller_assisted="));
+    assert(std::strstr(buf, "[diag_cnpm_pool] mode=3 batches=277 "));
+    assert(std::strstr(buf, "weighted=36 ") && std::strstr(buf, "caller_assisted="));
+    assert(std::strstr(buf, "last_budget=") && !std::strstr(buf, "last_budget=0"));
     assert(pool_summary(buf, 4) == 0 && !buf[0]);
     std::puts("PASS CNPM worker growth, weighted nested ranges, two-way assistance, TLS and exact reduction");
 }

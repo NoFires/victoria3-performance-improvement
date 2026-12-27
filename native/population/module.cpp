@@ -17,12 +17,12 @@ struct V3Population {
 
 static size_t automatic_threads(size_t count) {
     const size_t blocks = (count + v3::PopBatch::grain - 1) / v3::PopBatch::grain;
-    if (blocks < v3::PopBatch::min_parallel_blocks) return 1;
+    const size_t budget = blocks / v3::PopBatch::blocks_per_thread;
+    if (budget < 2) return 1;
     DWORD_PTR mask, system;
     if (!GetProcessAffinityMask(GetCurrentProcess(), &mask, &system)) return 1;
     const size_t available = mask ? std::popcount(mask) : GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    // Budget at least two blocks per participant to amortize dispatch.
-    return std::max<size_t>(1, std::min(available, blocks / 2));
+    return std::max<size_t>(1, std::min(available, budget));
 }
 
 V3Population* v3_population_create(uint32_t threads) try {

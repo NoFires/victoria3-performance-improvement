@@ -11,44 +11,8 @@
 #include <map>
 #include <vector>
 
-#ifdef __MINGW32__
-// MinGW 13 ships the import library and record type but omits this declaration.
-extern "C" WINBASEAPI BOOL WINAPI GetSystemCpuSetInformation(
-    PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
-extern "C" WINBASEAPI BOOL WINAPI GetProcessDefaultCpuSets(HANDLE, PULONG, ULONG, PULONG);
-extern "C" WINBASEAPI BOOL WINAPI GetThreadSelectedCpuSets(HANDLE, PULONG, ULONG, PULONG);
-#endif
-
 namespace {
-std::vector<v3::Core> cores;
-
-bool refresh_cores() {
-    static std::vector<BYTE> data;
-    static std::vector<ULONG> ids;
-    const auto process = GetCurrentProcess();
-    ULONG size = 0, count = 0;
-    if (!GetProcessDefaultCpuSets(process, nullptr, 0, &count) && !count) return false;
-    ids.resize(count);
-    if (count && !GetProcessDefaultCpuSets(process, ids.data(), count, &count)) return false;
-    ids.resize(count);
-    GetSystemCpuSetInformation(nullptr, 0, &size, process, 0);
-    if (!size) return false;
-    data.resize(size);
-    if (!GetSystemCpuSetInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(
-            data.data()), size, &size, process, 0)) return false;
-    cores.clear();
-    for (ULONG offset = 0; offset < size;) {
-        if (size - offset < 8) return false;
-        auto* info = reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(data.data() + offset);
-        if (info->Size < 8 || info->Size > size - offset) return false;
-        offset += info->Size;
-        if (info->Type != CpuSetInformation) continue;
-        if (info->Size < sizeof(*info)) return false;
-        if (ids.empty() || std::find(ids.begin(), ids.end(), info->CpuSet.Id) != ids.end())
-            v3::include_cpu(cores, *info);
-    }
-    return !cores.empty();
-}
+v3::CpuSets cpus;
 
 struct Thread {
     HANDLE handle = nullptr;
@@ -67,7 +31,7 @@ struct Thread {
             !GetThreadGroupAffinity(handle, &allowed)) return false;
         PROCESSOR_NUMBER target = current;
         if (!hinted && !GetThreadIdealProcessorEx(handle, &target)) return false;
-        auto* core = v3::choose_core(cores, allowed, target);
+        auto* core = v3::choose_core(cpus.cores, allowed, target);
         if (!core) return false;
         if (!hinted || target.Group != current.Group || target.Number != current.Number) {
             if (!SetThreadIdealProcessorEx(handle, &target, hinted ? nullptr : &original))
@@ -110,13 +74,13 @@ void discover(DWORD caller) {
 extern "C" __declspec(dllexport) void __stdcall V3ScheduleStop() {
     for (auto& [id, t] : threads) t.restore();
     threads.clear();
-    cores.clear();
+    cpus.cores.clear();
     ranked.clear();
     discover_at = 0;
 }
 
 extern "C" __declspec(dllexport) unsigned __stdcall V3ScheduleSample() try {
-    if (!refresh_cores()) {
+    if (!cpus.refresh()) {
         V3ScheduleStop();
         return 0;
     }
@@ -151,7 +115,7 @@ extern "C" __declspec(dllexport) unsigned __stdcall V3ScheduleSample() try {
     });
     unsigned assigned = 0;
     for (auto* t : ranked) {
-        if (assigned < cores.size() && t->place()) ++assigned;
+        if (assigned < cpus.cores.size() && t->place()) ++assigned;
         else t->restore();
     }
     return assigned;

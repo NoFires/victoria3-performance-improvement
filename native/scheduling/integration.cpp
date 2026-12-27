@@ -21,7 +21,15 @@ void check(bool ok, const char* message) {
 }
 
 void topology_test() {
-    std::vector<v3::Core> cores;
+    v3::CpuSets sets;
+    auto& cores = sets.cores;
+    check(sets.allows(53), "unrestricted CPU set");
+    sets.ids = {7, 53};
+    sets.selected = {53, 80};
+    check(!sets.allows(7) && sets.allows(53) && !sets.allows(80), "process and caller CPU sets");
+    sets.ids.clear();
+    check(sets.allows(80) && !sets.allows(7), "thread CPU set");
+    sets.selected.clear();
     SYSTEM_CPU_SET_INFORMATION info{};
     auto& cpu = info.CpuSet;
     cpu.Parked = 1;
@@ -39,6 +47,7 @@ void topology_test() {
     cpu.EfficiencyClass = 1;
     v3::include_cpu(cores, info);
     GROUP_AFFINITY allowed{6, 0, {}};
+    check(sets.budget({3, 0, {}}) == 1 && sets.budget(allowed) == 2, "SMT budget");
     PROCESSOR_NUMBER target{0, 1, 0};
     auto* fast = v3::choose_core(cores, allowed, target);
     check(cores.size() == 2 && fast && target.Number == 2, "SMT or hybrid ordering");
@@ -51,10 +60,14 @@ void topology_test() {
         v3::include_cpu(cores, info);
     }
     allowed = {KAFFINITY{1} << 31, 1, {}};
+    check(sets.budget({~KAFFINITY{0}, 0, {}}) == 64 &&
+          sets.budget({~KAFFINITY{0}, 1, {}}) == 32 &&
+          sets.budget({~KAFFINITY{0}, 2, {}}) == 1, "cross-group budget");
+    check(sets.budget({KAFFINITY{1} << 63 | 1, 0, {}}) == 2, "sparse CPU mask");
     check(cores.size() == 96 && v3::choose_core(cores, allowed, target) &&
           target.Group == 1 && target.Number == 31, "processor group collision");
     allowed.Mask = 0;
-    check(!v3::choose_core(cores, allowed, target), "empty affinity accepted");
+    check(!v3::choose_core(cores, allowed, target) && sets.budget(allowed) == 1, "empty affinity accepted");
     std::puts("PASS simulated SMT, hybrid, parked, reserved, 96 cores in two groups");
 }
 
@@ -146,13 +159,19 @@ int main() try {
     // Sample promptly before Windows can park the chosen core again.
     check(V3ScheduleSample() == 0, "first sample must establish a baseline");
     const auto initial = sample(expected);
+    const unsigned initial_budget = v3::caller_cpu_budget();
+    check(initial_budget && initial_budget <= cores, "budget exceeds physical cores");
     check(cores > 1 ? initial >= 2 : initial == 1, "initial placement failed");
     check(SetProcessAffinityMask(GetCurrentProcess(), single), "cannot narrow process affinity");
     const auto narrow = sample(1);
+    const unsigned narrow_budget = v3::caller_cpu_budget();
+    check(narrow_budget == 1, "pool budget ignores a one-CPU mask");
     check(narrow == 1, "expected one hint under a one-CPU mask");
 
     check(SetProcessAffinityMask(GetCurrentProcess(), test.original), "cannot restore process affinity");
     const auto expanded = sample(expected);
+    const unsigned expanded_budget = v3::caller_cpu_budget();
+    check(expanded_budget && expanded_budget <= cores, "invalid restored budget");
     if (cores > 1) {
         check(expanded >= 2, "scheduler did not expand after mask restoration");
         check(ideal(test.workers[0]) != ideal(test.workers[1]), "workers share a CPU hint");
@@ -162,8 +181,9 @@ int main() try {
     V3ScheduleStop();
     for (HANDLE thread : test.workers)
         check(ideal(thread) == first, "stop did not restore the original hint");
-    std::printf("PASS allowed=%d physical=%u hints=%u/%u/%u restored=yes\n",
-                std::popcount(test.original), cores, initial, narrow, expanded);
+    std::printf("PASS allowed=%d physical=%u hints=%u/%u/%u budget=%u/%u/%u restored=yes\n",
+                std::popcount(test.original), cores, initial, narrow, expanded,
+                initial_budget, narrow_budget, expanded_budget);
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL scheduler: %s\n", e.what());

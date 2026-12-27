@@ -5,6 +5,14 @@
 #include <vector>
 #include <windows.h>
 
+#ifdef __MINGW32__
+// MinGW 13 ships the import library and record type but omits this declaration.
+extern "C" WINBASEAPI BOOL WINAPI GetSystemCpuSetInformation(
+    PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
+extern "C" WINBASEAPI BOOL WINAPI GetProcessDefaultCpuSets(HANDLE, PULONG, ULONG, PULONG);
+extern "C" WINBASEAPI BOOL WINAPI GetThreadSelectedCpuSets(HANDLE, PULONG, ULONG, PULONG);
+#endif
+
 namespace v3 {
 struct Core {
     WORD group;
@@ -25,6 +33,73 @@ inline void include_cpu(std::vector<Core>& cores, const SYSTEM_CPU_SET_INFORMATI
         }
     }
     cores.push_back({c.Group, c.CoreIndex, c.EfficiencyClass, bit});
+}
+
+// The scheduler uses process defaults. A helper pool also respects the
+// caller's narrower selection without changing any Windows placement settings.
+struct CpuSets {
+    std::vector<Core> cores;
+    std::vector<BYTE> data;
+    std::vector<ULONG> ids, selected;
+
+    bool allows(ULONG id) const noexcept {
+        return (ids.empty() || std::find(ids.begin(), ids.end(), id) != ids.end()) &&
+               (selected.empty() || std::find(selected.begin(), selected.end(), id) != selected.end());
+    }
+
+    bool refresh(HANDLE caller = nullptr) {
+        cores.clear();
+        const auto process = GetCurrentProcess();
+        ULONG size = 0, count = 0;
+        if (!GetProcessDefaultCpuSets(process, nullptr, 0, &count) && !count) return false;
+        ids.resize(count);
+        if (count && !GetProcessDefaultCpuSets(process, ids.data(), count, &count)) return false;
+        ids.resize(count);
+        selected.clear();
+        if (caller) {
+            count = 0;
+            if (!GetThreadSelectedCpuSets(caller, nullptr, 0, &count) && !count) return false;
+            selected.resize(count);
+            if (count && !GetThreadSelectedCpuSets(caller, selected.data(), count, &count)) return false;
+            selected.resize(count);
+        }
+        GetSystemCpuSetInformation(nullptr, 0, &size, process, 0);
+        if (!size) return false;
+        data.resize(size);
+        if (!GetSystemCpuSetInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(
+                data.data()), size, &size, process, 0)) return false;
+        for (ULONG offset = 0; offset < size;) {
+            if (size - offset < 8) return false;
+            auto* info = reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(data.data() + offset);
+            if (info->Size < 8 || info->Size > size - offset) return false;
+            offset += info->Size;
+            if (info->Type != CpuSetInformation) continue;
+            if (info->Size < sizeof(*info)) return false;
+            if (allows(info->CpuSet.Id))
+                include_cpu(cores, *info);
+        }
+        return !cores.empty();
+    }
+
+    unsigned budget(const GROUP_AFFINITY& allowed) const noexcept {
+        unsigned count = 0;
+        for (const auto& core : cores) {
+            if (core.group == allowed.Group && (core.siblings & allowed.Mask)) ++count;
+        }
+        return count ? count : 1u;
+    }
+};
+
+// Never project a group-relative mask onto another group. Missing or conflicting
+// placement information permits just the caller.
+inline unsigned caller_cpu_budget() noexcept try {
+    const auto caller = GetCurrentThread();
+    GROUP_AFFINITY allowed{};
+    if (!GetThreadGroupAffinity(caller, &allowed) || !allowed.Mask) return 1;
+    CpuSets sets;
+    return sets.refresh(caller) ? sets.budget(allowed) : 1;
+} catch (...) {
+    return 1;
 }
 
 // Stay in the thread's current group. Preserve a placement among equally fast cores.

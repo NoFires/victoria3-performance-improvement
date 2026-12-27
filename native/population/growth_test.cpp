@@ -94,7 +94,7 @@ static void test_price_job() {
     }
 }
 
-static void test_init() {
+static void test_init(decltype(&init96) fill_rows) {
     for (int n : {-1, 0, 1, 2, 3, 15, 16, 17, 63, 64, 1024, 32768}) {
         const int size = 96 * std::max(0, n);
         for (int offset = 0; offset < 64; ++offset) {
@@ -108,7 +108,7 @@ static void test_init() {
                 ref[96 * i + 73] = 0x86;
                 ref[96 * i + 74] = 0x01;
             }
-            assert(init96(p, n) == p + size);
+            assert(fill_rows(p, n) == p + size);
             assert(actual == expected);
         }
     }
@@ -117,10 +117,7 @@ static void test_init() {
 int main() {
     test_grains();
     test_price_job();
-    if (!__builtin_cpu_supports("avx2")) {
-        std::puts("Growth grain checks passed, skipping init96 without AVX2");
-        return 0;
-    }
-    test_init();
+    test_init(init96_baseline);
+    if (__builtin_cpu_supports("avx2")) test_init(init96);
     std::puts("Growth grain and 96-byte initialization checks passed");
 }

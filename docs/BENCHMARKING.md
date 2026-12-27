@@ -44,7 +44,7 @@ python -B compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 核对 `engine.csv` 第 9 列及同一 PID 退出摘要。`[diag_cnpm_pool]` 的 `requested`、`assigned` 分别累计请求和可分配人数（含调用者），`skipped` 累计收尾时未入场的助手。`batches`、`rows` 仅统计进入池的批次和筛选后行数。`helper_blocks`、`small_helper_blocks` 和 `stolen` 分别记录助手完成的块、其中原串行小批次的块、跨范围领取的块。`wait_ms` 为调用者结束计算至汇合的累计墙钟，包含预热。
 
-组合模式中，`[diag_cnpm_pool]` 的 `weighted` 统计按额外运动评估成本加权的批次，受线程上限约束时人数可以不变。`split` 统计细分为子块的父块数，`assisted` 统计其他线程在领完父块后接手的子块数，其中 `caller_assisted` 为调用线程接手的数量。协作计算发生在 `wait_ms` 开始前，判断收益要看整段耗时，不能只看等待时间。
+组合模式中，`[diag_cnpm_pool]` 的 `last_budget` 是最近一次查询得到的可用物理核心预算，0 表示尚未采样。它和理想核心提示数、累计参与人数分别统计。跨 CPU 对照时记录进程限核与 CPU Sets，测试收窄和恢复时各留足一秒刷新时间及一次符合条件的批次。`weighted` 统计按额外运动评估成本加权的批次，受线程上限约束时人数可以不变。`split` 统计细分为子块的父块数，`assisted` 统计其他线程在领完父块后接手的子块数，其中 `caller_assisted` 为调用线程接手的数量。协作计算发生在 `wait_ms` 开始前，判断收益要看整段耗时，不能只看等待时间。
 
 组合模式另看 `[diag_schedule]`。`range_changes` 统计较默认配置进一步细分的批次，`empty_retries` 统计原生工作线程空取后执行两次 `PAUSE` 的次数，保留 CSV 原有价格和市场统计。迁移的 `sorted_skips` 记录至少两项且天然有序的列表，`order_reuses` 只记录借用同一市场内旧顺序完成重排的列表，两者互斥。`direct_prices` 记录单商品定价省去的单位倍率运算，每线程按 64 次批量上报，不含尾数。计数为零时不能据此确认命中。
 

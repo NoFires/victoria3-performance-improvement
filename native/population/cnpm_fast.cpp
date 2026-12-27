@@ -1,3 +1,6 @@
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -9,6 +12,7 @@
 #include "cnpm_fast.hpp"
 #ifdef V3_PROFILE
 #include "../ai/mp_unlock.hpp"
+#include "../scheduling/topology.hpp"
 #endif
 
 namespace v3::cnpm_fast {
@@ -50,10 +54,13 @@ std::uintptr_t image_base = 0;
 std::atomic<unsigned long long> calls_fast{};
 std::atomic<unsigned long long> pops_fast{};
 
-#ifdef V3_PROFILE
+#ifndef V3_PROFILE
+constexpr unsigned pool_capacity = max_workers;
+#else
 // 0: original pool, 1: grow only, 2: shared ranges, 3: steal within this batch.
+constexpr unsigned pool_capacity = sizeof(KAFFINITY) * 8;
 constexpr unsigned blocks_per_worker = 4;
-constexpr unsigned max_blocks = blocks_per_worker * max_workers;
+constexpr unsigned max_blocks = blocks_per_worker * pool_capacity;
 constexpr unsigned max_slices = 4;
 struct alignas(64) Cursor {
     std::atomic<unsigned> next{};
@@ -64,6 +71,7 @@ struct alignas(64) Partial {
 using feature::schedule_mode;
 std::atomic<bool> trace_pool{};
 struct PoolStats {
+    std::atomic<unsigned> last_budget{};
     std::atomic<unsigned long long> batches{}, rows{}, requested{}, assigned{}, blocks{},
         helper_blocks{}, small_helper_blocks{}, stolen{}, skipped{}, wait_ticks{},
         weighted{}, split{}, assisted{}, caller_assisted{};
@@ -178,8 +186,8 @@ struct WorkItem {
 #ifdef V3_PROFILE
     unsigned queues = 0, admitted = 0, slices = 1;
     bool open = false;
-    bool retry[max_workers]{};
-    Cursor queues_at[max_workers]{}, children[max_blocks]{};
+    bool retry[pool_capacity]{};
+    Cursor queues_at[pool_capacity]{}, children[max_blocks]{};
     Partial partials[max_blocks * max_slices]{};
 #else
     Accum6 partials[max_workers]{};
@@ -211,7 +219,7 @@ public:
 #else
         if (started_) return num_helpers_ > 0;
 #endif
-        for (unsigned i = num_helpers_ + 1; i < desired_total && i < max_workers; ++i) {
+        for (unsigned i = num_helpers_ + 1; i < desired_total && i < pool_capacity; ++i) {
             auto& arg = worker_args_[num_helpers_];
             arg = {this, num_helpers_ + 1, job_.generation};
             HANDLE h = CreateThread(nullptr, 0, worker_entry, &arg, 0, nullptr);
@@ -260,7 +268,16 @@ public:
         job_.workers = w;
         job_.remaining.store(w - 1, std::memory_order_relaxed);
         ++job_.generation;
+#ifdef V3_PROFILE
+        // A large batch may have grown the pool well beyond the next batch's budget.
+        if (mode == 3 && w - 1 < num_helpers_) {
+            for (unsigned i = 1; i < w; ++i) WakeConditionVariable(&work_cv_);
+        } else {
+            WakeAllConditionVariable(&work_cv_);
+        }
+#else
         WakeAllConditionVariable(&work_cv_);
+#endif
         ReleaseSRWLockExclusive(&lock_);
 
         // The caller participates with its own TLS.
@@ -398,7 +415,12 @@ private:
                 SleepConditionVariableSRW(&self->work_cv_, &self->lock_, INFINITE, 0);
             }
             seen_gen = self->job_.generation;
-            bool assigned = arg->tid < self->job_.workers;
+            unsigned tid = arg->tid;
+#ifdef V3_PROFILE
+            // A targeted wake can return any helper. Give entrants dense, unique slots.
+            if (self->job_.queues > 1) tid = self->job_.admitted + 1;
+#endif
+            bool assigned = tid < self->job_.workers;
 #ifdef V3_PROFILE
             assigned = assigned && self->job_.open;
             if (assigned) ++self->job_.admitted;
@@ -409,7 +431,7 @@ private:
 #ifdef V3_PROFILE
                 EvalGuard guard;
 #endif
-                self->exec_chunk(arg->tid, true);
+                self->exec_chunk(tid, true);
                 if (self->job_.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     AcquireSRWLockExclusive(&self->lock_);
                     WakeAllConditionVariable(&self->done_cv_);
@@ -423,8 +445,8 @@ private:
     CONDITION_VARIABLE work_cv_{};
     CONDITION_VARIABLE done_cv_{};
     WorkItem job_{};
-    WorkerArg worker_args_[max_workers - 1]{};
-    HANDLE handles_[max_workers - 1]{};
+    WorkerArg worker_args_[pool_capacity - 1]{};
+    HANDLE handles_[pool_capacity - 1]{};
     unsigned num_helpers_ = 0;
     bool started_ = false;
     std::atomic<bool> busy_{false};
@@ -436,7 +458,22 @@ WorkerPool* pool() {
     return instance;
 }
 
-unsigned hw_thread_count() noexcept {
+unsigned hw_thread_count([[maybe_unused]] std::size_t rows) noexcept {
+#ifdef V3_PROFILE
+    if (feature::combined_schedule()) {
+        if (rows < min_chunk_pops) return 1;
+        // Refresh independently of ideal-processor hints, which may be disabled.
+        thread_local ULONGLONG refresh_at = 0;
+        thread_local unsigned available = 1;
+        const auto now = GetTickCount64();
+        if (now >= refresh_at) {
+            available = v3::caller_cpu_budget();
+            refresh_at = now + 1000;
+            pool_stats.last_budget.store(available, std::memory_order_relaxed);
+        }
+        return available;
+    }
+#endif
     static const unsigned cached = []() {
         SYSTEM_INFO si{};
         GetSystemInfo(&si);
@@ -447,9 +484,11 @@ unsigned hw_thread_count() noexcept {
 
 unsigned batch_workers(std::size_t rows, unsigned hw, [[maybe_unused]] std::size_t others) noexcept {
 #ifdef V3_PROFILE
-    if (hw > 1 && rows >= min_chunk_pops && feature::combined_schedule()) {
-        if (others) return choose_workers(rows * 2, hw);
-        if (rows < min_parallel_pops) return 2;
+    if (feature::combined_schedule()) {
+        if (hw <= 1 || rows < min_chunk_pops) return 1;
+        const auto rows_per_worker = min_chunk_pops / (others ? 2 : 1);
+        const auto demand = std::max<std::size_t>(2, rows / rows_per_worker);
+        return static_cast<unsigned>(std::min<std::size_t>(demand, std::min(hw, pool_capacity)));
     }
 #endif
     return choose_workers(rows, hw);
@@ -651,7 +690,7 @@ std::int64_t* WINAPI on_cnpm_eval(unsigned char* mov_type, std::int64_t* out,
     hc.support_cap_mul = load_u<std::int64_t>(image + rva_support_cap_mul);
 
     Accum6 sum{};
-    const unsigned workers = batch_workers(eval_count, hw_thread_count(), hc.other_count);
+    const unsigned workers = batch_workers(eval_count, hw_thread_count(eval_count), hc.other_count);
     bool ran_parallel = false;
     if (workers > 1) {
         WorkerPool* wp = pool();
@@ -774,11 +813,11 @@ std::size_t pool_summary(char* buf, std::size_t cap) {
     const auto n = std::snprintf(buf, cap,
         "[diag_cnpm_pool] mode=%u batches=%llu rows=%llu requested=%llu assigned=%llu blocks=%llu "
         "helper_blocks=%llu small_helper_blocks=%llu stolen=%llu skipped=%llu wait_ms=%.3f "
-        "weighted=%llu split=%llu assisted=%llu caller_assisted=%llu\n",
+        "weighted=%llu split=%llu assisted=%llu caller_assisted=%llu last_budget=%u\n",
         schedule_mode.load(), s.batches.load(), s.rows.load(), s.requested.load(), s.assigned.load(),
         s.blocks.load(), s.helper_blocks.load(), s.small_helper_blocks.load(), s.stolen.load(), s.skipped.load(),
         hz.QuadPart ? 1000.0 * s.wait_ticks.load() / hz.QuadPart : 0.0,
-        s.weighted.load(), s.split.load(), s.assisted.load(), s.caller_assisted.load());
+        s.weighted.load(), s.split.load(), s.assisted.load(), s.caller_assisted.load(), s.last_budget.load());
     if (n >= 0 && static_cast<std::size_t>(n) < cap) return static_cast<std::size_t>(n);
     buf[0] = '\0';
     return 0;

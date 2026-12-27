@@ -26,8 +26,8 @@ static_assert(sizeof(Pop) == 16);
 class PopBatch {
 public:
     static constexpr size_t grain = 4096;
-    // On a 9700X with four threads, dispatch barely broke even at four blocks.
-    static constexpr size_t min_parallel_blocks = 8;
+    // Budget at least two blocks per participant to amortize dispatch.
+    static constexpr size_t blocks_per_thread = 2;
 
 private:
     struct alignas(64) Block {
@@ -167,7 +167,7 @@ public:
 
     size_t recomputed_blocks() const { return dirty.size(); }
     bool parallel_dispatch() const {
-        return !workers.empty() && dirty.size() >= min_parallel_blocks;
+        return !workers.empty() && dirty.size() / blocks_per_thread >= ranges.size();
     }
 
     const std::vector<Totals>& update(std::span<const Pop> pops) try {

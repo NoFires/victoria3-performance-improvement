@@ -45,6 +45,13 @@ void self_test() {
         check(batch.parallel_dispatch() == (threads > 1), "wrong dispatch policy");
         verify();
         check(!batch.recomputed_blocks(), "identical input recomputed");
+        for (size_t dirty : {2 * threads - 1, 2 * threads}) {
+            for (size_t i = 0; i < dirty; ++i) rows[i * PopBatch::grain].dependents ^= 1;
+            verify();
+            check(batch.recomputed_blocks() == dirty &&
+                  batch.parallel_dispatch() == (threads > 1 && dirty == 2 * threads),
+                  "wrong dirty-block dispatch threshold");
+        }
         rows.front().state = 1;
         verify();
         check(batch.recomputed_blocks() == 1, "migration dirtied unrelated blocks");

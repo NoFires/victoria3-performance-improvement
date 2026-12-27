@@ -109,10 +109,11 @@ void WINAPI dispatch(const Desc* d, const void* job, uintptr_t a, uintptr_t b, c
     changes.fetch_add(1, std::memory_order_relaxed);
 }
 
+template<auto fill_rows>
 unsigned char* WINAPI initialize(unsigned char* p, int n) {
     if (__builtin_return_address(0) != init_caller || !p || n <= 0) return original_init(p, n);
     initialized.fetch_add(n, std::memory_order_relaxed);
-    return init96(p, n);
+    return fill_rows(p, n);
 }
 } // namespace
 
@@ -187,9 +188,11 @@ bool prepare(unsigned char* image, uint64_t mode) {
             0x58,0x45,0x33,0xc9,0x66,0x90,0xc5,0xf9,0xef,0xc0,0xc5,0xfc,0x11,0x40};
         const unsigned char site[] = {0x48,0x03,0x4f,0x30,0xe8,0x42,0xb6,0x04,0x00};
         init_caller = image + 0xe6ccce;
-        if (!__builtin_cpu_supports("avx2") || std::memcmp(image + 0xeb8310, head, sizeof(head)) ||
+        Init init = initialize<init96_baseline>;
+        if (__builtin_cpu_supports("avx2")) init = initialize<init96>;
+        if (std::memcmp(image + 0xeb8310, head, sizeof(head)) ||
             std::memcmp(image + 0xe6ccc5, site, sizeof(site)) ||
-            MH_CreateHook(image + 0xeb8310, reinterpret_cast<void*>(initialize),
+            MH_CreateHook(image + 0xeb8310, reinterpret_cast<void*>(init),
                           reinterpret_cast<void**>(&original_init)) != MH_OK) return false;
     }
     return true;

@@ -65,7 +65,16 @@ inline bool price_job(uintptr_t image, uintptr_t ret, const Desc* d,
     return callback == image + (market ? 0x104ad50 : 0xdacc60);
 }
 
-// RVA 0xeb8310. The caller checks AVX2. Each 96-byte row is zero except for int64 100000 at +72.
+// RVA 0xeb8310. Each 96-byte row is zero except for int64 100000 at +72.
+inline unsigned char* init96_baseline(unsigned char* p, int n) noexcept {
+    constexpr std::int64_t value = 100000;
+    for (int i = 0; i < n; ++i, p += 96) {
+        std::memset(p, 0, 96);
+        std::memcpy(p + 72, &value, sizeof(value));
+    }
+    return p;
+}
+
 __attribute__((target("avx2")))
 inline unsigned char* init96(unsigned char* p, int n) noexcept {
     const auto zero = _mm256_setzero_si256();
