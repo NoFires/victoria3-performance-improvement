@@ -494,6 +494,8 @@ inline void dispatch_commit_range(void* rcx,
 
 #ifdef V3_PROFILE
 bool prepare(unsigned char* base, bool enabled);
+bool prepare_phases(unsigned char* base, std::size_t size, std::uint64_t mode);
+void time_ai_task(void* logic, const unsigned char* task, void (*orig)(void*, const unsigned char*));
 bool has_activity() noexcept;
 std::size_t format_summary(char* buf, std::size_t cap) noexcept;
 #endif

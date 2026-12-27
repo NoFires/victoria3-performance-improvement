@@ -21,6 +21,7 @@
 #include "../scheduling/features.hpp"
 #include "../economy/queue_eval_fast.hpp"
 #include "../diag/mp_gui_diag.hpp"
+#include "../ai/updateai_commit_probe.hpp"
 #include "wall_profile.hpp"
 #include "schedule_trace.hpp"
 
@@ -884,6 +885,8 @@ void WINAPI hook_task_exec(P logic, const Byte* task) {
         const auto tid = window.owner.load(std::memory_order_acquire);
         if (!tid || tid != GetCurrentThreadId()) return orig_task_exec(logic, task);
         const auto rva = load<uintptr_t>(task + 8) - reinterpret_cast<uintptr_t>(image);
+        if (rva == 0x5c880c0)
+            return window.time(tid, rva, [&] { updateai_commit_probe::time_ai_task(logic, task, orig_task_exec); }, qpc_now);
         return window.time(tid, rva, [&] { orig_task_exec(logic, task); }, qpc_now);
     }
     const uintptr_t key_abs = load<uintptr_t>(task + 8);
@@ -2118,7 +2121,7 @@ bool prepare(unsigned char* base, bool enabled, bool hook_inner_stages, uint64_t
             !K32GetModuleInformation(GetCurrentProcess(), reinterpret_cast<HMODULE>(base), &info, sizeof(info)) ||
             !info.SizeOfImage || !install_task_hook()) return false;
         mp_gui_diag::week_task.image_size = info.SizeOfImage;
-        return true;
+        return updateai_commit_probe::prepare_phases(base, info.SizeOfImage, active_mode);
     }
     LARGE_INTEGER freq;
     if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return false;

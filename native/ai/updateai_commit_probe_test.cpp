@@ -1,4 +1,9 @@
 #include "updateai_commit_probe.hpp"
+#ifdef V3_PROFILE
+#include "updateai_phases.hpp"
+#include <thread>
+namespace phase = v3::updateai_phases;
+#endif
 
 #include <cassert>
 #include <cstdint>
@@ -81,6 +86,108 @@ void mock_orig(void*, void*, const std::int32_t* r8, std::uint8_t r9b) noexcept 
     if (idx < g_env.step_us.size()) g_env.clock_us += g_env.step_us[idx];
     if (idx == g_env.bump_gen_at_call) ++g_env.gen;
 }
+
+#ifdef V3_PROFILE
+void test_original_phases() {
+    constexpr auto mode = 16140901068790824960ULL;
+    static_assert(phase::selected(mode, 32, false));
+    static_assert(!phase::selected(mode | 4, 32, false) && !phase::selected(mode, 32, true));
+    static_assert(!phase::selected(mode, 0, false) && !phase::selected(mode, 96, false));
+
+    g_env.reset();
+    g_env.clock_us = 100;
+    g_env.step_us = {4};
+    phase::Tracker tr{};
+    const std::int32_t range[]{3, 7};
+    const auto worker = [&] {
+        tr.time(phase::worker, [] {
+            assert(phase::local.actions);
+            phase::local.actions->add(39, mock_now(), mock_now() + 3);
+            g_env.clock_us += 3;
+        }, mock_now);
+        tr.time(phase::join, [] { ++g_env.clock_us; }, mock_now);
+        tr.time(phase::wait, [] { ++g_env.clock_us; }, mock_now);
+    };
+    tr.task([&] {
+        tr.time(phase::prep, [] { g_env.clock_us += 2; }, mock_now);
+        tr.time(phase::join, [&] {
+            std::thread(worker).join();
+            tr.time(phase::wait, [] { g_env.clock_us += 2; }, mock_now);
+        }, mock_now);
+        tr.time(phase::commit, [&] {
+            tr.time(phase::commit, [&] { mock_orig(nullptr, nullptr, range, 0xa5); }, mock_now);
+        }, mock_now);
+    }, mock_now, [] { return phase::Stamp{60258012, 1, 1}; });
+    assert(g_env.calls.size() == 1 && g_env.calls[0].start == 3 && g_env.calls[0].end == 7 &&
+           g_env.calls[0].r9b == 0xa5);
+    const auto& row = tr.done.slow[0];
+    assert(tr.done.samples == 1 && !tr.lost && row.wall == 13 && row.stamp.hour == 60258012);
+    for (const auto& s : row.stages) assert(s.calls == 1);
+    assert(row.stages[phase::prep].sum == 2 && row.stages[phase::worker].sum == 3);
+    assert(row.stages[phase::join].sum == 7 && row.stages[phase::wait].sum == 2);
+    assert(row.stages[phase::commit].sum == 4 && row.actions.calls == 1 &&
+           row.actions.peak == 3 && row.actions.kind == 39);
+    char buf[768]{};
+    assert(tr.format(buf, sizeof(buf), 1000) > 0);
+    assert(std::strstr(buf, "[updateai_phases] ready=1 n=1 lost=0\nai_peak=1 h=60258006 role=1 gen=1 wall_ms=13.000"));
+    assert(std::strstr(buf, "action_id=39 commit_n=1 commit_ms=4.000 join_n=1 join_ms=7.000 wait_n=1 wait_ms=2.000"));
+    assert(tr.format(buf, 48, 1000) == std::strlen("[updateai_phases] ready=1 n=1 lost=0\n"));
+    assert(!std::strstr(buf, "ai_peak"));
+    assert(!tr.format(buf, 1, 1000) && !buf[0]);
+    assert(!tr.format(nullptr, sizeof(buf), 1000) && !tr.format(buf, sizeof(buf), 0));
+}
+
+void test_invalid_phases_and_top_four() {
+    phase::Tracker tr{};
+    phase::Stamp stamp{60258012, 0, 1};
+    const auto read = [&] { return stamp; };
+    g_env.clock_us = 100;
+    tr.task([] { ++g_env.clock_us; }, mock_now, read);
+    assert(mock_now() == 101 && !tr.done.samples && !tr.lost);
+    stamp.role = 1;
+    tr.task([&] { stamp.role = 2; }, mock_now, read);
+    tr.task([&] { ++stamp.generation; }, mock_now, read);
+    tr.task([&] {
+        tr.time(phase::prep, [] { --g_env.clock_us; }, mock_now);
+        ++g_env.clock_us;
+    }, mock_now, read);
+    try {
+        tr.task([&] { tr.time(phase::worker, [] { throw 17; }, mock_now); }, mock_now, read);
+        assert(false);
+    } catch (int code) { assert(code == 17); }
+    assert(!tr.active && !phase::local.owner && !phase::local.busy && !phase::local.actions);
+    assert(tr.lost == 4 && !tr.done.samples);
+    for (int duration : {2, 5, 1, 3, 4}) {
+        tr.task([&] { g_env.clock_us += duration; }, mock_now, read);
+        stamp.hour += 6;
+    }
+    assert(tr.done.samples == 5 && tr.lost == 4);
+    for (int i = 0; i < 4; ++i) assert(tr.done.slow[i].wall == 5 - i);
+    assert(tr.done.slow[0].stamp.hour == 60258018 && tr.done.slow[3].stamp.hour == 60258012);
+}
+
+void test_late_worker_is_not_added_to_next_task() {
+    phase::Tracker tr{};
+    const auto stamp = [] { return phase::Stamp{60258012, 2, 1}; };
+    const auto clock = [] { return 100LL; };
+    std::atomic<bool> started{}, finish{};
+    std::thread worker;
+    tr.task([&] {
+        worker = std::thread([&] {
+            tr.time(phase::worker, [&] {
+                phase::local.actions->add(9, 100, 100);
+                assert(phase::local.actions->kind == 9);
+                started.store(true);
+                while (!finish.load()) std::this_thread::yield();
+            }, clock);
+        });
+        while (!started.load()) std::this_thread::yield();
+    }, clock, stamp);
+    tr.task([&] { finish.store(true); worker.join(); }, clock, stamp);
+    assert(tr.lost == 1 && tr.done.samples == 2);
+    for (const auto& row : tr.done.slow) assert(!row.actions.calls && !row.stages[phase::worker].calls);
+}
+#endif
 
 void test_ascending_split_and_last_flag() {
     g_env.reset();
@@ -356,6 +463,11 @@ void test_top8_and_vt_overflow() {
 } // namespace
 
 int main() {
+#ifdef V3_PROFILE
+    test_original_phases();
+    test_invalid_phases_and_top_four();
+    test_late_worker_is_not_added_to_next_task();
+#endif
     test_ascending_split_and_last_flag();
     test_empty_passthrough_and_generation_change();
     test_queue_shrink_and_exception();
