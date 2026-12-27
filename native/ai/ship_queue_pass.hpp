@@ -77,10 +77,11 @@ bool run(Scratch& scratch, Source source, Prepare prepare, Compute compute, Appe
     const bool use_set = scratch.ids.reset(count);
     for (std::int32_t i = 0; i < count && budget > 0; ++i) {
         const auto item = entries[i];
+        // One output buffer per item, alive through the synchronous native append.
         Pair pair{};
         const auto id = read<std::uint32_t>(item + 8);
         if (use_set ? scratch.ids.first(id) : first_linear(entries, i, id)) {
-            pair = compute(item, budget);
+            compute(item, budget, pair);
             budget = subtract(budget, pair.used);
         }
         append(pair);

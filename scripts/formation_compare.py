@@ -106,6 +106,7 @@ def parse(data, role):
 
 REGION = Struct("<iI")
 TICK = Struct("<Q8I")
+WITNESS = Struct("<Q8I3Q")
 POP_BLOCK = Struct("<II")
 OBJECTS = Struct("<4IQ4IQ")
 # 1.15.3 CPop writer (0xe6ed60), excluding nested fields.
@@ -113,20 +114,27 @@ POP_FIELD_ORDER = (0xe1, 0x2fd5, 0x573a, 0x2819, 0x5afb, 0x5f73, 0x27dd, 0x330b,
                    0x4f4a, 0x4f4b, 0x573b, 0x4f4d, 0x5459, 0x545b, 0x5556, 0x5559, 0x5368,
                    0x4eed, 0x5d65, 0x535f, 0x5360, 0x5af2)
 
-def object_frame(folder, role, generation, frames):
-    paths = list(folder.glob(f"objects-{role}-*.bin"))
-    if not paths:
-        return None
-    if len(paths) != 1 or paths[0].is_symlink() or not paths[0].is_file():
+def object_frames(folder, role, generation, frames):
+    paths = sorted(folder.glob(f"objects-{role}-*.bin"))
+    if len(paths) not in (0,1,3):
         raise ValueError("ambiguous population object trace")
-    with paths[0].open("rb") as f:
+    captures = [object_frame(p,role,generation,frames,len(paths)==3) for p in paths]
+    if len({key[0] for key,_ in captures})>1:
+        raise ValueError("mixed population object hours")
+    return captures
+
+def object_frame(path, role, generation, frames, multiple):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("invalid population object file")
+    with path.open("rb") as f:
         data = f.read(OBJECTS.size + 32768*ROW.size + 1)
     if len(data) < OBJECTS.size:
         raise ValueError("short population object trace")
     magic, side, hour, seq, gen, n, block, end, error, identity = OBJECTS.unpack_from(data)
+    suffix = f"-{block:04d}" if multiple else ""
     if (magic != 0x314f5056 or side != role or gen != generation or error or
             not 0 < n <= 32768 or len(data) != OBJECTS.size + n*ROW.size or
-            paths[0].name != f"objects-{role}-{seq:04d}.bin" or hour not in frames or
+            path.name != f"objects-{role}-{seq:04d}{suffix}.bin" or hour not in frames or
             seq != frames[hour][2] or block >= len(frames[hour][1]) or frames[hour][1][block] != (1, end)):
         raise ValueError("object trace does not match population frame")
     rows = list(ROW.iter_unpack(data[OBJECTS.size:]))
@@ -168,8 +176,10 @@ def pop_frames(folder, role, generation):
         raise ValueError("wrong population generation")
     return frames
 
-def compare_pops(host, client, host_generation, client_generation, expected_hours):
+def compare_pops(host, client, host_generation, client_generation, expected_hours, through=None):
     a, b = pop_frames(host, 2, host_generation), pop_frames(client, 1, client_generation)
+    if through is not None:
+        a,b = ({h:v for h,v in frames.items() if h<=through} for frames in (a,b))
     if not a and not b:
         if any(any(folder.glob("objects-*.bin")) for folder in (host, client)):
             raise ValueError("missing parent population capture")
@@ -186,16 +196,22 @@ def compare_pops(host, client, host_generation, client_generation, expected_hour
             out["first_observed"] = dict(logic_hour=hour, blocks=changed, category_differs=left != right)
             break
         out["equal_prefix"] += 1
-    host_object = object_frame(host, 2, host_generation, a)
-    client_object = object_frame(client, 1, client_generation, b)
-    if host_object or client_object:
-        if not host_object or not client_object or host_object[0] != client_object[0]:
-            raise ValueError("unmatched population selection or object identities")
+    left = object_frames(host, 2, host_generation, a)
+    right = object_frames(client, 1, client_generation, b)
+    if [k[:2] for k,_ in left] != [k[:2] for k,_ in right]:
+        raise ValueError("unmatched population selection")
+    objects = []
+    for host_object,client_object in zip(left,right):
         hour, block, _ = host_object[0]
         x, y = host_object[1], client_object[1]
-        if [r[:2] for r in x if r[1] < 2] != [r[:2] for r in y if r[1] < 2]:
-            raise ValueError("unmatched population slot or key")
         detail = dict(logic_hour=hour, block=block)
+        objects.append(detail)
+        if (host_object[0] != client_object[0] or
+                [r[:2] for r in x if r[1] < 2] != [r[:2] for r in y if r[1] < 2]):
+            if len(left)==1:
+                raise ValueError("unmatched population slot or key")
+            detail["blocked"] = "identity"
+            continue
         for (slot, token, value), other in zip(x, y):
             # Endpoints are cumulative. Stop comparing when optional fields diverge.
             if (slot, token) != other[:2]:
@@ -211,7 +227,11 @@ def compare_pops(host, client, host_generation, client_generation, expected_hour
                     detail["field"] = hex(token)
         if "slot" not in detail:
             detail["equal"] = True
-        out["object"] = detail
+    if objects:
+        if len(objects)==1:
+            out["object"] = objects[0]
+        else:
+            out["objects"] = objects
     return out
 
 def tick_rows(folder, role, generation):
@@ -240,8 +260,64 @@ def tick_rows(folder, role, generation):
         raise ValueError("missing tick generation")
     return result
 
-def compare_ticks(host, client, host_generation, client_generation):
+def witness_rows(folder, role, generation, ticks, first_window=False):
+    rows = []
+    boundaries = []
+    for p in sorted(folder.glob("pop-witness-*.bin")):
+        if p.name != f"pop-witness-{len(rows):04d}.bin" or p.is_symlink() or not p.is_file():
+            raise ValueError("invalid population witness chunk")
+        limit = (78-len(rows))*WITNESS.size
+        with p.open("rb") as f:
+            data = f.read(limit+1)
+        if not data or len(data)>limit or len(data)%WITNESS.size:
+            raise ValueError("invalid population witness length")
+        for gen, side, hour, block, seq, error, live, tomb, empty, *digests in WITNESS.iter_unpack(data):
+            if (gen != generation or side != role or hour not in ticks or hour > 0x7fffffff or block >= 4096 or
+                    seq != len(rows) or error or live+tomb+empty != 1024):
+                raise ValueError("invalid population witness record")
+            rows.append((hour, block, (live,tomb,empty), *digests))
+        boundaries.append(len(rows))
+    if not rows and not first_window:
+        return rows
+    if len(rows) not in ((39,78) if first_window else (26,78)):
+        raise ValueError("incomplete population witness")
+    width = 1 if len(rows)==26 else 3
+    blocks = [r[1] for r in rows[:width]]
+    if blocks != sorted(set(blocks)) or any(i%width for i in boundaries):
+        raise ValueError("invalid population witness group")
+    for seq,(hour,block,*_) in enumerate(rows):
+        step, index = divmod(seq,width)
+        if (block != blocks[index] or hour != rows[step*width][0] or
+                (step==13 and hour<=rows[12*width][0]) or
+                (step%13 and hour!=rows[(step-1)*width][0]+6)):
+            raise ValueError("invalid population witness order")
+    return rows[:39] if first_window else rows
+
+def compare_witness(a, b):
+    if len(a)!=len(b) or any(x[:2]!=y[:2] for x,y in zip(a,b)):
+        raise ValueError("unaligned population witness")
+    if len(a) in (39,78):
+        blocks = [compare_witness(a[i::3],b[i::3]) for i in range(3)]
+        first = min((w["first_observed"]["logic_hour"] for block in blocks for w in block["windows"]
+                     if w["first_observed"]),default=None)
+        return dict(blocks=blocks, first_window_only=len(a)==39, first_observed_hour=first)
+    names = ("counts", "slots", "ordered_attributes", "attribute_multiset")
+    windows = []
+    for start in range(0,len(a),13):
+        first = None
+        for i in range(start,start+13):
+            differences = [k for k,x,y in zip(names,a[i][2:],b[i][2:]) if x!=y]
+            if differences:
+                first = dict(logic_hour=a[i][0], previous_equal_hour=a[i-1][0] if i>start else None,
+                             differences=differences)
+                break
+        windows.append(dict(start=a[start][0], end=a[start+12][0], first_observed=first))
+    return dict(block=a[0][1], windows=windows)
+
+def compare_ticks(host, client, host_generation, client_generation, first_window=False):
     a, b = tick_rows(host, 2, host_generation), tick_rows(client, 1, client_generation)
+    x = witness_rows(host,2,host_generation,a,first_window)
+    y = witness_rows(client,1,client_generation,b,first_window)
     if not a and not b:
         return None
     common = sorted(a.keys() & b.keys())
@@ -250,12 +326,19 @@ def compare_ticks(host, client, host_generation, client_generation):
     fields = ("command", "seed_count", "fully_executed_commands", "fully_executed_non_ai_commands")
     out = dict(aligned_ticks=len(common), first_hour=common[0], last_hour=common[-1],
                equal_prefix=0, first_observed=None)
+    if x or y:
+        out["pop_witness"] = compare_witness(x,y)
     for h in common:
         delta = {k:y-x for k,x,y in zip(fields,a[h][1],b[h][1]) if x != y}
         if delta:
             out["first_observed"] = dict(logic_hour=h, tick=a[h][0], client_minus_host=delta)
             break
         out["equal_prefix"] += 1
+    if len(x)>26:
+        detail = out["pop_witness"]
+        h = detail["first_observed_hour"]
+        first = out["first_observed"]
+        detail["before_counter_difference"] = h < first["logic_hour"] if first and h else None
     return out
 
 def read_regions(folder, role, frame, events):
@@ -321,8 +404,14 @@ def describe(row):
     return dict(section=SECTIONS[key>>24],ordinal=key&0xffffff,token=hex(token),
                 field=FIELDS.get(token,"unmapped"))
 
-def compare(host,client,host_generation=None,client_generation=None):
+def compare(host,client,host_generation=None,client_generation=None,*,first_window=False):
     left,right = files(host,2,host_generation),files(client,1,client_generation)
+    hg, cg = next(iter(left.values()))[1][2], next(iter(right.values()))[1][2]
+    ticks = compare_ticks(host,client,hg,cg,first_window)
+    through = None
+    if first_window:
+        through = ticks["pop_witness"]["blocks"][0]["windows"][0]["end"]
+        left,right = ({h:v for h,v in frames.items() if h<=through} for frames in (left,right))
     common = sorted(left.keys() & right.keys())
     if not common: raise ValueError("no common logic hour")
     coverage = {bool(header[4]) for side in (left,right) for _,header in side.values()}
@@ -347,12 +436,16 @@ def compare(host,client,host_generation=None,client_generation=None):
     ra, rb = read_regions(host, 2, hl, a), read_regions(client, 1, hr, b)
     if ra is not None or rb is not None:
         out["regions"] = dict(logic_hour=hour, **compare_regions(ra, rb))
-    ticks = compare_ticks(host, client, hl[2], hr[2])
     if ticks is not None:
         out["tick_counts"] = ticks
-    pops = compare_pops(host, client, hl[2], hr[2], left.keys() | right.keys())
+    pops = compare_pops(host, client, hg, cg, left.keys() | right.keys(), through)
     if pops is not None:
         out["pops"] = pops
+        if ticks and pops["first_observed"]:
+            h = pops["first_observed"]["logic_hour"]
+            first = ticks["first_observed"]
+            covered = ticks["first_hour"] <= h <= ticks["last_hour"]
+            pops["before_counter_difference"] = h < first["logic_hour"] if first and covered else None
     return out
 
 if __name__=="__main__":
@@ -361,8 +454,11 @@ if __name__=="__main__":
     parser.add_argument("client",type=Path)
     parser.add_argument("--host-generation",type=int)
     parser.add_argument("--client-generation",type=int)
+    parser.add_argument("--first-window",action="store_true",
+                        help="Compare only the first 39 three-block samples and frames through their end")
     args=parser.parse_args()
     try:
-        print(json.dumps(compare(args.host,args.client,args.host_generation,args.client_generation),indent=2))
+        print(json.dumps(compare(args.host,args.client,args.host_generation,args.client_generation,
+                                 first_window=args.first_window),indent=2))
     except (OSError,ValueError) as exc:
         parser.error(str(exc) if isinstance(exc,ValueError) else "unreadable local capture")

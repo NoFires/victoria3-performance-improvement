@@ -7,6 +7,7 @@
 #include "../scheduling/session_reset.hpp"
 #ifdef V3_PROFILE
 #include "formation_trace.hpp"
+#include "pop_runtime.hpp"
 #endif
 
 namespace v3::region_order {
@@ -82,21 +83,22 @@ static_assert(sizeof(TickCounts) == 40);
 inline TickCounts tick_counts[4096]{};
 inline std::atomic<unsigned> tick_recorded{}, tick_saved{}, tick_dropped{}, tick_failed{};
 
-inline void record_tick(const unsigned char* logic, unsigned role, std::uint64_t gen) noexcept {
-    if (!formation_trace::enabled.load(std::memory_order_acquire)) return;
+inline bool record_tick(const unsigned char* logic, unsigned role, std::uint64_t gen) noexcept {
+    if (!formation_trace::enabled.load(std::memory_order_acquire)) return false;
     const unsigned n = tick_recorded.load(std::memory_order_relaxed);
     const auto* serial = read<const unsigned*>(logic, 0x108);
     const int size = read<int>(logic, 0x114);
     if (n >= 4096 || !serial || reinterpret_cast<std::uintptr_t>(serial) % alignof(unsigned) ||
         size < 14 || size > read<int>(logic, 0x110)) {
         ++tick_dropped;
-        return;
+        return false;
     }
     // Save writer 0x1473aa4 indexes the token table at 0x1464210. Read only after the task join.
     const auto value = [serial](int i) { return __atomic_load_n(serial + i, __ATOMIC_RELAXED); };
     tick_counts[n] = {gen, read<unsigned>(logic, 8), role, value(1), value(0),
                       read<unsigned>(image, 0x5c70d8c), value(12), value(13), n};
     tick_recorded.store(n + 1, std::memory_order_release);
+    return true;
 }
 
 inline void record(Event event) noexcept {
@@ -132,6 +134,10 @@ inline void flush() noexcept {
     if (flushing.test_and_set(std::memory_order_acquire)) return;
     flush_rows(L"region-order", events, recorded.load(std::memory_order_acquire), saved, failed);
     flush_rows(L"tick-counts", tick_counts, tick_recorded.load(std::memory_order_acquire), tick_saved, tick_failed);
+    const auto end = pop_witness::recorded.load(std::memory_order_acquire);
+    if (pop_runtime::enabled) pop_runtime::reduce(end);
+    flush_rows(L"pop-witness", pop_runtime::enabled ? pop_runtime::output : pop_witness::rows,
+               end, pop_witness::saved, pop_witness::failed);
     flushing.clear(std::memory_order_release);
 }
 #endif
@@ -153,21 +159,60 @@ inline const unsigned char* running_logic(unsigned role) noexcept {
     return read<const unsigned char*>(app, 0x608);
 }
 
+inline bool settled(const unsigned char* logic, unsigned role, std::uint64_t gen) noexcept {
+    return gen == session_reset::generation() &&
+           __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == role &&
+           running_logic(role) == logic && logic[0x14e] == 1 &&
+           __atomic_load_n(image + 0x5c408cd, __ATOMIC_ACQUIRE) == 1;
+}
+
+#ifdef V3_PROFILE
+inline bool record_witness(const unsigned char* logic, const unsigned char* state,
+                           unsigned role, std::uint64_t gen) noexcept {
+    namespace pw = pop_witness;
+    const auto hour = read<unsigned>(logic, 8);
+    if (!pw::config.contains(hour)) return true;
+    const auto index = pw::recorded.load(std::memory_order_relaxed);
+    const auto width = pw::config.count, tick = index/width;
+    if (tick >= 26) { pw::dropped += width; return true; }
+    const auto expected = (tick < 13 ? pw::config.first : pw::config.second) + 6*(tick%13);
+    bool current = true;
+    for (unsigned k=0; k<width && current; ++k) {
+        auto& row = pw::rows[index+k];
+        row = {gen,role,hour,pw::config.blocks[k],index+k,0,0,0,0,0,0,0};
+        row.error = hour == expected ? pop_runtime::capture(image,state,row) : 6;
+        current = settled(logic,role,gen) && read<unsigned>(logic,8) == hour &&
+                  read<const unsigned char*>(logic,0x120) == state;
+    }
+    // Publish the whole tick once. A changed owner invalidates every block,
+    // while a failed read discards just the affected block.
+    for (unsigned k=0; k<width; ++k) {
+        auto& row = pw::rows[index+k];
+        const auto error = current ? row.error : 5u;
+        if (!error) continue;
+        ++pw::rejected;
+        row = {gen,role,hour,pw::config.blocks[k],index+k,error,0,0,0,0,0,0};
+    }
+    pw::recorded.store(index+width,std::memory_order_release);
+    return current;
+}
+#endif
+
 // 0x1486d68 has returned for every task and 0x14872b3 has finished.
 // Never observe the vector while the original worker callbacks are running.
 inline void finish(const unsigned char* logic, unsigned role, std::uint64_t gen) noexcept {
     ++ticks;
-    if (gen != session_reset::generation() ||
-        __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) != role ||
-        running_logic(role) != logic || logic[0x14e] != 1 ||
-        __atomic_load_n(image + 0x5c408cd, __ATOMIC_ACQUIRE) != 1) {
+    if (!settled(logic,role,gen)) {
         ++blocked;
         return;
     }
     const auto* state = read<const unsigned char*>(logic, 0x120);
     if (!state) { ++blocked; return; }
 #ifdef V3_PROFILE
-    record_tick(logic, role, gen);
+    if (record_tick(logic, role, gen) && pop_witness::config.first && !record_witness(logic,state,role,gen)) {
+        ++blocked;
+        return;
+    }
 #endif
     const int n = read<int>(state, 0x4964);
     if (n == 0) return;
@@ -249,6 +294,10 @@ inline void prepare(unsigned char* base, bool m2) noexcept {
     }
     original = reinterpret_cast<Advance>(trampoline);
     image = base;
+#ifdef V3_PROFILE
+    pop_witness::prepare(base);
+    pop_runtime::prepare();
+#endif
     enabled.store(1, std::memory_order_release);
 }
 
@@ -273,6 +322,24 @@ inline std::size_t summary(char* buf, std::size_t cap) noexcept {
             tick_recorded.load(), tick_saved.load(), tick_dropped.load(), tick_failed.load());
         if (m > 0 && static_cast<std::size_t>(m) < cap - n) n += m;
         else buf[n] = '\0';
+        if (pop_witness::config.first || pop_witness::failed.load()) {
+            namespace pw = pop_witness;
+            const int len = std::snprintf(buf + n, cap - n,
+                "[diag_pop_witness] recorded=%u saved=%u rejected=%u dropped=%u failed=%u\n",
+                pw::recorded.load(), pw::saved.load(), pw::rejected.load(), pw::dropped.load(), pw::failed.load());
+            if (len > 0 && static_cast<std::size_t>(len) < cap - n) n += len;
+            else buf[n] = '\0';
+            namespace rt = pop_runtime;
+            if (rt::enabled) {
+                const int k = std::snprintf(buf + n, cap - n,
+                    "[diag_pop_runtime] enabled=1 queued=%u reduced=%u reused=%u pages=%u "
+                    "fallback=%u off_thread=%u patched=%u\n",
+                    pw::recorded.load(), rt::reduced.load(), rt::reused.load(), rt::pages.load(),
+                    rt::fallback.load(), rt::off_thread.load(), rt::patched.load());
+                if (k > 0 && static_cast<std::size_t>(k) < cap - n) n += k;
+                else buf[n] = '\0';
+            }
+        }
     }
 #endif
     SetLastError(error);

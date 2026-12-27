@@ -3,7 +3,8 @@ from hashlib import sha256
 import re
 
 ROW = re.compile(rb"(0|[1-9][0-9]{0,9})=(none\n|\{\n(?:\t[^\n]*\n)*}\n)")
-FIELD = re.compile(rb"(?m)^\t([^\t=\n]+)=")
+FIELD = re.compile(rb"\n\t([^\t=\n]+)=")
+BRACE = re.compile(rb"[{}]")
 WORKFORCE = re.compile(rb"\d+={\n\ttype=\w+\n\tworkforce=([1-9]\d{0,9})\n")
 DATE = rb"\d{4}\.\d{1,2}\.\d{1,2}(?:\.(?:0|6|12|18))?"
 HEADER = re.compile(rb"date=" + DATE + rb'\nseed=\d+\n(?:custom_rng_seed="[^"\n]*"\n)?')
@@ -20,7 +21,7 @@ def _key(row):
     if key >= 0xffffffff or len(fields) != len(set(fields)):
         raise ValueError("invalid or ambiguous key")
     depth = 0
-    for brace in re.findall(rb"[{}]", row[2])[1:-1]:
+    for brace in BRACE.findall(row.string, row.start(2)+1, row.end(2)-2):
         depth += 1 if brace == b"{" else -1
         if depth < 0:
             raise ValueError("premature closing brace")
@@ -69,24 +70,28 @@ def pops(data):
     return header.partition(b"\n")[0], span, rows
 
 
-def _fixed_bytes(row):
+def _workforce(row):
     # A full ID can be reused. Keep everything except the native workforce digits identical.
     match = WORKFORCE.match(row)
-    if not match or int(match[1]) > 0x7fffffff:
+    if not match or (count := int(match[1])) > 0x7fffffff:
         raise ValueError("expected an existing positive workforce count")
-    return row[:match.start(1)], row[match.end(1):]
+    return (row[:match.start(1)], row[match.end(1):]), count
 
 
 def delta(base, target):
-    header, _, old, queue, dead = _parse(base)
+    header, span, old, queue, dead = _parse(base)
+    if base == target:
+        return sha256(base).digest(), sha256(memoryview(base)[span]).digest(), {}
     other, span, new, pending, _ = _parse(target)
-    if header != other or queue != pending or list(old) != list(new):
+    if header != other or queue != pending or len(old) != len(new):
         raise ValueError("different date, seed, death queue, IDs or order")
     changes = {}
-    for key in old:
-        before, after = base[old[key]], target[new[key]]
+    for (key, left), (other_key, right) in zip(old.items(), new.items()):
+        if key != other_key:
+            raise ValueError("different IDs or order")
+        before, after = base[left], target[right]
         if before != after:
-            if key in dead or _fixed_bytes(before) != _fixed_bytes(after):
+            if key in dead or _workforce(before)[0] != _workforce(after)[0]:
                 raise ValueError("only live workforce counts may change")
             changes[key] = after
     return sha256(base).digest(), sha256(memoryview(target)[span]).digest(), changes
@@ -97,22 +102,27 @@ def apply(base, patch):
     if sha256(base).digest() != before:
         raise ValueError("wrong baseline")
     _, span, rows, _, dead = _parse(base)
+    return _replace(base, span, rows, dead, changes, after)
+
+
+def _replace(base, span, rows, dead, changes, after):
     if not changes.keys() <= rows.keys():
         raise ValueError("unknown ID")
     if not changes:
         if sha256(memoryview(base)[span]).digest() != after:
             raise ValueError("wrong result")
         return base
-    parts, pos, source = [], span.start, memoryview(base)
-    for key in rows:
-        if key in changes:
-            row = changes[key]
-            if (key in dead or _key(ROW.fullmatch(row)) != key
-                    or _fixed_bytes(base[rows[key]]) != _fixed_bytes(row)):
-                raise ValueError("only live workforce counts may change")
-            parts.extend((source[pos:rows[key].start], row))
-            pos = rows[key].stop
-    database = b"".join([*parts, source[pos:span.stop]])
-    if sha256(database).digest() != after:
+    parts, pos, source = [], 0, memoryview(base)
+    for key in sorted(changes, key=lambda k: rows[k].start):
+        row = changes[key]
+        if (key in dead or _key(ROW.fullmatch(row)) != key
+                or _workforce(base[rows[key]])[0] != _workforce(row)[0]):
+            raise ValueError("only live workforce counts may change")
+        parts.extend((source[pos:rows[key].start], row))
+        pos = rows[key].stop
+    parts.append(source[pos:])
+    result = b"".join(parts)
+    end = span.stop + len(result) - len(base)
+    if sha256(memoryview(result)[span.start:end]).digest() != after:
         raise ValueError("wrong result")
-    return b"".join((source[:span.start], database, source[span.stop:]))
+    return result

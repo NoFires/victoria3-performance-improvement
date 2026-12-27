@@ -169,7 +169,8 @@ void check(const std::vector<std::uint32_t>& ids, I64 budget, I64 charge,
     Entry original[64];
     std::fill_n(original, 64, entries.back());
     Range current = replace_queue ? Range{original, 64} : Range{entries.data(), int(entries.size())};
-    bool prepared = false, computed = false;
+    bool prepared = false;
+    const Pair* computed = nullptr;
     const bool ok = run(scratch, [&] { return current; },
         [&] {
             require(!prepared, "transaction restarted");
@@ -177,17 +178,19 @@ void check(const std::vector<std::uint32_t>& ids, I64 budget, I64 charge,
             current = {entries.data(), int(entries.size())};
             return budget;
         },
-        [&](Entry item, I64 amount) {
+        [&](Entry item, I64 amount, Pair& output) {
             require(prepared && !computed && row < expected.size() && expected[row].compute,
                     "unexpected compute");
             require(item == entries[row] && amount == expected[row].before, "wrong item or budget");
-            computed = true;
-            return Pair{charge, amount ^ read<std::uint32_t>(item + 8)};
+            require(output == Pair{}, "stale output");
+            computed = &output;
+            output = {charge, amount ^ read<std::uint32_t>(item + 8)};
         }, [&](const Pair& p) {
-            require(prepared && row < expected.size() && computed == expected[row].compute,
+            require(prepared && row < expected.size() && (computed != nullptr) == expected[row].compute,
                     "unexpected append");
+            require(!computed || computed == &p, "copied computed pair");
             require(p == expected[row].output, "wrong output pair");
-            computed = false;
+            computed = nullptr;
             ++row;
         });
     require(ok && !scratch.busy && prepared && !computed && row == expected.size(), "incomplete pass");
@@ -258,11 +261,24 @@ void exercise() {
     for (std::uint32_t i = 256; i > 0; --i) collisions.push_back(collisions[i - 1]);
     check(collisions, 257, 1);
     check(collisions, 128, 1);
-    auto nop=[](Entry,I64){ return Pair{}; };
+    auto nop=[](Entry,I64,Pair&){};
     auto append=[](const Pair&){};
     unsigned char raw[12]{};
     Entry ptr=raw;
     auto one = [&]{ return Range{&ptr,1}; };
+    int emitted=0;
+    assert(run(scratch,one,[]{return 3;},[&](Entry,I64,Pair& p) {
+        p.used=1;
+        assert(!run(scratch,one,[](){assert(false);return 1;},nop,append));
+        assert(scratch.busy && p.used==1 && p.allocated==0);
+    },[&](const Pair& p) { assert(p.used==1 && p.allocated==0); ++emitted; }));
+    assert(emitted==1 && !scratch.busy);
+    try {
+        run(scratch,one,[]{return 3;},[](Entry,I64,Pair& p) { p.used=1; throw 8; },
+            [](const Pair&) { assert(false); });
+        assert(false);
+    } catch(int i) { assert(i==8); }
+    assert(!scratch.busy);
     assert(!run(scratch,[&]{return Range{&ptr,4097};},[](){assert(false);return 0;},nop,append));
     assert(!run(scratch,[]{return Range{nullptr,1};},[](){assert(false);return 0;},nop,append));
     for (int n : {0, 2, 4097}) {
@@ -271,7 +287,7 @@ void exercise() {
         int nprep=0, ncalc=0, nemit=0;
         assert(run(scratch,[&]{return current;},[&]{
             ++nprep; current={newer.data(),n}; return 3;
-        },[&](Entry,I64){ ++ncalc; return Pair{1,0};},[&](Pair){ ++nemit; }));
+        },[&](Entry,I64,Pair& p){ ++ncalc; p.used=1;},[&](Pair){ ++nemit; }));
         assert(nprep==1 && ncalc==(n>0) && nemit==n);
     }
     try {

@@ -157,14 +157,12 @@ bool try_queue(const unsigned char* queue, unsigned char* out) {
         native<ModifierFn>(0x850830)(modifiers + 0x10, &rates.value, load<std::uint16_t>(image + 0x543a294));
         return available(total, used);
     };
-    auto compute = [&](Entry item, I64 budget) {
+    auto compute = [&](Entry item, I64 budget, Pair& pair) {
         const auto amount = load<I64>(item + 0x48);
         I64 cost = 0, rate = 0;
         native<CostFn>(0xd4acf0)(item, &cost);
         native<RateFn>(0xd4cdd0)(&rates, &rate, item);
-        Pair pair{};
         native<ComputeFn>(0x8c3fe0)(&pair, rate, amount, budget, cost);
-        return pair;
     };
     auto append = [&](const Pair& p) { native<AppendFn>(0x7c5bf0)(out, &p); };
     if (!pass::run(scratch, source, prepare_budget, compute, append)) return false;

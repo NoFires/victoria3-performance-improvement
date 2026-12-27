@@ -179,6 +179,49 @@ def region_order(parts, meta, role, info):
     return 'batch'
 
 
+def valid_pop_trace(spec, *, witness=False):
+    prefix = r'[0-9]{1,10},' * (2 if witness else 1)
+    if not isinstance(spec, str) or not re.fullmatch(prefix + r'[0-9]{1,4}(?:,[0-9]{1,4},[0-9]{1,4})?', spec):
+        return False
+    first, *blocks = map(int,spec.split(','))
+    if witness:
+        second = blocks.pop(0)
+        if second%6 or not first+72 < second <= 0x7fffffff-72:
+            return False
+    return 0 < first <= 0xffffffff and not first%6 and blocks == sorted(set(blocks)) and blocks[-1] < 4096
+
+
+def valid_witness(spec):
+    return valid_pop_trace(spec,witness=True)
+
+
+def profile_totals(parts, expected, info):
+    # Optional cumulative counters can be incomplete before the first full check.
+    lines = parts[-1].splitlines() if parts and 'reason=session_exit\n' in parts[-1] else []
+    if any('\ntask_cpu=' in s for s in parts):
+        cpu = [s for s in lines if s.startswith('task_cpu=')]
+        timing = (r'task_cpu=(5c762b0|5c76310) phase=42 n=[1-9][0-9]* wall_ms=[0-9]+\.[0-9]+ '
+                  r'owner_ms=[0-9]+\.[0-9]+ process_ms=[0-9]+\.[0-9]+ lost=0')
+        rows = {m[1]: fields(s) for s in cpu if (m := re.fullmatch(timing, s))}
+        phase = next((p for p in info.get('week_totals', []) if p['phase'] == '42'), None)
+        if len(cpu) != 2 or len(rows) != 2 or not phase or not any(
+                t['tasks_phase'] == '42' for t in info.get('tasks', [])):
+            info['issues'].append('unverified_task_cpu')
+        elif any(r['n'] != phase['n'] for r in rows.values()):
+            info['issues'].append('task_cpu_count_mismatch')
+        else:
+            info['task_cpu'] = rows
+    if any('\n[diag_check_time]' in s for s in parts):
+        checks = [s for s in lines if s.startswith('[diag_check_time]')]
+        fmt = (rf'\[diag_check_time\] role={expected} gen=[1-9][0-9]* '
+               r'n6=[1-9][0-9]* check6_ms=[0-9]+\.[0-9]+ write6_ms=[0-9]+\.[0-9]+ '
+               r'n54=[1-9][0-9]* check54_ms=[0-9]+\.[0-9]+ write54_ms=[0-9]+\.[0-9]+ overlap=0 lost=0')
+        if len(checks) == 1 and re.fullmatch(fmt, checks[0]):
+            info['check_time'] = fields(checks[0])
+        else:
+            info['issues'].append('unverified_check_time')
+
+
 def diagnostics(parts, meta, role, info):
     issues = info['issues']
     if not meta['mode']:
@@ -253,8 +296,28 @@ def diagnostics(parts, meta, role, info):
                     slow[seq] = row
         if '[diag_freeze_peak]' in diag:
             info['freeze_peak'] = diag['[diag_freeze_peak]']
-        if role == 'host':
-            info['tasks'] = [fields(l) for l in lines if l.startswith('tasks_phase=')]
+        phases = [fields(l) for l in lines if l.startswith('phase=')]
+        tasks = [fields(l) for l in lines if l.startswith('tasks_phase=')]
+        week = diag.get('[diag_week]', {})
+        if (phases or tasks or 'week_totals' in info or week.get('unavailable') == '1' or
+                week.get('lost', '0') != '0'):
+            # These snapshots are cumulative. Never substitute an older report for a missing final one.
+            info.pop('week_totals', None)
+            info.pop('tasks', None)
+            phase_ids = {p.get('phase') for p in phases}
+            task_ids = {t.get('tasks_phase') for t in tasks}
+            headers = [l for l in lines if l.startswith('[diag_week]')]
+            # Older builds only sampled host phases and did not write a role.
+            if (not phases or week.get('role', '2') != expected or week.get('lost') != '0' or
+                    week.get('unavailable') == '1' or len(headers) != 1 or headers[0].count(' role=') > 1 or
+                    len(phase_ids) != len(phases) or any(number(i, 168) >= 168 for i in phase_ids) or
+                    len(task_ids) != len(tasks) or not task_ids <= phase_ids or
+                    any(not number(t.get('n')) for t in phases + tasks) or
+                    any(t.get('lost') != '0' for t in tasks)):
+                issues.append('unverified_week')
+            else:
+                info['week_totals'], info['tasks'] = phases, tasks
+    profile_totals(parts, expected, info)
     info['slow'] = [slow[k] for k in sorted(slow)]
     count = number(slow_counts.get('count'))
     lost = number(slow_counts.get('lost'))
@@ -365,13 +428,49 @@ def endpoint(folder, role):
     info['region_order'] = region_order(parts, meta, role, info)
     if info['region_order'] not in ('disabled', 'batch'):
         info['issues'].append('unverified_region_order')
+    spec = meta.get('pop_object_trace')
+    if spec is not None:
+        evidence = [l for l in parts[-1].splitlines() if l.startswith('[diag_pop_objects]')] if parts else []
+        count = 3 if isinstance(spec,str) and spec.count(',')==3 else 1
+        if valid_pop_trace(spec) and evidence == [f'[diag_pop_objects] saved={count} failed=0 reason=none']:
+            info['pop_objects'] = fields(evidence[0])
+        else:
+            info['issues'].append('incomplete_pop_objects')
+    if meta.get('pop_witness') is not None or any('\n[diag_pop_witness]' in s for s in parts):
+        evidence = [l for l in parts[-1].splitlines() if l.startswith('[diag_pop_witness]')] if parts else []
+        spec = meta.get('pop_witness')
+        count = 78 if isinstance(spec,str) and spec.count(',')==4 else 26
+        if valid_witness(spec) and info['region_order'] == 'batch' and evidence == [
+                f'[diag_pop_witness] recorded={count} saved={count} rejected=0 dropped=0 failed=0']:
+            info['pop_witness'] = fields(evidence[0])
+        else:
+            info['issues'].append('incomplete_pop_witness')
     return meta, info, ticks, times, samples, rows
 
 
-def compare(host, client):
+def pace(common, times):
+    # Use local monotonic deltas only. Week phase 42 enters six hours before the logged tick.
+    def elapsed(a, b):
+        return (times[b][0] - times[a][0]) / 1e9
+
+    weekly = [elapsed(a, b) for a, b in zip(common, common[1:]) if game_hour(a) % 168 == 48]
+    monthly = [elapsed(a, c) for a, c in zip(common, common[2:]) if a.hour == 18 and a.month != c.month]
+    seconds = elapsed(common[0], common[-1])
+    return dict(days_per_second=(len(common) - 1) / (4 * seconds) if seconds > 0 else None,
+                coalesced=sum(times[b][0] == times[a][0] for a, b in zip(common, common[1:])),
+                week_00_06_s=weekly, month_18_06_s=monthly)
+
+
+def compare(host, client, *, before_hour=None):
+    if before_hour is not None and (type(before_hour) is not int or before_hour <= 0 or before_hour % 6):
+        raise ValueError('expected a positive six-hour boundary')
     sides = [endpoint(Path(host), 'host'), endpoint(Path(client), 'client')]
     a, b = [s[0] for s in sides]
     warnings = []
+    if a.get('pop_witness') != b.get('pop_witness'):
+        warnings.append('unverified_pop_witness')
+    if a.get('pop_object_trace') != b.get('pop_object_trace'):
+        warnings.append('unverified_pop_object_trace')
     if a.get('mp_unlock') != b.get('mp_unlock') or sides[0][1]['mp_unlock'] != sides[1][1]['mp_unlock']:
         warnings.append('unverified_mp_unlock')
     for key in ('mode', 'test_scheduler', 'taskthreads', 'mod_hashes', 'modules'):
@@ -392,6 +491,8 @@ def compare(host, client):
             common = []
         else:
             common = [d for d in raw if game_hour(d) < hour]
+    if before_hour is not None:
+        common = [d for d in common if game_hour(d) < before_hour]
     if len(common) < 2 or any(y != next_tick(x) for x, y in zip(common, common[1:])):
         common = []
         warnings.append('no_continuous_common_window')
@@ -399,6 +500,7 @@ def compare(host, client):
         if common and times:
             start, end = times[common[0]], times[common[-1]]
             info['seconds'] = (end[0] - start[0]) / 1e9
+            info['pace'] = pace(common, times)
             if info['seconds'] <= 0:
                 info['issues'].append('coalesced_boundaries')
             intervals = [(times[b][0] - times[a][0], a.isoformat()) for a, b in zip(common, common[1:])]
@@ -413,6 +515,12 @@ def compare(host, client):
                 else:
                     first, last = window[0], window[-1]
                     info['counter_ms'] = int(last[1]) - int(first[1])
+                    hints = [int(r[3]) for r in window]
+                    info['scheduler_window'] = dict(samples=len(hints), nonzero=sum(x > 0 for x in hints),
+                                                    maximum=max(hints), max_gap_ms=max(
+                                                        int(y[1]) - int(x[1]) for x, y in zip(window, window[1:])))
+                    if meta.get('test_scheduler') and not any(hints):
+                        info['issues'].append('scheduler_window_inactive')
                     delta = {k: int(last[i - 1]) - int(first[i - 1]) for i, k in COUNTERS.items()}
                     if min(delta.values()) < 0:
                         info['issues'].append('counter_reset')
@@ -436,5 +544,6 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('host', type=Path)
     p.add_argument('client', type=Path)
+    p.add_argument('--before-hour', type=int, help='Exclude ticks at and after an earlier observed divergence')
     args = p.parse_args()
-    print(json.dumps(compare(args.host, args.client), indent=2))
+    print(json.dumps(compare(args.host, args.client, before_hour=args.before_hour), indent=2))

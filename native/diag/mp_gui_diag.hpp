@@ -386,8 +386,7 @@ constexpr int week_slot(std::uint64_t mode, unsigned role, unsigned id, int nest
                         bool all_tasks = false) noexcept {
     if (!(mode & feature::mp_resync_guard) || nested || id != 0x308a || h <= 0)
         return -1;
-    // Client commands may be slow too. Only the host contributes to the phase tables.
-    if (role != 2) return role == 1 && all_tasks ? kTaskOnly : -1;
+    if (role != 2 && !(role == 1 && all_tasks)) return -1;
     for (int i = 0; i < 5; ++i) if (h % 168 == kWeekPhase[i]) return i;
     return all_tasks ? kTaskOnly : -1;
 }
@@ -408,17 +407,43 @@ struct TaskTime {
     std::uint32_t key{}, calls{};
     std::uint64_t ticks{};
 };
+// UpdateStateTrades and UpdateEmployment, measured only on the weekly command.
+constexpr std::uint32_t kWeekCpuKeys[] = {0x5c762b0, 0x5c76310};
+using CpuReader = bool (*)(std::uint64_t&, std::uint64_t&) noexcept;
+struct TaskCpu {
+    std::uint64_t calls{}, ticks{}, owner{}, process{}, lost{};
+    void add(const TaskCpu& sample) noexcept {
+        calls += sample.calls;
+        ticks += sample.ticks;
+        owner += sample.owner;
+        process += sample.process;
+        lost += sample.lost;
+    }
+};
 struct WeekTaskWindow {
     std::uint32_t image_size{};
     std::atomic<std::uint32_t> owner{};
     unsigned count{}, lost{};
     TaskTime pending[512]{};
-    void begin(int slot, std::uint32_t tid) noexcept {
+    CpuReader read_cpu{};
+    TaskCpu cpu[2]{};
+    void begin(int slot, std::uint32_t tid, CpuReader reader = nullptr) noexcept {
         count = lost = 0;
+        read_cpu = slot == 0 && image_size ? reader : nullptr;
+        if (slot == 0) cpu[0] = cpu[1] = {};
         if (image_size && slot >= 0 && slot <= kTaskOnly) owner.store(tid, std::memory_order_release);
     }
     template<class Run, class Clock>
     void time(std::uint32_t tid, std::uintptr_t key, Run run, Clock now) {
+        if (read_cpu && key < image_size) {
+            for (unsigned i = 0; i < 2; ++i)
+                if (key == kWeekCpuKeys[i]) return time_cpu(tid, key, run, now, cpu[i]);
+        }
+        time_wall(tid, key, run, now);
+    }
+private:
+    template<class Run, class Clock>
+    bool time_wall(std::uint32_t tid, std::uintptr_t key, Run& run, Clock& now) {
         owner.store(0, std::memory_order_release); // Nested tasks belong to the outer span.
         const auto a = now();
         try {
@@ -429,9 +454,21 @@ struct WeekTaskWindow {
             throw;
         }
         const auto b = now();
-        if (!key || key >= image_size || a <= 1 || b < a || count == 512) ++lost;
+        const bool valid = key && key < image_size && a > 1 && b >= a && count < 512;
+        if (!valid) ++lost;
         else pending[count++] = {static_cast<std::uint32_t>(key), 1, static_cast<std::uint64_t>(b - a)};
         owner.store(tid, std::memory_order_release);
+        return valid;
+    }
+    template<class Run, class Clock>
+    [[gnu::noinline]] void time_cpu(std::uint32_t tid, std::uintptr_t key, Run run, Clock now, TaskCpu& sample) {
+        ++sample.lost; // Includes exceptions. Commit only a complete pair of readings.
+        std::uint64_t owner_a{}, process_a{}, owner_b{}, process_b{};
+        const bool ready = read_cpu(owner_a, process_a);
+        if (!time_wall(tid, key, run, now) || !ready || !read_cpu(owner_b, process_b)
+            || owner_b < owner_a || process_b < process_a) return;
+        --sample.lost;
+        sample.add({1, pending[count - 1].ticks, owner_b - owner_a, process_b - process_a});
     }
 };
 inline WeekTaskWindow week_task{};
@@ -477,6 +514,7 @@ struct SlowCommand {
     int h{};
     WeekTaskReport tasks{};
     unsigned role = 2;
+    std::uint64_t owner{}, process{};
 };
 struct WeekPoint {
     std::uint64_t at{}, owner{}, process{}, qev{}, inv{}, ig{}, mov{};
@@ -647,8 +685,10 @@ struct DiagState {
 
     std::atomic_flag week_lock = ATOMIC_FLAG_INIT;
     std::atomic<std::uint64_t> week_lost{}, sample_lost{};
+    unsigned week_role{};
     WeekRow week[5]{};
     WeekTaskTable task_tables[3]{};
+    TaskCpu task_cpu[2]{};
     std::atomic<std::uint64_t> slow_lost{};
     std::uint64_t slow_count{};
     SlowCommand slow[4]{}; // All-time peak plus the last three individual commands.
@@ -661,18 +701,21 @@ struct DiagState {
 
     // Keep the scratch hash table off the ordinary command path. The phase table
     // is cumulative, so its top keys cannot be used to reconstruct this command.
-    [[gnu::noinline]] void save_slow(int h, std::uint64_t begin, std::uint64_t end, unsigned role) noexcept {
+    [[gnu::noinline]] void save_slow(int h, const WeekPoint& a, const WeekPoint& b, unsigned role) noexcept {
         WeekTaskTable one{};
         one.commit(week_task);
         auto& row = slow[1 + slow_count % 3];
-        row = {++slow_count, begin, end, h, one.report(), role};
-        if (end - begin > slow[0].end - slow[0].begin) slow[0] = row;
+        row = {++slow_count, a.at, b.at, h, one.report(), role, b.owner - a.owner, b.process - a.process};
+        if (b.at - a.at > slow[0].end - slow[0].begin) slow[0] = row;
     }
 
-    void on_week(int slot, int h, const WeekPoint& a, const WeekPoint& b, unsigned role = 2) noexcept {
+    void on_week(int slot, int h, const WeekPoint& a, WeekPoint b, unsigned role = 2,
+                 CpuReader slow_cpu = nullptr) noexcept {
         const auto freq = qpf.load(std::memory_order_relaxed);
         const bool long_cmd = week_task.image_size && freq && b.at > a.at && (b.at - a.at) / 2 >= freq;
         if (slot == kTaskOnly && a.at && b.at > a.at && !long_cmd) return;
+        if (slot == kTaskOnly && long_cmd && slow_cpu && !slow_cpu(b.owner, b.process))
+            return lose_week(slot);
         SpinGuard g(week_lock, 1);
         if (!g.locked || slot < 0 || slot > kTaskOnly || !a.at || b.at <= a.at ||
             a.at < start_qpc.load(std::memory_order_relaxed) || b.owner < a.owner ||
@@ -681,10 +724,15 @@ struct DiagState {
             lose_week(slot);
             return;
         }
-        if (long_cmd) save_slow(h, a.at, b.at, role);
+        // One phase table per process. Never mix host and client totals after a role change.
+        if (slot != kTaskOnly && week_role && role != week_role) return lose_week(slot);
+        if (long_cmd) save_slow(h, a, b, role);
         if (slot == kTaskOnly) return;
+        week_role = role;
         const int group = week_task_group(slot);
         if (week_task.image_size && group >= 0) task_tables[group].commit(week_task);
+        if (week_task.image_size && slot == 0)
+            for (unsigned i = 0; i < 2; ++i) task_cpu[i].add(week_task.cpu[i]);
         auto& r = week[slot];
         ++r.calls;
         r.total.at += b.at - a.at;
@@ -711,19 +759,23 @@ struct DiagState {
     void write_week(BufWriter& w, std::uint64_t freq) noexcept {
         WeekRow rows[5];
         WeekTaskReport reports[3]{};
+        TaskCpu cpu[2]{};
         SlowCommand commands[4]{};
         std::uint64_t count{};
+        unsigned role{};
         {
             SpinGuard g(week_lock, 1);
             if (!g.locked || !freq) return w.printf("[diag_week] unavailable=1\n");
             std::memcpy(rows, week, sizeof(rows));
+            std::memcpy(cpu, task_cpu, sizeof(cpu));
+            role = week_role;
             count = slow_count;
             if (count) std::memcpy(commands, slow, sizeof(commands));
             if (week_task.image_size)
                 for (int i = 0; i < 3; ++i) reports[i] = task_tables[i].report();
         }
-        w.printf("[diag_week] lost=%llu sample_lost=%llu id=0x308a sample=1/256\n",
-                 week_lost.load(), sample_lost.load());
+        w.printf("[diag_week] lost=%llu sample_lost=%llu id=0x308a sample=1/256 role=%u\n",
+                 week_lost.load(), sample_lost.load(), role);
         const auto write_tasks = [&](const WeekTaskReport& tasks) {
             w.printf(" n=%llu ms=%.1f lost=%llu top_rva_n_ms=",
                      tasks.n, qpc_to_ms(tasks.ticks, freq), tasks.lost);
@@ -748,15 +800,22 @@ struct DiagState {
             if (week_task.image_size && group >= 0) {
                 w.printf("tasks_phase=%d", kWeekPhase[i]);
                 write_tasks(reports[group]);
+                if (i == 0) for (unsigned j = 0; j < 2; ++j) {
+                    const auto& c = cpu[j];
+                    w.printf("task_cpu=%x phase=42 n=%llu wall_ms=%.1f owner_ms=%.1f process_ms=%.1f lost=%llu\n",
+                             kWeekCpuKeys[j], c.calls, qpc_to_ms(c.ticks, freq), c.owner / 10000.0,
+                             c.process / 10000.0, c.lost);
+                }
             }
         }
         if (count || slow_lost.load()) {
             w.printf("[diag_slow] count=%llu lost=%llu\n", count, slow_lost.load());
             for (const auto& cmd : commands) {
                 if (!cmd.seq || (&cmd != commands && cmd.seq == commands[0].seq)) continue;
-                w.printf("tasks_slow=%llu role=%u h=%d span_ms=%.0f..%.0f wall_ms=%.1f",
+                w.printf("tasks_slow=%llu role=%u h=%d span_ms=%.0f..%.0f wall_ms=%.1f owner_ms=%.1f process_ms=%.1f",
                          cmd.seq, cmd.role, cmd.h, rel_seconds(cmd.begin, freq) * 1000,
-                         rel_seconds(cmd.end, freq) * 1000, qpc_to_ms(cmd.end - cmd.begin, freq));
+                         rel_seconds(cmd.end, freq) * 1000, qpc_to_ms(cmd.end - cmd.begin, freq),
+                         cmd.owner / 10000.0, cmd.process / 10000.0);
                 write_tasks(cmd.tasks);
             }
         }

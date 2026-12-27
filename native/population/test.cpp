@@ -90,6 +90,17 @@ int main() {
             assert((view[1] == V3Totals{UINT32_MAX, max, 2 * max, 1}));
         }
         assert(thread_count() == initial + threads - 1);
+        // Updates borrow their input. Releasing it cannot invalidate the view
+        // or the next sparse delta against the owned snapshot.
+        {
+            auto moved = rows;
+            moved[4095].workforce = 0;
+            moved[4096].literate = UINT32_MAX;
+            assert(v3_population_update(batch, moved.data(), moved.size(), &view, &length));
+        }
+        assert(length == 2 && (view[0] == V3Totals{0, 65534, 163838, 32767 + max}));
+        assert(v3_population_update(batch, rows.data(), rows.size(), &view, &length));
+        assert(length == 2 && (view[0] == V3Totals{0, 65536, 163840, 32768}));
         rows.back().state = 0;
         assert(v3_population_update(batch, rows.data(), rows.size(), &view, &length));
         assert(length == 1 && (view[0] == V3Totals{0, 65536 + max, 163840 + 2 * max, 32769}));

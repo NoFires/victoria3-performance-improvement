@@ -36,6 +36,42 @@ struct Request {
     }
 };
 
+#ifdef V3_PROFILE
+// One local notification per process. The run label is supplied to both ends
+// by the launcher. It distinguishes attempts, never authorizes a game write.
+struct Signal {
+    enum : unsigned { links=1, context, multiple, other, incomplete };
+    unsigned magic=0x31534f56, role{}, hour{}, sync_tick{}, mismatches{}, reason{};
+    std::uint64_t generation{};
+    char run[32]{};
+
+    bool bind(const char* label) noexcept {
+        if (!label || std::strlen(label)!=sizeof(run)) return false;
+        bool nonzero=false;
+        for (unsigned i=0; i<sizeof(run); ++i) {
+            const auto c=label[i];
+            if (!(c>='0' && c<='9') && !(c>='a' && c<='f')) return false;
+            nonzero |= c!='0';
+        }
+        if (nonzero) std::memcpy(run,label,sizeof(run));
+        return nonzero;
+    }
+
+    void classify(const std::uint32_t* local, int n, const std::uint32_t* remote, int size,
+                  const char* const* names, int labels) noexcept {
+        reason=incomplete;
+        mismatches=0;
+        if (!local || !remote || !names || n!=size || n<=7 || n>labels || n>256) return;
+        for (int i=0; i<n; ++i) mismatches += local[i]!=remote[i];
+        if (mismatches>1) reason=multiple;
+        // CheckAndDumpOOS index 7 corresponds to category 6 in the writer.
+        else if (mismatches==1)
+            reason=local[7]!=remote[7] && names[7] && !std::strcmp(names[7],"Pops") ? 0u : other;
+    }
+};
+static_assert(sizeof(Signal)==64 && offsetof(Signal,generation)==24);
+#endif
+
 template<class T> T read(const unsigned char* p, unsigned offset) noexcept {
     T value;
     std::memcpy(&value, p + offset, sizeof(value));

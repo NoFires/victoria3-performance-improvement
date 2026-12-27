@@ -42,7 +42,42 @@ void state_links() {
     put(base,0x5c3fa90,nullptr);
 }
 
+#ifdef V3_PROFILE
+static void test_signal() {
+    Signal event{};
+    for (auto bad : {"", "0", "00000000000000000000000000000000",
+                     "0123456789abcdef0123456789abcdeG","0123456789abcdef0123456789abcdef0"})
+        assert(!event.bind(bad));
+    assert(event.bind("0123456789abcdef0123456789abcdef"));
+    std::uint32_t local[9]{}, remote[9]{};
+    const char* names[9]{};
+    names[7]="Pops";
+    remote[7]=5;
+    event.classify(local,9,remote,9,names,9);
+    assert(!event.reason && event.mismatches==1);
+    remote[8]=6;
+    event.classify(local,9,remote,9,names,9);
+    assert(event.reason==Signal::multiple && event.mismatches==2);
+    remote[7]=0;
+    event.classify(local,9,remote,9,names,9);
+    assert(event.reason==Signal::other);
+    remote[7]=5;remote[8]=0;
+    names[7]="Countries";
+    event.classify(local,9,remote,9,names,9);
+    assert(event.reason==Signal::other);
+    event.classify(local,8,remote,9,names,9);
+    assert(event.reason==Signal::incomplete && !event.mismatches);
+    event.classify(local,9,remote,9,names,8);
+    assert(event.reason==Signal::incomplete);
+    event.classify(nullptr,9,remote,9,names,9);
+    assert(event.reason==Signal::incomplete);
+}
+#endif
+
 int main() {
+#ifdef V3_PROFILE
+    test_signal();
+#endif
     for (const auto& s : sites) std::memcpy(base + s.rva, s.bytes, 24);
     assert(verified(base));
     for (const auto& s : sites) {

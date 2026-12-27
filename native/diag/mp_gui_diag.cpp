@@ -96,23 +96,12 @@ void WINAPI hook_oos_detected(void* ctx) {
         resync_request.arm(generation);
 }
 
-void WINAPI hook_interface_update(unsigned char* owner) {
-    orig_interface_update(owner);
-    if (__builtin_return_address(0) != g_image + 0x239d820) return;
-    const auto generation = resync_request.take();
-    if (!generation) return;
-    g_state.auto_resync_state.store("blocked");
-    if (generation != session_reset::generation() || g_state.discon_total.load() ||
-        g_state.invalid_cmd_oos_count.load()) return;
-    if (!auto_resync::current_window(g_image, owner)) return;
-    // A native OOS report has only category checksums. Never issue the full-save GUI action.
-    g_state.auto_resync_state.store(auto_resync::state_links_valid(g_image)
-        ? "blocked_no_delta" : "blocked_state_links");
-}
-
 #ifdef V3_PROFILE
-// Client logic clock observed during comparison, not a packet timestamp or the last graphics frame.
-std::optional<std::int32_t> sync_hour(std::uint64_t generation) noexcept {
+char pop_run[33]{};
+std::atomic_flag pop_signalled{};
+
+// Local logic clock at the callback, not a packet timestamp or the graphics frame.
+std::optional<std::int32_t> sync_hour(std::uint64_t generation, unsigned role=1) noexcept {
     const auto app_slot = reinterpret_cast<const std::uintptr_t*>(g_image + 0x5c70d70);
     const auto app = __atomic_load_n(app_slot, __ATOMIC_ACQUIRE);
     const auto self = GetCurrentProcess();
@@ -122,17 +111,56 @@ std::optional<std::int32_t> sync_hour(std::uint64_t generation) noexcept {
         !logic || !ReadProcessMemory(self, reinterpret_cast<const void*>(logic + 8), &hour, sizeof(hour), nullptr) ||
         !ReadProcessMemory(self, reinterpret_cast<const void*>(app + 0x608), &again, sizeof(again), nullptr) ||
         again != logic || __atomic_load_n(app_slot, __ATOMIC_ACQUIRE) != app ||
-        __atomic_load_n(g_image + 0x5c9d578, __ATOMIC_RELAXED) != 1 ||
+        __atomic_load_n(g_image + 0x5c9d578, __ATOMIC_RELAXED) != role ||
         session_reset::generation() != generation) return {};
     return hour;
 }
+
+void signal_pop(auto_resync::Signal& event) noexcept {
+    if (!event.bind(pop_run) || pop_signalled.test_and_set()) return;
+    const auto error = GetLastError();
+    if (!event.hour || event.hour%6 || event.hour>INT32_MAX ||
+        event.generation != session_reset::generation() || session_reset::active_hotjoins.load() ||
+        __atomic_load_n(g_image + 0x5c9d578, __ATOMIC_RELAXED) != event.role ||
+        g_state.discon_total.load() || g_state.invalid_cmd_oos_count.load() || g_state.oos_detail_lost.load())
+        event.reason = auto_resync::Signal::context;
+    if (!formation_trace::write_frame(L"pop-sync",&event,sizeof(event),event.role,1))
+        g_state.auto_resync_state.store("blocked_event");
+    SetLastError(error);
+}
 #endif
+
+void WINAPI hook_interface_update(unsigned char* owner) {
+    orig_interface_update(owner);
+    if (__builtin_return_address(0) != g_image + 0x239d820) return;
+    const auto generation = resync_request.take();
+    if (!generation) return;
+    const bool valid = generation == session_reset::generation() && !g_state.discon_total.load() &&
+        !g_state.invalid_cmd_oos_count.load() && auto_resync::current_window(g_image, owner);
+    const bool links = valid && auto_resync::state_links_valid(g_image);
+    // A native OOS report has only category checksums. Never issue the full-save GUI action.
+    g_state.auto_resync_state.store(!valid ? "blocked" : links ? "blocked_no_delta" : "blocked_state_links");
+#ifdef V3_PROFILE
+    if (pop_run[0]) {
+        const auto error = GetLastError();
+        auto_resync::Signal event{};
+        event.role = 2;
+        event.generation = generation;
+        event.hour = sync_hour(generation,2).value_or(0);
+        if (!valid) event.reason = auto_resync::Signal::context;
+        else if (!links) event.reason = auto_resync::Signal::links;
+        signal_pop(event);
+        SetLastError(error);
+    }
+#endif
+}
 
 void WINAPI hook_oos_dump(void* mgr_v, const void* remote_v, const void* meta) {
 #ifdef V3_PROFILE
     const bool track = g_state.track_checks() && g_image && __atomic_load_n(g_image + 0x5c9d578, __ATOMIC_RELAXED) == 1;
     const DWORD saved_error = track ? GetLastError() : 0;
     bool checked = false;
+    std::optional<auto_resync::Signal> event;
 #endif
     if (mgr_v && remote_v) {
         const auto* mgr = static_cast<const unsigned char*>(mgr_v);
@@ -157,7 +185,15 @@ void WINAPI hook_oos_dump(void* mgr_v, const void* remote_v, const void* meta) {
 #ifdef V3_PROFILE
             if (track && local_cnt > 0 && remote_cnt > 0 && local_u32 && remote_u32) {
                 const auto now = qpc_now();
-                g_state.on_sync_check(true, !differs, sync_tick, now, g_qpf, sync_hour(generation));
+                const auto hour = sync_hour(generation);
+                g_state.on_sync_check(true, !differs, sync_tick, now, g_qpf, hour);
+                if (differs && pop_run[0]) {
+                    event.emplace();
+                    event->generation = generation;
+                    event->role = 1;
+                    event->hour = hour.value_or(0);
+                    event->sync_tick = sync_tick;
+                }
                 checked = true;
             }
 #endif
@@ -180,6 +216,9 @@ void WINAPI hook_oos_dump(void* mgr_v, const void* remote_v, const void* meta) {
                                           : reinterpret_cast<const char*>(s);
                     }
                 }
+#ifdef V3_PROFILE
+                if (event) event->classify(local_u32,local_cnt,remote_u32,remote_cnt,cat_ptrs,lim);
+#endif
                 g_state.record_oos_check(0, sync_tick, local_u32, local_cnt,
                                          remote_u32, remote_cnt, cat_ptrs, lim,
                                          qpc_now(), g_qpf);
@@ -193,6 +232,9 @@ void WINAPI hook_oos_dump(void* mgr_v, const void* remote_v, const void* meta) {
     }
 #endif
     orig_oos_dump(mgr_v, remote_v, meta);
+#ifdef V3_PROFILE
+    if (event) signal_pop(*event);
+#endif
 }
 
 void WINAPI hook_nakama_fin(void* net_ctx) {
@@ -403,6 +445,12 @@ std::uint32_t prepare(unsigned char* base, std::uint64_t mode) noexcept {
         }
         g_state.auto_resync_state.store(installed ? "ready" : "unavailable");
     }
+#ifdef V3_PROFILE
+    constexpr auto required = kHookOosDetected | kHookOosDump | kHookNakamaFin | kHookNakamaHandle | kHookSteamP2PFail;
+    if ((mask & required) == required && formation_trace::enabled.load() && region_order::enabled.load() &&
+        GetEnvironmentVariableA("VC_POP_SYNC_RUN",pop_run,sizeof(pop_run)) != 32)
+        pop_run[0] = 0;
+#endif
     g_state.hooks_mask.store(mask, std::memory_order_release);
     return mask;
 }
@@ -412,17 +460,25 @@ bool is_167fca0_hooked() noexcept {
 }
 
 #ifdef V3_PROFILE
-static WeekPoint week_point() noexcept {
+static bool week_cpu(std::uint64_t& owner, std::uint64_t& process) noexcept {
     const auto time = [](FILETIME v) {
         return (std::uint64_t(v.dwHighDateTime) << 32) | v.dwLowDateTime;
     };
     FILETIME begin{}, end{}, user{}, kernel{};
-    if (!GetThreadTimes(GetCurrentThread(), &begin, &end, &kernel, &user)) return {};
-    const auto owner = time(user) + time(kernel);
-    if (!GetProcessTimes(GetCurrentProcess(), &begin, &end, &kernel, &user)) return {};
+    if (!GetThreadTimes(GetCurrentThread(), &begin, &end, &kernel, &user)) return false;
+    owner = time(user) + time(kernel);
+    if (!GetProcessTimes(GetCurrentProcess(), &begin, &end, &kernel, &user)) return false;
+    process = time(user) + time(kernel);
+    return true;
+}
+
+static WeekPoint week_point(bool task_only = false) noexcept {
+    std::uint64_t owner{}, process{};
+    if (!week_cpu(owner, process)) return {};
+    if (task_only) return {qpc_now(), owner, process};
     unsigned long long pop[4]{};
     pop_set_fast::stats(pop);
-    return {qpc_now(), owner, time(user) + time(kernel), queue_eval_fast::qev_0918_qpc_total(),
+    return {qpc_now(), owner, process, queue_eval_fast::qev_0918_qpc_total(),
             g_state.inv_167_qpc_total.load(std::memory_order_relaxed), pop[1], pop[3]};
 }
 
@@ -433,15 +489,15 @@ WeekScope::WeekScope(int index) noexcept {
         g_state.lose_week(index);
         return;
     }
-    start = index == kTaskOnly ? WeekPoint{qpc_now()} : week_point();
+    start = week_point(index == kTaskOnly);
     if (!start.at) {
         g_state.lose_week(index);
         return;
     }
-    g_state.current = {};
+    if (index != kTaskOnly) g_state.current = {};
     g_state.owner_id = GetCurrentThreadId();
     slot = index;
-    week_task.begin(slot, g_state.owner_id);
+    week_task.begin(slot, g_state.owner_id, week_cpu);
     // Reserve the task owner without enabling remove sampling on every tick.
     week_live.store(index == kTaskOnly ? UINT64_MAX : start.at, std::memory_order_release);
 }
@@ -450,8 +506,9 @@ void WeekScope::finish(int h, bool valid, unsigned role) noexcept {
     if (slot < 0) return;
     week_task.owner.store(0, std::memory_order_release);
     const auto end = !valid ? WeekPoint{} : slot == kTaskOnly ? WeekPoint{qpc_now()} : week_point();
-    week_live.store(UINT64_MAX, std::memory_order_release);
-    g_state.on_week(slot, h, start, end, role);
+    // Task-only commands already hold this sentinel. Read their final CPU only at the slow threshold.
+    if (slot != kTaskOnly) week_live.store(UINT64_MAX, std::memory_order_release);
+    g_state.on_week(slot, h, start, end, role, week_cpu);
     week_live.store(0, std::memory_order_release);
     slot = -1;
 }

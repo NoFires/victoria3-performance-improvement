@@ -3,6 +3,7 @@
 #include "formation_trace.hpp"
 #include <cassert>
 #include <array>
+#include <barrier>
 #include <stdexcept>
 #include <thread>
 using namespace v3::formation_trace;
@@ -58,6 +59,71 @@ static uintptr_t WINAPI manager(const void*,const void*) {
 static unsigned char state[0x1600];
 static auto* database=state+0x1590;
 static unsigned mode{}, blocks{};
+struct Times {
+    unsigned r{},p{},f{},o{},l{};
+    unsigned long long gen{};
+    double cp{},wp{},cf{},wf{};
+};
+static Times timing(u32 role,unsigned n6,unsigned n54) {
+    char line[640]{};
+    auto size=summary(line,sizeof line);
+    assert(size==std::strlen(line));
+    const auto* t=std::strstr(line,"[diag_check_time] ");
+    assert(t);
+    Times v{};
+    assert(std::sscanf(t,"[diag_check_time] role=%u gen=%llu n6=%u check6_ms=%lf write6_ms=%lf "
+                         "n54=%u check54_ms=%lf write54_ms=%lf overlap=%u lost=%u",
+                       &v.r,&v.gen,&v.p,&v.cp,&v.wp,&v.f,&v.cf,&v.wf,&v.o,&v.l)==10);
+    assert(v.r==role && v.gen==(role ? v3::session_reset::generation() : 0));
+    assert(n6==v.p && n54==v.f);
+    assert(v.cp>=0 && v.wp>=0 && v.cf>=0 && v.wf>=0);
+    return v;
+}
+static u32 WINAPI overlap_check(const void* st,u32 id) {
+    ++check_calls;
+    if (id==54) {
+        auto inner=[=]{assert(on_check(st,6)==6 && GetLastError()==5678);};
+        if (mode==1) inner();
+        if (mode==2) std::thread(inner).join();
+        assert(active==formation_bit);
+        if (mode==3) throw std::runtime_error("overlap");
+    } else {
+        put(writer,0x10,0);
+        assert(on_block(database,writer,2));
+    }
+    SetLastError(5678);
+    return id;
+}
+static void test_timing(Block detail) {
+    ++v3::session_reset::g_session_gen;
+    put(logic,8,60259128u);
+    mode=0;
+    const auto calls=check_calls;
+    assert(on_check(logic,6)==0xfedcba98 && GetLastError()==1234);
+    assert(on_check(logic,54)==0xfedcba98 && GetLastError()==1234);
+    auto before=timing(2,1,1);
+    assert(before.cp>0 && before.wp>0 && before.cf>0 && before.wf>0);
+    char short_buf[202]{};
+    const auto used=summary(short_buf,sizeof short_buf);
+    assert(used==std::strlen(short_buf) && std::strstr(short_buf,"[diag_pop_objects]"));
+    assert(!std::strstr(short_buf,"[diag_check_time]"));
+    put(logic,8,object_hour);
+    original_block=detail;
+    original_check=overlap_check;
+    for(mode=1;mode<=2;++mode) {
+        assert(on_check(logic,54)==54 && GetLastError()==5678);
+        assert(object_claimed && !active && !object_context);
+        const auto after=timing(2,1,1);
+        assert(after.o==before.o+mode && after.l==before.l+mode*2);
+        assert(before.cp==after.cp && before.cf==after.cf && before.wp==after.wp && before.wf==after.wf);
+    }
+    try {on_check(logic,54);assert(false);} catch (const std::runtime_error&) {}
+    assert(timing(2,1,1).l==before.l+5);
+    mode=0;
+    assert(on_check(logic,54)==54 && GetLastError()==5678);
+    assert(timing(2,1,2).wf==before.wf);
+    assert(check_calls==calls+8 && !context && !active && !pop_db.load());
+}
 static bool WINAPI block(const void* db,const void* w,u32 index) {
     assert(db==database && w==writer);
     ++blocks;
@@ -114,7 +180,10 @@ static bool WINAPI object_block(const void* db,const void* w,u32 index) {
     const bool present=block(db,w,index);
     if(index!=2) return present;
     auto key=[](u32 token,u32 caller){
-        if(object_context) assert(object_context->token(token,caller)==0x123456789abcdef0ULL);
+        if(object_context) {
+            if (original_check==overlap_check) assert(active==(formation_bit|object_bit));
+            assert(trace_token(writer,token,active.load(),base+caller)==0x123456789abcdef0ULL);
+        }
         else emit(token);
     };
     put(writer,0x10,0);
@@ -137,9 +206,78 @@ static bool WINAPI object_block(const void* db,const void* w,u32 index) {
     }
     return present;
 }
+// Three native jobs overlap; the first job leaves the hook before the others
+// emit their keys. Each job owns its own writer and its own VPO1 destination.
+static std::barrier ready(3), first_done(3);
+static uintptr_t WINAPI parallel_token(const void* w,u32 id) {
+    auto* s=read<unsigned char*>(w,8);
+    put(s,0x38,read<u32>(s,0x38)+id);
+    return 1;
+}
+static bool WINAPI parallel_block(const void*,const void* w,u32 index) {
+    ready.arrive_and_wait();
+    if(index) first_done.arrive_and_wait();
+    auto key=[&](u32 id,unsigned caller) {
+        assert(trace_token(w,id,active.load(),base+caller)==1);
+    };
+    key(1,0xebb694);
+    key(0x165,0xebb6a1);
+    key(16,0xebb6ae);
+    return true;
+}
+static u32 WINAPI parallel_check(const void*,u32 id) {
+    assert(id==6);
+    auto work=[](unsigned index) {
+        unsigned char w[32]{},s[64]{};
+        put(w,0,base+0x4b30dd0); put(w,8,s);
+        put(s,0,base+0x4b31610); put(s,0x3c,index+11);
+        assert(on_block(database,w,index));
+        assert(!object_context);
+        if(!index) first_done.arrive_and_wait();
+    };
+    std::thread a(work,1), b(work,2);
+    work(0);
+    a.join(); b.join();
+    SetLastError(992);
+    return 938;
+}
+static void test_parallel_objects() {
+    assert(object_target(L"60259056,16,81,109"));
+    assert(object_target(L"60259056,0,1,2"));
+    put(logic,8,object_hour);
+    std::memset(slot_data,0xff,sizeof slot_data);
+    put(slot_data,5*0x58+8,0x3000fffu);
+    pages[0]=pages[1]=slot_data;
+    original_check=parallel_check;
+    original_block=parallel_block;
+    original_token=parallel_token;
+    for(unsigned role : {2u,1u}) {
+        base[0x5c9d578]=role;
+        object_saved=object_failed=0;
+        object_reason="none";
+        assert(on_check(logic,6)==938 && GetLastError()==992);
+        assert(!active && !object_context && object_saved==3 && !object_failed);
+        for(unsigned i=0;i<3;++i) {
+            wchar_t path[MAX_PATH];
+            std::swprintf(path,MAX_PATH,L"%ls\\objects-%u-%04u-%04u.bin",directory,role,pop_serial.load(),i);
+            auto file=_wfopen(path,L"rb");
+            ObjectHeader o{};
+            ObjectRow rows[2]{};
+            assert(file && std::fread(&o,sizeof o,1,file)==1 && std::fread(rows,sizeof rows,1,file)==1);
+            assert(std::fgetc(file)==EOF && !std::fclose(file));
+            assert(o.magic==0x314f5056 && o.role==role && o.generation==pops.h.generation);
+            assert(o.block==i && o.rows==2 && o.hour==object_hour && !o.error && o.sequence==pop_serial);
+            assert(o.endpoint==pops.data[i].endpoint && (o.endpoint&0xffff)==i+11);
+            assert(rows[0].slot==5 && rows[0].token==1 && rows[1].token==2 && rows[1].endpoint==o.endpoint);
+        }
+    }
+}
 static void test_objects() {
+    auto& objects=object_frames[0];
     assert(!object_hour);
     for(const auto* bad: {L"",L"0,0",L"6,-1",L"1,1",L"6,4096",L"6,0X",L"4294967296,1",L"6,",L" 6,0"})
+        assert(!object_target(bad) && !object_hour);
+    for(const auto* bad: {L"6,1,2",L"6,1,2,3,4",L"6,1,1,2",L"6,1,3,2",L"6,1,2,4096",L"6,1,2,"})
         assert(!object_target(bad) && !object_hour);
     assert(SetEnvironmentVariableW(L"V3PERF_POP_OBJECT_TRACE",L"60259056,2"));
     creates=0;prepare(base,true);
@@ -149,7 +287,7 @@ static void test_objects() {
     std::memcpy(base+0xebb69c,"\xe8\xdf\xfa\xf8\x02",5);
     std::memcpy(base+0xebb6a9,"\xe8\xd2\xfa\xf8\x02",5);
     creates=0;object_failed=0;object_reason="none";prepare(base,true);
-    assert(object_hour==60259056 && object_block_index==2);
+    assert(object_hour==60259056 && object_count==1 && object_blocks[0]==2);
     SetEnvironmentVariableW(L"V3PERF_POP_OBJECT_TRACE",nullptr);
     std::memset(slot_data,0xff,sizeof slot_data);
     put(slot_data,2*0x58+8,0x1000802u);
@@ -159,7 +297,7 @@ static void test_objects() {
     put(writer,0x10,0);original_block=object_block;
     auto run=[]{
         assert(on_check(logic,6)==0xfedcba98 && GetLastError()==1234);
-        assert(!object_context && !object_active && !pop_db.load());
+        assert(!object_context && !active && !pop_db.load());
     };
     mode=0;alter=false;run();assert(!object_saved && !object_failed);
     put(logic,8,60259056u);run();
@@ -180,10 +318,10 @@ static void test_objects() {
     mode=9;run();assert(object_failed==3 && !std::strcmp(object_reason,"fields"));
     mode=2;run();assert(object_saved==3 && pops.h.error && !std::strcmp(object_reason,"parent"));
     mode=4;try{run();assert(false);}catch(const std::runtime_error&){}
-    assert(!object_active && !object_context);
+    assert(!active && !object_context);
     mode=0;put(writer,0x10,1);run();
     assert(object_failed==5 && !std::strcmp(object_reason,"depth"));
-    ObjectContext oc{{writer,sink},slot_data};
+    ObjectContext oc{{writer,sink},slot_data,objects};
     objects.h={};objects.h.rows=32768;oc.add(2,0);
     assert(objects.h.rows==32768 && objects.h.error && !std::strcmp(object_reason,"overflow"));
 }
@@ -222,11 +360,15 @@ int main(){
     run();
     assert(!serial&&token_calls);
     *role=2;run(53);assert(!serial&&check_calls==2);
+    auto empty=timing(0,0,0);
+    assert(!empty.cp && !empty.wp && !empty.cf && !empty.wf && !empty.o && !empty.l);
     auto tokens=token_calls;
     put(logic,8,60257904u);
     run();assert(saved==1&&batch.h.cached==1&&batch.h.database==1&&batch.h.rows==14);
+    timing(2,0,1);
     assert(token_calls==2*tokens&&batch.data[0].token==0&&batch.data[3].token==0x3337);
     *role=1;run();assert(saved==2);
+    timing(1,0,1);
     put(logic,8,60257976u);
     *role=2;run();assert(saved==3);
     *role=1;alter=true;run();assert(saved==4);
@@ -241,6 +383,7 @@ int main(){
     assert(!context&&!active&&!owner.test()&&saved==4);
     should_throw=false;
     assert(check_calls==10);
+    assert(timing(1,0,1).l==3); // Generation, role and exception all discard their timing.
     unsigned char a[24]{}, b[24]{};
     const void* rows[]{a,b};
     put(a,0x10,-3); put(b,0x10,4);
@@ -274,6 +417,9 @@ int main(){
     put(sink,0,base+0x4b31610);put(database,0x14,4097u);run(6);assert(pops.h.error);
     put(database,0x14,3u);run(6);assert(pop_saved==2 && !pops.h.error);
     test_objects();
-    char buf[300];assert(summary(buf,sizeof buf)>0);std::puts(buf);
+    original_block=block;
+    test_timing(object_block);
+    test_parallel_objects();
+    char buf[640];assert(summary(buf,sizeof buf)>0);std::puts(buf);
     std::puts("ok: all seven rollback positions, 24th byte, scope, generations, role, sink, native result, last error, unwind, overflow, no overwrite");
 }

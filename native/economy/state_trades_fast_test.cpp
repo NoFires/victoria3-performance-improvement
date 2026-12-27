@@ -1,6 +1,9 @@
 #include "market_rows.hpp"
 #include "state_trades_fast.hpp"
 #include "../scheduling/session_reset.hpp"
+#ifdef V3_PROFILE
+#include "../diag/mp_gui_diag.hpp"
+#endif
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -90,6 +93,71 @@ static void test_epoch_invalidation() {
     assert(scope.epoch() == e0 + 4);
     assert(!bool_cache.lookup(scope.epoch(), a, b, bv));
 }
+
+static void test_role_during_trade() {
+    st::ScopeState scope;
+    st::PairCache<std::int64_t, 4> cache;
+    std::int64_t out = 0;
+    auto query = [&](std::uint8_t role, std::int64_t native) {
+        if (st::gate_dd6260(scope.usable(role), role, st::kRetDd6260Site, &scope, &out, &cache)) {
+            if (cache.lookup(scope.epoch(), &scope, &cache, out)) return out;
+            cache.store(scope.epoch(), &scope, &cache, native);
+        }
+        return native;
+    };
+    for (std::uint8_t other : {2, 1, 255}) {
+        st::ScopeGuard batch(scope);
+        assert(query(0, 1) == 1 && query(0, 2) == 1);
+        std::thread worker([&] { assert(query(other, 3) == 3); });
+        worker.join();
+        assert(query(0, 4) == 4);
+        st::ScopeGuard nested(scope);
+        assert(!scope.active());
+    }
+    st::ScopeGuard mp(scope, 2);
+    assert(!scope.usable(0));
+}
+
+#ifdef V3_PROFILE
+static void test_week_review() {
+    using namespace v3::mp_gui_diag;
+    WeekTaskWindow window;
+    window.image_size = 0x6000000;
+    auto cpu = [](std::uint64_t&, std::uint64_t&) noexcept { return true; };
+    st::ScopeState scope;
+    st::ReviewRound round;
+    st::PairCache<std::int64_t, 4> cache;
+    int state{}, good{};
+    std::uint64_t clock = 10;
+    for (unsigned role : {1u, 2u}) {
+        window.begin(0, 73, cpu);
+        window.time(73, kWeekCpuKeys[0], [&] {
+            assert(window.owner.load() == 0);
+            st::ScopeGuard guard(scope);
+            round.begin(scope, role, 900);
+            const auto epoch = round.ticket(scope, role, 900);
+            assert(epoch == scope.epoch());
+            assert(st::compare(cache, epoch, &state, &good, std::int64_t{3}) == st::Match::cold);
+            assert(st::compare(cache, epoch, &state, &good, std::int64_t{3}) == st::Match::equal);
+            assert(st::compare(cache, epoch, &state, &good, std::int64_t{4}) == st::Match::different);
+            assert(!round.ticket(scope, 0, 900));
+            assert(!round.ticket(scope, role, 900));
+        }, [&] { return ++clock; });
+        assert(window.count == 1 && !window.lost && window.cpu[0].calls == 1);
+    }
+    st::ScopeGuard guard(scope);
+    for (std::uint64_t token : {std::uint64_t{0}, UINT64_MAX}) {
+        round.begin(scope, 2, token);
+        assert(!round.ticket(scope, 2, token));
+    }
+    round.begin(scope, 2, 123);
+    assert(!round.ticket(scope, 2, 124));
+    assert(!round.ticket(scope, 2, 123));
+    round.begin(scope, 1, 456);
+    ++v3::session_reset::g_session_gen;
+    assert(!round.ticket(scope, 1, 456));
+}
+#endif
 
 static void test_reset_during_trade() {
     st::ScopeState scope;
@@ -353,6 +421,10 @@ static void test_market_rows_and_trade_batch() {
 
 int main() {
     test_gates();
+    test_role_during_trade();
+#ifdef V3_PROFILE
+    test_week_review();
+#endif
     test_epoch_invalidation();
     test_collisions_and_return_out();
     test_multithread_concurrency();

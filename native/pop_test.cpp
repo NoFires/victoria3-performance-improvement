@@ -5,6 +5,7 @@
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <string_view>
 
 using namespace v3;
@@ -31,7 +32,33 @@ Output reference(const Rows& rows) {
     return result;
 }
 
+void allocation_test() {
+    struct Resource final : std::pmr::memory_resource {
+        bool fail = false;
+        void* do_allocate(size_t n, size_t a) override {
+            if (fail) throw std::bad_alloc();
+            return std::pmr::new_delete_resource()->allocate(n, a);
+        }
+        void do_deallocate(void* p, size_t n, size_t a) override {
+            std::pmr::new_delete_resource()->deallocate(p, n, a);
+        }
+        bool do_is_equal(const std::pmr::memory_resource& r) const noexcept override { return this == &r; }
+    } resource;
+    auto* old = std::pmr::set_default_resource(&resource);
+    PopBatch batch(4);
+    std::pmr::set_default_resource(old);
+    Rows rows(8 * PopBatch::grain, {1, 2, 3, 4});
+    resource.fail = true;
+    try {
+        batch.update(rows);
+        check(false, "expected a scratch allocation failure");
+    } catch (const std::bad_alloc&) {}
+    resource.fail = false;
+    check(batch.update(rows) == reference(rows), "failed batch leaked partial results");
+}
+
 void self_test() {
+    allocation_test();
     for (size_t threads : {1, 2, 4}) {
         PopBatch batch(threads);
         Rows rows;
@@ -45,20 +72,55 @@ void self_test() {
         check(batch.parallel_dispatch() == (threads > 1), "wrong dispatch policy");
         verify();
         check(!batch.recomputed_blocks(), "identical input recomputed");
-        for (size_t dirty : {2 * threads - 1, 2 * threads}) {
-            for (size_t i = 0; i < dirty; ++i) rows[i * PopBatch::grain].dependents ^= 1;
+        // The input may move even when only one row changes in each block.
+        Rows copy = rows;
+        for (size_t i = 0; i < copy.size(); i += PopBatch::grain)
+            copy[i].workforce ^= UINT32_MAX;
+        rows.swap(copy);
+        verify();
+        check(!batch.recomputed_blocks() && batch.patched_rows() == 20 && !batch.parallel_dispatch(),
+              "sparse edits dispatched whole blocks");
+        verify();
+        check(!batch.patched_rows() && !batch.recomputed_blocks(), "edits replayed on unchanged rows");
+        // Reassign one row within each block, keeping the old and new keys live.
+        for (size_t i = 0; i + 1032 < rows.size(); i += PopBatch::grain) {
+            rows[i + 2].state = rows[i + 3].state;
+            rows[i + 2].literate = UINT32_MAX;
+        }
+        verify();
+        check(!batch.recomputed_blocks() && batch.patched_rows() == 20, "retained state keys remapped");
+        batch.set_threads(threads == 1 ? 4 : 1);
+        verify();
+        check(!batch.recomputed_blocks() && !batch.patched_rows(), "pool resize invalidated snapshots");
+        batch.set_threads(threads);
+        for (size_t edits : {16, 17}) {
+            for (size_t i = 0; i < edits; ++i)
+                rows[PopBatch::grain - i * 239 - 1].literate ^= UINT32_MAX;
             verify();
-            check(batch.recomputed_blocks() == dirty &&
-                  batch.parallel_dispatch() == (threads > 1 && dirty == 2 * threads),
+            check(batch.patched_rows() == (edits == 16 ? edits : 0) &&
+                  batch.recomputed_blocks() == (edits == 17), "sparse cutoff mismatch");
+        }
+        // The old block prefix must not be counted twice on a late key change.
+        rows[2 * PopBatch::grain - 1].state = UINT32_MAX - 1;
+        verify();
+        check(batch.recomputed_blocks() == 1, "new key bypassed remapping");
+        for (size_t dirty : {2 * threads - 1, 2 * threads}) {
+            for (size_t i = 0; i < dirty; ++i)
+                for (size_t j = 0; j < 256; ++j) rows[i * PopBatch::grain + j].dependents ^= 1;
+            verify();
+            check(batch.recomputed_blocks() == dirty && !batch.patched_rows() &&
+                  batch.parallel_dispatch() == (threads > 1 && dirty >= 4),
                   "wrong dirty-block dispatch threshold");
         }
+        // Sparse patches must also survive a global index rebuild in this update.
+        ++rows.back().literate;
         rows.front().state = 1;
         verify();
-        check(batch.recomputed_blocks() == 1, "migration dirtied unrelated blocks");
+        check(batch.recomputed_blocks() == 1 && batch.patched_rows() == 1, "migration dirtied unrelated blocks");
         ++rows.back().workforce;
         verify();
-        check(batch.recomputed_blocks() == 1 && !batch.parallel_dispatch(),
-              "small growth change should use one serial block");
+        check(!batch.recomputed_blocks() && batch.patched_rows() == 1 && !batch.parallel_dispatch(),
+              "small growth change should patch one row");
         for (size_t i = 1; i < rows.size(); ++i) rows[i].state = i % 100 ? 0 : UINT32_MAX;
         verify();
         for (int i = 0; i < 8; ++i) {
@@ -70,8 +132,8 @@ void self_test() {
         rows.clear();
         verify();
     }
-    std::cout << "PASS empty, sparse IDs, 64-bit totals, uniform, unchanged, migration, "
-                 "growth, skew, repeated updates, shrink (1/2/4 threads)\n";
+    std::cout << "PASS allocation recovery, empty, sparse IDs and edits, 64-bit totals, uniform, unchanged, "
+                 "migration, growth, skew, repeated updates, resize (1/2/4 threads)\n";
 }
 
 Rows read_rows(const char* path) {
@@ -123,7 +185,7 @@ void benchmark(const Rows& a, size_t threads, size_t rounds) {
         const auto& got = batch.update(toggle ? b : a);
         const auto elapsed = duration<double, std::micro>(steady_clock::now() - start);
         check(got == expected[toggle], "benchmark mismatch");
-        check((batch.recomputed_blocks() != 0) == changed, "unexpected cache status");
+        check(bool(batch.recomputed_blocks() || batch.patched_rows()) == changed, "unexpected cache status");
         return elapsed.count();
     };
     std::vector<double> one, many, cached;
@@ -139,8 +201,23 @@ void benchmark(const Rows& a, size_t threads, size_t rounds) {
         return (samples[(samples.size()-1)/2] + samples[samples.size()/2]) / 2;
     };
     const double s = median(one), p = median(many);
+    const bool last = rounds % 2;
+    const auto& base = last ? b : a;
+    Rows sparse = base;
+    for (size_t i = 0; i < sparse.size(); i += PopBatch::grain) sparse[i].workforce ^= 1;
+    const auto sparse_expected = reference(sparse);
+    std::vector<double> few;
+    for (size_t i = 0; i < rounds; ++i) {
+        using namespace std::chrono;
+        const auto start = steady_clock::now();
+        const auto& got = parallel.update(i % 2 ? base : sparse);
+        few.push_back(duration<double, std::micro>(steady_clock::now() - start).count());
+        check(got == (i % 2 ? expected[last] : sparse_expected), "sparse benchmark mismatch");
+        check(!parallel.recomputed_blocks() && !parallel.parallel_dispatch(), "sparse benchmark dispatched");
+    }
     std::cout << "PASS median_us serial=" << s << " candidate=" << p
-              << " unchanged=" << median(cached);
+              << " unchanged=" << median(cached) << " sparse=" << median(few)
+              << " patched_rows=" << parallel.patched_rows();
     if (p > 0) std::cout << " speedup=" << s / p;
     std::cout << '\n';
 }

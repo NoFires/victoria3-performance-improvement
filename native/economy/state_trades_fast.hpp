@@ -79,12 +79,14 @@ struct ScopeState {
     std::atomic<std::uint64_t> trade_epoch{1};
     std::atomic<std::uint64_t> session{1};
 
-    void enter() noexcept {
+    void enter(std::uint8_t role = 0) noexcept {
         const auto entering_session = session_reset::generation();
         trade_epoch.fetch_add(1, std::memory_order_acq_rel);
         // A reset invalidates the whole batch until the last old guard exits.
         if (active_depth.fetch_add(1, std::memory_order_acq_rel) == 0)
-            session.store(entering_session, std::memory_order_release);
+            session.store(role ? 0 : entering_session, std::memory_order_release);
+        else if (role)
+            session.store(0, std::memory_order_release);
     }
 
     void exit() noexcept {
@@ -97,6 +99,15 @@ struct ScopeState {
                session.load(std::memory_order_acquire) == session_reset::generation();
     }
 
+    // A role change need not advance the session. Poison both caches for all
+    // workers until the next outer trade, even if the role returns to zero.
+    bool usable(std::uint8_t role) noexcept {
+        if (!role) return active();
+        if (session.load(std::memory_order_relaxed))
+            session.store(0, std::memory_order_release);
+        return false;
+    }
+
     std::uint64_t epoch() const noexcept {
         return trade_epoch.load(std::memory_order_acquire);
     }
@@ -105,8 +116,8 @@ struct ScopeState {
 struct ScopeGuard {
     ScopeState& state;
 
-    explicit ScopeGuard(ScopeState& s) noexcept : state(s) {
-        state.enter();
+    explicit ScopeGuard(ScopeState& s, std::uint8_t role = 0) noexcept : state(s) {
+        state.enter(role);
     }
 
     ~ScopeGuard() noexcept {
@@ -131,6 +142,45 @@ inline bool gate_dd6260(bool active, std::uint8_t mp_flag, std::uintptr_t ret_rv
 }
 
 bool prepare(unsigned char* base, bool enable_cache);
+#ifdef V3_PROFILE
+// The task timer clears its owner during the actual callback. Bind to the
+// command clock and the native trade scope instead, including worker calls.
+struct ReviewRound {
+    std::atomic<std::uint64_t> epoch{}, command{};
+    std::atomic<unsigned> role{};
+
+    void begin(const ScopeState& scope, unsigned who, std::uint64_t token) noexcept {
+        command.store(token, std::memory_order_relaxed);
+        role.store(who, std::memory_order_relaxed);
+        const bool ready = (who == 1 || who == 2) && token && token != UINT64_MAX &&
+                           scope.active_depth.load() == 1 && scope.active();
+        epoch.store(ready ? scope.epoch() : 0, std::memory_order_release);
+    }
+
+    std::uint64_t ticket(const ScopeState& scope, unsigned who, std::uint64_t token) noexcept {
+        auto id = epoch.load(std::memory_order_acquire);
+        if (!id) return 0;
+        if (role.load(std::memory_order_relaxed) == who &&
+            command.load(std::memory_order_relaxed) == token &&
+            scope.epoch() == id && scope.active()) return id;
+        epoch.compare_exchange_strong(id, 0);
+        return 0;
+    }
+};
+
+enum class Match { cold, equal, different };
+template<class Table, class Value>
+Match compare(Table& table, std::uint64_t epoch, const void* a, const void* b, Value native) {
+    Value old{};
+    const bool hit = table.lookup(epoch, a, b, old);
+    if (hit && old == native) return Match::equal;
+    table.store(epoch, a, b, native);
+    return hit ? Match::different : Match::cold;
+}
+
+bool prepare_review(unsigned char* base, std::uint64_t mode, bool record);
+std::size_t review_summary(char* buf, std::size_t cap);
+#endif
 // out[0] = hits_941960, out[1] = hits_dd6260
 void stats(unsigned long long* out);
 

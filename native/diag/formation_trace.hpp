@@ -39,7 +39,10 @@ inline wchar_t directory[MAX_PATH]{};
 inline Bytes image{};
 inline std::atomic<unsigned> enabled{}, saved{}, skipped{}, failed{}, serial{};
 inline std::atomic_flag owner{};
-inline std::atomic<bool> active{};
+// One relaxed load in the common case. The TLS writers still own their data.
+inline constexpr unsigned formation_bit = 1, object_bit = 2;
+inline constexpr unsigned object_mask = object_bit | (object_bit<<1) | (object_bit<<2);
+inline std::atomic<unsigned> active{};
 inline Check original_check{};
 inline Token original_token{};
 inline Write original_write[5]{};
@@ -109,27 +112,30 @@ struct Context {
 };
 inline thread_local Context* context{};
 
-// VPO1: one opt-in hour + physical block. 0 = live key, 1 = none key,
+// VPO1: one opt-in hour, one file per physical block. 0 = live key, 1 = none key,
 // 2 = entry end. Other tokens mark the ends of top-level object fields.
 struct ObjectHeader {
-    u32 magic = 0x314f5056, role{}, hour{}, sequence{};
-    std::uint64_t generation{};
-    u32 rows{}, block{}, endpoint{}, error{};
-    std::uint64_t identity = 14695981039346656037ULL;
+    u32 magic, role, hour, sequence;
+    std::uint64_t generation;
+    u32 rows, block, endpoint, error;
+    std::uint64_t identity;
 };
 struct ObjectRow { u32 slot, token, endpoint; };
-struct Objects { ObjectHeader h; ObjectRow data[32768]; };
-static_assert(offsetof(Objects, data)==48 && sizeof(ObjectRow)==12);
-inline Objects objects;
-inline u32 object_hour{}, object_block_index{};
-inline std::atomic<bool> object_active{}, object_claimed{};
+inline u32 object_hour{}, object_blocks[3]{}, object_count{};
+inline std::atomic<unsigned> object_claimed{};
 inline std::atomic<unsigned> object_saved{}, object_failed{};
 inline std::atomic<const char*> object_reason{"none"};
 
-inline void reject_object(const char* reason) {
-    if (!objects.h.error) object_reason = reason;
-    objects.h.error = 1;
-}
+struct Objects {
+    ObjectHeader h;
+    ObjectRow data[32768];
+    void reject(const char* reason) {
+        if (!h.error) object_reason = reason;
+        h.error = 1;
+    }
+};
+static_assert(offsetof(Objects, data)==48 && sizeof(ObjectRow)==12);
+inline Objects object_frames[3];
 
 inline bool object_target(const wchar_t* s) {
     auto number = [&s](u32& v) {
@@ -141,17 +147,29 @@ inline bool object_target(const wchar_t* s) {
         }
         return s != first;
     };
-    u32 hour{}, block{};
-    if (!number(hour) || !hour || hour%6 || *s++ != L',' ||
-        !number(block) || *s || block >= 4096) return false;
+    u32 hour{}, blocks[3]{}, count{};
+    const auto* start = s;
+    if (!number(hour) || !hour || hour%6) return false;
+    bool wide = s-start>10;
+    while (*s && count<3) {
+        if (*s++!=L',') return false;
+        const auto* first = s;
+        auto& block = blocks[count];
+        if (!number(block) || block>=4096 || (count && block<=blocks[count-1])) return false;
+        wide |= s-first>4;
+        ++count;
+    }
+    if (*s || (count!=1 && (count!=3 || wide))) return false;
     object_hour = hour;
-    object_block_index = block;
+    object_count = count;
+    std::memcpy(object_blocks,blocks,sizeof blocks);
     return true;
 }
 
 struct ObjectContext {
     Context stream;
     Bytes page;
+    Objects& objects;
     u32 slot{}, kind{}, field{}, candidate{}, before{};
     bool closed{};
     u32 required{};
@@ -162,7 +180,7 @@ struct ObjectContext {
     void add(u32 id, u32 value) {
         auto& h = objects.h;
         if (h.rows < 32768) objects.data[h.rows++] = {slot,id,value};
-        else reject_object("overflow");
+        else objects.reject("overflow");
     }
     std::uintptr_t token(u32 id, std::uintptr_t caller) {
         auto& h = objects.h;
@@ -170,7 +188,7 @@ struct ObjectContext {
         if (caller == 0xebb624 || caller == 0xebb694) {
             // '=' after the native live ID or tombstone key. No IDs are persisted.
             skip_empty();
-            if (kind || slot>=1024 || depth || id!=1) reject_object("key");
+            if (kind || slot>=1024 || depth || id!=1) objects.reject("key");
             else {
                 kind = caller==0xebb624 ? 1u : 2u;
                 auto key = read<u32>(page,slot*0x58+8);
@@ -181,14 +199,14 @@ struct ObjectContext {
                 add(kind-1,stream.state());
             }
         } else if (caller==0xebb6a1) {
-            if (!kind || closed || depth || id!=(kind==1 ? 4u : 0x165u)) reject_object("close");
+            if (!kind || closed || depth || id!=(kind==1 ? 4u : 0x165u)) objects.reject("close");
             if (kind==1) {
-                if (required!=4 || field!=0x5af2) reject_object("fields");
+                if (required!=4 || field!=0x5af2) objects.reject("fields");
                 add(field,stream.state());
             }
             closed = true;
         } else if (caller==0xebb6ae) {
-            if (!closed || depth || id!=16) reject_object("terminator");
+            if (!closed || depth || id!=16) objects.reject("terminator");
             auto result = original_token(stream.writer,id);
             add(2,stream.state());
             ++slot;
@@ -211,13 +229,21 @@ struct ObjectContext {
 };
 inline thread_local ObjectContext* object_context{};
 
-inline std::uintptr_t WINAPI on_token(const void* w, u32 id) {
-    if (object_active.load(std::memory_order_relaxed) && object_context && w==object_context->stream.writer)
-        return object_context->token(id,reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
+// Keep TLS access and its register saves off the inactive token path. Pass the
+// actual writer return address through, not this helper's call site.
+[[gnu::noinline]] inline std::uintptr_t trace_token(const void* w, u32 id, unsigned mask, const void* caller) {
+    if ((mask & object_mask) && object_context && w==object_context->stream.writer)
+        return object_context->token(id,reinterpret_cast<std::uintptr_t>(caller) -
                                         reinterpret_cast<std::uintptr_t>(image));
-    if (active.load(std::memory_order_relaxed) && context && w == context->writer && context->field)
+    if ((mask & formation_bit) && context && w == context->writer && context->field)
         context->on_token(id);
     return original_token(w, id);
+}
+
+inline std::uintptr_t WINAPI on_token(const void* w, u32 id) {
+    const auto mask = active.load(std::memory_order_relaxed);
+    if (!mask) return original_token(w, id);
+    return trace_token(w,id,mask,__builtin_return_address(0));
 }
 
 template<unsigned Section>
@@ -252,9 +278,10 @@ inline std::uintptr_t WINAPI on_write(const void* self, const void* w) {
 }
 
 inline bool write_frame(const wchar_t* prefix, const void* data, DWORD size,
-                        u32 role, u32 sequence) noexcept {
+                        u32 role, u32 sequence, u32 block=UINT32_MAX) noexcept {
     wchar_t path[MAX_PATH];
-    int n = std::swprintf(path, MAX_PATH, L"%ls\\%ls-%u-%04u.bin", directory, prefix, role, sequence);
+    const auto* format = block==UINT32_MAX ? L"%ls\\%ls-%u-%04u.bin" : L"%ls\\%ls-%u-%04u-%04u.bin";
+    int n = std::swprintf(path, MAX_PATH, format, directory, prefix, role, sequence, block);
     if (n <= 0 || n >= MAX_PATH) return false;
     auto f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
@@ -262,6 +289,72 @@ inline bool write_frame(const wchar_t* prefix, const void* data, DWORD size,
     const bool ok = WriteFile(f, data, size, &wrote, nullptr) && wrote == size;
     return CloseHandle(f) && ok;
 }
+
+struct CheckCost {
+    unsigned count{};
+    std::uint64_t check{}, write{};
+};
+struct CheckTotals {
+    std::uint64_t generation{};
+    u32 role{};
+    CheckCost pop{}, formation{};
+};
+inline CheckTotals costs;
+inline std::atomic_flag costs_busy{};
+inline std::atomic<unsigned> in_checks{}, overlaps{}, lost_checks{};
+
+// The two categories can overlap, including via recursive native calls. Reject
+// both timings in that case. Never lock across a native callback or file I/O.
+struct CheckTimer {
+    const void* logic;
+    u32 category, role, hour;
+    std::uint64_t generation = session_reset::generation();
+    unsigned prior = overlaps.load();
+    bool outer = in_checks.fetch_add(1) == 0;
+    bool valid = true, complete{};
+    CheckCost cost{};
+
+    CheckTimer(const void* p, u32 id, u32 r) : logic(p), category(id), role(r), hour(read<u32>(p,8)) {
+        if (!outer) ++overlaps;
+    }
+
+    static std::uint64_t stamp() noexcept {
+        const auto error = GetLastError();
+        LARGE_INTEGER now{};
+        const bool ok = QueryPerformanceCounter(&now);
+        SetLastError(error);
+        return ok && now.QuadPart > 0 ? now.QuadPart : 0;
+    }
+    auto measure(std::uint64_t& ticks, auto fn) {
+        const auto start = stamp();
+        const auto result = fn();
+        const auto end = stamp();
+        if (!start || end < start) valid = false;
+        else ticks += end - start;
+        return result;
+    }
+    u32 call() {
+        const auto result = measure(cost.check, [&]{ return original_check(logic,category); });
+        complete = true;
+        return result;
+    }
+    ~CheckTimer() noexcept {
+        if (!outer || !complete || !valid || in_checks.load()!=1 || overlaps.load()!=prior ||
+            generation!=session_reset::generation() ||
+            role!=__atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) ||
+            hour!=read<u32>(logic,8) || costs_busy.test_and_set(std::memory_order_acquire)) {
+            ++lost_checks;
+        } else {
+            if (costs.generation!=generation || costs.role!=role) costs = {generation,role};
+            auto& dst = category==6 ? costs.pop : costs.formation;
+            ++dst.count;
+            dst.check += cost.check;
+            dst.write += cost.write;
+            costs_busy.clear(std::memory_order_release);
+        }
+        --in_checks;
+    }
+};
 
 // VPP1. The native checksum writer runs one job per 1024 physical Pop slots.
 // Keep an explicit empty marker. Completion order is not the merge order.
@@ -283,34 +376,43 @@ inline std::atomic<unsigned> pop_serial{}, pop_saved{}, pop_skipped{}, pop_faile
 inline std::atomic<bool> pop_invalid{};
 inline std::atomic<std::uint64_t> pop_slots[max_blocks]{};
 
-inline bool record_objects(const void* db, const void* w, u32 index) {
+inline bool record_objects(const void* db, const void* w, u32 index, u32 lane) {
+    auto& objects = object_frames[lane];
     auto& h = objects.h;
     const auto pages = read<Bytes>(db,8);
     const auto page = pages ? read<Bytes>(pages,index*sizeof(void*)) : nullptr;
     const auto sink = w && read<Bytes>(w,0)==image+0x4b30dd0 ? read<Bytes>(w,8) : nullptr;
     if (!page || !sink || read<Bytes>(sink,0)!=image+0x4b31610 || read<int>(w,0x10)) {
-        reject_object(!page ? "page" : (!sink || read<Bytes>(sink,0)!=image+0x4b31610) ? "writer" : "depth");
+        objects.reject(!page ? "page" : (!sink || read<Bytes>(sink,0)!=image+0x4b31610) ? "writer" : "depth");
         return original_block(db,w,index);
     }
-    ObjectContext c{{w,sink},page};
+    ObjectContext c{{w,sink},page,objects};
+    // One active bit per selected job. Returning on one worker must not
+    // disable token capture on another worker that is still writing.
     struct Guard {
-        ~Guard() { object_context=nullptr; object_active=false; }
-    } guard;
+        ObjectContext* prior;
+        unsigned bit;
+        ~Guard() { object_context=prior; active.fetch_and(~bit,std::memory_order_relaxed); }
+    } guard{object_context,object_bit<<lane};
     object_context = &c;
-    object_active = true;
+    active.fetch_or(guard.bit,std::memory_order_relaxed);
     const bool present = original_block(db,w,index);
     c.skip_empty();
-    if (c.slot!=1024 || c.kind || c.closed || present!=(h.rows!=0)) reject_object("slots");
+    if (c.slot!=1024 || c.kind || c.closed || present!=(h.rows!=0)) objects.reject("slots");
     h.endpoint = present ? c.stream.state() : 0;
-    if (h.rows && objects.data[h.rows-1].endpoint!=h.endpoint) reject_object("tail");
+    if (h.rows && objects.data[h.rows-1].endpoint!=h.endpoint) objects.reject("tail");
     return present;
 }
 
 inline bool WINAPI on_block(const void* db, const void* w, u32 index) {
     const bool capture = db && pop_db.load(std::memory_order_acquire) == db;
-    const bool trace = capture && object_hour && object_hour==pops.h.hour &&
-        index==object_block_index && index<pops.h.rows && !object_claimed.exchange(true);
-    const bool present = trace ? record_objects(db,w,index) : original_block(db,w,index);
+    u32 lane = object_count;
+    if (capture && object_hour && object_hour==pops.h.hour && index<pops.h.rows) {
+        for (u32 k=0; k<object_count; ++k) {
+            if (index==object_blocks[k] && !(object_claimed.fetch_or(1u<<k) & (1u<<k))) lane=k;
+        }
+    }
+    const bool present = lane<object_count ? record_objects(db,w,index,lane) : original_block(db,w,index);
     if (!capture || pop_db.load(std::memory_order_acquire) != db) return present;
     const auto sink = w && read<Bytes>(w, 0) == image + 0x4b30dd0 ? read<Bytes>(w, 8) : nullptr;
     if (!sink || read<Bytes>(sink, 0) != image + 0x4b31610 || index >= pops.h.rows) {
@@ -320,15 +422,16 @@ inline bool WINAPI on_block(const void* db, const void* w, u32 index) {
     // 0xebb985..0xebb9aa skips empty tasks, then merges task+0xb8/+0xbc.
     const u32 value = present ? (read<u32>(sink, 0x38) << 16) | read<u32>(sink, 0x3c) : 0;
     const auto slot = (std::uint64_t{1u + present} << 32) | value;
-    if (pop_slots[index].exchange(slot, std::memory_order_relaxed)) pop_invalid = true;
+    if (pop_slots[index].exchange(slot, std::memory_order_release)) pop_invalid = true;
     return present;
 }
 
-inline u32 pop_check(const void* logic, u32 role) {
+inline u32 pop_check(CheckTimer& timer) {
+    const auto logic = timer.logic;
     if (pop_owner.test_and_set(std::memory_order_acquire)) {
         pop_invalid = true;
         ++pop_skipped;
-        return original_check(logic, 6);
+        return timer.call();
     }
     struct Guard {
         ~Guard() {
@@ -338,19 +441,21 @@ inline u32 pop_check(const void* logic, u32 role) {
     } guard;
     if (pop_serial.load() >= 128) {
         ++pop_skipped;
-        return original_check(logic, 6);
+        return timer.call();
     }
     pop_invalid = false;
     auto& h = pops.h;
     h = {};
-    h.role = role;
+    h.role = timer.role;
     h.hour = read<u32>(logic, 8);
     h.sequence = ++pop_serial;
     h.generation = session_reset::generation();
     const bool detail = object_hour && h.hour==object_hour;
     if (detail) {
-        object_claimed = false;
-        objects.h = {0x314f5056,h.role,h.hour,h.sequence,h.generation,0,object_block_index};
+        object_claimed = 0;
+        for (u32 k=0; k<object_count; ++k)
+            object_frames[k].h = {0x314f5056,h.role,h.hour,h.sequence,h.generation,
+                                  0,object_blocks[k],0,0,14695981039346656037ULL};
     }
     // 0x1473d25 -> 0xe8f61c -> 0xeaf33b. Serial writes have no block endpoints.
     const auto state = read<Bytes>(logic, 0x120);
@@ -364,7 +469,7 @@ inline u32 pop_check(const void* logic, u32 role) {
             pop_db.store(db, std::memory_order_release);
         }
     }
-    h.endpoint = original_check(logic, 6);
+    h.endpoint = timer.call();
     const DWORD error = GetLastError();
     pop_db.store(nullptr, std::memory_order_release);
     h.error = !h.rows || pop_invalid.load() || h.generation != session_reset::generation() ||
@@ -372,22 +477,28 @@ inline u32 pop_check(const void* logic, u32 role) {
         h.hour != read<u32>(logic, 8) || state != read<Bytes>(logic, 0x120) ||
         !db || h.rows != read<u32>(db, 0x14) || !db[0x50];
     for (u32 i = 0; !h.error && i < h.rows; ++i) {
-        const auto slot = pop_slots[i].load(std::memory_order_relaxed);
+        const auto slot = pop_slots[i].load(std::memory_order_acquire);
         if (!slot) h.error = 1;
         else pops.data[i] = {static_cast<u32>(slot >> 32) - 1u, static_cast<u32>(slot)};
     }
     if (h.error) h.rows = 0;
-    const bool written = write_frame(L"pops", &pops, sizeof(h) + sizeof(PopRow) * h.rows, h.role, h.sequence);
+    const bool written = timer.measure(timer.cost.write, [&]{
+        return write_frame(L"pops", &pops, sizeof(h) + sizeof(PopRow) * h.rows, h.role, h.sequence);
+    });
     if (!written) ++pop_failed;
     else if (h.error) ++pop_skipped;
     else ++pop_saved;
-    if (detail) {
+    for (u32 k=0; detail && k<object_count; ++k) {
+        auto& objects = object_frames[k];
         const auto& o = objects.h;
-        if (!written || h.error) reject_object("parent");
-        else if (!object_claimed || o.block>=h.rows) reject_object("block");
-        else if (o.endpoint!=pops.data[o.block].endpoint) reject_object("endpoint");
-        if (!o.error && !write_frame(L"objects",&objects,sizeof(o)+sizeof(ObjectRow)*o.rows,o.role,o.sequence))
-            reject_object("file");
+        if (!written || h.error) objects.reject("parent");
+        else if (!(object_claimed.load() & (1u<<k)) || o.block>=h.rows || !o.rows) objects.reject("block");
+        else if (o.endpoint!=pops.data[o.block].endpoint) objects.reject("endpoint");
+        if (!o.error && !timer.measure(timer.cost.write, [&]{
+                return write_frame(L"objects",&objects,sizeof(o)+sizeof(ObjectRow)*o.rows,o.role,o.sequence,
+                                   object_count==1 ? UINT32_MAX : o.block);
+            }))
+            objects.reject("file");
         if (o.error) ++object_failed;
         else ++object_saved;
     }
@@ -406,21 +517,25 @@ inline u32 WINAPI on_check(const void* logic, u32 category) {
         return original_check(logic, category);
     const auto role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
     if (role != 1 && role != 2) return original_check(logic, category);
-    if (category == 6) return pop_check(logic, role);
+    CheckTimer timer(logic,category,role);
+    if (category == 6) return pop_check(timer);
     if (context) {
         struct Pause { Context* old; ~Pause() { context = old; } } pause{context};
         context = nullptr;
         ++skipped;
-        return original_check(logic, category);
+        return timer.call();
     }
     if (serial.load(std::memory_order_relaxed) >= 128 || owner.test_and_set(std::memory_order_acquire)) {
         ++skipped;
-        return original_check(logic, category);
+        return timer.call();
     }
     struct Guard {
-        ~Guard() {
+        void stop() noexcept {
             context = nullptr;
-            active.store(false, std::memory_order_relaxed);
+            active.fetch_and(~formation_bit, std::memory_order_relaxed);
+        }
+        ~Guard() {
+            if (context) stop();
             owner.clear(std::memory_order_release);
         }
     } guard;
@@ -432,14 +547,14 @@ inline u32 WINAPI on_check(const void* logic, u32 category) {
     h.hour = read<u32>(logic, 8);
     h.sequence = ++serial;
     context = &c;
-    active.store(true, std::memory_order_relaxed);
-    const auto result = original_check(logic, category);
+    active.fetch_or(formation_bit, std::memory_order_relaxed);
+    const auto result = timer.call();
     const DWORD error = GetLastError();
-    active.store(false, std::memory_order_relaxed);
+    guard.stop();
     if (!c.complete || session_reset::generation() != h.generation ||
         __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) != role)
         ++skipped;
-    else if (save()) ++saved;
+    else if (timer.measure(timer.cost.write,save)) ++saved;
     else ++failed;
     SetLastError(error);
     return result;
@@ -524,10 +639,27 @@ inline std::size_t summary(char* buf, std::size_t cap) noexcept {
                                 enabled.load(), serial.load(), saved.load(), skipped.load(), failed.load(),
                                 pop_serial.load(), pop_saved.load(), pop_skipped.load(), pop_failed.load());
     if (n<=0 || static_cast<std::size_t>(n)>=cap) return 0;
-    if (!object_hour && !object_failed) return n;
-    const auto k = std::snprintf(buf+n,cap-n,"[diag_pop_objects] saved=%u failed=%u reason=%s\n",
-                                 object_saved.load(),object_failed.load(),object_reason.load());
-    return k>0 && static_cast<std::size_t>(k)<cap-n ? n+k : n;
+    std::size_t used = n;
+    if (object_hour || object_failed) {
+        const auto k = std::snprintf(buf+n,cap-n,"[diag_pop_objects] saved=%u failed=%u reason=%s\n",
+                                     object_saved.load(),object_failed.load(),object_reason.load());
+        if (k<=0 || static_cast<std::size_t>(k)>=cap-used) { buf[used]=0; return used; }
+        used += k;
+    }
+    LARGE_INTEGER freq{};
+    if (!enabled.load() || !QueryPerformanceFrequency(&freq) || freq.QuadPart<=0 ||
+        costs_busy.test_and_set(std::memory_order_acquire)) return used;
+    const auto sample = costs;
+    costs_busy.clear(std::memory_order_release);
+    const double ms = 1000.0 / freq.QuadPart;
+    const auto k = std::snprintf(buf+used,cap-used,
+        "[diag_check_time] role=%u gen=%llu n6=%u check6_ms=%.3f write6_ms=%.3f "
+        "n54=%u check54_ms=%.3f write54_ms=%.3f overlap=%u lost=%u\n",
+        sample.role,sample.generation,sample.pop.count,sample.pop.check*ms,sample.pop.write*ms,
+        sample.formation.count,sample.formation.check*ms,sample.formation.write*ms,
+        overlaps.load(),lost_checks.load());
+    if (k<=0 || static_cast<std::size_t>(k)>=cap-used) { buf[used]=0; return used; }
+    return used+k;
 }
 } // namespace v3::formation_trace
 #endif

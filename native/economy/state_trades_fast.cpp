@@ -9,6 +9,7 @@
 #include "market_rows.hpp"
 #ifdef V3_PROFILE
 #include "../scheduling/features.hpp"
+#include "../diag/mp_gui_diag.hpp"
 #endif
 #include "state_trades_fast.hpp"
 #include "../scheduling/session_reset.hpp"
@@ -70,8 +71,16 @@ inline void record_hit(std::atomic<unsigned long long>& global, std::uint64_t& p
     }
 }
 
+inline std::uint8_t role() noexcept {
+    return __atomic_load_n(image + kRvaMpFlag, __ATOMIC_ACQUIRE);
+}
+
+inline bool can_store(std::uint64_t epoch) noexcept {
+    return g_scope.usable(role()) && epoch && g_scope.epoch() == epoch;
+}
+
 void WINAPI on_de08e0(void* self) {
-    ScopeGuard guard(g_scope);
+    ScopeGuard guard(g_scope, role());
     orig_de08e0(self);
 }
 
@@ -89,7 +98,7 @@ std::uint8_t cached_941960(const void* market, const void* good) {
         return cached;
     }
     const std::uint8_t result = orig_941960(market, good);
-    if (epoch != 0 && g_scope.epoch() == epoch) {
+    if (can_store(epoch)) {
         cache.store(epoch, market, good, result);
     }
     return result;
@@ -99,11 +108,8 @@ std::uint8_t WINAPI on_941960(const void* market, const void* good) {
     const auto ret_rva = static_cast<std::uintptr_t>(
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
         reinterpret_cast<std::uintptr_t>(image));
-    const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
-#ifdef V3_PROFILE
-    if (mp_flag) return orig_941960(market, good);
-#endif
-    if (gate_941960(g_scope.active(), mp_flag, ret_rva, market, good))
+    const auto mp_flag = role();
+    if (gate_941960(g_scope.usable(mp_flag), mp_flag, ret_rva, market, good))
         return cached_941960(market, good);
     return orig_941960(market, good);
 }
@@ -125,8 +131,7 @@ std::int64_t* cached_dd6260(const void* state, std::int64_t* out, const void* go
             return out;
         }
         auto* res = orig_dd6260(state, out, good);
-        if (res && g_scope.active() && g_scope.epoch() == epoch &&
-            !__atomic_load_n(image + kRvaMpFlag, __ATOMIC_ACQUIRE))
+        if (res && can_store(epoch))
             cache.refresh(slot, epoch, state, good, *res);
         return res;
     }
@@ -138,7 +143,7 @@ std::int64_t* cached_dd6260(const void* state, std::int64_t* out, const void* go
         return out;
     }
     std::int64_t* const res = orig_dd6260(state, out, good);
-    if (res != nullptr && epoch != 0 && g_scope.epoch() == epoch) {
+    if (res != nullptr && can_store(epoch)) {
         cache.store(epoch, state, good, *res);
     }
     return res;
@@ -148,20 +153,183 @@ std::int64_t* WINAPI on_dd6260(const void* state, std::int64_t* out, const void*
     const auto ret_rva = static_cast<std::uintptr_t>(
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
         reinterpret_cast<std::uintptr_t>(image));
-    const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
-#ifdef V3_PROFILE
-    if (mp_flag) return orig_dd6260(state, out, good);
-#endif
-    if (gate_dd6260(g_scope.active(), mp_flag, ret_rva, state, out, good))
+    const auto mp_flag = role();
+    if (gate_dd6260(g_scope.usable(mp_flag), mp_flag, ret_rva, state, out, good))
         return cached_dd6260(state, out, good);
     return orig_dd6260(state, out, good);
 }
+
+#ifdef V3_PROFILE
+using Count = std::atomic<unsigned long long>;
+struct alignas(64) QueryStats {
+    Count cold{}, equal{}, different{}, discarded{}, outside{};
+    Count sampled{}, ticks{}, repeat_samples{}, repeat_ticks{}, simple{}, unexpected{};
+};
+struct TradeStats {
+    Count rounds{}, ticks{}, discarded{};
+    QueryStats market, cost;
+};
+TradeStats totals[2];
+ReviewRound round;
+std::atomic<long long> review_hz{};
+
+inline long long now() {
+    LARGE_INTEGER qpc;
+    QueryPerformanceCounter(&qpc);
+    return qpc.QuadPart;
+}
+
+inline std::uint64_t ticket() {
+    return round.ticket(g_scope, role(), mp_gui_diag::week_live.load(std::memory_order_acquire));
+}
+
+void WINAPI review_trade(void* self) {
+    ScopeGuard guard(g_scope);
+    const auto who = role();
+    round.begin(g_scope, who, mp_gui_diag::week_live.load(std::memory_order_acquire));
+    const auto epoch = ticket();
+    const auto start = now();
+    orig_de08e0(self);
+    const auto end = now();
+    if (who != 1 && who != 2) return;
+    auto& stats = totals[who - 1];
+    if (epoch && ticket() == epoch && start > 0 && end >= start) {
+        stats.ticks += end - start;
+        ++stats.rounds;
+    } else ++stats.discarded;
+}
+
+// The diagnostic detours never feed a table value to the game. Compare the
+// actual output on every supported lookup. Clock only an independent 1/256.
+template<class Cache, class Call>
+auto review_query(QueryStats TradeStats::*path, Cache& cache, const void* a, const void* b,
+                  std::int64_t* out, Call original) {
+    const auto who = role();
+    const auto token = mp_gui_diag::week_live.load(std::memory_order_acquire);
+    const auto epoch = round.ticket(g_scope, who, token);
+    if ((who != 1 && who != 2) || !token || token == UINT64_MAX) return original();
+    auto& stats = totals[who - 1].*path;
+    if (!epoch || !a || !b) {
+        ++stats.outside;
+        return original();
+    }
+    thread_local std::uint32_t seed = GetCurrentThreadId() | 1u;
+    const bool sample = mp_gui_diag::sample_remove(seed);
+    constexpr bool cost = std::is_pointer_v<decltype(original())>;
+    int expected = -1;
+    if constexpr (!cost) {
+        if (sample) {
+            // 941975 / 94197f reject the good before accessing the market.
+            if ((static_cast<const unsigned char*>(b)[0x40] & 3u) != 2) expected = 0;
+            else {
+                std::int32_t count;
+                std::memcpy(&count, static_cast<const unsigned char*>(a) + 0x454, sizeof(count));
+                if (!count) expected = 1;
+            }
+        }
+    }
+    const auto start = sample ? now() : 0;
+    const auto native = original();
+    const auto end = sample ? now() : 0;
+    if (ticket() != epoch || (sample && (start <= 0 || end < start))) {
+        ++stats.discarded;
+        return native;
+    }
+    Match match;
+    if constexpr (cost) {
+        if (!native || native != out) {
+            ++stats.discarded;
+            return native;
+        }
+        match = compare(cache.get(), epoch, a, b, *native);
+    } else {
+        match = compare(cache.get(), epoch, a, b, native);
+    }
+    if (match == Match::cold) ++stats.cold;
+    else if (match == Match::equal) ++stats.equal;
+    else ++stats.different;
+    if (sample) {
+        ++stats.sampled;
+        stats.ticks += end - start;
+        if (match == Match::equal) {
+            ++stats.repeat_samples;
+            stats.repeat_ticks += end - start;
+        }
+        if constexpr (!cost) {
+            if (expected >= 0) {
+                ++stats.simple;
+                if (native != expected) ++stats.unexpected;
+            }
+        }
+    }
+    return native;
+}
+
+std::uint8_t WINAPI review_market(const void* market, const void* good) {
+    const auto rva = reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
+                     reinterpret_cast<std::uintptr_t>(image);
+    auto call = [&] { return orig_941960(market, good); };
+    if (rva != kRet941960SiteA && rva != kRet941960SiteB) return call();
+    return review_query(&TradeStats::market, tl_cache_941960, market, good, nullptr, call);
+}
+
+std::int64_t* WINAPI review_cost(const void* state, std::int64_t* out, const void* good) {
+    auto call = [&] { return orig_dd6260(state, out, good); };
+    if (!out || __builtin_return_address(0) != image + kRetDd6260Site) return call();
+    return review_query(&TradeStats::cost, tl_cache_dd6260, state, good, out, call);
+}
+#endif
 
 } // namespace
 
 void reset_session() noexcept {
     g_scope.trade_epoch.fetch_add(1, std::memory_order_acq_rel);
 }
+
+#ifdef V3_PROFILE
+bool prepare_review(unsigned char* base, std::uint64_t mode, bool record) {
+    constexpr auto paired = feature::smart_pace | feature::queue_eval_fast |
+                            feature::mp_resync_guard | feature::mp_join_fast;
+    wchar_t opt[2]{};
+    if (!record || mode != paired || GetEnvironmentVariableW(L"V3PERF_TRADE_REVIEW", opt, 2) != 1 ||
+        opt[0] != L'1') return true;
+    LARGE_INTEGER hz;
+    if (!QueryPerformanceFrequency(&hz) || hz.QuadPart <= 0) return false;
+    review_hz.store(hz.QuadPart);
+    if (prepare(base, true)) return true;
+    review_hz.store(0);
+    return false;
+}
+
+std::size_t review_summary(char* buf, std::size_t cap) {
+    const auto hz = review_hz.load();
+    if (!hz || !buf || !cap) return 0;
+    const auto ms = [hz](const Count& ticks) {
+        return static_cast<double>(ticks.load()) * 1000.0 / static_cast<double>(hz);
+    };
+    std::size_t pos = 0;
+    for (unsigned who : {1u, 2u}) {
+        const auto& all = totals[who - 1];
+        if (!all.rounds && !all.discarded && role() != who) continue;
+        for (const auto* s : {&all.market, &all.cost}) {
+            const auto n = std::snprintf(buf + pos, cap - pos,
+                "[trade_review] role=%u path=%s rounds=%llu scope_ms=%.3f dropped=%llu "
+                "cold=%llu equal=%llu different=%llu discarded=%llu outside=%llu "
+                "sampled=%llu sample_ms=%.4f repeat_samples=%llu repeat_ms=%.4f simple=%llu unexpected=%llu\n",
+                who, s == &all.market ? "941960" : "dd6260", all.rounds.load(), ms(all.ticks),
+                all.discarded.load(), s->cold.load(), s->equal.load(), s->different.load(),
+                s->discarded.load(), s->outside.load(), s->sampled.load(), ms(s->ticks),
+                s->repeat_samples.load(), ms(s->repeat_ticks), s->simple.load(), s->unexpected.load());
+            if (n < 0 || static_cast<std::size_t>(n) >= cap - pos) {
+                buf[pos] = '\0';
+                return pos;
+            }
+            pos += static_cast<std::size_t>(n);
+        }
+    }
+    return pos;
+}
+#endif
 
 bool prepare(unsigned char* base, bool enable_cache) {
     if (!enable_cache) return true;
@@ -184,11 +352,18 @@ bool prepare(unsigned char* base, bool enable_cache) {
     }
 
     const std::uintptr_t hooks[3] = {kRvaUpdateStateTrades, kRvaHasTrade, kRvaGoodCost};
-    void* const detours[3] = {
+    void* detours[3] = {
         reinterpret_cast<void*>(on_de08e0),
         reinterpret_cast<void*>(on_941960),
         reinterpret_cast<void*>(on_dd6260),
     };
+#ifdef V3_PROFILE
+    if (review_hz.load()) {
+        detours[0] = reinterpret_cast<void*>(review_trade);
+        detours[1] = reinterpret_cast<void*>(review_market);
+        detours[2] = reinterpret_cast<void*>(review_cost);
+    }
+#endif
     void** const origs[3] = {
         reinterpret_cast<void**>(&orig_de08e0),
         reinterpret_cast<void**>(&orig_941960),

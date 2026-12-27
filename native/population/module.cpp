@@ -11,7 +11,6 @@ static_assert(sizeof(void*) == 8 && sizeof(V3Totals) == 32);
 
 struct V3Population {
     uint32_t threads;
-    size_t active;
     std::optional<v3::PopBatch> batch;
 };
 
@@ -27,7 +26,7 @@ static size_t automatic_threads(size_t count) {
 
 V3Population* v3_population_create(uint32_t threads) try {
     if (threads > 64) return nullptr;
-    return new V3Population{threads, 0, {}};
+    return new V3Population{threads, {}};
 } catch (...) {
     return nullptr;
 }
@@ -44,10 +43,8 @@ int v3_population_update(V3Population* handle, const V3Pop* rows, size_t count,
         return 1;
     }
     const size_t threads = handle->threads ? handle->threads : automatic_threads(count);
-    if (!handle->batch || handle->active != threads) {
-        handle->batch.emplace(threads);
-        handle->active = threads;
-    }
+    if (!handle->batch) handle->batch.emplace(threads);
+    else handle->batch->set_threads(threads);
     const auto& result = handle->batch->update({rows, count});
     *view = result.data();
     *length = result.size();

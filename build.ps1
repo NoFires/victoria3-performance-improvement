@@ -132,6 +132,7 @@ Build-Target native/population/growth_test.cpp -o .local/growth_test.exe
 Build-Target native/population/migration_test.cpp -o .local/migration_test.exe
 Build-Target native/population/migration_commit_test.cpp @traceFlags -o .local/migration_commit_test.exe
 Build-Target native/economy/state_trades_fast_test.cpp @traceFlags -o .local/state_trades_fast_test.exe
+Build-Target native/economy/employment_candidates_test.cpp -o .local/employment_candidates_test.exe
 Build-Target native/economy/market_delta_fast_test.cpp @traceFlags -o .local/market_delta_fast_test.exe
 Build-Target native/economy/queue_eval_fast_test.cpp @traceFlags -o .local/queue_eval_fast_test.exe
 $env:Path = "$(Resolve-Path $out);$env:Path"
@@ -142,7 +143,7 @@ Build-Target native/population/test.cpp .local/population.a -o .local/population
 Build-Target native/pop_test.cpp -o .local/pop_test.exe
 foreach ($test in @('.local\build_id_test.exe', '.local\mp_gui_diag_test.exe', '.local\play_test.exe', '.local\queue_test.exe', '.local\pace_test.exe', '.local\diorama_opt_test.exe', '.local\marker_diff_test.exe', '.local\military_cache_test.exe', '.local\gui_update_fast_test.exe', '.local\ai_fast_test.exe', '.local\astar_fast_test.exe', '.local\supply_astar_fast_test.exe', '.local\ship_queue_batch_fast_test.exe', '.local\pop_fast_test.exe', '.local\pop_set_fast_test.exe', '.local\cnpm_fast_test.exe', '.local\wait_test.exe', '.local\task_pool_test.exe',
                     '.local\save_capacity_test.exe', '.local\growth_test.exe', '.local\migration_test.exe', '.local\migration_commit_test.exe', '.local\state_trades_fast_test.exe', '.local\market_delta_fast_test.exe', '.local\queue_eval_fast_test.exe', '.local\scheduler_test.exe',
-                    '.local\population_test.exe', '.local\pop_test.exe')) {
+                    '.local\employment_candidates_test.exe', '.local\population_test.exe', '.local\pop_test.exe')) {
     & $test
     if ($LASTEXITCODE -ne 0) { throw "Test failed: $test" }
 }

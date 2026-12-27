@@ -125,6 +125,139 @@ class FormationCompareTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.compare()
 
+    def test_three_pop_objects(self):
+        for side in (1,2):
+            self.add(side,24)
+            pops = fc.HEADER.pack(0x31505056,side,24,1,1,3,7,1,0)
+            blocks = []
+            for block in range(3):
+                end = 42 if block==2 else 42+side
+                blocks.append(fc.POP_BLOCK.pack(1,end))
+                tokens = (0,0xe1,0x5afb,0x4eed,0x5d65,0x5af2,2)
+                data = b''.join(fc.ROW.pack(42,t,end if t else 3) for t in tokens)
+                ident = 7 if block else side
+                header = fc.OBJECTS.pack(0x314f5056,side,24,1,1,len(tokens),block,end,0,ident)
+                p = self.root/f'objects-{side}-0001-{block:04d}.bin'
+                p.write_bytes(header+data)
+            (self.root/f'pops-{side}-0001.bin').write_bytes(pops+b''.join(blocks))
+        x,y,z = self.compare()['pops']['objects']
+        self.assertEqual(x['blocked'],'identity')
+        self.assertNotIn('field',x)
+        self.assertEqual((y['block'],y['slot'],y['field']),(1,42,'0xe1'))
+        self.assertTrue(z['equal'])
+        p.rename(self.root/'objects-2-0001-0004.bin')
+        with self.assertRaises(ValueError):
+            self.compare()
+        (self.root/'objects-2-0001-0004.bin').unlink()
+        with self.assertRaises(ValueError):
+            self.compare()
+
+    def test_three_witness_windows_and_counters(self):
+        host, client = self.root/'host', self.root/'client'
+        for side, folder in ((2,host),(1,client)):
+            folder.mkdir()
+            for seq,h in enumerate((102,174,210,282),1):
+                p = self.add(side,h,seq,generation=side)
+                p.rename(folder/p.name)
+                end = side if h==174 else 1
+                hdr = fc.HEADER.pack(0x31505056,side,h,seq,side,1,end,1,0)
+                (folder/f'pops-{side}-{seq:04d}.bin').write_bytes(hdr+fc.POP_BLOCK.pack(1,end))
+            ticks = b''.join(fc.TICK.pack(side,102+6*i,side,80+i,77,8 if i<14 else side,1,0,i)
+                             for i in range(31))
+            (folder/'tick-counts-0000.bin').write_bytes(ticks)
+            rows = []
+            for start in (102,210):
+                for i in range(13):
+                    for block in (16,81,109):
+                        changed = block==81 and i==12 and start==102
+                        rows.append(fc.WITNESS.pack(side,side,start+6*i,block,len(rows),0,998,6,20,99,
+                                                    side if changed else 123,456))
+            first = folder/'pop-witness-0000.bin'
+            first.write_bytes(b''.join(rows[:39]))
+            last = folder/'pop-witness-0039.bin'
+            last.write_bytes(b''.join(rows[39:]))
+        def result(**kwargs):
+            return fc.compare(host,client,**kwargs)['tick_counts']
+        report = result()
+        self.assertEqual(report['first_observed']['logic_hour'],186)
+        detail = report['pop_witness']
+        self.assertEqual([b['block'] for b in detail['blocks']],[16,81,109])
+        self.assertEqual(detail['blocks'][1]['windows'][0]['first_observed'],
+                         dict(logic_hour=174,previous_equal_hour=168,differences=['ordered_attributes']))
+        self.assertEqual(detail['first_observed_hour'],174)
+        self.assertEqual(detail['before_counter_difference'],True)
+        self.assertTrue(fc.compare(host,client)['pops']['before_counter_difference'])
+        last.unlink()
+        (client/'formation-1-0004.bin').unlink()
+        with self.assertRaisesRegex(ValueError,'witness'):
+            result()
+        early = result(first_window=True)['pop_witness']
+        self.assertTrue(early['first_window_only'])
+        self.assertEqual(len(early['blocks'][0]['windows']),1)
+        self.assertEqual(fc.compare(host,client,first_window=True)['pops']['aligned_hours'],2)
+        for index,value in ((2,108),(3,16),(3,110),(4,2),(5,1),(0,2)):
+            bad = list(fc.WITNESS.unpack(rows[1]))
+            bad[index] = value
+            first.write_bytes(rows[0]+fc.WITNESS.pack(*bad)+b''.join(rows[2:39]))
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError,'witness'):
+                result(first_window=True)
+        first.write_bytes(b''.join(rows[:38]))
+        with self.assertRaisesRegex(ValueError,'witness'):
+            result(first_window=True)
+
+    def test_population_witness_windows(self):
+        host, client = self.root / 'host', self.root / 'client'
+        hours = [start+6*i for start in (102, 210) for i in range(13)]
+        for side, folder in ((2, host), (1, client)):
+            folder.mkdir()
+            for seq, h in enumerate((102, 174, 210, 282), 1):
+                p = self.add(side, h, seq, generation=side)
+                p.rename(folder / p.name)
+            ticks = b''.join(fc.TICK.pack(side, 102+6*i, side, 80+i, 77, 8, 1, 0, i) for i in range(31))
+            (folder / 'tick-counts-0000.bin').write_bytes(ticks)
+            rows = [fc.WITNESS.pack(side, side, h, 159, i, 0, 998, 6, 20, 99, 123, 456)
+                    for i,h in enumerate(hours)]
+            (folder / 'pop-witness-0000.bin').write_bytes(b''.join(rows[:13]))
+            last = folder / 'pop-witness-0013.bin'
+            last.write_bytes(b''.join(rows[13:]))
+        def compare():
+            return fc.compare(host, client)['tick_counts']['pop_witness']
+        self.assertEqual([w['first_observed'] for w in compare()['windows']], [None, None])
+        good = last.read_bytes()
+        row = list(fc.WITNESS.unpack(rows[13]))
+        row[6] -= 1
+        row[8] += 1
+        last.write_bytes(fc.WITNESS.pack(*row)+b''.join(rows[14:]))
+        self.assertEqual(compare()['windows'][1]['first_observed'],
+                         dict(logic_hour=210, previous_equal_hour=None, differences=['counts']))
+        for index, field in ((9, 'slots'), (10, 'ordered_attributes'), (11, 'attribute_multiset')):
+            row = list(fc.WITNESS.unpack(rows[14]))
+            row[index] += 1
+            last.write_bytes(rows[13]+fc.WITNESS.pack(*row)+b''.join(rows[15:]))
+            self.assertEqual(compare()['windows'][1]['first_observed'],
+                             dict(logic_hour=216, previous_equal_hour=210, differences=[field]))
+        for index in range(9):
+            row = list(fc.WITNESS.unpack(rows[13]))
+            row[index] += 1
+            last.write_bytes(fc.WITNESS.pack(*row)+b''.join(rows[14:]))
+            with self.assertRaisesRegex(ValueError, 'witness'):
+                compare()
+        for bad in (b'', good[:-1], good[:-fc.WITNESS.size], good+rows[13]):
+            last.write_bytes(bad)
+            with self.assertRaisesRegex(ValueError, 'witness'):
+                compare()
+        last.write_bytes(good)
+        (client / 'tick-counts-0000.bin').write_bytes(ticks[:-fc.TICK.size])
+        with self.assertRaisesRegex(ValueError, 'witness'):
+            compare()
+        (client / 'tick-counts-0000.bin').write_bytes(ticks)
+        (client / 'pop-witness-0000.bin').unlink()
+        with self.assertRaisesRegex(ValueError, 'witness'):
+            compare()
+        last.unlink()
+        with self.assertRaisesRegex(ValueError, 'witness'):
+            compare()
+
     def test_tick_counts_match_hour_and_tick_across_chunks(self):
         host, client = self.root / "host", self.root / "client"
         host.mkdir()

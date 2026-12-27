@@ -160,6 +160,27 @@ class MPTests(unittest.TestCase):
                 run.prepare(a, folder)
             self.assertEqual((trace / 'sample').read_bytes(), b'keep')
 
+    def test_pop_witness_is_explicit_and_bounded(self):
+        key = 'V3PERF_POP_WITNESS'
+        spec = '60258984,60259344,159'
+        args = ['client', '--mode', str(run.RESET), '--formation-trace']
+        with patch.dict(os.environ, {key: spec}), patch.object(run.v3, 'LOCAL', self.base.resolve() / '.local'):
+            folder = run.v3.LOCAL / 'mp' / 'client'
+            self.assertNotIn(key, run.child_env(run.parse(args), folder))
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                run.parse(args + ['--pop-witness', spec])
+            args += ['--region-order', '--pop-witness']
+            for bad in ('', '0,108,1', '5,108,1', '6,78,1', '6,109,1', '6,108,4096',
+                        '6,108,-1', '6,2147483646,0', '6,4294967292,0', '6,108', '6,108,2,3',
+                        '6,108,2,3,2', '6,108,0,1,4096', '6,108,1,1,5', '6,108,0,1,2,3'):
+                with self.subTest(bad=bad), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                    run.parse(args + [bad])
+            a = run.parse(args + [spec])
+            self.assertEqual(run.child_env(a, folder)[key], spec)
+            self.assertEqual(run.prepare(a, folder)['pop_witness'], spec)
+            triple = '60258984,60259344,16,81,109'
+            self.assertEqual(run.child_env(run.parse(args+[triple]),folder)[key],triple)
+
     def test_pop_object_trace(self):
         key = 'V3PERF_POP_OBJECT_TRACE'
         args = ['client', '--mode', str(run.RESET)]
@@ -168,12 +189,13 @@ class MPTests(unittest.TestCase):
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             run.parse(args + ['--pop-object-trace', '60259056,159'])
         args += ['--formation-trace', '--pop-object-trace']
-        for bad in ('0,0', '1,2', '60259056,4096', '4294967298,2', '6,-1', '6,1,2', '6,'):
+        for bad in ('0,0', '1,2', '60259056,4096', '4294967298,2', '6,-1', '6,1,2', '6,',
+                    '6,0,1,1', '6,1,3,2', '6,4,5,4096'):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 run.parse(args + [bad])
         local = self.base.resolve() / '.local'
         with patch.object(run.v3, 'LOCAL', local):
-            for item in ('60259056,159', '6,0', '12,4095'):
+            for item in ('60259056,159', '6,0', '12,4095', '60259056,16,81,109'):
                 self.assertEqual(run.child_env(run.parse(args + [item]), local / 'mp/client')[key], item)
 
     def test_region_order_explicit_per_endpoint(self):
@@ -421,6 +443,163 @@ class MPTests(unittest.TestCase):
         self.assertEqual(len(r['client']['slow']), 1)
         self.assertEqual(r['client']['slow_summary'], dict(count=1, lost=0, missing=0, peak_seq=1))
         self.assertNotIn('date', r['client']['sync'])
+        self.assertAlmostEqual(r['client']['pace']['days_per_second'], 0.5 / 6)
+
+    def test_client_scheduler_window(self):
+        self.pair()
+        meta = self.client / 'pid.json'
+        meta.write_text(json.dumps(dict(json.loads(meta.read_text()), test_scheduler=1)))
+        trace = self.client / 'engine.csv'
+        rows = trace.read_text().splitlines()
+        rows[1] = rows[1].replace('BASE,0,', 'BASE,9,')
+        trace.write_text('\n'.join(rows))
+        r = report.compare(self.host, self.client)
+        self.assertIn('unverified_test_scheduler', r['issues'])
+        self.assertEqual(r['client']['max_cores'], 9)
+        self.assertIn('scheduler_window_inactive', r['client']['issues'])
+        rows[6] = rows[6].replace('BASE,0,', 'BASE,3,')
+        trace.write_text('\n'.join(rows))
+        c = report.compare(self.host, self.client)['client']
+        self.assertNotIn('scheduler_window_inactive', c['issues'])
+        self.assertEqual(c['scheduler_window'], dict(samples=7, nonzero=1, maximum=3, max_gap_ms=1000))
+
+    def test_week_lost_before_first_phase(self):
+        self.pair()
+        for path in (self.host, self.client):
+            log = path / 'diagnostics.log'
+            with log.open('a') as f:
+                f.write('[diag_week] lost=0 sample_lost=0 id=0x308a sample=1/256 role=0\n')
+        self.assertEqual(report.compare(self.host, self.client)['status'], 'observed')
+        for path in (self.host, self.client):
+            log = path / 'diagnostics.log'
+            log.write_text(log.read_text().replace('[diag_week] lost=0', '[diag_week] lost=1'))
+        r = report.compare(self.host, self.client)
+        for role in ('host', 'client'):
+            self.assertIn('unverified_week', r[role]['issues'])
+        self.assertEqual(r['status'], 'incomplete')
+
+    def test_client_week_samples(self):
+        self.pair()
+        path = self.client / 'diagnostics.log'
+        row = ('\n[diag_week] lost=0 sample_lost=0 id=0x308a sample=1/256 role=1\n'
+               'phase=42 n=2 wall_ms=2300.0 owner_ms=400.0 process_ms=4500.0\n'
+               'tasks_phase=42 n=490 ms=2000.0 lost=0 top_rva_n_ms=5c762b0/2/870.0\n')
+        body = path.read_text()
+        path.write_text(body + row)
+        c = report.compare(self.host, self.client)['client']
+        self.assertEqual(c['week_totals'][0]['process_ms'], '4500.0')
+        self.assertEqual(c['tasks'][0]['top_rva_n_ms'], '5c762b0/2/870.0')
+        for bad in (row.replace(' role=1', ''), row.replace(' role=1', ' role=2'),
+                    row.replace('lost=0', 'lost=1'), row.replace('tasks_phase=42', 'tasks_phase=66'),
+                    row.replace('n=490', 'n=0'), row.replace('phase=42', 'phase=168'),
+                    row.replace('role=1', 'role=2 role=1'), row + row, '', '\n[diag_week] unavailable=1\n'):
+            path.write_text(body.replace('===== V3Performance Test\npid=7\nreason=session_exit',
+                                         row + '===== V3Performance Test\npid=7\nreason=session_exit') + bad)
+            c = report.compare(self.host, self.client)['client']
+            self.assertIn('unverified_week', c['issues'])
+            self.assertNotIn('week_totals', c)
+            self.assertFalse(c.get('tasks'))
+        path.write_text(body)
+        host = self.host / 'diagnostics.log'
+        host.write_text(host.read_text() + row.replace(' role=1', ''))
+        self.assertEqual(report.compare(self.host, self.client)['host']['tasks'][0]['n'], '490')
+
+    def test_paired_task_cpu(self):
+        self.pair()
+        head = ('[diag_week] lost=0 sample_lost=0 id=0x308a sample=1/256 role=1\n'
+                'phase=42 n=1 wall_ms=2780.0 owner_ms=250.0 process_ms=2980.0\n'
+                'tasks_phase=42 n=245 ms=2510.2 lost=0 top_rva_n_ms=5c762b0/1/950.6\n')
+        trade = 'task_cpu=5c762b0 phase=42 n=1 wall_ms=950.6 owner_ms=100.0 process_ms=1150.0 lost=0\n'
+        jobs = 'task_cpu=5c76310 phase=42 n=1 wall_ms=400.1 owner_ms=50.0 process_ms=1234.5 lost=0\n'
+        log = self.client / 'diagnostics.log'
+        body = log.read_text().replace('wall_ms=2100.0 n=', 'wall_ms=2100.0 owner_ms=300.0 process_ms=4500.0 n=')
+        log.write_text(body+head+trade+jobs)
+        c = report.compare(self.host,self.client)['client']
+        self.assertEqual(c['task_cpu']['5c76310']['process_ms'], '1234.5')
+        self.assertEqual(c['slow'][0]['owner_ms'], '300.0')
+        log.write_text(body+head+trade+jobs.replace('n=1', 'n=2'))
+        c = report.compare(self.host,self.client)['client']
+        self.assertIn('task_cpu_count_mismatch', c['issues'])
+        self.assertNotIn('task_cpu', c)
+        for bad in (trade, trade*2, trade+jobs.replace('lost=0','lost=1'),
+                    trade+jobs.replace('1234.5','?'), trade+jobs.replace('n=1','n=0'), ''):
+            # A later snapshot without usable CPU rows must not retain an older pair.
+            log.write_text(body.replace('===== V3Performance Test\npid=7\nreason=session_exit',
+                                        head+trade+jobs+'===== V3Performance Test\npid=7\nreason=session_exit')+
+                           head+bad)
+            c = report.compare(self.host,self.client)['client']
+            self.assertIn('unverified_task_cpu', c['issues'])
+            self.assertNotIn('task_cpu', c)
+            self.assertIn('week_totals', c)
+
+    def test_check_time(self):
+        self.pair()
+        line = ('[diag_check_time] role=2 gen=7 n6=16 check6_ms=112.500 write6_ms=24.900 '
+                'n54=16 check54_ms=315.221 write54_ms=100.500 overlap=0 lost=0\n')
+        log = self.host / 'diagnostics.log'
+        body = log.read_text()
+        log.write_text(body+line)
+        self.assertEqual(report.compare(self.host,self.client)['host']['check_time']['write6_ms'], '24.900')
+        boundary = '===== V3Performance Test\npid=7\nreason=session_exit'
+        prior = body.replace(boundary, line.replace('n6=16', 'n6=0')+boundary)
+        log.write_text(prior+line)
+        self.assertNotIn('unverified_check_time', report.compare(self.host,self.client)['host']['issues'])
+        log.write_text(prior)
+        self.assertIn('unverified_check_time', report.compare(self.host,self.client)['host']['issues'])
+        for bad in (line*2, line.replace('role=2','role=1'), line.replace('gen=7','gen=0'),
+                    line.replace('n6=16','n6=0'), line.replace('lost=0','lost=1'),
+                    line.replace('overlap=0','overlap=1'), line.replace('112.500','nan')):
+            log.write_text(body+bad)
+            h = report.compare(self.host,self.client)['host']
+            self.assertIn('unverified_check_time', h['issues'])
+            self.assertNotIn('check_time', h)
+
+    def test_witness_evidence(self):
+        self.ordered_pair()
+        for folder in (self.client,self.host):
+            path = folder / 'pid.json'
+            run.save_json(path, dict(json.loads(path.read_text()), pop_witness='102,210,159'))
+            with (folder / 'diagnostics.log').open('a') as log:
+                log.write('[diag_pop_witness] recorded=26 saved=26 rejected=0 dropped=0 failed=0\n')
+        r = report.compare(self.host,self.client)
+        self.assertEqual(r['host']['pop_witness']['saved'],'26')
+        path = self.client / 'pid.json'
+        run.save_json(path, dict(json.loads(path.read_text()), pop_witness='102,108,159'))
+        self.assertIn('incomplete_pop_witness', report.compare(self.host,self.client)['client']['issues'])
+        log = self.client / 'diagnostics.log'
+        log.write_text(log.read_text().replace('saved=26','saved=13'))
+        run.save_json(path, dict(json.loads(path.read_text()), pop_witness='102,210,100'))
+        r = report.compare(self.host,self.client)
+        self.assertIn('unverified_pop_witness', r['issues'])
+        self.assertIn('incomplete_pop_witness', r['client']['issues'])
+
+    def test_three_block_witness_evidence(self):
+        self.ordered_pair()
+        for folder in (self.client,self.host):
+            path = folder / 'pid.json'
+            run.save_json(path, dict(json.loads(path.read_text()), pop_witness='102,210,16,81,109',
+                                     pop_object_trace='174,16,81,109'))
+            with (folder / 'diagnostics.log').open('a') as log:
+                log.write('[diag_pop_witness] recorded=78 saved=78 rejected=0 dropped=0 failed=0\n')
+                log.write('[diag_pop_objects] saved=3 failed=0 reason=none\n')
+        details = report.compare(self.host,self.client)['client']
+        self.assertEqual(details['pop_witness']['saved'],'78')
+        self.assertEqual(details['pop_objects']['saved'],'3')
+        log = self.host / 'diagnostics.log'
+        log.write_text(log.read_text().replace('78 saved=78','39 saved=39').replace('saved=3 failed=0','saved=2 failed=0'))
+        issues = report.compare(self.host,self.client)['host']['issues']
+        self.assertIn('incomplete_pop_witness',issues)
+        self.assertIn('incomplete_pop_objects',issues)
+
+    def test_calendar_windows(self):
+        self.pair(dates=('1836.2.28.12', '1836.2.28.18', '1836.3.1', '1836.3.1.6'))
+        r = report.compare(self.host, self.client)
+        self.assertEqual(r['client']['pace']['month_18_06_s'], [6.0])
+        c = report.compare(self.host, self.client, before_hour=report.game_hour(report.stamp('1836.3.1.6')))
+        self.assertEqual(c['client']['pace']['month_18_06_s'], [])
+        self.assertEqual((c['intervals'], c['raw_intervals']), (1, 2))
+        with self.assertRaises(ValueError):
+            report.compare(self.host, self.client, before_hour=17)
 
     def test_unlock_pair(self):
         self.pair()
@@ -566,6 +745,12 @@ class MPTests(unittest.TestCase):
         self.assertEqual((r['host']['ticks'], r['client']['ticks']), (32, 31))
         for side in ('host', 'client'):
             self.assertEqual(r[side]['seconds'], 69)
+            self.assertEqual(r[side]['pace']['week_00_06_s'], [3.0])
+        limited = report.compare(self.host, self.client, before_hour=60257952)
+        self.assertEqual(limited['status'], 'oos')
+        self.assertEqual(limited['client']['pace']['week_00_06_s'], [])
+        later = report.compare(self.host, self.client, before_hour=60258000)
+        self.assertEqual(later['common'], r['common'])
 
     def test_first_diff_after_february(self):
         self.pair(dates=('1836.2.28.12', '1836.2.28.18', '1836.3.1', '1836.3.1.6', '1836.3.1.12'))

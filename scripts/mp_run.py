@@ -16,9 +16,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import v3
 from benchmark import mod_digest
 if __package__:
-    from .mp_compare import region_counters
+    from .mp_compare import region_counters, valid_pop_trace, valid_witness
 else:
-    from mp_compare import region_counters
+    from mp_compare import region_counters, valid_pop_trace, valid_witness
 
 RESET = 1 << 62
 JOIN = 3 << 62
@@ -51,7 +51,8 @@ def parse(argv=None):
     p.add_argument('--scheduler', action='store_true', help='Enable the experimental ideal-core hints')
     p.add_argument('--mp-unlock', choices=('32', '64', '96'), help='32 ships, 64 host combat rebuild, 96 both in VC mode')
     p.add_argument('--formation-trace', action='store_true', help='Record formation diagnostics in this run only')
-    p.add_argument('--pop-object-trace', metavar='HOUR,BLOCK', help='Trace one population block at a logic hour')
+    p.add_argument('--pop-object-trace', metavar='HOUR,BLOCKS', help='Trace one or three increasing population blocks at a logic hour')
+    p.add_argument('--pop-witness', metavar='FIRST,SECOND,BLOCKS', help='Observe one or three increasing blocks in two 72-hour windows')
     p.add_argument('--region-order', action='store_true', help='Test travel region ordering with --formation-trace')
     p.add_argument('--check-resync', action='store_true', help='Host only. Check state links after OOS without requesting a full reload')
     p.add_argument('--start', action='store_true', help='Actually launch and wait for natural exit (Windows, pywin32)')
@@ -77,13 +78,12 @@ def parse(argv=None):
     if a.formation_trace and not a.mode & RESET:
         p.error('--formation-trace requires mode bit 62')
     if a.pop_object_trace is not None:
-        if not a.formation_trace or not re.fullmatch(r'[0-9]{1,10},[0-9]{1,4}', a.pop_object_trace):
-            p.error('--pop-object-trace requires --formation-trace and HOUR,BLOCK')
-        hour, block = map(int, a.pop_object_trace.split(','))
-        if not 0 < hour <= 0xffffffff or hour % 6 or block >= 4096:
-            p.error('invalid population trace hour or block')
+        if not a.formation_trace or not valid_pop_trace(a.pop_object_trace):
+            p.error('--pop-object-trace requires --formation-trace and valid HOUR,BLOCKS')
     if a.region_order and not a.formation_trace:
         p.error('--region-order requires --formation-trace on both endpoints')
+    if a.pop_witness is not None and (not a.region_order or not valid_witness(a.pop_witness)):
+        p.error('--pop-witness requires --region-order and valid FIRST,SECOND,BLOCKS')
     if a.check_resync and (a.role != 'host' or not a.mode & RESET):
         p.error('--check-resync requires a host with mode bit 62')
     a.mp_unlock = int(a.mp_unlock or 0)
@@ -136,6 +136,8 @@ def child_env(a, run):
                 env['V3PERF_POP_OBJECT_TRACE'] = a.pop_object_trace
             if a.region_order:
                 env['V3PERF_REGION_ORDER'] = '1'
+                if a.pop_witness:
+                    env['V3PERF_POP_WITNESS'] = a.pop_witness
         if a.mp_unlock:
             env['V3PERF_MP_UNLOCK'] = str(a.mp_unlock)
         if a.check_resync:
@@ -165,7 +167,7 @@ def prepare(a, run):
                                          'Graphics': {'display_mode': 'windowed'}})
     meta = dict(role=a.role, mode=a.mode, test_scheduler=int(a.scheduler), taskthreads=a.taskthreads, cpus=os.cpu_count(),
                 formation_trace=a.formation_trace, region_order=int(a.region_order), pop_object_trace=a.pop_object_trace,
-                new_game=a.new_game, mp_unlock=a.mp_unlock, check_resync=a.check_resync,
+                new_game=a.new_game, mp_unlock=a.mp_unlock, check_resync=a.check_resync, pop_witness=a.pop_witness,
                 delay=a.delay, mod_hashes=[mod_digest(dict(enabledMods=[m])) for m in content['enabledMods']])
     if a.save:
         target = run / 'save games/input.v3'
@@ -244,10 +246,16 @@ def start(a, run):
         raise ValueError('Expected a complete five-DLL installation, including proxy-only runs')
     if a.mode and b'mp_snapshot' not in paths[1].read_bytes():
         raise ValueError('A matching TaskTiming installation with MP snapshots is required')
-    if a.region_order:
+    if a.region_order or a.pop_object_trace:
         task = (mod / 'V3TaskQueue.dll').read_bytes()
-        if not has_batch_order(task):
+        if a.region_order and not has_batch_order(task):
             raise ValueError('TaskTiming with batch region ordering and formation diagnostics required')
+        if a.pop_witness and b'[diag_pop_witness]' not in task:
+            raise ValueError('TaskTiming with population witness diagnostics required')
+        if ((a.pop_witness and a.pop_witness.count(',')==4) or
+                (a.pop_object_trace and a.pop_object_trace.count(',')==3)):
+            if '%04u-%04u.bin'.encode('utf-16le') not in task:
+                raise ValueError('TaskTiming with three-block population diagnostics required')
     meta = prepare(a, run)
     meta['active'] = int(bool(a.mode))
     meta['modules'] = {p.name: v3.digest(p) for p in paths if p.is_file()}
@@ -334,7 +342,7 @@ def main():
         print(json.dumps(dict(preview=True, role=a.role, mode=a.mode, new_game=a.new_game, mods=len(a.mod), delay=a.delay,
                               taskthreads=a.taskthreads, scheduler=a.scheduler, mp_unlock=a.mp_unlock,
                               formation_trace=a.formation_trace, region_order=a.region_order,
-                              pop_object_trace=a.pop_object_trace, check_resync=a.check_resync)))
+                              pop_object_trace=a.pop_object_trace, pop_witness=a.pop_witness, check_resync=a.check_resync)))
         return
     base = v3.LOCAL / 'mp'
     if base.resolve() != base:

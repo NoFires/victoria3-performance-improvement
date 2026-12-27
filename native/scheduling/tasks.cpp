@@ -14,6 +14,7 @@
 #include "../diag/mp_gui_diag.hpp"
 #include "../wait/policy.hpp"
 #ifdef V3_PROFILE
+#include "../economy/employment_runtime.hpp"
 #include "../profiling/schedule_trace.hpp"
 #endif
 
@@ -63,6 +64,10 @@ unsigned long long schedule_reuses() noexcept;
 namespace v3::state_trades_fast {
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
+#ifdef V3_PROFILE
+bool prepare_review(unsigned char*, std::uint64_t, bool);
+std::size_t review_summary(char*, std::size_t);
+#endif
 }
 namespace v3::map_opt {
 bool prepare(unsigned char*, uint64_t);
@@ -287,6 +292,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_mp_resync_guard";
 #ifdef V3_PROFILE
     v3::mp_unlock::init(mode, record != FALSE);
+    if (!failed_module && !v3::employment_runtime::prepare(image, mode, record != FALSE))
+        failed_module = "prepare_employment_candidates";
     if (!failed_module && feature::combined_schedule() && !v3::dependency_join::prepare(image))
         failed_module = "prepare_dependency_join";
     if (!failed_module && !prepare_search(image, low_mode)) failed_module = "prepare_search";
@@ -316,6 +323,10 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_migration_commit";
     if (!failed_module && !v3::state_trades_fast::prepare(image, (mode & feature::state_trades_fast) != 0))
         failed_module = "prepare_state_trades_fast";
+#ifdef V3_PROFILE
+    if (!failed_module && !v3::state_trades_fast::prepare_review(image, mode, record != FALSE))
+        failed_module = "prepare_trade_review";
+#endif
     if (!failed_module && !v3::gui_update_fast::prepare(image, (mode & feature::gui_update_skip) != 0))
         failed_module = "prepare_gui_update_fast";
     if (!failed_module && !v3::cnpm_fast::prepare(image, (mode & feature::cnpm_fast) != 0))
@@ -487,6 +498,8 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
     if (unlock) n += v3::region_order::summary(buf + n, cap - n);
 #else
     n += v3::cnpm_fast::pool_summary(buf + n, cap - n);
+    n += v3::employment_runtime::summary(buf + n, cap - n);
+    n += v3::state_trades_fast::review_summary(buf + n, cap - n);
     n += v3::schedule_trace::format(buf + n, cap - n);
     if (v3::feature::combined_schedule()) {
         unsigned long long search[3]{}, sparse[4]{}, incremental[5]{}, groups[4]{};

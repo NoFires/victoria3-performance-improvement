@@ -459,6 +459,79 @@ void test_freeze_rate_limit_and_formatter_bounds() {
 }
 
 #ifdef V3_PROFILE
+unsigned cpu_reads{};
+bool fake_cpu(std::uint64_t& owner, std::uint64_t& process) noexcept {
+    ++cpu_reads;
+    owner = cpu_reads * 20000;
+    process = cpu_reads * 170000;
+    return true;
+}
+
+void test_week_task_cpu() {
+    constexpr auto mode = v3::feature::smart_pace | v3::feature::mp_resync_guard;
+    constexpr unsigned trade = 0x5c762b0, employment = 0x5c76310;
+    week_task.image_size = 0x6000000;
+    std::uint64_t qpc = 2000;
+    auto clock = [&] { return qpc; };
+    auto run = [&] { assert(!week_task.owner.load()); qpc += 11; };
+    for (unsigned role : {1u, 2u}) {
+        DiagState st{};
+        st.init(1000, 1000, mode);
+        cpu_reads = 0;
+        for (int slot = 1; slot <= kTaskOnly; ++slot) {
+            week_task.begin(slot, 8, fake_cpu);
+            week_task.time(8, trade, run, clock);
+            week_task.time(8, employment, run, clock);
+        }
+        for (int i = 0; i < 2; ++i) {
+            week_task.begin(0, 8, fake_cpu);
+            // VC weekly commands have 245 outer tasks. Only two need CPU snapshots.
+            for (unsigned k = 1; k <= 243; ++k)
+                week_task.time(8, k, [&] { ++qpc; }, clock);
+            assert(cpu_reads == 4u * i);
+            week_task.time(8, trade, run, clock);
+            week_task.time(8, employment, run, clock);
+            week_task.owner.store(0);
+            st.on_week(0, 210 + i * 168, {2000}, {3000, 300000, 500000}, role);
+        }
+        assert(cpu_reads == 8);
+        st.on_week(0, 546, {3000}, {}, role); // Invalidated generation.
+        st.on_week(0, 546, {3000}, {4000}, 3 - role);
+        week_task.begin(0, 8, fake_cpu);
+        try {
+            week_task.time(8, trade, [] { throw 13; }, clock);
+            assert(false);
+        } catch (int code) { assert(code == 13 && week_task.owner.load() == 8); }
+        week_task.time(8, employment, [&] { qpc -= 1; }, clock);
+        week_task.owner.store(0);
+        st.on_week(0, 546, {3000}, {4000}, role);
+        char out[8192]{};
+        st.format_summary(out, sizeof(out), false, 5000, 1000, {});
+        assert(st.week_lost == 2 && st.week[0].calls == 3);
+        assert(std::strstr(out, "task_cpu=5c762b0 phase=42 n=2 wall_ms=22.0 owner_ms=4.0 process_ms=34.0 lost=1"));
+        assert(std::strstr(out, "task_cpu=5c76310 phase=42 n=2 wall_ms=22.0 owner_ms=4.0 process_ms=34.0 lost=1"));
+    }
+    DiagState failed{};
+    failed.init(1000, 1000, mode);
+    cpu_reads = 0;
+    week_task.begin(0, 8, [](std::uint64_t& owner, std::uint64_t& process) noexcept {
+        fake_cpu(owner, process);
+        if (cpu_reads == 2) process = 0;
+        return cpu_reads != 3;
+    });
+    week_task.time(8, trade, run, clock); // Counter regressed on exit.
+    week_task.time(8, trade, run, clock); // Entry read failed.
+    week_task.time(8, employment, run, clock);
+    week_task.owner.store(0);
+    failed.on_week(0, 210, {2000}, {3000, 300000, 500000});
+    char out[8192]{};
+    failed.format_summary(out, sizeof(out), false, 5000, 1000, {});
+    assert(std::strstr(out, "tasks_phase=42 n=3 ms=33.0 lost=0"));
+    assert(std::strstr(out, "task_cpu=5c762b0 phase=42 n=0 wall_ms=0.0 owner_ms=0.0 process_ms=0.0 lost=2"));
+    assert(std::strstr(out, "task_cpu=5c76310 phase=42 n=1 wall_ms=11.0 owner_ms=2.0 process_ms=17.0 lost=0"));
+    week_task.image_size = 0;
+}
+
 void test_slow_tasks() {
     constexpr auto mode = v3::feature::smart_pace | v3::feature::mp_resync_guard | v3::feature::mp_join_fast;
     DiagState st{};
@@ -470,7 +543,8 @@ void test_slow_tasks() {
     static_assert(week_slot(mode, 2, 0x308a, 0, h, false) < 0);
     static_assert(week_slot(mode, 2, 0x308a, 1, h, true) < 0);
     static_assert(week_slot(mode, 1, 0x308a, 0, h, true) == kTaskOnly);
-    static_assert(week_slot(mode, 1, 0x308a, 0, 60257946, true) == kTaskOnly);
+    static_assert(week_slot(mode, 1, 0x308a, 0, 60257946, true) == 0);
+    static_assert(week_slot(mode, 1, 0x308a, 0, 60257946, false) < 0);
     static_assert(week_slot(mode, 1, 0x308a, 0, h, false) < 0);
     static_assert(week_slot(mode, 1, 0x308a, 1, h, true) < 0);
     static_assert(week_slot(mode, 0, 0x308a, 0, h, true) < 0);
@@ -482,27 +556,35 @@ void test_slow_tasks() {
     for (unsigned key : {1u, 2u, 3u, 4u, 5u, 4u, 0u})
         week_task.time(8, key, [&] { assert(!week_task.owner.load()); now += key; }, [&] { return now; });
     week_task.owner.store(0);
-    st.on_week(slot, h, {2000}, {3999});
-    st.on_week(slot, h, {2000}, {4000});
+    cpu_reads = 0;
+    st.on_week(slot, h, {2000}, {3999}, 2, fake_cpu);
+    assert(cpu_reads == 0);
+    st.on_week(slot, h, {2000, 10000, 70000}, {4000, 360000, 4240000});
     char out[8192]{};
     st.format_summary(out, sizeof(out), false, 5000, 1000, {});
-    assert(std::strstr(out, "tasks_slow=1 role=2 h=60258006 span_ms=1000..3000 wall_ms=2000.0 n=6 ms=19.0 lost=1 top_rva_n_ms=4/2/8.0,5/1/5.0,3/1/3.0,2/1/2.0"));
+    assert(std::strstr(out, "tasks_slow=1 role=2 h=60258006 span_ms=1000..3000 wall_ms=2000.0 owner_ms=35.0 process_ms=417.0 n=6 ms=19.0 lost=1 top_rva_n_ms=4/2/8.0,5/1/5.0,3/1/3.0,2/1/2.0"));
     assert(!std::strstr(out, "tasks_phase="));
+    assert(!std::strstr(out, "task_cpu="));
     assert(st.slow_count == 1 && !st.week_lost.load());
     st.on_week(slot, h, {5000}, {}); // Generation/role change.
     st.week_lock.test_and_set();
     st.on_week(slot, h, {5000}, {8000});
     st.week_lock.clear();
     assert(st.slow_count == 1 && st.slow_lost.load() == 2 && !st.week_lost.load());
-    st.on_week(slot, h, {5000}, {57000}, 1);
+    st.on_week(slot, h, {5000}, {57000, 5500000, 800000000}, 1);
     week_task.begin(slot, 8);
     week_task.owner.store(0);
     for (unsigned i = 0; i < 5; ++i) st.on_week(slot, h + 6, {60000}, {62000});
     st.format_summary(out, sizeof(out), false, 63000, 1000, {});
     assert(std::strstr(out, "[diag_slow] count=7 lost=2"));
-    assert(std::strstr(out, "tasks_slow=2 role=1 h=60258006 span_ms=4000..56000 wall_ms=52000.0 n=6"));
+    assert(std::strstr(out, "tasks_slow=2 role=1 h=60258006 span_ms=4000..56000 wall_ms=52000.0 owner_ms=550.0 process_ms=80000.0 n=6"));
     assert(!std::strstr(out, "tasks_slow=4 ") && std::strstr(out, "tasks_slow=5 "));
-    assert(std::strstr(out, "tasks_slow=7 role=2 h=60258012 span_ms=59000..61000 wall_ms=2000.0 n=0"));
+    assert(std::strstr(out, "tasks_slow=7 role=2 h=60258012 span_ms=59000..61000 wall_ms=2000.0 owner_ms=0.0 process_ms=0.0 n=0"));
+    st.on_week(slot, h, {62000}, {64000}, 2, fake_cpu);
+    assert(cpu_reads == 1 && st.slow_count == 8);
+    st.on_week(slot, h, {62000}, {64000}, 2,
+               [](std::uint64_t&, std::uint64_t&) noexcept { return false; });
+    assert(st.slow_count == 8 && st.slow_lost.load() == 3);
     for (const auto& row : st.week) assert(!row.calls);
     week_task.image_size = 0;
 }
@@ -550,6 +632,20 @@ void test_week_tasks() {
     assert(std::strstr(out, "tasks_phase=18 ") && std::strstr(out, "tasks_phase=66 "));
     assert(!std::strstr(out, "tasks_phase=48 ") && !std::strstr(out, "tasks_phase=54 "));
     assert(st.slow_count == 5 && st.week[0].calls == 1 && st.week[1].calls == 1);
+    DiagState client{};
+    client.init(1000, 1000, trial);
+    for (int i = 0; i < 5; ++i)
+        assert(week_slot(trial, 1, 0x308a, 0, 168 + kWeekPhase[i], true) == i);
+    week_task.begin(0, 8);
+    week_task.time(8, 43, [&] { qpc += 42; }, clock);
+    week_task.owner.store(0);
+    client.on_week(0, 210, {2000}, {3000, 3000000, 20000000}, 1);
+    client.on_week(0, 378, a, b, 2);
+    client.format_summary(out, sizeof(out), false, 5000, 1000, {});
+    assert(client.week_lost == 1 && client.week[0].calls == 1);
+    assert(std::strstr(out, "sample=1/256 role=1"));
+    assert(std::strstr(out, "phase=42 n=1 wall_ms=1000.0 owner_ms=300.0 process_ms=2000.0"));
+    assert(std::strstr(out, "tasks_phase=42 n=1 ms=42.0 lost=0 top_rva_n_ms=2b/1/42.0"));
     week_task.image_size = 0;
 }
 
@@ -753,6 +849,7 @@ int main() {
 #ifdef V3_PROFILE
     test_network_peak_retention();
     test_week_commands();
+    test_week_task_cpu();
     test_slow_tasks();
     test_week_tasks();
     test_transfer_scope();
