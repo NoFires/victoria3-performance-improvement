@@ -48,6 +48,16 @@ python -B compare.py ".local/<base_run>" ".local/<tuned_run>"
 2. 在 [engine.cpp](../native/engine.cpp) 搜索 `V3PERF_TEST_TRACE`。仅开启记录时引擎才读取 `V3PERF_TASK_TEST`，否则使用 `feature::player`。
 3. 对照 [features.hpp](../native/scheduling/features.hpp) 检查 `engine.csv` 第 9 列（[compare.py](../compare.py) 中的 `r[8]`），确认有效组合只改变了目标位及其必要依赖。没有记录或模式不符的轮次不参与归因。
 
+## 保留完整错误日志
+
+游戏只保留 `error.log` 和最近的 `error.1.log` 至 `error.5.log`。长局只比较退出时剩下的文件，可能漏掉早期报错。两组轮转次数不同时，还可能把同一条报错误判为新增或减少。
+
+- 运行期间，[benchmark.py](../benchmark.py) 按轮转顺序把已关闭的分段复制到本轮的 `error-history/`。退出后，`run.json` 中的 `error_log_sha256` 依次记录每一段和最终 `error.log` 的摘要。移动本地结果时保留整个目录，勿提交原始日志。
+- [compare.py](../compare.py) 要求明确的整数退出码 0。它核对分段和摘要，同一段在归档和游戏日志中各有一份时只统计一次。不同段即使内容完全相同也分别计数。非零退出码的日志仅供诊断，即使已有自动存档也不能纳入对照。
+- 如果在两次采样间轮转过快、归档有缺口或文件与摘要不符，重跑该组。没有摘要清单的旧结果必须保留 `error.log`，且没有归档目录、备份编号连续并少于五份。不要删除归档或清单来绕过检查。
+
+错误差异覆盖整个运行过程，包括预热和计时结束后等待自动存档的阶段。定位报错时，可结合 `ticks.csv` 核对出现的游戏日期。即使差异出现在计时窗口外，也要保留完整的比较结果。
+
 ## 结果判读
 
 - **模拟结果**。查看 [compare.py](../compare.py) 的 `same_simulation`，并确认 `added_errors` 和 `removed_errors` 均为 `{}`。错误增减为空表示两组没有差异，原有报错仍可能存在。

@@ -1,3 +1,4 @@
+from collections import Counter
 import datetime as dt
 import io
 import json
@@ -7,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import benchmark
+from benchmark_errors import ErrorHistory, read_errors
 import compare
 import v3
 
@@ -32,6 +34,178 @@ class LauncherTest(unittest.TestCase):
         v3.launch(v3.EXE, tuned=False)
         self.assertEqual(start.call_args.args[0], [str(v3.EXE)])
         self.assertEqual(start.call_args.kwargs['env'], before)
+
+
+class ErrorHistoryTest(unittest.TestCase):
+    def setUp(self):
+        v3.LOCAL.mkdir(exist_ok=True)
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory(dir=v3.LOCAL)))
+        self.log = self.folder / 'logs/error.log'
+        self.log.parent.mkdir()
+        self.history = ErrorHistory(self.folder)
+
+    def rotate(self, line):
+        self.log.write_text(line + '\n', encoding='utf8')
+        for i in range(4, 0, -1):
+            src = self.log.with_suffix(f'.{i}.log')
+            if src.exists():
+                src.replace(self.log.with_suffix(f'.{i + 1}.log'))
+        self.log.rename(self.log.with_suffix('.1.log'))
+        self.log.touch()
+
+    def test_failed_run_preserves_diagnostics_only(self):
+        for i in range(7):
+            self.rotate(str(i))
+            self.history.poll()
+        for missing in (False, True):
+            if missing:
+                self.log.unlink()
+            with self.assertRaisesRegex(RuntimeError, '异常退出'):
+                benchmark.record_exit(self.folder, dict(error_log_sha256=[]), self.history, 1)
+            meta = json.loads((self.folder / 'run.json').read_text())
+            self.assertEqual(meta['exit_code'], 1)
+            self.assertEqual(meta['error_log_sha256'], [])
+            if missing:
+                self.assertIsNone(meta['failed_error_log_sha256'])
+            else:
+                self.assertEqual(meta['failed_error_log_sha256'], self.history.finish())
+
+    def test_repeated_segments_and_polls(self):
+        self.log.write_bytes(b'unfinished')
+        self.history.poll()
+        self.rotate('[01:02:03]early')
+        self.history.poll()
+        for _ in range(3):
+            self.rotate('[02:03:04]repeat')
+            self.rotate('[02:03:04]repeat')
+            self.history.poll()
+            self.history.poll()
+        self.rotate('[03:04:05]repeat')
+        self.log.write_bytes(b'[04:05:06]last [00:00:00]\n')
+        manifest = json.loads(json.dumps(self.history.finish()))
+        self.assertEqual(read_errors(self.folder, manifest),
+                         Counter({'early': 1, 'repeat': 7, 'last [00:00:00]': 1}))
+        oldest = min((self.folder / 'error-history').glob('*.log'))
+        oldest.write_bytes(b'changed\n')
+        with self.assertRaises(ValueError):
+            read_errors(self.folder, manifest)
+
+    def test_rotation_during_capture_retries_without_double_counting(self):
+        self.rotate('early')
+        self.history.poll()
+        self.rotate('next')
+
+        def read_during_rotation(path):
+            data = path.read_bytes()
+            self.rotate('last')
+            return data
+
+        with patch('benchmark_errors._read_segment', side_effect=read_during_rotation):
+            self.history.poll()
+        self.history.poll()
+        manifest = self.history.finish()
+        self.assertEqual(len(manifest), 4)
+        self.assertEqual(read_errors(self.folder, manifest), Counter(early=1, next=1, last=1))
+
+    def test_unsealed_clean_exit_is_not_a_legacy_run(self):
+        with self.assertRaisesRegex(ValueError, 'Missing error.log'):
+            benchmark.record_exit(self.folder, {}, self.history, 0)
+        meta = json.loads((self.folder / 'run.json').read_text())
+        self.assertEqual(meta, dict(exit_code=0, error_log_sha256=[]))
+        self.log.touch()
+        with self.assertRaisesRegex(ValueError, 'manifest'):
+            read_errors(self.folder, meta['error_log_sha256'])
+
+    def test_duplicate_archive_must_match_retained_log(self):
+        self.rotate('same')
+        manifest = self.history.finish()
+        (self.folder / 'error-history' / '000000.log').write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+            read_errors(self.folder, manifest)
+
+    def test_lost_rotation_anchor(self):
+        self.rotate('early')
+        self.history.poll()
+        for i in range(6):
+            self.rotate(f'later {i}')
+        with self.assertRaises(ValueError):
+            self.history.poll()
+            read_errors(self.folder, self.history.finish())
+
+    def test_numbering_gap_and_alias(self):
+        self.rotate('first')
+        self.rotate('second')
+        self.log.with_suffix('.1.log').rename(self.log.with_suffix('.01.log'))
+        with self.assertRaises(ValueError):
+            self.history.finish()
+        self.log.with_suffix('.01.log').rename(self.folder / 'outside.log')
+        with self.assertRaises(ValueError):
+            self.history.finish()
+
+    def test_empty_log_is_valid(self):
+        self.log.touch()
+        self.assertEqual(read_errors(self.folder, self.history.finish()), Counter())
+
+    def test_full_first_snapshot_stays_invalid(self):
+        for _ in range(5):
+            self.rotate('first')
+        self.history.poll()
+        self.log.with_suffix('.5.log').rename(self.folder / 'expired.log')
+        self.history.poll()
+        with self.assertRaises(ValueError):
+            self.history.finish()
+
+    def test_failed_archive_does_not_abort_live_collection(self):
+        self.rotate('first')
+        with patch.object(Path, 'write_bytes', side_effect=OSError('disk full')):
+            self.history.poll()
+        with self.assertRaisesRegex(ValueError, 'disk full'):
+            self.history.finish()
+
+    def test_missing_active_log(self):
+        with self.assertRaises(ValueError):
+            read_errors(self.folder, self.history.finish())
+
+    def test_modified_after_exit(self):
+        self.log.write_bytes(b'one\n')
+        manifest = self.history.finish()
+        self.log.write_bytes(b'two\n')
+        with self.assertRaises(ValueError):
+            read_errors(self.folder, manifest)
+
+    def test_legacy_logs(self):
+        self.rotate('[01:02:03]duplicate')
+        self.log.write_bytes(b'[02:03:04]duplicate\n')
+        self.assertEqual(read_errors(self.folder, None), Counter(duplicate=2))
+        for _ in range(4):
+            self.rotate('duplicate')
+        with self.assertRaises(ValueError):
+            read_errors(self.folder, None)
+
+    def test_successful_exit_seals_error_log(self):
+        self.rotate('[01:02:03]early')
+        self.log.write_bytes(b'[04:05:06]late\n')
+        benchmark.record_exit(self.folder, dict(error_log_sha256=[]), self.history, 0)
+        meta = json.loads((self.folder / 'run.json').read_text())
+        self.assertEqual(meta['exit_code'], 0)
+        self.assertNotIn('failed_error_log_sha256', meta)
+        self.assertEqual(read_errors(self.folder, meta['error_log_sha256']), Counter(early=1, late=1))
+
+    def test_truncated_manifest_with_identical_rotations(self):
+        for _ in range(7):
+            self.rotate('same')
+            self.history.poll()
+        manifest = self.history.finish()
+        self.assertEqual(read_errors(self.folder, manifest), Counter(same=7))
+        with self.assertRaises(ValueError):
+            read_errors(self.folder, manifest[1:])
+
+    def test_missing_or_invalid_exit_code(self):
+        for meta in ({}, dict(exit_code=None), dict(exit_code=False), dict(exit_code=0.0),
+                     dict(exit_code=1), dict(exit_code='0')):
+            (self.folder / 'run.json').write_text(json.dumps(meta))
+            with self.subTest(meta=meta), self.assertRaisesRegex(ValueError, 'exit cleanly'):
+                compare.inspect_run(self.folder)
 
 
 class MeasureTest(unittest.TestCase):

@@ -154,7 +154,7 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 
 ## 4. 离线单元测试矩阵
 
-每次 `./build.ps1` 构建自动编译并运行全部 C++ 单元测试（Release **27 项**，`-TaskTiming` **28 项**）；Python 侧另有 **13 项** 离线单测（无需启动游戏或访问游戏目录）。
+每次 `./build.ps1` 构建自动编译并运行全部 C++ 单元测试（Release **27 项**，`-TaskTiming` **28 项**）；下表列出的 Python 测试模块共 **29 项** 离线单测（无需启动游戏或访问游戏目录）。
 
 | 类别 | 测试目标（`build.ps1` / `unittest`） | 数量 | 覆盖重点 |
 |---|---|---:|---|
@@ -166,4 +166,4 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 | 经济与市场 | `state_trades_fast_test`, `market_delta_fast_test`, `queue_eval_fast_test` | 3 | 贸易按代失效 TLS 缓存、市场定点数溢出与裁剪、`0x08c60a0`/`0x09649b0` Robin-Hood 多投资方键隔离、`0x08f72b0` 全分支与 `QevDiagSnapshot` 契约 |
 | 内存与存档 | `task_pool_test`, `save_capacity_test` | 2 | 任务对象池并发安全、存档缓冲预留策略 |
 | 探针（仅 `-TaskTiming`） | `predictions_test` | +1 | `-DV3_PROFILE` 预测统计模型一致性 |
-| Python 离线单测 | `test_v3.py` (11) + `native/test_extract_pops.py` (2) | 13 | 版本校验、CSV 32–92 列向后兼容、轮转日志解析、海战令牌归一化比较、Mod 摘要校验、人口提取校验 |
+| Python 离线单测 | `test_v3.py` (27) + `native/test_extract_pops.py` (2) | 29 | 版本校验、CSV 32–92 列向后兼容、轮转日志归档与摘要校验、退出码、海战令牌归一化比较、Mod 摘要校验、人口提取校验 |

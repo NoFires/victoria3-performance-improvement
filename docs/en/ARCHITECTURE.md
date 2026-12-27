@@ -153,7 +153,7 @@ Other switches outside the default mask include `batch` (0–1), `pool` (3), `gr
 
 ## 4. Offline test matrix
 
-[build.ps1](../../build.ps1) compiles and runs 27 C++ tests in a normal build or 28 with `-TaskTiming`. The 13 Python tests run separately. Neither suite requires a running game or access to its installation directory.
+[build.ps1](../../build.ps1) compiles and runs 27 C++ tests in a normal build or 28 with `-TaskTiming`. The two Python modules in the table run 29 tests separately. Neither suite requires a running game or access to its installation directory.
 
 | Area | Test targets | Count | Coverage |
 |---|---|---:|---|
@@ -165,4 +165,4 @@ Other switches outside the default mask include `batch` (0–1), `pool` (3), `gr
 | Economy and markets | `state_trades_fast_test`, `market_delta_fast_test`, `queue_eval_fast_test` | 3 | Trade cache generations, fixed-point overflow and clamping, Robin Hood key isolation across investors at `0x08c60a0` and `0x09649b0`, all `0x08f72b0` branches and the `QevDiagSnapshot` contract |
 | Memory and saves | `task_pool_test`, `save_capacity_test` | 2 | Concurrent task object pooling and save buffer reservation |
 | Profiling only | `predictions_test` | +1 | Prediction model consistency under `-DV3_PROFILE` |
-| Python | `test_v3.py` (11), `native/test_extract_pops.py` (2) | 13 | Build checks, historical CSV formats spanning 32–92 columns, rotating logs, naval battle token normalization, Mod digests and population extraction |
+| Python | `test_v3.py` (27), `native/test_extract_pops.py` (2) | 29 | Build checks, historical CSV formats spanning 32–92 columns, rotated log archives, digest checks, exit status, naval battle token normalization, Mod digests and population extraction |

@@ -1,12 +1,12 @@
 """Compare two completed Victoria 3 runs, including the actual mod load and binding errors."""
 
 import argparse
-from collections import Counter
 import json
 from pathlib import Path
 import re
 
 from benchmark import IW1920_MOD_NAME, VC1878_MOD_NAME, fixture_save, measure, state_digest, window, window_days
+from benchmark_errors import read_errors
 from v3 import EXE_HASH, digest
 
 
@@ -234,7 +234,7 @@ def engine_proof(meta, records):
 
 def inspect_run(folder):
     meta = json.loads((folder / 'run.json').read_text())
-    if meta.get('exit_code', 0) != 0:
+    if type(meta.get('exit_code')) is not int or meta['exit_code'] != 0:
         raise ValueError('Game did not exit cleanly')
     if (folder / 'mods-changed.txt').exists():
         raise ValueError('Mod files changed while testing')
@@ -261,10 +261,9 @@ def inspect_run(folder):
             raise ValueError('Required naval mods missing or loaded out of order')
     if 'Quit: Quit from inside game' not in debug:
         raise ValueError('Incomplete run')
-    errors = Counter()
-    for file in (folder / 'logs').glob('error*.log'):
-        for line in file.read_text('utf8', errors='replace').splitlines():
-            errors[re.sub(r'^\[\d+:\d+:\d+\]', '', line)] += 1
+    if 'error_log_sha256' in meta and not isinstance(meta['error_log_sha256'], list):
+        raise ValueError('Invalid error log manifest')
+    errors = read_errors(folder, meta.get('error_log_sha256'))
     stats = measure(folder, start, days=window_days(year, month))
     if 'gfx_vk_master_context.cpp' in debug and 'Selected device:' in debug:
         stats['renderer'] = 'Vulkan'

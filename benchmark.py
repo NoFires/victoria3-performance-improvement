@@ -16,6 +16,7 @@ import time
 
 import psutil
 
+from benchmark_errors import ErrorHistory
 from v3 import ALLOCATOR, EXE, EXE_HASH, LOCAL, TASK_MODE, digest, launch
 
 INPUT_HASH = 'd2f452420f2614053acde7f2a2fd8181d83923050d000a1b78e6f1ec807aee39'
@@ -243,7 +244,7 @@ def read_ticks(log, offset, ticks, began):
     return offset
 
 
-def collect(game, folder, *, timeout=360):
+def collect(game, folder, history, *, timeout=360):
     log = folder / 'logs/dedicated_server.log'
     offset = 0
     began = time.perf_counter()
@@ -265,6 +266,7 @@ def collect(game, folder, *, timeout=360):
                 if offset and log.exists() and log.stat().st_size < offset:
                     raise
             if now >= check_at:
+                history.poll()
                 current = set(psutil.pids())
                 for pid in current - previous - {game.pid}:
                     try:
@@ -286,6 +288,25 @@ def collect(game, folder, *, timeout=360):
                       f'{cpu.user + cpu.system:.7f},{cycles.value}', file=data)
                 sample_at = sampled + .2
             time.sleep(.01)
+
+
+def record_exit(folder, meta, history, exit_code):
+    """Keep crash evidence separate from manifests eligible for comparison."""
+    meta.update(exit_code=exit_code, error_log_sha256=[])
+    try:
+        if exit_code == 0:
+            meta['error_log_sha256'] = history.finish()
+        else:
+            try:
+                meta['failed_error_log_sha256'] = history.finish()
+            except (OSError, ValueError):
+                meta['failed_error_log_sha256'] = None
+    finally:
+        # Keep the actual exit status even if sealing fails. An empty manifest
+        # makes a zero exit with incomplete evidence ineligible for comparison.
+        (folder / 'run.json').write_text(json.dumps(meta, indent=2))
+    if exit_code != 0:
+        raise RuntimeError('本轮游戏异常退出')
 
 
 def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year=None):
@@ -373,28 +394,27 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
                 game.terminate()
                 game.wait()
             raise
-        meta = dict(pid=game.pid, command=command, allocator=ALLOCATOR if tuned else {},
+        meta = dict(pid=game.pid, exit_code=None, error_log_sha256=[], command=command,
+                    allocator=ALLOCATOR if tuned else {},
                     exe_sha256=digest(exe), year=year, month=month, save_sha256=expected, mods_sha256=mod_hash,
                     settings_sha256=settings_hash)
         if profile == 'tuned':
             meta.update(task_mode=TASK_MODE, files_verified=modules,
                         queue_sha256=modules[str(Path('V3Performance/V3TaskQueue.dll'))])
         (folder / 'run.json').write_text(json.dumps(meta, indent=2))
+        history = ErrorHistory(folder)
         try:
             if preparing:
-                collect(game, folder, timeout=5400)
+                collect(game, folder, history, timeout=5400)
             elif year == 1878:
-                collect(game, folder, timeout=900)
+                collect(game, folder, history, timeout=900)
             elif year == 1920:
-                collect(game, folder, timeout=600)
+                collect(game, folder, history, timeout=600)
             else:
-                collect(game, folder)
+                collect(game, folder, history)
         except psutil.NoSuchProcess:
             pass
-        meta['exit_code'] = game.wait()
-        (folder / 'run.json').write_text(json.dumps(meta, indent=2))
-        if meta['exit_code'] != 0:
-            raise RuntimeError('本轮游戏异常退出')
+        record_exit(folder, meta, history, game.wait())
         if mod_hash != mod_digest(content):
             (folder / 'mods-changed.txt').write_text('Content changed during measurement.')
             raise RuntimeError('测试期间 Mod 文件有变动')
