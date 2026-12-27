@@ -98,6 +98,46 @@ int main() {
     base[0x5c408cd]=1;
     put(state,0x4958,list);
     put(state,0x4960,64);
+#ifdef V3_PROFILE
+    unsigned serial[14]={40,30};
+    serial[12]=39;serial[13]=7;
+    put(base,0x5c70d8c,123456u);
+    put(logic,0x108,serial);
+    put(logic,0x110,14);
+    put(logic,0x114,14);
+    role=2;
+    execute();
+    assert(!tick_recorded && !tick_dropped);
+    v3::formation_trace::enabled=1;
+    swap_session=true;
+    execute();
+    swap_session=false;
+    assert(!tick_recorded && !tick_dropped);
+    execute();
+    const auto& row=tick_counts[0];
+    assert(tick_recorded==1 && !recorded && !row.sequence && row.generation==v3::session_reset::generation());
+    assert(row.hour==60258480 && row.role==2 && row.tick==30 && row.command==40 && row.seed_count==123456);
+    assert(row.fully_executed_commands==39 && row.fully_executed_non_ai_commands==7);
+    role=1;
+    ++serial[1];
+    execute();
+    assert(tick_recorded==2 && tick_counts[1].role==1 && tick_counts[1].sequence==1 && tick_counts[1].tick==31);
+    put(logic,0x114,13);
+    execute();
+    put(logic,0x114,15);
+    execute();
+    put(logic,0x114,14);
+    put(logic,0x108,static_cast<unsigned*>(nullptr));
+    execute();
+    assert(tick_recorded==2 && tick_dropped==3);
+    put(logic,0x108,serial);
+    tick_recorded=4095;
+    execute();
+    execute();
+    assert(tick_recorded==4096 && tick_counts[4095].sequence==4095 && tick_dropped==4);
+    tick_recorded=0;
+    v3::formation_trace::enabled=0;
+#endif
     for(int i=0;i<32;++i) {
         put(regions[i],0x10,(i*11+3)%32);
         put(regions[i],0x14,900u-i);

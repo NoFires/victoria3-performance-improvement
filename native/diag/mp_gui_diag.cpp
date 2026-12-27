@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "mp_gui_diag.hpp"
+#include "auto_resync.hpp"
 #include "../economy/queue_eval_fast.hpp"
 #include "../scheduling/features.hpp"
 #ifdef V3_PROFILE
@@ -44,6 +45,9 @@ using InvScore167Fn = std::uintptr_t (WINAPI*)(void*, std::int32_t);
 
 PdxLogFn orig_pdx_log = nullptr;
 OosDetectedFn orig_oos_detected = nullptr;
+using InterfaceFn = void (WINAPI*)(unsigned char*);
+InterfaceFn orig_interface_update = nullptr;
+auto_resync::Request resync_request;
 OosDumpFn orig_oos_dump = nullptr;
 NakamaFinFn orig_nakama_fin = nullptr;
 NakamaHandleFn orig_nakama_handle = nullptr;
@@ -80,15 +84,30 @@ void WINAPI hook_pdx_log(const char* file, int line, int cat, int level,
 }
 
 void WINAPI hook_oos_detected(void* ctx) {
-    bool already_latched = false;
-    if (g_image) {
-        const auto* sync_mgr = load_pod<const unsigned char*>(g_image + 0x5c45ae8);
-        if (sync_mgr) {
-            already_latched = load_pod<std::uint8_t>(sync_mgr + 0xd0) != 0;
-        }
-    }
+    const auto* mgr = g_image ? load_pod<const unsigned char*>(g_image + 0x5c45ae8) : nullptr;
+    const bool already_latched = mgr && mgr[0xd0] != 0;
+    const auto generation = session_reset::generation();
     g_state.on_oos_detected(already_latched, qpc_now(), g_qpf);
     orig_oos_detected(ctx);
+    // The first native call returns after writing the dump and dispatching the GUI event.
+    if (orig_interface_update && mgr && !already_latched && generation == session_reset::generation() &&
+        mgr == load_pod<const unsigned char*>(g_image + 0x5c45ae8) &&
+        __atomic_load_n(g_image + 0x5c9d578, __ATOMIC_RELAXED) == 2)
+        resync_request.arm(generation);
+}
+
+void WINAPI hook_interface_update(unsigned char* owner) {
+    orig_interface_update(owner);
+    if (__builtin_return_address(0) != g_image + 0x239d820) return;
+    const auto generation = resync_request.take();
+    if (!generation) return;
+    g_state.auto_resync_state.store("blocked");
+    if (generation != session_reset::generation() || g_state.discon_total.load() ||
+        g_state.invalid_cmd_oos_count.load()) return;
+    if (!auto_resync::current_window(g_image, owner)) return;
+    // A native OOS report has only category checksums. Never issue the full-save GUI action.
+    g_state.auto_resync_state.store(auto_resync::state_links_valid(g_image)
+        ? "blocked_no_delta" : "blocked_state_links");
 }
 
 #ifdef V3_PROFILE
@@ -373,6 +392,17 @@ std::uint32_t prepare(unsigned char* base, std::uint64_t mode) noexcept {
                      hook_inv_score_167, orig_inv_score_167, kHookInvScore167, mask);
     }
 
+    wchar_t opt[2]{};
+    if ((feature::player_paths(mode) || (mode & feature::mp_resync_guard)) &&
+        GetEnvironmentVariableW(L"V3PERF_CHECK_RESYNC", opt, 2) == 1 && opt[0] == L'1') {
+        std::uint32_t installed = 0;
+        constexpr auto needed = kHookOosDetected | kHookNakamaFin | kHookNakamaHandle | kHookSteamP2PFail;
+        if ((mask & needed) == needed && auto_resync::verified(base)) {
+            const auto& site = auto_resync::sites[0];
+            try_hook_one(base, site.rva, site.bytes, hook_interface_update, orig_interface_update, 1, installed);
+        }
+        g_state.auto_resync_state.store(installed ? "ready" : "unavailable");
+    }
     g_state.hooks_mask.store(mask, std::memory_order_release);
     return mask;
 }

@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <MinHook.h>
 #include <atomic>
+#include <initializer_list>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -108,7 +109,112 @@ struct Context {
 };
 inline thread_local Context* context{};
 
+// VPO1: one opt-in hour + physical block. 0 = live key, 1 = none key,
+// 2 = entry end. Other tokens mark the ends of top-level object fields.
+struct ObjectHeader {
+    u32 magic = 0x314f5056, role{}, hour{}, sequence{};
+    std::uint64_t generation{};
+    u32 rows{}, block{}, endpoint{}, error{};
+    std::uint64_t identity = 14695981039346656037ULL;
+};
+struct ObjectRow { u32 slot, token, endpoint; };
+struct Objects { ObjectHeader h; ObjectRow data[32768]; };
+static_assert(offsetof(Objects, data)==48 && sizeof(ObjectRow)==12);
+inline Objects objects;
+inline u32 object_hour{}, object_block_index{};
+inline std::atomic<bool> object_active{}, object_claimed{};
+inline std::atomic<unsigned> object_saved{}, object_failed{};
+inline std::atomic<const char*> object_reason{"none"};
+
+inline void reject_object(const char* reason) {
+    if (!objects.h.error) object_reason = reason;
+    objects.h.error = 1;
+}
+
+inline bool object_target(const wchar_t* s) {
+    auto number = [&s](u32& v) {
+        const auto* first = s;
+        while (*s >= L'0' && *s <= L'9') {
+            const auto digit = static_cast<u32>(*s++ - L'0');
+            if (v > (UINT32_MAX - digit)/10) return false;
+            v = 10*v + digit;
+        }
+        return s != first;
+    };
+    u32 hour{}, block{};
+    if (!number(hour) || !hour || hour%6 || *s++ != L',' ||
+        !number(block) || *s || block >= 4096) return false;
+    object_hour = hour;
+    object_block_index = block;
+    return true;
+}
+
+struct ObjectContext {
+    Context stream;
+    Bytes page;
+    u32 slot{}, kind{}, field{}, candidate{}, before{};
+    bool closed{};
+    u32 required{};
+
+    void skip_empty() {
+        while (slot < 1024 && read<u32>(page,slot*0x58+8)==UINT32_MAX) ++slot;
+    }
+    void add(u32 id, u32 value) {
+        auto& h = objects.h;
+        if (h.rows < 32768) objects.data[h.rows++] = {slot,id,value};
+        else reject_object("overflow");
+    }
+    std::uintptr_t token(u32 id, std::uintptr_t caller) {
+        auto& h = objects.h;
+        const auto depth = read<int>(stream.writer,0x10);
+        if (caller == 0xebb624 || caller == 0xebb694) {
+            // '=' after the native live ID or tombstone key. No IDs are persisted.
+            skip_empty();
+            if (kind || slot>=1024 || depth || id!=1) reject_object("key");
+            else {
+                kind = caller==0xebb624 ? 1u : 2u;
+                auto key = read<u32>(page,slot*0x58+8);
+                if (kind==2) key = (key&0xff000000u) | (h.block*1024 + slot);
+                for (auto word : {slot,kind,key})
+                    for (int shift=0; shift<32; shift+=8)
+                        h.identity = (h.identity ^ ((word>>shift)&255)) * 1099511628211ULL;
+                add(kind-1,stream.state());
+            }
+        } else if (caller==0xebb6a1) {
+            if (!kind || closed || depth || id!=(kind==1 ? 4u : 0x165u)) reject_object("close");
+            if (kind==1) {
+                if (required!=4 || field!=0x5af2) reject_object("fields");
+                add(field,stream.state());
+            }
+            closed = true;
+        } else if (caller==0xebb6ae) {
+            if (!closed || depth || id!=16) reject_object("terminator");
+            auto result = original_token(stream.writer,id);
+            add(2,stream.state());
+            ++slot;
+            kind = field = candidate = required = 0;
+            closed = false;
+            return result;
+        } else if (kind==1 && depth==1) {
+            if (id==1 && candidate) {
+                if (field) add(field,before);
+                field = candidate;
+                // Unconditional top-level fields in the 1.15.3 CPop writer.
+                constexpr u32 keys[]{0x5afb,0x4eed,0x5d65,0x5af2};
+                if (required<4 && field==keys[required]) ++required;
+            }
+            candidate = id>=0x1b && id<=0x6fff ? id : 0;
+            if (candidate) before = stream.state();
+        }
+        return original_token(stream.writer,id);
+    }
+};
+inline thread_local ObjectContext* object_context{};
+
 inline std::uintptr_t WINAPI on_token(const void* w, u32 id) {
+    if (object_active.load(std::memory_order_relaxed) && object_context && w==object_context->stream.writer)
+        return object_context->token(id,reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
+                                        reinterpret_cast<std::uintptr_t>(image));
     if (active.load(std::memory_order_relaxed) && context && w == context->writer && context->field)
         context->on_token(id);
     return original_token(w, id);
@@ -145,10 +251,10 @@ inline std::uintptr_t WINAPI on_write(const void* self, const void* w) {
     return result;
 }
 
-inline bool write_frame(const wchar_t* prefix, const void* data, DWORD size) noexcept {
+inline bool write_frame(const wchar_t* prefix, const void* data, DWORD size,
+                        u32 role, u32 sequence) noexcept {
     wchar_t path[MAX_PATH];
-    const auto& h = batch.h;
-    int n = std::swprintf(path, MAX_PATH, L"%ls\\%ls-%u-%04u.bin", directory, prefix, h.role, h.sequence);
+    int n = std::swprintf(path, MAX_PATH, L"%ls\\%ls-%u-%04u.bin", directory, prefix, role, sequence);
     if (n <= 0 || n >= MAX_PATH) return false;
     auto f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
@@ -157,17 +263,150 @@ inline bool write_frame(const wchar_t* prefix, const void* data, DWORD size) noe
     return CloseHandle(f) && ok;
 }
 
+// VPP1. The native checksum writer runs one job per 1024 physical Pop slots.
+// Keep an explicit empty marker. Completion order is not the merge order.
+struct PopHeader {
+    u32 magic = 0x31505056, role{}, hour{}, sequence{};
+    std::uint64_t generation{};
+    u32 rows{}, endpoint{}, parallel{}, error{};
+};
+struct PopRow { u32 present, endpoint; };
+inline constexpr u32 max_blocks = 4096;
+struct Pops { PopHeader h; PopRow data[max_blocks]; };
+static_assert(sizeof(PopHeader) == 40 && offsetof(Pops, data) == 40 && sizeof(PopRow) == 8);
+using Block = bool (WINAPI*)(const void*, const void*, u32);
+inline Block original_block{};
+inline Pops pops;
+inline std::atomic_flag pop_owner{};
+inline std::atomic<Bytes> pop_db{};
+inline std::atomic<unsigned> pop_serial{}, pop_saved{}, pop_skipped{}, pop_failed{};
+inline std::atomic<bool> pop_invalid{};
+inline std::atomic<std::uint64_t> pop_slots[max_blocks]{};
+
+inline bool record_objects(const void* db, const void* w, u32 index) {
+    auto& h = objects.h;
+    const auto pages = read<Bytes>(db,8);
+    const auto page = pages ? read<Bytes>(pages,index*sizeof(void*)) : nullptr;
+    const auto sink = w && read<Bytes>(w,0)==image+0x4b30dd0 ? read<Bytes>(w,8) : nullptr;
+    if (!page || !sink || read<Bytes>(sink,0)!=image+0x4b31610 || read<int>(w,0x10)) {
+        reject_object(!page ? "page" : (!sink || read<Bytes>(sink,0)!=image+0x4b31610) ? "writer" : "depth");
+        return original_block(db,w,index);
+    }
+    ObjectContext c{{w,sink},page};
+    struct Guard {
+        ~Guard() { object_context=nullptr; object_active=false; }
+    } guard;
+    object_context = &c;
+    object_active = true;
+    const bool present = original_block(db,w,index);
+    c.skip_empty();
+    if (c.slot!=1024 || c.kind || c.closed || present!=(h.rows!=0)) reject_object("slots");
+    h.endpoint = present ? c.stream.state() : 0;
+    if (h.rows && objects.data[h.rows-1].endpoint!=h.endpoint) reject_object("tail");
+    return present;
+}
+
+inline bool WINAPI on_block(const void* db, const void* w, u32 index) {
+    const bool capture = db && pop_db.load(std::memory_order_acquire) == db;
+    const bool trace = capture && object_hour && object_hour==pops.h.hour &&
+        index==object_block_index && index<pops.h.rows && !object_claimed.exchange(true);
+    const bool present = trace ? record_objects(db,w,index) : original_block(db,w,index);
+    if (!capture || pop_db.load(std::memory_order_acquire) != db) return present;
+    const auto sink = w && read<Bytes>(w, 0) == image + 0x4b30dd0 ? read<Bytes>(w, 8) : nullptr;
+    if (!sink || read<Bytes>(sink, 0) != image + 0x4b31610 || index >= pops.h.rows) {
+        pop_invalid = true;
+        return present;
+    }
+    // 0xebb985..0xebb9aa skips empty tasks, then merges task+0xb8/+0xbc.
+    const u32 value = present ? (read<u32>(sink, 0x38) << 16) | read<u32>(sink, 0x3c) : 0;
+    const auto slot = (std::uint64_t{1u + present} << 32) | value;
+    if (pop_slots[index].exchange(slot, std::memory_order_relaxed)) pop_invalid = true;
+    return present;
+}
+
+inline u32 pop_check(const void* logic, u32 role) {
+    if (pop_owner.test_and_set(std::memory_order_acquire)) {
+        pop_invalid = true;
+        ++pop_skipped;
+        return original_check(logic, 6);
+    }
+    struct Guard {
+        ~Guard() {
+            pop_db.store(nullptr, std::memory_order_release);
+            pop_owner.clear(std::memory_order_release);
+        }
+    } guard;
+    if (pop_serial.load() >= 128) {
+        ++pop_skipped;
+        return original_check(logic, 6);
+    }
+    pop_invalid = false;
+    auto& h = pops.h;
+    h = {};
+    h.role = role;
+    h.hour = read<u32>(logic, 8);
+    h.sequence = ++pop_serial;
+    h.generation = session_reset::generation();
+    const bool detail = object_hour && h.hour==object_hour;
+    if (detail) {
+        object_claimed = false;
+        objects.h = {0x314f5056,h.role,h.hour,h.sequence,h.generation,0,object_block_index};
+    }
+    // 0x1473d25 -> 0xe8f61c -> 0xeaf33b. Serial writes have no block endpoints.
+    const auto state = read<Bytes>(logic, 0x120);
+    const auto db = state ? state + 0x1590 : nullptr;
+    if (db && read<Bytes>(db, 0) == image + 0x4711ff8) {
+        h.parallel = db[0x50] != 0;
+        const auto count = read<u32>(db, 0x14);
+        if (h.parallel && count && count <= max_blocks) {
+            h.rows = count;
+            for (u32 i = 0; i < count; ++i) pop_slots[i].store(0, std::memory_order_relaxed);
+            pop_db.store(db, std::memory_order_release);
+        }
+    }
+    h.endpoint = original_check(logic, 6);
+    const DWORD error = GetLastError();
+    pop_db.store(nullptr, std::memory_order_release);
+    h.error = !h.rows || pop_invalid.load() || h.generation != session_reset::generation() ||
+        h.role != __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) ||
+        h.hour != read<u32>(logic, 8) || state != read<Bytes>(logic, 0x120) ||
+        !db || h.rows != read<u32>(db, 0x14) || !db[0x50];
+    for (u32 i = 0; !h.error && i < h.rows; ++i) {
+        const auto slot = pop_slots[i].load(std::memory_order_relaxed);
+        if (!slot) h.error = 1;
+        else pops.data[i] = {static_cast<u32>(slot >> 32) - 1u, static_cast<u32>(slot)};
+    }
+    if (h.error) h.rows = 0;
+    const bool written = write_frame(L"pops", &pops, sizeof(h) + sizeof(PopRow) * h.rows, h.role, h.sequence);
+    if (!written) ++pop_failed;
+    else if (h.error) ++pop_skipped;
+    else ++pop_saved;
+    if (detail) {
+        const auto& o = objects.h;
+        if (!written || h.error) reject_object("parent");
+        else if (!object_claimed || o.block>=h.rows) reject_object("block");
+        else if (o.endpoint!=pops.data[o.block].endpoint) reject_object("endpoint");
+        if (!o.error && !write_frame(L"objects",&objects,sizeof(o)+sizeof(ObjectRow)*o.rows,o.role,o.sequence))
+            reject_object("file");
+        if (o.error) ++object_failed;
+        else ++object_saved;
+    }
+    SetLastError(error);
+    return h.endpoint;
+}
+
 inline bool save() noexcept {
-    if (!write_frame(L"formation", &batch, sizeof(Header) + batch.h.rows * sizeof(Row))) return false;
+    if (!write_frame(L"formation", &batch, sizeof(Header) + batch.h.rows * sizeof(Row), batch.h.role, batch.h.sequence)) return false;
     const auto rows = regions.h.overflow ? 0u : regions.h.rows;
-    return write_frame(L"regions", &regions, sizeof(Header) + rows * sizeof(RegionKey));
+    return write_frame(L"regions", &regions, sizeof(Header) + rows * sizeof(RegionKey), batch.h.role, batch.h.sequence);
 }
 
 inline u32 WINAPI on_check(const void* logic, u32 category) {
-    if (category != 54 || !logic || !enabled.load(std::memory_order_acquire))
+    if ((category != 54 && category != 6) || !logic || !enabled.load(std::memory_order_acquire))
         return original_check(logic, category);
     const auto role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
     if (role != 1 && role != 2) return original_check(logic, category);
+    if (category == 6) return pop_check(logic, role);
     if (context) {
         struct Pause { Context* old; ~Pause() { context = old; } } pause{context};
         context = nullptr;
@@ -237,6 +476,7 @@ inline constexpr Signature hooks[] = {
     {0x152b220, "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x56\x57\x41\x56\x48\x83\xec\x50\x48\x8b\xda\x4c\x8d\x41"},
     {0x152a410, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x48\x89\x7c\x24\x20\x55\x41\x56\x41\x57\x48\x8d\x6c\x24"},
     {0x3e4b180, "\x89\x54\x24\x10\x57\x48\x83\xec\x30\x80\x79\x14\x00\x48\x8b\xf9\x0f\x84\xed\x00\x00\x00\x8d\x42"},
+    {0xebb580, "\x48\x89\x5c\x24\x18\x57\x41\x56\x41\x57\x48\x83\xec\x20\x48\x8b\x41\x08\x48\x8b\xda\x4d\x63\xf8"},
 };
 
 inline void prepare(unsigned char* base, bool m2) noexcept {
@@ -246,13 +486,28 @@ inline void prepare(unsigned char* base, bool m2) noexcept {
     if (n >= MAX_PATH || !valid_dir(directory)) { ++failed; return; }
     for (const auto& h : hooks)
         if (std::memcmp(base + h.rva, h.bytes, 24)) { ++failed; return; }
+    wchar_t spec[32]{};
+    const auto len = GetEnvironmentVariableW(L"V3PERF_POP_OBJECT_TRACE",spec,32);
+    if (len>=32 || (len && !object_target(spec))) {
+        ++object_failed;
+        object_reason = "spec";
+    }
+    if (object_hour && (std::memcmp(base+0xebb61f,"\xe8\x5c\xfb\xf8\x02",5) ||
+        std::memcmp(base+0xebb68f,"\xe8\xec\xfa\xf8\x02",5) ||
+        std::memcmp(base+0xebb69c,"\xe8\xdf\xfa\xf8\x02",5) ||
+        std::memcmp(base+0xebb6a9,"\xe8\xd2\xfa\xf8\x02",5))) {
+        ++object_failed;
+        object_reason = "signature";
+        object_hour = 0;
+    }
     image = base;
     void* detours[] = {reinterpret_cast<void*>(on_check), reinterpret_cast<void*>(on_write<1>),
         reinterpret_cast<void*>(on_write<2>), reinterpret_cast<void*>(on_write<3>),
-        reinterpret_cast<void*>(on_write<4>), reinterpret_cast<void*>(on_token)};
+        reinterpret_cast<void*>(on_write<4>), reinterpret_cast<void*>(on_token),
+        reinterpret_cast<void*>(on_block)};
     void* targets[] = {&original_check, &original_write[1], &original_write[2],
-                       &original_write[3], &original_write[4], &original_token};
-    for (unsigned i = 0; i < 6; ++i) {
+                       &original_write[3], &original_write[4], &original_token, &original_block};
+    for (unsigned i = 0; i < 7; ++i) {
         if (MH_CreateHook(base + hooks[i].rva, detours[i], static_cast<void**>(targets[i])) != MH_OK) {
             while (i) MH_RemoveHook(base + hooks[--i].rva);
             ++failed;
@@ -264,9 +519,15 @@ inline void prepare(unsigned char* base, bool m2) noexcept {
 
 inline std::size_t summary(char* buf, std::size_t cap) noexcept {
     if (!buf || !cap || (!enabled.load() && !failed.load())) return 0;
-    const int n = std::snprintf(buf, cap, "[diag_formation] enabled=%u seen=%u saved=%u skipped=%u failed=%u\n",
-                                enabled.load(), serial.load(), saved.load(), skipped.load(), failed.load());
-    return n > 0 && static_cast<std::size_t>(n) < cap ? static_cast<std::size_t>(n) : 0;
+    const int n = std::snprintf(buf, cap, "[diag_formation] enabled=%u seen=%u saved=%u skipped=%u failed=%u\n"
+                                "[diag_pop_blocks] seen=%u saved=%u skipped=%u failed=%u\n",
+                                enabled.load(), serial.load(), saved.load(), skipped.load(), failed.load(),
+                                pop_serial.load(), pop_saved.load(), pop_skipped.load(), pop_failed.load());
+    if (n<=0 || static_cast<std::size_t>(n)>=cap) return 0;
+    if (!object_hour && !object_failed) return n;
+    const auto k = std::snprintf(buf+n,cap-n,"[diag_pop_objects] saved=%u failed=%u reason=%s\n",
+                                 object_saved.load(),object_failed.load(),object_reason.load());
+    return k>0 && static_cast<std::size_t>(k)<cap-n ? n+k : n;
 }
 } // namespace v3::formation_trace
 #endif

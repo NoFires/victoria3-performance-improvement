@@ -180,7 +180,13 @@ int main() {
     std::memcpy(image + 0x2de3ada, "\xe8\xf1\x52\xdc\x00", 5);
     assert(!jd::prepare(image) && !created);
     for (auto& h : jd::fresh_sites) std::memcpy(image + h.rva, h.bytes, 24);
+    for (auto& h : jd::travel_sites) std::memcpy(image + h.rva, h.bytes, 24);
     for (auto& h : jd::h_sites) std::memcpy(image + h.rva, h.bytes, 24);
+    for (auto& h : jd::travel_sites) {
+        image[h.rva + 23] ^= 1;
+        assert(!jd::prepare(image) && !created);
+        image[h.rva + 23] ^= 1;
+    }
     for (auto& h : jd::h_sites) {
         image[h.rva + 23] ^= 1;
         assert(!jd::prepare(image) && !created);

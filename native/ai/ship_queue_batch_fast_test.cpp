@@ -196,10 +196,10 @@ void check(const std::vector<std::uint32_t>& ids, I64 budget, I64 charge,
 void collision_and_refresh() {
     // The first 64 keys all start at the final slot of Seen<4096>. Wrap the
     // probe chain around slot zero, then revisit those keys in reverse order.
-    constexpr std::uint32_t inverse = 340573321u;
-    static_assert(inverse * 0x9e3779b9u == 1u);
+    constexpr std::uint32_t low = 0x1055u;
+    static_assert((low * 0x9e377900u >> 19) == 8191u);
     std::vector<std::uint32_t> ids;
-    for (unsigned i = 0; i < 64; ++i) ids.push_back((0xffff0000u + i) * inverse);
+    for (unsigned i = 0; i < 64; ++i) ids.push_back((i << 24) | low);
     for (int i = 63; i >= 0; --i) ids.push_back(ids[i]);
     check(ids, 65, 1);
 
@@ -253,6 +253,11 @@ void exercise() {
     const std::vector<std::uint32_t> mixed={0,0,1,UINT32_MAX,1,UINT32_MAX,0,0x40000001,3,0};
     for(I64 b : {I64(-1),I64(0),I64(1),I64(2),I64(3),INT64_MAX})
         for(I64 c : {I64(1),I64(2),I64(0),I64(-1),INT64_MIN}) check(mixed,b,c);
+    std::vector<std::uint32_t> collisions;
+    for (std::uint32_t i = 0; i < 256; ++i) collisions.push_back((i << 24) | 7);
+    for (std::uint32_t i = 256; i > 0; --i) collisions.push_back(collisions[i - 1]);
+    check(collisions, 257, 1);
+    check(collisions, 128, 1);
     auto nop=[](Entry,I64){ return Pair{}; };
     auto append=[](const Pair&){};
     unsigned char raw[12]{};

@@ -73,6 +73,32 @@ inline Event events[4096]{};
 inline std::atomic<unsigned> recorded{}, saved{};
 inline std::atomic_flag flushing{};
 
+struct TickCounts {
+    std::uint64_t generation;
+    unsigned hour, role, tick, command, seed_count;
+    unsigned fully_executed_commands, fully_executed_non_ai_commands, sequence;
+};
+static_assert(sizeof(TickCounts) == 40);
+inline TickCounts tick_counts[4096]{};
+inline std::atomic<unsigned> tick_recorded{}, tick_saved{}, tick_dropped{}, tick_failed{};
+
+inline void record_tick(const unsigned char* logic, unsigned role, std::uint64_t gen) noexcept {
+    if (!formation_trace::enabled.load(std::memory_order_acquire)) return;
+    const unsigned n = tick_recorded.load(std::memory_order_relaxed);
+    const auto* serial = read<const unsigned*>(logic, 0x108);
+    const int size = read<int>(logic, 0x114);
+    if (n >= 4096 || !serial || reinterpret_cast<std::uintptr_t>(serial) % alignof(unsigned) ||
+        size < 14 || size > read<int>(logic, 0x110)) {
+        ++tick_dropped;
+        return;
+    }
+    // Save writer 0x1473aa4 indexes the token table at 0x1464210. Read only after the task join.
+    const auto value = [serial](int i) { return __atomic_load_n(serial + i, __ATOMIC_RELAXED); };
+    tick_counts[n] = {gen, read<unsigned>(logic, 8), role, value(1), value(0),
+                      read<unsigned>(image, 0x5c70d8c), value(12), value(13), n};
+    tick_recorded.store(n + 1, std::memory_order_release);
+}
+
 inline void record(Event event) noexcept {
     if (!formation_trace::enabled.load(std::memory_order_acquire)) return;
     const unsigned n = recorded.load(std::memory_order_relaxed);
@@ -82,24 +108,30 @@ inline void record(Event event) noexcept {
     } else ++failed;
 }
 
-inline void flush() noexcept {
-    if (flushing.test_and_set(std::memory_order_acquire)) return;
-    const unsigned start = saved.load(), end = recorded.load(std::memory_order_acquire);
+inline void flush_rows(const wchar_t* prefix, const auto* rows, unsigned end,
+                       std::atomic<unsigned>& cursor, std::atomic<unsigned>& errors) noexcept {
+    const unsigned start = cursor.load();
     if (start < end) {
         wchar_t path[MAX_PATH];
-        int n = std::swprintf(path, MAX_PATH, L"%ls\\region-order-%04u.bin",
-                               formation_trace::directory, start);
+        int n = std::swprintf(path, MAX_PATH, L"%ls\\%ls-%04u.bin",
+                               formation_trace::directory, prefix, start);
         auto f = n > 0 && n < MAX_PATH ?
             CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr) :
             INVALID_HANDLE_VALUE;
         if (f != INVALID_HANDLE_VALUE) {
-            const DWORD bytes = (end - start) * sizeof(Event);
+            const DWORD bytes = (end - start) * sizeof(*rows);
             DWORD wrote{};
-            bool ok = WriteFile(f, events + start, bytes, &wrote, nullptr) && wrote == bytes;
-            if (CloseHandle(f) && ok) saved.store(end);
-            else ++failed;
-        } else ++failed;
+            bool ok = WriteFile(f, rows + start, bytes, &wrote, nullptr) && wrote == bytes;
+            if (CloseHandle(f) && ok) cursor.store(end);
+            else ++errors;
+        } else ++errors;
     }
+}
+
+inline void flush() noexcept {
+    if (flushing.test_and_set(std::memory_order_acquire)) return;
+    flush_rows(L"region-order", events, recorded.load(std::memory_order_acquire), saved, failed);
+    flush_rows(L"tick-counts", tick_counts, tick_recorded.load(std::memory_order_acquire), tick_saved, tick_failed);
     flushing.clear(std::memory_order_release);
 }
 #endif
@@ -134,6 +166,9 @@ inline void finish(const unsigned char* logic, unsigned role, std::uint64_t gen)
     }
     const auto* state = read<const unsigned char*>(logic, 0x120);
     if (!state) { ++blocked; return; }
+#ifdef V3_PROFILE
+    record_tick(logic, role, gen);
+#endif
     const int n = read<int>(state, 0x4964);
     if (n == 0) return;
     const int capacity = read<int>(state, 0x4960);
@@ -226,11 +261,20 @@ inline std::size_t summary(char* buf, std::size_t cap) noexcept {
 #else
     constexpr unsigned saved_count = 0;
 #endif
-    const int n = std::snprintf(buf, cap,
+    int n = std::snprintf(buf, cap,
         "[diag_region_order] enabled=%u added=%u moved=%u rejected=%u unowned=%u saved=%u failed=%u "
         "ticks=%u batches=%u blocked=%u busy=%u\n",
         enabled.load(), added.load(), moved.load(), rejected.load(), unowned.load(), saved_count, failed.load(),
         ticks.load(), batches.load(), blocked.load(), busy.load());
+#ifdef V3_PROFILE
+    if (n > 0 && static_cast<std::size_t>(n) < cap && formation_trace::enabled.load()) {
+        const int m = std::snprintf(buf + n, cap - n,
+            "[diag_tick_counts] recorded=%u saved=%u dropped=%u failed=%u\n",
+            tick_recorded.load(), tick_saved.load(), tick_dropped.load(), tick_failed.load());
+        if (m > 0 && static_cast<std::size_t>(m) < cap - n) n += m;
+        else buf[n] = '\0';
+    }
+#endif
     SetLastError(error);
     return n > 0 && static_cast<std::size_t>(n) < cap ? static_cast<std::size_t>(n) : 0;
 }

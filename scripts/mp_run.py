@@ -51,7 +51,9 @@ def parse(argv=None):
     p.add_argument('--scheduler', action='store_true', help='Enable the experimental ideal-core hints')
     p.add_argument('--mp-unlock', choices=('32', '64', '96'), help='32 ships, 64 host combat rebuild, 96 both in VC mode')
     p.add_argument('--formation-trace', action='store_true', help='Record formation diagnostics in this run only')
+    p.add_argument('--pop-object-trace', metavar='HOUR,BLOCK', help='Trace one population block at a logic hour')
     p.add_argument('--region-order', action='store_true', help='Test travel region ordering with --formation-trace')
+    p.add_argument('--check-resync', action='store_true', help='Host only. Check state links after OOS without requesting a full reload')
     p.add_argument('--start', action='store_true', help='Actually launch and wait for natural exit (Windows, pywin32)')
     a, extra = p.parse_known_args(argv)
     if extra:
@@ -74,8 +76,16 @@ def parse(argv=None):
         p.error('mode 0 disables the scheduler')
     if a.formation_trace and not a.mode & RESET:
         p.error('--formation-trace requires mode bit 62')
+    if a.pop_object_trace is not None:
+        if not a.formation_trace or not re.fullmatch(r'[0-9]{1,10},[0-9]{1,4}', a.pop_object_trace):
+            p.error('--pop-object-trace requires --formation-trace and HOUR,BLOCK')
+        hour, block = map(int, a.pop_object_trace.split(','))
+        if not 0 < hour <= 0xffffffff or hour % 6 or block >= 4096:
+            p.error('invalid population trace hour or block')
     if a.region_order and not a.formation_trace:
         p.error('--region-order requires --formation-trace on both endpoints')
+    if a.check_resync and (a.role != 'host' or not a.mode & RESET):
+        p.error('--check-resync requires a host with mode bit 62')
     a.mp_unlock = int(a.mp_unlock or 0)
     if a.mp_unlock == 32 and a.mode & QUEUE_RESET != QUEUE_RESET:
         p.error('--mp-unlock 32 requires mode bits 61 and 62')
@@ -122,10 +132,14 @@ def child_env(a, run):
             env['V3PERF_TEST_SCHEDULER'] = '1'
         if a.formation_trace:
             env['V3PERF_FORMATION_TRACE'] = str(formation_dir(run))
+            if a.pop_object_trace:
+                env['V3PERF_POP_OBJECT_TRACE'] = a.pop_object_trace
             if a.region_order:
                 env['V3PERF_REGION_ORDER'] = '1'
         if a.mp_unlock:
             env['V3PERF_MP_UNLOCK'] = str(a.mp_unlock)
+        if a.check_resync:
+            env['V3PERF_CHECK_RESYNC'] = '1'
     return env
 
 
@@ -150,8 +164,8 @@ def prepare(a, run):
     save_json(run / 'pdx_settings.json', {'game': {'autosave': 'never', 'save_on_exit': False},
                                          'Graphics': {'display_mode': 'windowed'}})
     meta = dict(role=a.role, mode=a.mode, test_scheduler=int(a.scheduler), taskthreads=a.taskthreads, cpus=os.cpu_count(),
-                formation_trace=a.formation_trace, region_order=int(a.region_order),
-                new_game=a.new_game, mp_unlock=a.mp_unlock,
+                formation_trace=a.formation_trace, region_order=int(a.region_order), pop_object_trace=a.pop_object_trace,
+                new_game=a.new_game, mp_unlock=a.mp_unlock, check_resync=a.check_resync,
                 delay=a.delay, mod_hashes=[mod_digest(dict(enabledMods=[m])) for m in content['enabledMods']])
     if a.save:
         target = run / 'save games/input.v3'
@@ -319,7 +333,8 @@ def main():
     if not a.start:
         print(json.dumps(dict(preview=True, role=a.role, mode=a.mode, new_game=a.new_game, mods=len(a.mod), delay=a.delay,
                               taskthreads=a.taskthreads, scheduler=a.scheduler, mp_unlock=a.mp_unlock,
-                              formation_trace=a.formation_trace, region_order=a.region_order)))
+                              formation_trace=a.formation_trace, region_order=a.region_order,
+                              pop_object_trace=a.pop_object_trace, check_resync=a.check_resync)))
         return
     base = v3.LOCAL / 'mp'
     if base.resolve() != base:

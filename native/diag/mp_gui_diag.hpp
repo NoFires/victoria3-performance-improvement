@@ -513,6 +513,7 @@ struct WeekScope {
 
 struct DiagState {
     std::atomic<std::uint32_t> hooks_mask{0};
+    std::atomic<const char*> auto_resync_state{};
     std::atomic<std::uint64_t> active_mode{0};
     std::atomic<std::uint64_t> start_qpc{0};
     std::atomic<std::uint64_t> qpf{0};
@@ -1530,6 +1531,8 @@ struct DiagState {
                 std::memcpy(snap_cd, click_drops, sizeof(snap_cd));
             }
         }
+        if (const auto* state = auto_resync_state.load())
+            w.printf("[diag_auto_resync] state=%s\n", state);
         const bool lost = oos_detail_lost.load(std::memory_order_relaxed);
         const char* status = snap_oos.detected || lost ? "1" : mp_ok ? "0" : "unknown";
         w.printf("[diag_mp] oos=%s/%.1fs dump=%u sync=%u mis=%u discon=%llu inv_cmd_oos=%llu lag=%llu/blk=%llu/max_stk=%llu/ht=%u/bnd=%d click_drops=%llu system_no_serial=%llu join_ser=%llu/%.1fms xfer=%llu steam=%llu/%lluB/stalls=%llu astar_mp_bypass=%llu snapshot_ok=%u dump_scope=client_diff native_dump=unknown\n",

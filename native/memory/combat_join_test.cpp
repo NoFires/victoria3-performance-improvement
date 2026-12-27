@@ -1,5 +1,6 @@
 #include "combat_join.hpp"
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cstdio>
 #include <random>
@@ -108,6 +109,38 @@ void release(Ptr* value) {
     assert(read<uint32_t>(*value+8)==1);
     write(*value+8,0u);
 }
+struct EmployerChange {
+    static inline Byte image[0x5d08358], army[0x400], job[0x268], work[0x58];
+    static inline int formations;
+    static Ptr formation(Ptr) { return ++formations == 1 ? army : nullptr; }
+    static Ptr building(Ptr id) {
+        write(id-0x4c+0x40, Ptr{});
+        return job;
+    }
+    static bool fighting(Ptr) { return false; }
+    template<class T> T at(uintptr_t key) const {
+        switch (key) {
+            case 0x80f450: return std::bit_cast<T>(&formation);
+            case 0x98bb30: return std::bit_cast<T>(&building);
+            case 0xa9bc60: return std::bit_cast<T>(&fighting);
+            case 0x798590: return std::bit_cast<T>(&release);
+            default: return nullptr;
+        }
+    }
+};
+void owner_change() {
+    Byte unit[0x60]{}, type[0xf8]{}, owner[0x58]{};
+    write(unit+0x30,type);
+    write(unit+0x40,owner);
+    write(EmployerChange::army+0x398,handles[0]);
+    write(EmployerChange::image+0x5d08350,handles[1]);
+    write(EmployerChange::job+0x260,EmployerChange::work);
+    write(EmployerChange::work+0x50,handles[2]);
+    refs=3;
+    Q score=42;
+    assert(!calculate(EmployerChange{},unit,&score,{},{},nullptr,0));
+    assert(!refs && score==42 && EmployerChange::formations==1);
+}
 void guards() {
     assert(known(0xa9f0be) && known(0xa9b310) && !known(0xa9f0bf) && !known(0x1b4389d));
     Word ids[65]{0xffff,0xffff};
@@ -131,6 +164,7 @@ int main() {
     totals();
     direct_keys();
     guards();
+    owner_change();
     rows();
     std::puts("combat_join: 32768 scale/floor cases, 32000 generated cases, 2 ranges, optionals, duplicate IDs, signed wrap and unwind OK");
     return 0;

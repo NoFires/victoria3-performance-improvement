@@ -1,4 +1,4 @@
-#include "military_cache.hpp"
+#include "military_cache.cpp"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -6,7 +6,40 @@
 #include <cassert>
 #include <cstdio>
 
+MH_STATUS WINAPI MH_CreateHook(void*, void*, void**) { return MH_ERROR_NOT_INITIALIZED; }
+uint64_t v3::pace::command_epoch() noexcept { return 1; }
+
+namespace {
+alignas(8) unsigned char base[0x5c9d6dc], app[0x610], logic[0x118], formation[0x18];
+int32_t calls{};
+
+int32_t WINAPI query(const unsigned char*) {
+    if (++calls == 2) base[0x54658c8] = 0;
+    return calls;
+}
+
+void test_access_loss() {
+    using namespace v3::gui_cache;
+    image = base;
+    orig_query[0] = orig_query[1] = query;
+    const auto* a = app;
+    const auto* l = logic;
+    std::memcpy(base + 0x5c70d70, &a, sizeof(a));
+    std::memcpy(app + 0x608, &l, sizeof(l));
+    app[0x588] = 4;
+    app[0x58c] = 6;
+    base[0x5c9d6db] = base[0x54658c8] = 1;
+
+    assert(on_query<0>(formation) == 1 && on_query<0>(formation) == 1);
+    assert(on_query<1>(formation) == 2); // Access is withdrawn inside this callback.
+    base[0x54658c8] = 1;
+    assert(on_query<1>(formation) == 3);
+    assert(on_query<0>(formation) == 4 && on_query<0>(formation) == 4);
+}
+} // namespace
+
 int main() {
+    test_access_loss();
     v3::gui_cache::MilitaryQueryCache cache;
     int32_t out = -1;
 
