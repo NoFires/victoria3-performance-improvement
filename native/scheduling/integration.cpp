@@ -72,9 +72,10 @@ unsigned physical_cores(DWORD_PTR mask) {
 
 std::atomic<bool> finished = false;
 DWORD WINAPI work(void*) {
+    // Remain runnable while sampling, including on a single allowed CPU.
     while (!finished.load(std::memory_order_relaxed)) {
         for (unsigned i = 0; i < 4096; ++i) YieldProcessor();
-        Sleep(1);
+        Sleep(0);
     }
     return 0;
 }
@@ -100,14 +101,15 @@ unsigned ideal(HANDLE thread) {
     return cpu.Number;
 }
 
-unsigned sample() {
-    // A topology refresh may invalidate the previous cycle baseline.
-    Sleep(1050);
-    unsigned assigned = V3ScheduleSample();
-    if (!assigned) {
-        Sleep(1050);
+unsigned sample(unsigned expected) {
+    // Sample again when the topology refresh resets the cycle baseline or
+    // a core is temporarily parked during a mask transition.
+    const auto deadline = GetTickCount64() + 3000;
+    unsigned assigned;
+    do {
+        Sleep(25);
         assigned = V3ScheduleSample();
-    }
+    } while (assigned < expected && GetTickCount64() < deadline);
     return assigned;
 }
 } // namespace
@@ -123,24 +125,34 @@ int main() try {
     check(GetProcessAffinityMask(GetCurrentProcess(), &test.original, &system) && test.original,
           "cannot read process affinity");
     const unsigned cores = physical_cores(test.original);
-    const auto first = static_cast<BYTE>(std::countr_zero(test.original));
+    const unsigned expected = cores > 1 ? 2u : 1u;
+    // The lowest allowed CPU may be parked. Probe with just one worker so
+    // that a single placement cannot belong to the other worker.
+    test.workers[0] = CreateThread(nullptr, 0, work, nullptr, 0, nullptr);
+    check(test.workers[0] != nullptr, "cannot start probe worker");
+    check(V3ScheduleSample() == 0, "probe must establish a baseline");
+    check(sample(1) == 1, "expected one probe worker placement");
+    const auto first = ideal(test.workers[0]);
+    V3ScheduleStop();
+    check(first < sizeof(DWORD_PTR) * 8 && (test.original & (DWORD_PTR{1} << first)),
+          "worker hint outside process affinity");
     const DWORD_PTR single = DWORD_PTR{1} << first;
-    // Give both threads a known original hint that also survives the restricted mask.
-    PROCESSOR_NUMBER baseline{0, first, 0};
-    for (auto& thread : test.workers) {
-        thread = CreateThread(nullptr, 0, work, nullptr, 0, nullptr);
-        check(thread && SetThreadIdealProcessorEx(thread, &baseline, nullptr), "cannot start worker");
-    }
-    check(V3ScheduleSample() == 0, "first sample must establish a baseline");
-    const auto initial = sample();
-    check(cores > 1 ? initial >= 2 : initial == 1, "initial placement failed");
+    PROCESSOR_NUMBER baseline{0, static_cast<BYTE>(first), 0};
+    test.workers[1] = CreateThread(nullptr, 0, work, nullptr, 0, nullptr);
+    check(test.workers[1] != nullptr, "cannot start second worker");
+    for (auto thread : test.workers)
+        check(SetThreadIdealProcessorEx(thread, &baseline, nullptr), "cannot set baseline hint");
 
+    // Sample promptly before Windows can park the chosen core again.
+    check(V3ScheduleSample() == 0, "first sample must establish a baseline");
+    const auto initial = sample(expected);
+    check(cores > 1 ? initial >= 2 : initial == 1, "initial placement failed");
     check(SetProcessAffinityMask(GetCurrentProcess(), single), "cannot narrow process affinity");
-    const auto narrow = sample();
+    const auto narrow = sample(1);
     check(narrow == 1, "expected one hint under a one-CPU mask");
 
     check(SetProcessAffinityMask(GetCurrentProcess(), test.original), "cannot restore process affinity");
-    const auto expanded = sample();
+    const auto expanded = sample(expected);
     if (cores > 1) {
         check(expanded >= 2, "scheduler did not expand after mask restoration");
         check(ideal(test.workers[0]) != ideal(test.workers[1]), "workers share a CPU hint");
