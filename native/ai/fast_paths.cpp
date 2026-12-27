@@ -7,6 +7,7 @@
 #include <cstring>
 #include "../scheduling/features.hpp"
 #include "fast_paths.hpp"
+#include "mp_unlock.hpp"
 
 namespace v3::ai {
 namespace {
@@ -45,8 +46,9 @@ void WINAPI on_diplomacy(const void* action, void* actor, void* target,
                          Result* out, const void* text) {
     const auto ret = static_cast<u32>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)) -
                                       reinterpret_cast<uintptr_t>(image));
+    const auto role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
     if (ret == 0x15ebc00u && !text && action && actor && target && out &&
-        __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0 &&
+        (!role || v3::mp_unlock::enabled_for_role(v3::mp_unlock::kUnlockDiplomacy, role)) &&
         out->priority == 0 && out->reason == 0) {
         std::uint64_t bits = 0;
         std::memcpy(&bits, static_cast<const unsigned char*>(action) + 0x70, sizeof(bits));
@@ -73,7 +75,7 @@ bool prepare(unsigned char* base, uint64_t mode, bool) {
     image = base;
     const bool timed = (mode & feature::observe_calls) != 0;
     if ((mode & feature::diplomacy_fast) && !timed) {
-        if (!matches(base, 0x17b3e40, "\x48\x89\x5c\x24\x10\x4c\x89\x4c\x24\x20\x48\x89\x4c\x24\x08") ||
+        if (!matches(base, 0x17b3e40, "\x48\x89\x5c\x24\x10\x4c\x89\x4c\x24\x20\x48\x89\x4c\x24\x08\x55\x56\x57\x41\x54\x41\x55\x41\x56") ||
             !matches(base, 0x15ebbe9, "\x48\x89\x44\x24\x20\x4c\x8d\x4d\xb8\x4c\x8b\xc7\x49\x8b\xd4\x49\x8b\xcf\xe8\x40\x82\x1c\x00") ||
             !matches(base, 0x17b3ef0, "\x8b\xdf\x41\xf6\x46\x70\x01\x75\x57") ||
             !matches(base, 0x17b40a0, "\x83\x3f\x00\x0f\x86\xa3\x05\x00\x00") ||
@@ -96,7 +98,7 @@ bool prepare(unsigned char* base, uint64_t mode, bool) {
                           reinterpret_cast<void**>(&orig_diplomacy)) != MH_OK) return false;
     }
     if ((mode & feature::fast_isqrt) && !timed) {
-        if (!matches(base, 0x3e5f330, "\x4c\x8b\xc9\x48\x83\xf9\x01\x7f\x04\x48\x8b\xc1\xc3\x49\x0f\xbd") ||
+        if (!matches(base, 0x3e5f330, "\x4c\x8b\xc9\x48\x83\xf9\x01\x7f\x04\x48\x8b\xc1\xc3\x49\x0f\xbd\xd1\xb9\x40\x00\x00\x00\x74\x09") ||
             !matches(base, 0x3e5f378, "\x49\xf7\xf8\x49\x03\xc0\x48\x99\x48\x2b\xc2\x48\xd1\xf8\x4c\x8b\xc0\x48\x3b\xc1\x7c\xe2\x48\x8b\xc1\xc3") ||
             MH_CreateHook(base + 0x3e5f330, reinterpret_cast<void*>(on_isqrt),
                           reinterpret_cast<void**>(&orig_isqrt)) != MH_OK) return false;

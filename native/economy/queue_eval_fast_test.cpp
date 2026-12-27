@@ -1,4 +1,7 @@
 #include "queue_eval_fast.hpp"
+#ifdef V3_PROFILE
+#include "../profiling/wall_profile.hpp"
+#endif
 
 #include <cassert>
 #include <cstdint>
@@ -718,6 +721,90 @@ void test_qev2_c_8f72b0_switch() {
     }
 }
 
+void test_reload_during_scope() {
+    qe::InvScopeState scope;
+    scope.enter();
+    const auto old = scope;
+    ++v3::session_reset::g_session_gen;
+    assert(!scope.active());
+    { qe::InvScopeGuard nested(scope); assert(!scope.active()); }
+    scope.exit();
+    assert(scope.depth == 0);
+    qe::InvScopeGuard fresh(scope);
+    assert(scope.active() && scope.inv_epoch != old.inv_epoch && scope.dda_epoch != old.dda_epoch);
+    assert(scope.count_epoch != old.count_epoch && scope.queue_epoch != old.queue_epoch &&
+           scope.foreign_epoch != old.foreign_epoch);
+}
+
+#ifdef V3_PROFILE
+void test_score_self_time() {
+    using Batch = v3::wall_profile::ScoreBatch;
+    Batch worker, other;
+    const auto loop = worker.enter(Batch::loop);
+    const auto eval = worker.enter(Batch::eval);
+    const auto investor = worker.enter(Batch::investor);
+    const auto first = worker.enter(Batch::queue);
+    assert(!worker.leave(Batch::queue, first, 3));
+    const auto second = worker.enter(Batch::queue);
+    assert(!worker.leave(Batch::queue, second, 7));
+    assert(!worker.leave(Batch::investor, investor, 12));
+    assert(!worker.leave(Batch::eval, eval, 15, Batch::kind2));
+    const auto outside = other.enter(Batch::investor);
+    assert(other.leave(Batch::investor, outside, 6));
+    assert(other.samples[Batch::other_investor].ticks == 6);
+    assert(worker.leave(Batch::loop, loop, 20, Batch::foreign));
+    assert(worker.samples[Batch::kind2].ticks == 3 && worker.samples[Batch::foreign].ticks == 5);
+    assert(worker.samples[Batch::loop].ticks == 20 && worker.samples[Batch::eval].ticks == 15);
+    assert(worker.samples[Batch::loop_self].ticks == 5 && worker.samples[Batch::eval_self].ticks == 3);
+    assert(worker.samples[Batch::investor].ticks == 2 && worker.samples[Batch::queue].ticks == 10);
+    assert(worker.samples[Batch::queue].calls == 2 && worker.samples[Batch::queue].max_ticks == 7);
+    const auto next = worker.enter(Batch::queue);
+    assert(worker.leave(Batch::queue, next, 4));
+    assert(worker.samples[Batch::other_queue].ticks == 4);
+
+    Batch pricing;
+    const auto kind1 = pricing.enter(Batch::eval, Batch::kind1);
+    assert(pricing.current == Batch::kind1 && other.current == Batch::count);
+    const auto estimate = pricing.enter(Batch::estimate);
+    const auto delta = pricing.enter(Batch::need_delta);
+    assert(!pricing.leave(Batch::need_delta, delta, 3) && pricing.current == Batch::estimate);
+    assert(pricing.samples[Batch::need_delta].ticks == 3 && pricing.completed == 0);
+    const auto init = pricing.enter(Batch::market_init);
+    const auto queue = pricing.enter(Batch::queue);
+    assert(!pricing.leave(Batch::queue, queue, 2));
+    assert(!pricing.leave(Batch::market_init, init, 5) && pricing.current == Batch::estimate);
+    assert(!pricing.leave(Batch::estimate, estimate, 9) && pricing.current == Batch::kind1);
+    const auto direct = pricing.enter(Batch::market_direct);
+    assert(!pricing.leave(Batch::market_direct, direct, 2));
+    assert(pricing.samples[Batch::market_direct].ticks == 2 && pricing.current == Batch::kind1);
+    assert(pricing.leave(Batch::eval, kind1, 13, Batch::kind1) && pricing.current == Batch::count);
+    assert(pricing.samples[Batch::market_init].ticks == 3 && pricing.samples[Batch::estimate].ticks == 7);
+    assert(pricing.samples[Batch::kind1].ticks == 11 && pricing.samples[Batch::eval_self].ticks == 11);
+    const auto another = pricing.enter(Batch::eval, Batch::kind1);
+    const auto empty = pricing.enter(Batch::estimate, Batch::estimate_empty);
+    assert(!pricing.leave(Batch::estimate, empty, 1, Batch::estimate_empty));
+    assert(pricing.leave(Batch::eval, another, 3, Batch::kind1));
+    assert(pricing.samples[Batch::estimate].calls == 2 && pricing.samples[Batch::estimate_empty].calls == 1);
+    assert(pricing.samples[Batch::estimate].ticks == 8 && pricing.samples[Batch::estimate_empty].ticks == 1);
+    assert(pricing.samples[Batch::kind1].ticks == 14 && pricing.completed == 16);
+
+    const auto local = worker.enter(Batch::loop, Batch::domestic);
+    assert(worker.domestic_loop);
+    worker.observe(&worker, &other, 1, 2);
+    worker.observe(&worker, &other, 1, 3);
+    worker.observe(&worker, &other, 0, 5);
+    worker.observe(&other, &worker, 0, 7);
+    assert(worker.leave(Batch::loop, local, 20, Batch::domestic));
+    assert(!worker.domestic_loop && worker.samples[Batch::domestic].ticks == 20);
+    worker.enter(Batch::loop, Batch::domestic);
+    worker.observe(&other, &worker, 1, 1);
+    assert(worker.samples[Batch::check].calls == 5 && worker.samples[Batch::repeat].ticks == 8);
+    assert(worker.samples[Batch::changed].calls == 1);
+    worker.enter(Batch::loop, Batch::domestic);
+    assert(!worker.domestic_loop);
+}
+#endif
+
 void test_qev_diag_snapshot_contract() {
     qe::QevDiagSnapshot snap{};
     assert(snap.on_0918e00_calls == 0ULL);
@@ -768,6 +855,10 @@ int main() {
     test_domestic_sum_across_queue_eviction();
     test_qev2_c_8f72b0_switch();
     test_qev_diag_snapshot_contract();
+    test_reload_during_scope();
+#ifdef V3_PROFILE
+    test_score_self_time();
+#endif
     std::printf("queue_eval_fast_test: ok\n");
     return 0;
 }

@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <cstring>
 #include "military_cache.hpp"
+#include "live_logic.hpp"
 #include "../scheduling/features.hpp"
 #include "../scheduling/pace.hpp"
+#include "../scheduling/session_reset.hpp"
 
 namespace v3::gui_cache {
 namespace {
@@ -25,6 +27,8 @@ std::atomic<unsigned long long> hits{};
 std::atomic<unsigned long long> misses{};
 std::atomic<unsigned long long> invalidations{};
 thread_local MilitaryQueryCache tl_cache{};
+thread_local uint64_t tl_session = 1;
+thread_local UiLogic tl_owner{};
 
 template<class T>
 T load(const void* p) noexcept {
@@ -38,33 +42,39 @@ bool matches(const unsigned char* base, size_t rva, const char (&bytes)[N]) noex
     return std::memcmp(base + rva, bytes, N - 1) == 0;
 }
 
+struct SelectionChange {
+    SelectionChange() noexcept {
+        sel_epoch.fetch_add(1, std::memory_order_release);
+        invalidations.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~SelectionChange() noexcept { sel_epoch.fetch_add(1, std::memory_order_release); }
+};
+
 void WINAPI on_sel_clear(void* self) {
-    sel_epoch.fetch_add(1, std::memory_order_release);
-    invalidations.fetch_add(1, std::memory_order_relaxed);
+    SelectionChange guard;
     orig_sel_clear(self);
-    sel_epoch.fetch_add(1, std::memory_order_release);
 }
 
 void WINAPI on_sel_refresh(void* self) {
-    sel_epoch.fetch_add(1, std::memory_order_release);
-    invalidations.fetch_add(1, std::memory_order_relaxed);
+    SelectionChange guard;
     orig_sel_refresh(self);
-    sel_epoch.fetch_add(1, std::memory_order_release);
 }
 
 template<uint8_t Mode>
 int32_t WINAPI on_query(const unsigned char* formation) {
     QueryFn fn = orig_query[Mode];
-    if (!formation ||
-        __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) != 0 ||
-        __atomic_load_n(reinterpret_cast<const int32_t*>(image + 0x54658c8), __ATOMIC_ACQUIRE) == 0) {
-        return fn(formation);
+    if (!formation) return fn(formation);
+    const UiLogic owner = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0 &&
+        __atomic_load_n(reinterpret_cast<const int32_t*>(image + 0x54658c8), __ATOMIC_ACQUIRE)
+        ? live_logic(image) : UiLogic{};
+    if (session_reset::changed(tl_session) || tl_owner != owner) {
+        tl_cache.clear();
+        tl_owner = owner;
     }
-    const auto* g_app = load<const unsigned char*>(image + 0x5c70d70);
-    if (!g_app || load<int32_t>(g_app + 0x588) != 4) return fn(formation);
-    const auto* logic = load<const unsigned char*>(g_app + 0x608);
+    const auto* logic = owner.logic;
     if (!logic) return fn(formation);
 
+    const auto session = tl_session;
     const uintptr_t fptr = reinterpret_cast<uintptr_t>(formation);
     const uint32_t fid = load<uint32_t>(formation + 0x10);
     const uint32_t logic_ver = load<uint32_t>(logic + 0x114);
@@ -80,6 +90,9 @@ int32_t WINAPI on_query(const unsigned char* formation) {
     const int32_t res = fn(formation);
     if (sel_epoch.load(std::memory_order_acquire) == se &&
         v3::pace::command_epoch() == ce &&
+        session == session_reset::generation() && tl_owner == owner &&
+        __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0 &&
+        live_logic(image) == owner &&
         load<uint32_t>(logic + 0x114) == logic_ver) {
         tl_cache.store(fptr, fid, Mode, logic_ver, ce, se, res);
     }
@@ -87,17 +100,21 @@ int32_t WINAPI on_query(const unsigned char* formation) {
 }
 } // namespace
 
+void reset_session() noexcept {
+    sel_epoch.fetch_add(1, std::memory_order_release);
+}
+
 bool prepare(unsigned char* base, uint64_t mode) {
     if (!(mode & feature::military_gui_cache)) return true;
     image = base;
     constexpr const char kQueryPrologue[] =
-        "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x56\x57\x41\x56\x48\x83";
+        "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x56\x57\x41\x56\x48\x83\xec\x40\x48\x8b\xd9\x33\xff\xe8";
     if (!matches(base, 0x1a86640, kQueryPrologue) ||
         !matches(base, 0x1a86720, kQueryPrologue) ||
         !matches(base, 0x1a86810, kQueryPrologue) ||
         !matches(base, 0x1a86aa0, kQueryPrologue) ||
-        !matches(base, 0x2314460, "\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x20\x48\x8b\x59\x08\x33\xc0") ||
-        !matches(base, 0x231b270, "\x48\x89\x5c\x24\x18\x57\x48\x83\xec\x20\x48\x8b\xf9\x48\x83\xc1") ||
+        !matches(base, 0x2314460, "\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x20\x48\x8b\x59\x08\x33\xc0\x48\x89\x01\x48\x8b\xf9\x48\x89") ||
+        !matches(base, 0x231b270, "\x48\x89\x5c\x24\x18\x57\x48\x83\xec\x20\x48\x8b\xf9\x48\x83\xc1\x08\xe8\xba\xa5\x14\xff\x84\xc0") ||
         !matches(base, 0x1465846, "\x83\x3d\x7b\x00\x00\x04\x00") ||
         !matches(base, 0x146586a, "\x48\x8b\x05\xff\xb4\x80\x04")) {
         return false;

@@ -302,6 +302,14 @@ void test_fixed_math() {
         }
     }
 
+    for (int p = -32768; p <= 32767; ++p) {
+        const auto base_price = static_cast<std::int16_t>(p);
+        const auto scale = (p > 0 ? p : 1) * 100000LL;
+        for (std::int64_t diff : edges) {
+            assert(price_product(diff, base_price) == asm_fixed_mul(diff, scale));
+        }
+    }
+
     std::mt19937_64 rng(0xB7DEC0DEULL);
     for (int i = 0; i < 200000; ++i) {
         std::int64_t a = 0;
@@ -331,6 +339,8 @@ void test_fixed_math() {
         }
         assert(fixed_mul_100k(a, b) == asm_fixed_mul(a, b));
         assert(fixed_div_100k(a, b) == asm_fixed_div(a, b));
+        const auto price = static_cast<std::int16_t>(b);
+        assert(price_product(a, price) == asm_fixed_mul(a, (price > 0 ? price : 1) * 100000LL));
     }
 }
 

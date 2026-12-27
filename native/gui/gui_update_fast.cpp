@@ -8,7 +8,9 @@
 #include <cstring>
 #include <cwchar>
 #include "gui_update_fast.hpp"
+#include "live_logic.hpp"
 #include "../scheduling/pace.hpp"
+#include "../scheduling/session_reset.hpp"
 #include "../diag/mp_gui_diag.hpp"
 
 namespace v3::gui_update_fast {
@@ -27,6 +29,8 @@ std::atomic<unsigned long long> run_count{};
 
 // Main-thread GUI state (0x38cfe00 at ret 0x239e88d runs on the UI/main thread)
 thread_local GuiUpdateCache tl_cache{};
+thread_local uint64_t tl_session = 1;
+thread_local UiLogic tl_owner{};
 thread_local v3::pace::WarmupTracker tl_warmup{};
 thread_local bool tl_in_update_ctx = false;
 thread_local bool tl_skip_active = false;
@@ -87,15 +91,22 @@ GuiUpdateInput sample_state(const unsigned char* gui_ctx) noexcept {
     if (!gui_ctx || !image) return in;
     in.gui_ctx = reinterpret_cast<uintptr_t>(gui_ctx);
     in.single_player = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0;
-    const auto* app = load<const unsigned char*>(image + 0x5c70d70);
-    in.in_game = app && load<int32_t>(app + 0x588) == 4;
-    const auto* logic = app ? load<const unsigned char*>(app + 0x608) : nullptr;
-    in.speed = logic ? load<int32_t>(logic + 0x70) : -1;
-    in.tick_date = logic ? load<int32_t>(logic + 8) : 0;
-    in.first_start_pending = !logic || load<uint8_t>(logic + 0x150) != 0;
+    const auto owner = live_logic(image);
+    if (session_reset::changed(tl_session) || tl_owner != owner) {
+        tl_cache.invalidate();
+        tl_warmup.reset();
+        tl_owner = owner;
+    }
+    const auto* logic = owner.logic;
+    if (!logic) return in;
+    in.in_game = true;
+    in.speed = load<int32_t>(logic + 0x70);
+    in.tick_date = load<int32_t>(logic + 8);
+    in.first_start_pending = load<uint8_t>(logic + 0x150) != 0;
     const auto* pause_obj = load<const unsigned char*>(image + 0x5c70d28);
-    in.running = __atomic_load_n(image + 0x5c9d6db, __ATOMIC_RELAXED) != 0 &&
-                 pause_obj && load<uint8_t>(pause_obj + 0x20) == 0;
+    const auto* pause_flag = v3::pace::live_pause_byte(in.in_game,
+        __atomic_load_n(image + 0x5c9d6db, __ATOMIC_ACQUIRE) != 0, pause_obj);
+    in.running = pause_flag && load<uint8_t>(pause_flag) == 0;
     in.dirty_150 = read_dirty_150(gui_ctx);
     in.focus_same = load<uintptr_t>(gui_ctx + 0x110) == load<uintptr_t>(gui_ctx + 0x698);
     in.past_startup_grace = tl_warmup.update_and_ready(
@@ -135,12 +146,18 @@ struct UpdateScopeGuard {
 void WINAPI on_update_ctx(unsigned char* gui_ctx) {
     const uintptr_t ret = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) -
                           reinterpret_cast<uintptr_t>(image);
+    if (tl_in_update_ctx) {
+        // A reentrant update must neither inherit the skip nor restore the outer widget stamp.
+        tl_skip_active = false;
+        tl_owner = {};
+    }
     if (ret != 0x239e88d || !gui_ctx || tl_in_update_ctx) {
         orig_update_ctx(gui_ctx);
         return;
     }
 
     const GuiUpdateInput pre = sample_state(gui_ctx);
+    if (!pre.in_game) return orig_update_ctx(gui_ctx);
     const uint32_t pre_tt = load<uint32_t>(gui_ctx + 0x1c4);
     const bool skip = should_skip_widget_walk(pre, tl_cache, gui_tick_span);
     const uint16_t old_stamp = load<uint16_t>(gui_ctx + 0x4bc);
@@ -154,6 +171,12 @@ void WINAPI on_update_ctx(unsigned char* gui_ctx) {
         ran = tl_ran_walks;
     }
 
+    if (!tl_owner.logic || tl_session != session_reset::generation() || tl_owner != live_logic(image) ||
+        pre.single_player != (__atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0)) {
+        tl_cache.invalidate();
+        tl_warmup.reset();
+        return;
+    }
     const uint32_t post_tt = load<uint32_t>(gui_ctx + 0x1c4);
     const uint32_t tt_cnt = pre_tt > post_tt ? pre_tt : post_tt;
 
@@ -181,7 +204,8 @@ void WINAPI on_walk_root(void* mgr, void* root, uint16_t stamp, void** out) {
     const uintptr_t ret = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) -
                           reinterpret_cast<uintptr_t>(image);
     if (tl_in_update_ctx && (ret == 0x38cfe8b || ret == 0x38cfeae)) {
-        if (tl_skip_active) {
+        if (tl_skip_active && tl_session == session_reset::generation() &&
+            __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0 && tl_owner == live_logic(image)) {
             ++tl_skipped_walks;
             return;
         }

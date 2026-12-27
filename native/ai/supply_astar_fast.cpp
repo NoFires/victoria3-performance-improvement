@@ -8,7 +8,9 @@
 #include <cstring>
 #include <vector>
 #include "astar_fast.hpp"
+#include "mp_unlock.hpp"
 #include "supply_astar_fast.hpp"
+#include "../scheduling/session_reset.hpp"
 
 namespace v3::supply_astar_fast {
 namespace {
@@ -63,6 +65,7 @@ alignas(64) std::atomic<unsigned long long> stat_hits_cc14c0{0};
 alignas(64) std::atomic<unsigned long long> stat_misses_cc14c0{0};
 
 thread_local std::uint32_t tl_updateai_depth = 0;
+thread_local std::uint64_t tl_session = 1;
 thread_local bool tl_in_cbe060 = false;
 thread_local bool tl_in_cc14c0 = false;
 
@@ -86,8 +89,11 @@ struct SupplyRouteCacheHolder {
 thread_local SupplyRouteCacheHolder tl_route_cache{};
 
 std::uint64_t active_updateai_epoch() noexcept {
-    if (tl_updateai_depth == 0u || !image ||
-        __atomic_load_n(image + rva_mp_flag, __ATOMIC_RELAXED) != 0u) {
+    if (tl_updateai_depth == 0u || !image || tl_session != session_reset::generation()) {
+        return 0ULL;
+    }
+    const auto role = __atomic_load_n(image + rva_mp_flag, __ATOMIC_RELAXED);
+    if (role && !v3::mp_unlock::enabled_for_role(v3::mp_unlock::kUnlockSupplyPartB, role)) {
         return 0ULL;
     }
     return g_updateai_epoch.load(std::memory_order_acquire);
@@ -117,26 +123,156 @@ inline void push_edge_seg(unsigned char* query, const unsigned char* from_node,
     native_seg_push(query + 0x40, &seg);
 }
 
+#ifdef V3_PROFILE
+std::int64_t qpc_us_now(std::uint64_t& qpf_cache) noexcept {
+    if (qpf_cache == 0ULL) {
+        LARGE_INTEGER freq{};
+        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+            qpf_cache = static_cast<std::uint64_t>(freq.QuadPart);
+        }
+    }
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return now.QuadPart > 0 ? now.QuadPart : 0LL;
+}
+
+std::int64_t qpc_delta_to_us(std::int64_t dt, std::uint64_t qpf) noexcept {
+    if (dt <= 0 || qpf == 0ULL) return 0LL;
+    return static_cast<std::int64_t>(
+        (static_cast<long double>(dt) * 1000000.0L) / static_cast<long double>(qpf));
+}
+
+struct EmaSnapSlot {
+    const unsigned char* target = nullptr;
+    std::int32_t slot_idx = 0;
+    std::int32_t before_ema = 0;
+    std::int32_t action_id = -1;
+    std::uint32_t owner_id = 0;
+};
+thread_local EmaSnapSlot tl_ema_snap[v3::mp_unlock::UpdateAiEmaTracker::kWorkerSnapCap]{};
+thread_local v3::mp_unlock::UpdateAiEmaTracker::ActionSample
+    tl_ema_samples[v3::mp_unlock::UpdateAiEmaTracker::kWorkerSnapCap]{};
+thread_local std::uint64_t tl_qpf = 0ULL;
+#endif
+
 void WINAPI on_165c4c0(void* rcx, void* rdx) {
     g_updateai_epoch.fetch_add(1ULL, std::memory_order_acq_rel);
+#ifdef V3_PROFILE
+    if (!v3::mp_unlock::probe_enabled()) return orig_165c4c0(rcx, rdx);
+    const std::int64_t t0 = qpc_us_now(tl_qpf);
     orig_165c4c0(rcx, rdx);
+    const std::int64_t t1 = qpc_us_now(tl_qpf);
+    v3::mp_unlock::ema_tracker().record_prep(qpc_delta_to_us(t1 - t0, tl_qpf));
+#else
+    orig_165c4c0(rcx, rdx);
+#endif
 }
 
 void WINAPI on_16e1e40(void* rcx, void* rdx, void* r8, void* r9) {
-    struct ScopeGuard {
-        ScopeGuard() noexcept { ++tl_updateai_depth; }
-        ~ScopeGuard() noexcept { --tl_updateai_depth; }
-    } guard;
-    orig_16e1e40(rcx, rdx, r8, r9);
+    if (tl_updateai_depth == 0 && session_reset::changed(tl_session) && tl_route_cache.ptr) {
+        tl_route_cache.ptr->reset_session();
+    }
+#ifdef V3_PROFILE
+    const bool capture = tl_updateai_depth == 0u && v3::mp_unlock::probe_enabled();
+    const unsigned char* obj = nullptr;
+    const unsigned char* const* targets = nullptr;
+    std::int32_t count = 0;
+    std::size_t snap_n = 0;
+    std::uint64_t gen_before = 0ULL;
+    bool snap_valid = false;
+    std::int64_t wt0 = 0;
+    if (capture) {
+        wt0 = qpc_us_now(tl_qpf);
+        if (rcx && r8) {
+            const std::int32_t start = load_u<std::int32_t>(static_cast<const unsigned char*>(r8));
+            const std::int32_t end = load_u<std::int32_t>(static_cast<const unsigned char*>(r8) + 4);
+            obj = load_u<const unsigned char*>(static_cast<const unsigned char*>(rcx) + 8);
+            if (obj) {
+                targets = load_u<const unsigned char* const*>(obj + 0x10);
+                count = load_u<std::int32_t>(obj + 0x1c);
+                if (start == end && start >= 0 && count >= 0 && end <= count) {
+                    // Valid empty UpdateAI tick (0 targets); do not count as invalid.
+                    snap_n = 0;
+                    snap_valid = false;
+                } else if (targets && count > 0 && start >= 0 && end > start && end <= count) {
+                    const std::size_t span = static_cast<std::size_t>(end - start);
+                    if (span > v3::mp_unlock::UpdateAiEmaTracker::kWorkerSnapCap) {
+                        v3::mp_unlock::ema_tracker().record_overflow();
+                        snap_n = v3::mp_unlock::UpdateAiEmaTracker::kWorkerSnapCap;
+                    } else {
+                        snap_n = span;
+                    }
+                    gen_before = session_reset::generation();
+                    for (std::size_t i = 0; i < snap_n; ++i) {
+                        const std::int32_t idx = start + static_cast<std::int32_t>(i);
+                        const unsigned char* target = targets[idx];
+                        EmaSnapSlot& s = tl_ema_snap[i];
+                        s.target = target;
+                        s.slot_idx = idx;
+                        if (target) {
+                            s.before_ema = load_u<std::int32_t>(target + 0x08);
+                            s.action_id = load_u<std::int32_t>(target + 0x0c);
+                            const auto* owner = load_u<const unsigned char*>(target + 0x10);
+                            s.owner_id = owner ? load_u<std::uint32_t>(owner + 0x50) : 0u;
+                        } else {
+                            s.before_ema = 0;
+                            s.action_id = -1;
+                            s.owner_id = 0u;
+                        }
+                    }
+                    snap_valid = true;
+                } else {
+                    v3::mp_unlock::ema_tracker().record_invalid();
+                }
+            }
+        }
+    }
+#endif
+    {
+        struct ScopeGuard {
+            ScopeGuard() noexcept { ++tl_updateai_depth; }
+            ~ScopeGuard() noexcept { --tl_updateai_depth; }
+        } guard;
+        orig_16e1e40(rcx, rdx, r8, r9);
+    }
+#ifdef V3_PROFILE
+    if (capture) {
+        const std::int64_t wt1 = qpc_us_now(tl_qpf);
+        const std::int64_t worker_us = qpc_delta_to_us(wt1 - wt0, tl_qpf);
+        auto& tr = v3::mp_unlock::ema_tracker();
+        if (snap_valid) {
+            if (session_reset::generation() == gen_before &&
+                load_u<const unsigned char* const*>(obj + 0x10) == targets &&
+                load_u<std::int32_t>(obj + 0x1c) == count) {
+                std::size_t emit_n = 0;
+                for (std::size_t i = 0; i < snap_n; ++i) {
+                    const EmaSnapSlot& s = tl_ema_snap[i];
+                    if (!s.target || targets[s.slot_idx] != s.target) continue;
+                    const std::int32_t after_ema = load_u<std::int32_t>(s.target + 0x08);
+                    tl_ema_samples[emit_n++] = v3::mp_unlock::UpdateAiEmaTracker::ActionSample{
+                        s.action_id, s.owner_id,
+                        v3::mp_unlock::invert_updateai_ema_us(s.before_ema, after_ema)};
+                }
+                tr.record_worker_batch(worker_us, tl_ema_samples, emit_n);
+            } else {
+                tr.record_worker_batch(worker_us, nullptr, 0);
+                tr.record_invalid();
+            }
+        } else {
+            tr.record_worker_batch(worker_us, nullptr, 0);
+        }
+    }
+#endif
 }
 
 // Part A: Fast replacement for 0x0cbe060 (unhooked single-graph twin of 0x0cbee30).
 bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
     const std::uintptr_t ret_rva =
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) - image_base;
+    const auto role = image ? __atomic_load_n(image + rva_mp_flag, __ATOMIC_RELAXED) : 0u;
+    const bool mp_blocked = role && !v3::mp_unlock::enabled_for_role(v3::mp_unlock::kUnlockSupplyPartA, role);
     if (tl_in_cbe060 || !image || !self || !query ||
-        !is_cbe060_caller_ret(ret_rva) ||
-        __atomic_load_n(image + rva_mp_flag, __ATOMIC_RELAXED) != 0u ||
+        !is_cbe060_caller_ret(ret_rva) || mp_blocked ||
         load_u<std::uintptr_t>(self) != image_base + rva_vtable_pathfinder) {
         stat_fb_cbe060.fetch_add(1, std::memory_order_relaxed);
         return orig_cbe060(self, query);
@@ -147,6 +283,14 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
         ~ReentryGuard() noexcept { tl_in_cbe060 = false; }
     } guard;
 
+    thread_local std::uint64_t seen = 1;
+    if (session_reset::changed(seen)) {
+        tl_local_pass_cache.reset();
+        tl_heap.clear();
+        tl_mark.clear();
+        tl_g_score.clear();
+        tl_came_from.clear();
+    }
     const std::uint8_t is_sea_raw = load_u<std::uint8_t>(self + 0x2c);
     if (is_sea_raw > 1u) {
         stat_fb_cbe060.fetch_add(1, std::memory_order_relaxed);
@@ -534,6 +678,7 @@ bool WINAPI on_cc14c0(const unsigned char* country, const unsigned char* from,
 
     const bool ok = orig_cc14c0(country, from, to, out);
     stat_misses_cc14c0.fetch_add(1, std::memory_order_relaxed);
+    if (epoch != active_updateai_epoch()) return ok;
 
     const std::int32_t seg_count = load_u<std::int32_t>(out + 0x4c);
     const std::int64_t f58 = load_u<std::int64_t>(out + 0x58);
@@ -550,6 +695,10 @@ bool WINAPI on_cc14c0(const unsigned char* country, const unsigned char* from,
 }
 
 } // namespace
+
+void reset_session() noexcept {
+    g_updateai_epoch.fetch_add(1, std::memory_order_acq_rel);
+}
 
 bool ensure_updateai_scope(unsigned char* base) {
     if (g_updateai_scope_installed) return true;

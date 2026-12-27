@@ -1,8 +1,17 @@
 #pragma once
 
 #include <cstdint>
+#include <atomic>
 
 namespace v3::pace {
+
+// A delayed completion must never undo a newer completion or a session reset.
+inline void complete_through(std::atomic<unsigned long long>& completed,
+                             unsigned long long seq) noexcept {
+    auto prev = completed.load(std::memory_order_relaxed);
+    while (prev < seq && !completed.compare_exchange_weak(
+               prev, seq, std::memory_order_release, std::memory_order_relaxed)) {}
+}
 
 struct PaceState {
     bool single_player = false;
@@ -23,6 +32,18 @@ constexpr uint64_t adaptive_pace_bit = 1ULL << 52;
 constexpr int32_t kHoursPerTick = 6;       // [logic+8] CDate advances +6 hours per tick (+24/day)
 constexpr int32_t kStartupWarmupTicks = 16; // 4 in-game days (4 ticks/day)
 constexpr int32_t kStartupWarmupHours = kStartupWarmupTicks * kHoursPerTick;
+
+// CGameApplication::[+0x588,+0x58c] is one aligned pair on x64. A transition
+// can publish its destination before replacing the current phase.
+constexpr bool settled_game_phase(uint64_t phases) noexcept {
+    return phases == (4ULL | (6ULL << 32));
+}
+
+// The global slot may still point at the previous session while loading or leaving a game.
+constexpr const unsigned char* live_pause_byte(bool in_game, bool engine_running,
+                                               const unsigned char* pause_obj) noexcept {
+    return in_game && engine_running && pause_obj ? pause_obj + 0x20 : nullptr;
+}
 
 struct WarmupTracker {
     bool armed = false;

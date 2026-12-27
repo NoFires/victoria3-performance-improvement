@@ -6,6 +6,7 @@
 #ifdef V3_PROFILE
 #include <cstdio>
 #endif
+#include "../scheduling/session_reset.hpp"
 
 namespace v3::queue_eval_fast {
 
@@ -98,8 +99,15 @@ struct InvScopeState {
     std::uint64_t dda_epoch = 1;
     std::uint64_t queue_epoch = 1;
     std::uint64_t foreign_epoch = 1;
+    std::uint64_t session = 1;
 
     void enter() noexcept {
+        // A reset inside a live scope disables it until the outer guard exits.
+        if (!depth && session_reset::changed(session)) {
+            bump_count_epoch();
+            bump_queue_epoch();
+            bump_foreign_epoch();
+        }
         if (++inv_epoch == 0) inv_epoch = 1;
         if (++dda_epoch == 0) dda_epoch = 1;
         ++depth;
@@ -128,7 +136,7 @@ struct InvScopeState {
     }
 
     bool active() const noexcept {
-        return depth != 0;
+        return depth != 0 && session == session_reset::generation();
     }
 };
 
