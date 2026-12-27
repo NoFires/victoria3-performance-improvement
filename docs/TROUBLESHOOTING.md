@@ -2,11 +2,11 @@
 
 **简体中文** | [English](en/TROUBLESHOOTING.md) · [首页](../README.md)
 
-适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。下文的日志字段以补丁 v0.4.2 为准。
+适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。`v0.4.3` 双击 `Play.exe` 默认请求 Steam 启动游戏。用 `--launcher` 或 `--dowser` 可直接打开 Paradox 启动器。
 
 ## 如何确认补丁已生效
 
-1. 保持 Steam 运行，双击 `Victoria 3\binaries\V3Performance\Play.exe`，从启动器进入游戏。
+1. 保持 Steam 运行，双击 `Victoria 3\binaries\V3Performance\Play.exe`。若出现启动器，请在 15 分钟内启动游戏。
 2. 打开 `Victoria 3\binaries\V3Performance\v3perf_error.log`。如果目录不可写，检查 `%TEMP%\v3perf_error.log`。
 3. 按 `timestamp_utc`（世界协调时）找到本次启动记录。**同一条记录出现 `stage=runtime` 和 `reason=session_active`，表示补丁已进入运行状态。** 只有 `launch_attempt` 或 `launch_result` 时，还不能确认补丁生效。
 
@@ -19,29 +19,31 @@
 - 关闭游戏。在[发布页](https://github.com/NoFires/victoria3-performance-improvement/releases)下载同一版本的 Windows ZIP 和 `SHA256SUMS.txt`。在下载目录打开 PowerShell，将下面的文件名替换为实际名称。
 
   ```powershell
-  Get-FileHash -Algorithm SHA256 -LiteralPath '.\V3Performance-v0.4.2-win64-v3-1.15.3.zip'
+  Get-FileHash -Algorithm SHA256 -LiteralPath '.\V3Performance-v0.4.3-win64-v3-1.15.3.zip'
   ```
 
 - 将输出的 `Hash` 与校验文件中 **ZIP 文件名对应的一行** 比较，忽略大小写。若不一致，停止安装并重新下载。校验文件也列出了各个 DLL 的哈希值，切勿用 ZIP 的哈希值核对 DLL。
-- `binaries\` 下应并列放置 `victoria3.exe`、`version.dll` 和 `V3Performance\`。如果其他插件已占用 `version.dll`，请勿覆盖。目录结构见[安装与使用](../README.md#安装与使用)。
+- 标准包共 6 个文件。`binaries\` 下应并列放置 `victoria3.exe`、`version.dll` 和 `V3Performance\`。如果其他插件已占用 `version.dll`，请勿覆盖。目录结构见[安装与使用](../README.md#安装与使用)。
 
 ## 启动与加载错误
 
 | 现象或日志字段 | 处理方法 |
 |---|---|
-| 启动器没有弹出或异常退出 | 保持 Steam 运行，在 `V3Performance\` 目录打开 PowerShell，运行 `.\Play.exe --direct`。它沿用当前 Mod 播放集，仅跳过启动器。 |
+| Steam 请求后未看到游戏或启动器 | `ok_steam_uri` 只说明 Windows 接受了请求。检查游戏是否已在启动，避免重复运行。若尚未启动，可用 `.\Play.exe --direct` 直接进入游戏。也可用 `.\Play.exe --launcher` 直接调用 Paradox 启动器。 |
+| 需要传入游戏参数 | 用 `.\Play.exe --direct -debug_mode` 等命令直启。未指定模式时将参数传给 `dowser.exe`。若 `--steam` 带额外参数或带参数时缺少 `dowser.exe`，可选择保留参数直启或取消。 |
 | `exe_not_found` 或 `create_process_failed` | 确认已完整解压，并检查 `Play.exe` 上一级目录中的 `victoria3.exe` 能否从 Steam 正常启动。 |
 | `size_mismatch` 或 `sha256_mismatch` | 游戏 EXE 与补丁支持的版本不符。核对 Steam 分支、游戏版本及修改 EXE 的插件。 |
 | `open_failed` 或 `hash_failed` | 检查游戏文件的读取权限及占用情况。关闭游戏和占用文件的程序后重试。 |
 | `smart_app_control_blocked` 或 `0xc0e90002` | 查看 Windows 安全中心的保护历史记录，核对来源和文件哈希。仍被拦截时保留系统防护，记录文件名和错误码并反馈。 |
 | `dll_corrupt_or_blocked`、`load_v3performance_failed` 或 `missing_v3run_export` | 查看 `dll_name`、`dll_subreason` 和 `dll_win32_error`（如有），检查缺失、隔离或混用不同版本的文件。核对 ZIP 后完整解压同一版本。 |
 | `armed_token_invalid_or_expired` | 关闭启动器，重新运行 `Play.exe` 并在 15 分钟内进入游戏。 |
-| `write_armed_token_failed` 或 `steam_uri_launch_failed` | 检查补丁目录是否可写、Steam 是否运行，再试 `.\Play.exe --direct`。 |
+| `write_armed_token_failed` 或 `steam_uri_launch_failed` | 检查补丁目录是否可写、Steam 是否正在运行。若弹窗提供直启选项，可选择直接进入游戏。 |
+| `armed_token_cleanup_failed` | 启动失败后可能仍有有效凭证。退出启动器，从凭证生成时起等待超过 15 分钟后再测试停用。 |
 | `prepare_*`、`mh_*` 或 `v3start_tasks_failed` | 查看同次启动中最早的失败记录，核对游戏版本和其他 DLL 插件。反馈时附上失败模块及其前后的日志。 |
 
 ## 游戏内问题
 
-先保留原存档，使用副本测试。对照时保持游戏版本、Mod 播放集及加载顺序相同。要停用补丁，请退出游戏，直接从 Steam 库启动。若刚用 `Play.exe` 打开启动器却未进入游戏，请先关闭启动器，等一次性凭证过期（自生成起 15 分钟）再启动。
+先保留原存档，使用副本测试。对照时保持游戏版本、Mod 播放集及加载顺序相同。要停用补丁，请退出游戏和启动器，确认 Steam 启动项未调用 `Play.exe`、游戏未继承 `V3PERF_ACTIVE=1`，且没有未过期的凭证。从 Steam 库启动后，检查本次是否新增 `session_active`。
 
 | 现象 | 如何定位 |
 |---|---|

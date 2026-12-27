@@ -54,14 +54,14 @@
 
 1. 确认游戏为 **Steam Windows x64 正版 `1.15.3`**。
 2. 前往 [GitHub Releases](https://github.com/NoFires/victoria3-performance-improvement/releases) 下载 `V3Performance-*-win64-v3-1.15.3.zip`，按[排错指南](docs/TROUBLESHOOTING.md)对照同一版本的 `SHA256SUMS.txt` 核验压缩包。
-3. 将压缩包内的 `version.dll` 与 `V3Performance/` **直接解压**到 `Victoria 3\binaries\`（与 `victoria3.exe` 同级）：
+3. 标准包共 6 个文件。将 `version.dll` 和完整的 `V3Performance/` 文件夹**直接解压**到 `Victoria 3\binaries\`，与已有的 `victoria3.exe` 同级。
 
 ```text
 Victoria 3\binaries\
 ├── victoria3.exe
 ├── version.dll
 └── V3Performance\
-    ├── Play.exe               <-- 保持 Steam 运行，双击此文件打开原版启动器并启用优化
+    ├── Play.exe               <-- 保持 Steam 运行，双击此文件启动
     ├── V3Performance.dll
     ├── V3Scheduler.dll
     ├── V3TaskQueue.dll
@@ -69,17 +69,17 @@ Victoria 3\binaries\
 ```
 
 > [!IMPORTANT]
-> 请勿多套一层压缩包文件夹（例如 `Victoria 3\binaries\V3Performance-v0.3.1-...\V3Performance\Play.exe`），否则 `Play.exe` 无法在上级目录定位 `victoria3.exe`。请勿与其他同样占用 `binaries\version.dll` 的注入插件同时安装。
+> 不要多套一层目录，也不要覆盖第三方 `version.dll`。如果已有可信的插件宿主，能在启动早期加载 `plugins\V3PerformanceLoader.dll` 并保留至游戏退出，可以改用[源码构建的可选插件入口](CONTRIBUTING.md)。两个入口只能安装一个。
 
 **日常使用与卸载**
-- **正常启动**：保持 Steam 运行，双击 `Play.exe` 打开原版启动器，选择 Mod 播放集后开始游戏。
-- **跳过启动器**：运行 `Play.exe --direct` 或 `Play.exe --quick`，沿用当前 Mod 配置。可追加 `-continuelastsave`、`-debug_mode` 等游戏参数。
-- **通过 Steam 协议启用补丁**：运行 `Play.exe --steam`。
-- **启动自检**：从 `v0.4.2` 起，`Play.exe` 会检查所需 DLL。启动器异常退出或未打开时，可在弹窗中选择直接启动游戏。
-- **临时停用**：不运行 `Play.exe`，直接从 Steam 库启动游戏。若刚用 `Play.exe` 打开启动器却未进入游戏，请先关闭启动器，等一次性启动凭证过期后再从 Steam 启动（凭证自生成起有效 15 分钟）。
-- **彻底卸载**：关闭游戏后删除 `binaries\version.dll` 与 `binaries\V3Performance\` 即可（源码构建用户可执行 `./deploy.ps1 -Uninstall`）。
+- **正常启动**。保持 Steam 运行。`v0.4.3` 双击 `Play.exe` 默认通过 `steam://rungameid/529340` 请求启动，与 `Play.exe --steam` 相同。若出现 Paradox 启动器，请选择播放集，在一次性凭证的 15 分钟有效期内进入游戏。
+- **跳过启动器**。`Play.exe --direct` 或 `Play.exe --quick` 直接启动 `victoria3.exe`，沿用已有 Mod 配置。游戏参数跟在后面，例如 `Play.exe --direct -continuelastsave`。
+- **带参数启动**。未指定模式的参数会传给 `launcher\dowser.exe`，也可用 `--launcher` 或 `--dowser` 显式选择它。固定 Steam 链接不传参。若 `--steam` 后还有参数，弹窗可选择保留参数直启游戏或取消。
+- **启动自检**。标准包会预检 5 个 DLL。若存在 `plugins\V3PerformanceLoader.dll`，也会检查该文件。
+- **临时停用**：退出游戏和启动器，确认 Steam 启动项未调用 `Play.exe`、游戏未继承 `V3PERF_ACTIVE=1`，且距最后一次运行 `Play.exe` 已超过 15 分钟（待一次性凭证过期）再从 Steam 库直接启动。按本次启动时间检查日志是否新增 `session_active`，仅看到 `launcher_platform=steam` 无法判断是否停用。
+- **卸载**。关闭游戏，先备份所需日志。标准包只移除本项目的 `binaries\version.dll` 与 `binaries\V3Performance\`。插件版请按[贡献指南](CONTRIBUTING.md)使用匹配构建执行 `./deploy.ps1 -Plugin -Uninstall`，保留第三方 `version.dll`。
 
-**确认补丁生效**：进入游戏后打开 `V3Performance\v3perf_error.log`，按 `timestamp_utc` 找到本次启动。出现 `stage=runtime` 和 `reason=session_active` 表示补丁运行时已激活。
+**确认补丁生效**：进入游戏后打开 `V3Performance\v3perf_error.log`，按 `timestamp_utc` 找到本次启动。出现 `stage=runtime` 和 `reason=session_active` 表示补丁运行时已激活。插件版还应在同一条记录中看到 `bootstrap=plugin_entry`。
 
 ## 报错排查与日志反馈
 
@@ -95,7 +95,7 @@ Victoria 3\binaries\
 | `size_mismatch` / `sha256_mismatch` | 本机 `victoria3.exe` 与 Steam 正版 `1.15.3` 不一致（如其他小版本、测试分支、非 Steam 版或已改写 EXE）。 |
 | `open_failed` / `hash_failed` | 检查 `victoria3.exe` 的读取权限和文件占用情况，关闭占用程序后重试。 |
 | `prepare_*` / `mh_*` | 游戏启动后运行时签名校验或钩子挂载失败，可能与其他注入工具/覆盖层冲突。 |
-| 启动器异常退出 / 未弹出窗口 | `v0.4.2` 起 `Play.exe` 会在检测异常后自动弹窗提供「一键跳过启动器直接启动游戏」选项（也可手动运行 `Play.exe --direct`），并将退出码写入 `v3perf_error.log`。 |
+| Steam 请求后没有出现游戏或启动器 | `ok_steam_uri` 只表示系统接收了请求。先确认没有游戏在启动，再试 `Play.exe --direct`。也可用 `Play.exe --launcher` 直接调用 Paradox 启动器。 |
 
 参阅[详细排错指南](docs/TROUBLESHOOTING.md)。如果仍无法解决，请在 [GitHub Issues](https://github.com/NoFires/victoria3-performance-improvement/issues/new?template=bug_report.md) 描述复现步骤，附上发生时间和脱敏后的相关日志片段。未生成日志时请注明。
 
@@ -111,7 +111,7 @@ Victoria 3\binaries\
 <details>
 <summary><b>弹窗报「V3Memory.dll 没有被指定在 Windows 上运行（0xc0e90002）」或双击 Play.exe 没反应怎么办？</b></summary>
 
-先检查解压目录和 DLL 是否完整，再查看[日志中的错误原因](#报错排查与日志反馈)。`0xc0e90002` 通常与 Windows 11 智能应用控制有关。如果只有 Paradox 启动器无法打开，可以运行 `Play.exe --direct`。
+先检查解压目录和 DLL 是否完整，再查看[日志中的错误原因](#报错排查与日志反馈)。`0xc0e90002` 通常与 Windows 11 智能应用控制有关。若启动失败且弹窗提供直启选项，可选择直接启动，或运行 `Play.exe --direct`。
 
 </details>
 
@@ -132,7 +132,7 @@ Victoria 3\binaries\
 <summary><b>兼容大型 Mod 与多人联机吗？</b></summary>
 
 - **常规 Mod**：已测试 *工业与财富 v3.0 DEV*、*Victorian Century* 和 *Cold War Project v0.3.1*。改写游戏 EXE 的 Mod 可能无法通过版本校验。
-- **多人联机**：本补丁主要面向单机模式验证；进入联机状态后，核心调度、渲染节流与主要模拟快路径（含 `astar_fast`、`pop_qual_fast`、`migration_direct_lookup`、`diplomacy_fast`、`modifiers` 等）均会自动回退原版。
+- **多人联机**。建议房主和所有客户端安装同一份 `v0.4.3` 正式包，并保持游戏版本与 Mod 顺序一致。原有单机专用优化仍会回退。旧版 [VC 1878 双机实测](RESULTS.md#双机进房与首周推进)在第 264 次校验时出现人口等 7 类差异，当时军事编队记录相同。联机仍有不同步风险。
 
 </details>
 
@@ -145,40 +145,50 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。当前版
 
 ## 核心优化一览
 
-共包含 **27 项生产特性**（完整位掩码见 [native/scheduling/features.hpp](native/scheduling/features.hpp)）：
+`v0.4.3` 只发布一份正式包。照常运行 `Play.exe` 即可。除[原有掩码](native/scheduling/features.hpp)中的 **27 项生产特性** 外，还会按当前角色自动启用三项优化，无需设置环境变量。
+
+- **造船队列**。单机、房主和客户端均在每次遍历中去重，复用本次刷新的舰船统计。
+- **军事编队**。单机、房主和客户端均在并行任务结束后统一排序待更新区域。
+- **进房重建**。仅房主在其他玩家加入时复用战斗单位修正计算中的查表工作，减少本地状态重建开销。
+
+正式包保留运行摘要，不启用 M3A 的 ZIP 压缩与网络传输实验，不采集原始编队样本或实验计时数据。[架构说明](docs/ARCHITECTURE.md)列出原有特性位与三项优化的适用条件。
 
 | 类别 | 特性标识 | 优化内容 |
 |---|---|---|
+| **建造队列与周结算** | `queue_eval_fast` | 直击中后期及大型 Mod 每周建造队列与投资池校验的 `O(K × Q²)` 重复扫描；用 O(1) 队列计数索引、跨国投资分桶索引与无提示快路径缓存重复合法性查询，大幅压低过周峰值卡顿（如 *Cold War Project* 周峰值 `109.96 s → 15.91 s`），同时 100% 保持原版建造顺序与模拟结果 |
+| | `construction_grain` | 细分建造队列并行粒度，避免超长建造队列集中在少数工作线程形成长尾，不改变作业数与归并顺序 |
 | **渲染与调度** | `smart_pace`、`adaptive_pace` | 单机无操作五速自适应渲染节流（含重 tick 持续节流与开局 4 天确定性宽限期）、主/会话线程双向事件唤醒，操作/暂停 `< 1 ms` 即时恢复 |
 | | `gui_update_skip` | 无操作五速期间按每日节拍跳过重复 UI 控件树重算（不删任何画面/3D 模型，操作、焦点切换或脏标记变化当帧即刷新） |
 | | `yield_fast_skip`、`release_short_label` | 跳过 11 处无效自愿让锁构造，消除短标签堆分配 |
 | | `wait` | 按本机 `PAUSE` 耗时自适应校准任务等待轮询间隔 |
 | | `V3Scheduler.dll`、`V3Memory.dll` | 动态提示 Windows 将忙线程调度至可用物理核（不改硬亲和性）；启用 mimalloc 按需提交与平滑回收延迟 |
-| **经济与贸易** | `queue_eval_fast` | 用 O(1) 计数索引和缓存加快建造队列与投资池评估，减少每周结算耗时，保持原版建造顺序和结果 |
-| | `state_trades_fast` | 州贸易更新作用域内对只读市场贸易条约与商品成本查询启用线程本地缓存，退出作用域立即按代失效 |
+| **经济与贸易** | `state_trades_fast` | 州贸易更新作用域内对只读市场贸易条约与商品成本查询启用线程本地缓存，退出作用域立即按代失效 |
 | | `market_delta_fast` | 零堆分配内联市场商品增量评估，复用未变商品中间项并严格复现原版定点数溢出与裁剪语义 |
+| | `pricing_grain`、`market_grain` | 细分州价格与市场更新并行粒度，不改变作业数与归并顺序 |
 | **人口与政治** | `migration_commit_fast`、`migration_direct_lookup`、`copy_slots` | 经济迁移提交批处理与零拷贝直查，消除内循环双份哈希表分配、拷贝与逐州重复提交开销 |
 | | `pop_set_fast` | 为利益集团与政治运动人口集合移除维护精确影子索引，将 `O(N)` 线性扫描优化为 `O(1)` 原位尾交换并保持完全一致顺序 |
 | | `cnpm_fast` | 文化/政治运动生成评估的并行化与线程状态安全绑定，保持确定性归并顺序 |
 | | `pop_qual_fast` | 人口职业资格转移快路径，避免逐职业重复查询与拆分乘法 |
 | **AI 与寻路** | `astar_fast`、`supply_astar_fast` | 陆海补给与路径双套 A* 寻路世代标记数组、州通行缓存、`UpdateAI` 只读阶段补给路线缓存与精确堆比较 |
 | | `diplomacy_fast`、`fast_isqrt` | 消除外交动作筛选中的临时表分配，提供 MXCSR 精确 SSE2 整数开方 |
-| | `modifiers`、`pricing_grain`、`market_grain`、`construction_grain` | 细分修正节点、州价格、市场更新与建造队列并行粒度，不改变作业数与归并顺序 |
-| | `compact_save` | 预估压缩存档总长以降低写入期间的多余缓冲区扩容峰值 |
-| **地图与交互** | `map_diorama_opt` | 镜头远高于可视高度或处于实时战争迷雾时延后不可见实体同步，拉近即恢复 |
+| | `modifiers` | 细分修正节点并行粒度，不改变作业数与归并顺序 |
+| **地图、交互与存档** | `map_diorama_opt` | 镜头远高于可视高度或处于实时战争迷雾时延后不可见实体同步，拉近即恢复 |
 | | `marker_diff_fast` | 平坦标记数组等长无重叠且字节完全一致时直接短路 |
 | | `military_gui_cache` | 对 4 处未缓存军事编队只读 GUI 查询启用零堆分配线程本地缓存，命令或选择变化时立即失效 |
+| | `compact_save` | 预估压缩存档总长以降低写入期间的多余缓冲区扩容峰值 |
+
+- **启动自检与只读诊断（`v0.4.2`）**：`Play.exe` 启动前预检全部 5 个 DLL（含 Smart App Control 识别）并在启动异常时提供一键直启回退；内置 `mp_gui_diag` 只读遥测自动记录过周耗时拆解、卡顿峰值及 GUI/联机错误到 `v3perf_error.log`，零玩法改动、不计入上述 27 项特性位。
 
 <details>
 <summary><b>查看发布包文件清单</b></summary>
 
 | 文件 | 作用 |
 |---|---|
-| `version.dll` | 转发系统 17 个版本查询导出；仅在通过 `Play.exe` 启动 `victoria3.exe` 时加载优化模块 |
-| `V3Performance/Play.exe` | 零外部 DLL 静态依赖；启动前预检全部 5 个 DLL（含 Smart App Control 识别）、校验游戏版本、配置 mimalloc 环境变量并默认打开原版启动器（异常自动弹窗一键直启，支持 `--direct` / `--quick` / `--steam`，失败自动生成 `v3perf_error.log`） |
-| `V3Performance/V3Performance.dll` | 二次校验游戏版本、启用 27 项优化特性并协调采样调度 |
+| `version.dll` | 转发 17 个系统版本查询导出。按游戏继承的激活标记或有效的一次性凭证加载优化模块 |
+| `V3Performance/Play.exe` | 校验游戏版本、标准包的 5 个 DLL 及存在时的插件入口，按启动模式请求 Steam、调用 Paradox 启动器或直启游戏 |
+| `V3Performance/V3Performance.dll` | 二次校验游戏版本、加载玩家配置并协调采样调度 |
 | `V3Performance/V3Scheduler.dll` | 动态匹配活跃线程与物理核心（Windows 首选处理器提示） |
-| `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验与 27 项核心引擎/渲染优化实现 |
+| `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验、原有特性位与按角色启用的三项优化 |
 | `V3Performance/V3Memory.dll` | 配置 mimalloc 按需提交及回收延迟 |
 
 </details>

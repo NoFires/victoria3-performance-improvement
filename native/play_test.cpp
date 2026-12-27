@@ -10,21 +10,24 @@
 using namespace v3::play_launch;
 
 int main() {
-    // 1. CLI parsing: default (launcher), --direct / --quick / -direct / -quick, --steam / -steam.
+    // 1. CLI parsing: default (Steam), --steam/-steam, --direct/--quick, --launcher/--dowser.
     {
         const auto p0 = parse_launch_args(L"");
-        assert(p0.mode == LaunchMode::Launcher && p0.passthrough_args.empty());
+        assert(p0.mode == LaunchMode::Steam && p0.passthrough_args.empty());
+        assert(!needs_argument_fallback(p0, false));
 
         const auto p1 = parse_launch_args(L"   \t  ");
-        assert(p1.mode == LaunchMode::Launcher && p1.passthrough_args.empty());
+        assert(p1.mode == LaunchMode::Steam && p1.passthrough_args.empty());
 
         const auto p2 = parse_launch_args(L"-debug_mode -continuelastsave");
         assert(p2.mode == LaunchMode::Launcher);
         assert(p2.passthrough_args == L"-debug_mode -continuelastsave");
+        assert(!needs_argument_fallback(p2, true) && needs_argument_fallback(p2, false));
 
         const auto p3 = parse_launch_args(L"--direct -continuelastsave -debug_mode");
         assert(p3.mode == LaunchMode::Direct);
         assert(p3.passthrough_args == L"-continuelastsave -debug_mode");
+        assert(!needs_argument_fallback(p3, false));
 
         const auto p4 = parse_launch_args(L"-debug_mode --QUICK \"-userdir=D:\\My Games\\V3\"");
         assert(p4.mode == LaunchMode::Direct);
@@ -41,11 +44,29 @@ int main() {
 
         const auto p8 = parse_launch_args(L"-STEAM -extra");
         assert(p8.mode == LaunchMode::Steam && p8.passthrough_args == L"-extra");
+        assert(needs_argument_fallback(p8, true) && needs_argument_fallback(p8, false));
+        const auto steam_last = parse_launch_args(L"-extra --launcher --steam");
+        assert(steam_last.mode == LaunchMode::Steam && steam_last.passthrough_args == L"-extra");
+        const auto launcher_last = parse_launch_args(L"--steam -extra --launcher");
+        assert(launcher_last.mode == LaunchMode::Launcher && launcher_last.passthrough_args == L"-extra");
+
+        const auto p8b = parse_launch_args(L"--launcher -debug_mode");
+        assert(p8b.mode == LaunchMode::Launcher && p8b.passthrough_args == L"-debug_mode");
+
+        const auto p8c = parse_launch_args(L"-LAUNCHER");
+        assert(p8c.mode == LaunchMode::Launcher && p8c.passthrough_args.empty());
+        assert(!needs_argument_fallback(p8c, false));
+
+        const auto p8d = parse_launch_args(L"--dowser -extra");
+        assert(p8d.mode == LaunchMode::Launcher && p8d.passthrough_args == L"-extra");
+
+        const auto p8e = parse_launch_args(L"-DOWSER");
+        assert(p8e.mode == LaunchMode::Launcher && p8e.passthrough_args.empty());
 
         // Quoted flag tokens MUST NOT be consumed as Play.exe flags.
-        const auto p9 = parse_launch_args(L"\"--direct\" \"-mod=foo --steam bar\"");
+        const auto p9 = parse_launch_args(L"\"--direct\" \"-mod=foo --launcher bar\"");
         assert(p9.mode == LaunchMode::Launcher);
-        assert(p9.passthrough_args == L"\"--direct\" \"-mod=foo --steam bar\"");
+        assert(p9.passthrough_args == L"\"--direct\" \"-mod=foo --launcher bar\"");
 
         // Trailing escaped backslash before closing quote preserves quote boundary.
         const auto p10 = parse_launch_args(L"\"C:\\Games\\V3\\\\\" --direct -nolauncher");

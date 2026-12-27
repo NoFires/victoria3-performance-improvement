@@ -7,6 +7,10 @@
 #include <cstring>
 #include <unordered_map>
 #include "pop_set_fast.hpp"
+#include "../scheduling/session_reset.hpp"
+#ifdef V3_PROFILE
+#include "../diag/mp_gui_diag.hpp"
+#endif
 
 namespace v3::pop_set_fast {
 namespace {
@@ -29,6 +33,7 @@ unsigned char* image = nullptr;
 struct ShadowTable {
     SRWLOCK lock = SRWLOCK_INIT;
     std::unordered_map<std::uintptr_t, ShadowIndex> map{};
+    std::uint64_t session = 1;
 };
 
 // Allocated once on prepare() so process exit never triggers static destructor order issues.
@@ -64,10 +69,12 @@ void handle_add(unsigned char* obj, const unsigned char* pop,
         return;
     }
 
+    const auto session = session_reset::generation();
     const std::int32_t prev_len = load_u<std::int32_t>(obj + L.arr_len_off);
     // DEADLOCK GUARD: never hold SRWLOCK across orig_fn!
     orig_fn(obj, pop);
 
+    if (session != session_reset::generation()) return;
     const std::int32_t new_len = load_u<std::int32_t>(obj + L.arr_len_off);
     if (new_len == prev_len) return;
 
@@ -77,7 +84,7 @@ void handle_add(unsigned char* obj, const unsigned char* pop,
 
     AcquireSRWLockExclusive(&table->lock);
     auto it = table->map.find(key);
-    if (it != table->map.end()) {
+    if (it != table->map.end() && session == session_reset::generation()) {
         it->second.on_post_add(id_lo, new_data, prev_len, new_len);
     }
     ReleaseSRWLockExclusive(&table->lock);
@@ -90,11 +97,28 @@ void handle_remove(unsigned char* obj, const unsigned char* pop,
                    std::atomic<unsigned long long>& fb_cnt) {
     if (!image || !obj || !pop || !table ||
         __atomic_load_n(image + rva_mp_flag, __ATOMIC_RELAXED) != 0u) {
+#ifdef V3_PROFILE
+        const auto token = mp_gui_diag::week_live.load(std::memory_order_relaxed);
+        if (token && token != UINT64_MAX && obj && pop && table && image) {
+            static thread_local std::uint32_t rng = (GetCurrentThreadId() * 0x9e3779b9u) | 1u;
+            if (mp_gui_diag::sample_remove(rng)) {
+                LARGE_INTEGER a{}, b{}, c{};
+                QueryPerformanceCounter(&a);
+                fb_cnt.fetch_add(1, std::memory_order_relaxed);
+                QueryPerformanceCounter(&b);
+                orig_fn(obj, pop);
+                QueryPerformanceCounter(&c);
+                mp_gui_diag::on_remove_sample(token, IsIg, a.QuadPart, b.QuadPart, c.QuadPart);
+                return;
+            }
+        }
+#endif
         fb_cnt.fetch_add(1, std::memory_order_relaxed);
         orig_fn(obj, pop);
         return;
     }
 
+    const auto session = session_reset::generation();
     auto* buckets = load_u<Bucket8*>(obj + L.hash_buckets_off);
     const std::int32_t mask = load_u<std::int32_t>(obj + L.hash_mask_off);
     const std::uint8_t max_dist = load_u<std::uint8_t>(obj + L.hash_max_dist_off);
@@ -127,7 +151,7 @@ void handle_remove(unsigned char* obj, const unsigned char* pop,
 
         AcquireSRWLockExclusive(&table->lock);
         auto it = table->map.find(obj_key);
-        if (it != table->map.end()) {
+        if (it != table->map.end() && session == session_reset::generation()) {
             if (new_len == 0) table->map.erase(it);
             else it->second.valid = false;
         }
@@ -141,6 +165,13 @@ void handle_remove(unsigned char* obj, const unsigned char* pop,
     const std::uint32_t id_lo = load_u<std::uint32_t>(obj + 0x08);
     bool removed = false;
     AcquireSRWLockExclusive(&table->lock);
+    // The new generation is published before the two shadow tables are cleared.
+    if (table->session != session || session != session_reset::generation()) {
+        ReleaseSRWLockExclusive(&table->lock);
+        fb_cnt.fetch_add(1, std::memory_order_relaxed);
+        orig_fn(obj, pop);
+        return;
+    }
     ShadowIndex& shadow = table->map[obj_key];
     removed = shadow.remove_o1(id_lo, arr_data, arr_len, pop_id);
     if (removed) {
@@ -181,6 +212,16 @@ void WINAPI on_mov_remove(unsigned char* obj, const unsigned char* pop) {
 }
 
 } // namespace
+
+void reset_session() noexcept {
+    for (auto* table : {g_ig_table, g_mov_table}) {
+        if (!table) continue;
+        AcquireSRWLockExclusive(&table->lock);
+        table->map.clear();
+        table->session = session_reset::generation();
+        ReleaseSRWLockExclusive(&table->lock);
+    }
+}
 
 bool prepare(unsigned char* base, bool enabled) {
     if (!enabled) return true;

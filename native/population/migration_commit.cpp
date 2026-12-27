@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include "migration_commit.hpp"
+#include "../scheduling/session_reset.hpp"
 
 namespace v3::migration_commit {
 namespace {
@@ -69,6 +70,7 @@ std::atomic<unsigned long long> moves_fast{};
 std::atomic<unsigned long long> ef070_fast{};
 
 thread_local MarketCache tls_cache{};
+thread_local std::uint64_t tls_session = 1;
 thread_local bool tls_in_ecae0 = false;
 thread_local bool tls_in_ef070 = false;
 
@@ -206,6 +208,14 @@ int WINAPI on_market_walk(void* country, void** wrap_pp) {
         return orig_market_walk(country, wrap_pp);
     }
 
+    if (session_reset::changed(tls_session)) {
+        // begin_market invalidates the lookup tables without freeing scratch capacity.
+        tls_cache.emig_pops.clear();
+        tls_cache.culture_targets.clear();
+        tls_cache.sorted_dsts.clear();
+        tls_cache.dst_shares_scratch.clear();
+        tls_cache.sort_scratch.clear();
+    }
     struct MarketScopeGuard {
         MarketCache& mc;
         explicit MarketScopeGuard(MarketCache& c) : mc(c) { mc.begin_market(); }
@@ -217,7 +227,7 @@ int WINAPI on_market_walk(void* country, void** wrap_pp) {
 
 void WINAPI on_state_commit(const unsigned char* src_state, unsigned char* ctx,
                             unsigned char* out_vec) {
-    if (!image || !tls_cache.active || tls_in_ecae0 ||
+    if (!image || !tls_cache.active || tls_in_ecae0 || tls_session != session_reset::generation() ||
         __atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE) != 0 ||
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) - image_base != rva_state_commit_ret ||
         !src_state || !ctx || !out_vec) {
@@ -256,7 +266,7 @@ void WINAPI on_calc_shares(const unsigned char* culture, const unsigned char* sr
                            std::int64_t rem_emig, const unsigned char* dst_vec,
                            const unsigned char* accept_map, std::int64_t* total_out,
                            unsigned char* dst_shares) {
-    if (!image || !tls_cache.active || tls_in_ef070 ||
+    if (!image || !tls_cache.active || tls_in_ef070 || tls_session != session_reset::generation() ||
         __atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE) != 0 ||
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) - image_base != rva_calc_shares_ret) {
         orig_calc_shares(culture, src_state, rem_emig, dst_vec, accept_map, total_out, dst_shares);

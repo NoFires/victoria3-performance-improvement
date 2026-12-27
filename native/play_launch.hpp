@@ -14,9 +14,9 @@ inline constexpr wchar_t kSteamAppId[] = L"529340";
 inline constexpr std::int64_t kArmedWindowSec = 900;  // 15 minutes
 
 enum class LaunchMode {
-    Launcher,  // Default: launch Victoria 3\launcher\dowser.exe (fallback steam://rungameid/529340)
+    Steam,     // Default (--steam): launch original Steam URI steam://rungameid/529340
     Direct,    // --direct / --quick: launch victoria3.exe directly
-    Steam,     // --steam: launch steam://rungameid/529340
+    Launcher,  // --launcher / --dowser: launch Victoria 3\launcher\dowser.exe directly
 };
 
 enum class PostDowserAction {
@@ -39,9 +39,14 @@ constexpr bool is_smart_app_control_error(std::uint32_t win32_err) noexcept {
 }
 
 struct ParsedArgs {
-    LaunchMode mode = LaunchMode::Launcher;
+    LaunchMode mode = LaunchMode::Steam;
     std::wstring passthrough_args;
 };
+
+inline bool needs_argument_fallback(const ParsedArgs& args, bool dowser_present) noexcept {
+    return !args.passthrough_args.empty() &&
+           (args.mode == LaunchMode::Steam || (args.mode == LaunchMode::Launcher && !dowser_present));
+}
 
 struct LaunchPaths {
     std::filesystem::path play_exe;
@@ -72,10 +77,14 @@ inline bool is_victoria3_basename(std::wstring_view name) noexcept {
 }
 
 // Parses Play.exe command-line arguments:
-// - Recognizes unquoted --direct / -direct / --quick / -quick (Direct) and --steam / -steam (Steam).
-// - Strips recognized mode flags while preserving all remaining arguments verbatim (including quotes).
+// - No arguments or --steam / -steam selects LaunchMode::Steam.
+// - Without a mode flag, forward game arguments through dowser as before.
+// - --direct / -direct / --quick / -quick selects LaunchMode::Direct.
+// - --launcher / -launcher / --dowser / -dowser selects LaunchMode::Launcher.
+// - Strips recognized unquoted mode flags while preserving all remaining arguments verbatim.
 inline ParsedArgs parse_launch_args(std::wstring_view raw_args) {
     ParsedArgs out{};
+    bool explicit_steam = false;
     const std::size_t len = raw_args.size();
     std::size_t i = 0;
     while (i < len) {
@@ -120,13 +129,21 @@ inline ParsedArgs parse_launch_args(std::wstring_view raw_args) {
                 continue;
             }
             if (ascii_iequals(tok, L"--steam") || ascii_iequals(tok, L"-steam")) {
+                explicit_steam = true;
                 out.mode = LaunchMode::Steam;
+                continue;
+            }
+            if (ascii_iequals(tok, L"--launcher") || ascii_iequals(tok, L"-launcher") ||
+                ascii_iequals(tok, L"--dowser") || ascii_iequals(tok, L"-dowser")) {
+                out.mode = LaunchMode::Launcher;
                 continue;
             }
         }
         if (!out.passthrough_args.empty()) out.passthrough_args.push_back(L' ');
         out.passthrough_args.append(tok);
     }
+    if (out.mode == LaunchMode::Steam && !explicit_steam && !out.passthrough_args.empty())
+        out.mode = LaunchMode::Launcher;
     return out;
 }
 

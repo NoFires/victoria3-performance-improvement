@@ -69,6 +69,19 @@ inline std::int64_t fixed_mul_100k(std::int64_t a, std::int64_t b) noexcept {
         static_cast<std::uint64_t>(rem_prod / kFixedScale) + uq * ulo);
 }
 
+inline std::int64_t price_product(std::int64_t diff, std::int16_t base_price) noexcept {
+#ifdef V3_PROFILE
+    // 0x1043404..0x10434a1 scales an integer price by 100000. In the split path
+    // either its remainder is zero or the remainder product is <= 99999*32767*100000.
+    const auto price = static_cast<std::uint64_t>(base_price > 0 ? base_price : 1);
+    return static_cast<std::int64_t>(static_cast<std::uint64_t>(diff) * price);
+#else
+    const std::int64_t price_scale =
+        (base_price > 0) ? (static_cast<std::int64_t>(base_price) * kFixedScale) : kFixedScale;
+    return (diff == 0) ? 0LL : fixed_mul_100k(diff, price_scale);
+#endif
+}
+
 // Exact bit-for-bit replica of Paradox CFixedPoint divide-by-100k-scaled
 // verified at 0x104333a..0x1043401, 0x1043852..0x1043926, and 0x10439eb..0x1043ab7.
 inline std::int64_t fixed_div_100k(std::int64_t num, std::int64_t den) noexcept {
@@ -267,8 +280,6 @@ inline bool eval_10434d0_fast(NeedDeltaOut* out,
         }
         const std::int32_t g = load_pod<std::int32_t>(sub_good + 0x10);
         const std::int16_t base_price = load_pod<std::int16_t>(sub_good + 0x44);
-        const std::int64_t price_scale =
-            (base_price > 0) ? (static_cast<std::int64_t>(base_price) * kFixedScale) : kFixedScale;
 
         std::int64_t orig_w = 0;
         std::int64_t new_w = 0;
@@ -279,8 +290,7 @@ inline bool eval_10434d0_fast(NeedDeltaOut* out,
                 (state_v == 0 && global_div != 0) ? 0LL : fixed_div_100k(state_v, global_div);
             const std::int64_t diff_orig = static_cast<std::int64_t>(
                 static_cast<std::uint64_t>(orig_v) - static_cast<std::uint64_t>(state_term));
-            const std::int64_t prod_orig =
-                (diff_orig == 0) ? 0LL : fixed_mul_100k(diff_orig, price_scale);
+            const std::int64_t prod_orig = price_product(diff_orig, base_price);
             orig_w = (prod_orig > 0) ? prod_orig : 0LL;
 
             if (delta_nonempty && delta_view.has_bit(g)) {
@@ -290,8 +300,7 @@ inline bool eval_10434d0_fast(NeedDeltaOut* out,
                         static_cast<std::uint64_t>(orig_v) + static_cast<std::uint64_t>(dv));
                     const std::int64_t diff_new = static_cast<std::int64_t>(
                         static_cast<std::uint64_t>(new_v) - static_cast<std::uint64_t>(state_term));
-                    const std::int64_t prod_new =
-                        (diff_new == 0) ? 0LL : fixed_mul_100k(diff_new, price_scale);
+                    const std::int64_t prod_new = price_product(diff_new, base_price);
                     new_w = (prod_new > 0) ? prod_new : 0LL;
                     if (new_w != orig_w) {
                         any_changed = true;
@@ -307,7 +316,7 @@ inline bool eval_10434d0_fast(NeedDeltaOut* out,
                 (global_div != 0) ? 0LL : fixed_div_100k(0LL, global_div);
             const std::int64_t diff = static_cast<std::int64_t>(
                 0ULL - static_cast<std::uint64_t>(state_term));
-            const std::int64_t prod = (diff == 0) ? 0LL : fixed_mul_100k(diff, price_scale);
+            const std::int64_t prod = price_product(diff, base_price);
             orig_w = (prod > 0) ? prod : 0LL;
             new_w = orig_w;
         }

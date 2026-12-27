@@ -1017,6 +1017,33 @@ void run_differential_scenario(std::uint32_t salt) {
     // - pop_can_migrate called ONCE per pop (not per dst)!
     assert(fast_pm < ref_pm);
 
+    // Strict source threshold, equal scores, equal IDs and a warm market cache.
+    {
+        MockState same_id(20, 2, 400000 + salt * 10, 5000, 1002);
+        w.state_by_ptr[same_id.raw] = &same_id;
+        const unsigned char* rows[] = {s5.raw, s3.raw, s2.raw, s1.raw, same_id.raw};
+        NativeVec dst{rows, 5, 5, &w.alloc};
+        MarketCache mc;
+        mc.begin_market();
+        const auto before = w.mult_calls;
+        const auto env = w.make_env();
+        std::int64_t total{};
+        auto compute = [&](const MockState& src) {
+            assert(compute_ef070_into_vec(env, mc, cu1.raw, src.raw, 500,
+                reinterpret_cast<const unsigned char*>(&dst), accept_map.bytes, total, mc.dst_shares_scratch));
+            assert(w.mult_calls == before + 4);
+            assert(mc.sorted_dsts.size() == mc.dst_shares_scratch.size());
+        };
+        compute(s1);
+        const auto& shares = mc.dst_shares_scratch;
+        assert(shares.size() == 3 && shares[0].dst == s2.raw &&
+               shares[1].dst == same_id.raw && shares[2].dst == s3.raw);
+        compute(s2);
+        assert(shares.empty() && total == 0);
+        mc.end_market();
+        w.state_by_ptr.erase(same_id.raw);
+    }
+
     // Standalone 0x14ef070 test with inline allocator growth (>13 dsts) + leak check!
     {
         std::vector<MockState> many_dsts;

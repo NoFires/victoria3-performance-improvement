@@ -2,11 +2,11 @@
 
 [简体中文](../TROUBLESHOOTING.md) | **English** · [Home](../../README.en.md)
 
-For Victoria 3 1.15.3 on Steam (Windows x64). The log fields below apply to patch v0.4.2.
+For Victoria 3 1.15.3 on Steam (Windows x64). In `v0.4.3`, opening `Play.exe` without arguments requests launch through Steam. Use `--launcher` or `--dowser` to open the Paradox launcher directly.
 
 ## Check whether the patch is active
 
-1. Keep Steam running. Open `Victoria 3\binaries\V3Performance\Play.exe` and start the game from the launcher.
+1. Keep Steam running and open `Victoria 3\binaries\V3Performance\Play.exe`. If the launcher appears, start the game within 15 minutes.
 2. Open `Victoria 3\binaries\V3Performance\v3perf_error.log`. If the folder is read-only, check `%TEMP%\v3perf_error.log`.
 3. Use `timestamp_utc` to find this launch. **An entry containing both `stage=runtime` and `reason=session_active` confirms that the patch is running.** Neither `launch_attempt` nor `launch_result` alone confirms activation.
 
@@ -19,29 +19,31 @@ For the [optional plugin built from source](../../CONTRIBUTING.en.md), also look
 - Close the game. Download the Windows ZIP and `SHA256SUMS.txt` from the [same release](https://github.com/NoFires/victoria3-performance-improvement/releases). Open PowerShell in the download folder and substitute the actual filename below.
 
   ```powershell
-  Get-FileHash -Algorithm SHA256 -LiteralPath '.\V3Performance-v0.4.2-win64-v3-1.15.3.zip'
+  Get-FileHash -Algorithm SHA256 -LiteralPath '.\V3Performance-v0.4.3-win64-v3-1.15.3.zip'
   ```
 
 - Compare `Hash` with the line for **that ZIP filename** in the checksum file, ignoring case. If they differ, stop and download the archive again. Each DLL has its own checksum in the same file.
-- Check that `victoria3.exe`, `version.dll` and the `V3Performance\` folder sit directly inside `binaries\`. Do not overwrite another plugin's `version.dll`. See the [installation instructions](../../README.en.md) for the folder layout.
+- The standard archive contains six files. Check that `victoria3.exe`, `version.dll` and the `V3Performance\` folder sit directly inside `binaries\`. Do not overwrite another plugin's `version.dll`. See the [installation instructions](../../README.en.md) for the folder layout.
 
 ## Startup and loading errors
 
 | Symptom or log field | What to do |
 |---|---|
-| Launcher does not open or exits early | Keep Steam running. Open PowerShell in `V3Performance\` and run `.\Play.exe --direct`. This skips the launcher and uses your current mod playset. |
+| No game or launcher after a Steam request | `ok_steam_uri` only confirms Windows accepted the request. Check that the game is not already starting before trying `.\Play.exe --direct`. `.\Play.exe --launcher` opens the Paradox launcher directly. |
+| Game arguments are missing | Use direct launch, for example `.\Play.exe --direct -debug_mode`. Arguments without a mode flag go to `dowser.exe`. If you supply extra arguments with `--steam` or the requested launcher is missing, choose direct launch with those arguments or cancel. |
 | `exe_not_found` or `create_process_failed` | Extract the full archive. Check that `victoria3.exe` is one folder above `Play.exe` and that the game starts from Steam. |
 | `size_mismatch` or `sha256_mismatch` | The game executable differs from the supported build. Check the Steam branch, game version and plugins that modify the executable. |
 | `open_failed` or `hash_failed` | Check read permissions. Close the game and any programs holding the file open, then retry. |
 | `smart_app_control_blocked` or `0xc0e90002` | Review Protection History in Windows Security. Verify the download source and checksums. If the block persists, leave protection enabled and report the filename and error code. |
 | `dll_corrupt_or_blocked`, `load_v3performance_failed` or `missing_v3run_export` | Check `dll_name`, `dll_subreason` and `dll_win32_error` if present. Look for missing, quarantined or mixed-version files. Verify the archive and extract the entire matching release. |
 | `armed_token_invalid_or_expired` | Close the launcher, run `Play.exe` again and enter the game within 15 minutes. |
-| `write_armed_token_failed` or `steam_uri_launch_failed` | Check that the patch folder is writable and Steam is running. Try `.\Play.exe --direct`. |
+| `write_armed_token_failed` or `steam_uri_launch_failed` | Check that the patch folder is writable and Steam is running. Use the direct-launch option if offered. |
+| `armed_token_cleanup_failed` | A token may remain valid after a failed launch. Close the launcher and wait until more than 15 minutes have passed since token creation before testing with the patch off. |
 | `prepare_*`, `mh_*` or `v3start_tasks_failed` | Find the first failure for this launch. Check the game version and other DLL plugins. Include the failed module and surrounding log lines in your report. |
 
 ## In-game problems
 
-Keep the original save and test a copy. Use the same game version, mod playset and load order for both runs. To disable the patch, exit the game and launch directly from the Steam library. If you just opened the launcher through `Play.exe` without entering the game, close the launcher and wait for the one-time token to expire (15 minutes after creation).
+Keep the original save and test a copy. Use the same game version, mod playset and load order for both runs. To disable the patch, exit the game and launcher. Check that Steam launch options omit `Play.exe`, the game does not inherit `V3PERF_ACTIVE=1` and any unused token has expired. Start from the Steam library and check for a new `session_active` entry.
 
 | Symptom | What to check |
 |---|---|
