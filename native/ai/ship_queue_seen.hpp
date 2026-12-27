@@ -27,10 +27,11 @@ public:
     }
 
     [[nodiscard]] bool first(std::uint32_t id) noexcept {
-        std::size_t i = (id * 0x9e3779b9u) >> (32 - std::countr_zero(slots));
+        // Hash the dense low 24 bits first. An odd stride from the high byte visits every slot.
+        std::size_t i = (id * 0x9e377900u) >> (32 - std::countr_zero(slots));
         while (tags[i] == pass) {
             if (ids[i] == id) return false;
-            i = (i + 1) & (slots - 1);
+            i = (i + ((id >> 23) | 1u)) & (slots - 1);
         }
         ids[i] = id;
         tags[i] = pass;

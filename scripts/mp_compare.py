@@ -50,8 +50,9 @@ def game_hour(d):
 
 def timeline(folder, meta, role, info):
     raw = read(folder / 'logs/dedicated_server.log')
+    oos = r'OOS Detected|Out of sync|不同步|Finished Writing OOS'
     info['native_dump_finished'] = bool(re.search('Finished Writing OOS', raw, re.I))
-    info['native_oos'] = bool(re.search(r'OOS Detected|Out of sync|不同步', raw, re.I)) or info['native_dump_finished']
+    info['native_oos'] = bool(re.search(oos, raw, re.I))
     info['oos'] = True if info['native_oos'] else None
     info['disconnect'] = bool(re.search('Removing Human|disconnected|已断开', raw, re.I))
     if role == 'host':
@@ -66,7 +67,7 @@ def timeline(folder, meta, role, info):
     samples = [r for r in rows if not legacy or r.get('kind') == 'tick']
     times, ticks, stop, paused = {}, [], False, False
     for line in raw.splitlines():
-        if re.search('OOS Detected|Out of sync|不同步|Removing Human|disconnected|已断开', line, re.I):
+        if re.search(oos + '|Removing Human|disconnected|已断开', line, re.I):
             stop = True
         if m := re.search(r'Paused: (true|false)', line):
             paused = m[1] == 'true'
@@ -189,6 +190,7 @@ def diagnostics(parts, meta, role, info):
     if not parts or 'reason=session_exit\n' not in parts[-1]:
         issues.append('no_session_exit')
     role_samples, slow, slow_counts = [], {}, {}
+    first_diffs, categories = set(), set()
     expected = '2' if role == 'host' else '1'
     for s in parts:
         if 'reason=session_exit\n' not in s and 'reason=mp_snapshot\n' not in s:
@@ -229,7 +231,17 @@ def diagnostics(parts, meta, role, info):
                 'checks', 'equal', 'skipped', 'lost', 'first_tick', 'last_tick', 'first_hour', 'last_hour')}
             if checks is not None and equal is not None and checks != equal:
                 info['oos'] = True
-                info.setdefault('first_diff', {k: number(sync.get('first_diff_' + k)) for k in ('tick', 'hour')})
+                tick = number(sync.get('first_diff_tick'))
+                first_diffs.add((tick, number(sync.get('first_diff_hour'))))
+                # diag_mp reports the latest mismatch, diag_sync retains the first across resyncs.
+                if (tick is not None and number(mp.get('sync')) == tick and mp.get('dump') == '1'
+                        and checks - equal == 1 and mp.get('snapshot_ok') == '1' and sync.get('lost') == '0'
+                        and errors.get('oos_detail_lost') == '0' and mp.get('oos', '').startswith('1/')):
+                    detail = [line for line in lines if line.startswith('oos_diff:')]
+                    if len(detail) == 1 and re.fullmatch(r'oos_diff:(?: \[\d+:\w+\]){1,8}', detail[0]):
+                        pairs = tuple(re.findall(r'\[(\d+):(\w+)\]', detail[0]))
+                        if len(dict(pairs)) == len(pairs) == number(mp.get('mis')):
+                            categories.add(pairs)
             if sync.get('skipped') != '0' or sync.get('lost') != '0':
                 issues.append('missing_sync_samples')
         if '[diag_slow]' in diag:
@@ -253,6 +265,15 @@ def diagnostics(parts, meta, role, info):
             r.get('lost') != '0' or not number(r.get('n')) or r.get('role') != expected for r in slow.values())):
         issues.append('incomplete_slow_tasks')
     if role == 'client':
+        if len(first_diffs) == 1:
+            tick, hour = first_diffs.pop()
+            info['first_diff'] = dict(tick=tick, hour=hour)
+            if len(categories) == 1:
+                info['first_diff']['categories'] = dict(categories.pop())
+            elif categories:
+                issues.append('inconsistent_first_diff_categories')
+        elif first_diffs:
+            issues.append('inconsistent_first_diff')
         sync = info.get('sync', {})
         if not sync.get('checks') or sync['checks'] != sync.get('equal'):
             issues.append('no_clean_client_checks')

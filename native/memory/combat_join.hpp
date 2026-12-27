@@ -146,8 +146,7 @@ Q* calculate(const Api& api, Ptr unit, Q* output, const Range& left, const Range
              Ptr extra, int skip_battle) {
     using Unary = Ptr (*)(Ptr);
     const auto unit_type = read<Ptr>(unit+0x30);
-    const auto own = read<Ptr>(unit+0x40);
-    if (!unit_type || !own || (extra && !read<Ptr>(extra))) return nullptr;
+    if (!unit_type || (extra && !read<Ptr>(extra))) return nullptr;
     const auto type = read<Ptr>(unit_type+0xf0);
     const auto formation = api.template at<Unary>(0x80f450);
     const auto battle = api.template at<Unary>(0xaaeb40);
@@ -175,8 +174,10 @@ Q* calculate(const Api& api, Ptr unit, Q* output, const Range& left, const Range
     auto employer = building(unit+0x4c);
     if (!employer || !read<Ptr>(employer+0x260)) return nullptr;
     Held job(read<Ptr>(read<Ptr>(employer+0x260)+0x50), release);
+    // 0xa9d722 resolves the personal table after the employer lookup.
+    const auto own = read<Ptr>(unit+0x40);
+    if (!own || !army.value || !job.value || (!skip_battle && !combat.value)) return nullptr;
     const auto personal = read<Ptr>(own+0x50);
-    if (!army.value || !job.value || (!skip_battle && !combat.value)) return nullptr;
     fid = read<uint32_t>(unit+0x58);
     const auto leader = formation(reinterpret_cast<Ptr>(&fid));
     if (!leader) return nullptr;

@@ -37,6 +37,21 @@ class MPTests(unittest.TestCase):
         self.assertEqual(env['V3PERF_TEST_SCHEDULER'], '1')
         self.assertEqual(Path(env['V3PERF_TEST_TRACE']).parent, self.host)
 
+    def test_check_resync_never_requests_full_reload(self):
+        args = ['host', '--room', 'Test', '--new-game', '--mode', str(run.RESET)]
+        with patch.dict(os.environ, {'V3PERF_AUTO_RESYNC': '1'}):
+            self.assertNotIn('V3PERF_AUTO_RESYNC', run.child_env(run.parse(args), self.host))
+        for invalid in (args[:-1] + ['0'], ['client', '--mode', str(run.RESET)]):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                run.parse(invalid + ['--check-resync'])
+        opt = run.parse(args + ['--check-resync'])
+        with patch.dict(os.environ, {'V3PERF_AUTO_RESYNC': '1'}):
+            env = run.child_env(opt, self.host)
+        self.assertNotIn('V3PERF_AUTO_RESYNC', env)
+        self.assertEqual(env['V3PERF_CHECK_RESYNC'], '1')
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            run.parse(args + ['--auto-resync'])
+
     def test_control(self):
         a = run.parse(['client', '--mode', '0'])
         with patch.dict(os.environ, {'V3PERF_TASK_TEST': '1', 'V3PERF_TEST_TRACE': 'stale',
@@ -144,6 +159,22 @@ class MPTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 run.prepare(a, folder)
             self.assertEqual((trace / 'sample').read_bytes(), b'keep')
+
+    def test_pop_object_trace(self):
+        key = 'V3PERF_POP_OBJECT_TRACE'
+        args = ['client', '--mode', str(run.RESET)]
+        with patch.dict(os.environ, {key: '60259056,159'}):
+            self.assertNotIn(key, run.child_env(run.parse(args), self.client))
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            run.parse(args + ['--pop-object-trace', '60259056,159'])
+        args += ['--formation-trace', '--pop-object-trace']
+        for bad in ('0,0', '1,2', '60259056,4096', '4294967298,2', '6,-1', '6,1,2', '6,'):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                run.parse(args + [bad])
+        local = self.base.resolve() / '.local'
+        with patch.object(run.v3, 'LOCAL', local):
+            for item in ('60259056,159', '6,0', '12,4095'):
+                self.assertEqual(run.child_env(run.parse(args + [item]), local / 'mp/client')[key], item)
 
     def test_region_order_explicit_per_endpoint(self):
         key = 'V3PERF_REGION_ORDER'
@@ -546,6 +577,46 @@ class MPTests(unittest.TestCase):
             self.assertEqual(r[side]['counter_ms'], 3000)
             self.assertEqual(r[side]['mp_delta']['market_hits'], 3)
             self.assertEqual(len(r[side]['longest_ticks']), 1)
+
+    def test_first_diff_categories_survive_resync(self):
+        self.pair()
+        path = self.client / 'diagnostics.log'
+        raw = path.read_text().replace('equal=3', 'equal=2 first_diff_tick=0 first_diff_hour=unknown')
+        raw = raw.replace('oos=0/', 'oos=1/').replace('dump=0 sync=0 mis=0', 'dump=1 sync=0 mis=2')
+        raw = raw.replace('[diag_join]', 'oos_diff: [7:Pops] [8:Countries]\n[diag_join]')
+        before, after = raw.split('reason=session_exit')
+        later = before + 'reason=session_exit' + after.replace('dump=1 sync=0 mis=2', 'dump=2 sync=0 mis=1').replace(
+            '[7:Pops] [8:Countries]', '[55:MilitaryFormations]')
+        for sample in (raw, later):
+            path.write_text(sample)
+            first = report.compare(self.host, self.client)['client']['first_diff']
+            self.assertEqual(first['categories'], {'7': 'Pops', '8': 'Countries'})
+        for bad, replacement in ((' sync=0', ' sync=1'), ('mis=2', 'mis=3'), ('snapshot_ok=1', 'snapshot_ok=0'),
+                                 ('oos_detail_lost=0', 'oos_detail_lost=1'), (' [8:Countries]', ''),
+                                 (' [8:Countries]', ' [7:States]')):
+            path.write_text(later.replace(bad, replacement, 1))
+            self.assertNotIn('categories', report.compare(self.host, self.client)['client']['first_diff'])
+        path.write_text(raw.replace('Countries', 'States', 1))
+        client = report.compare(self.host, self.client)['client']
+        self.assertIn('inconsistent_first_diff_categories', client['issues'])
+        self.assertNotIn('categories', client['first_diff'])
+
+    def test_inconsistent_first_diff_hour(self):
+        self.pair()
+        path = self.client / 'diagnostics.log'
+        raw = path.read_text().replace('equal=3', 'equal=2 first_diff_tick=1 first_diff_hour=60444012')
+        path.write_text(raw.replace('60444012', '60444018', 1))
+        r = report.compare(self.host, self.client)
+        self.assertEqual((r['status'], r['intervals']), ('oos', 0))
+        self.assertIn('inconsistent_first_diff', r['client']['issues'])
+
+    def test_dump_alone_ends_raw_window(self):
+        self.pair()
+        path = self.host / 'logs/dedicated_server.log'
+        tick = 'Processing Tick: 1900.1.1.18'
+        path.write_text(path.read_text().replace(tick, 'Finished Writing OOS Dumps\n' + tick))
+        r = report.compare(self.host, self.client)
+        self.assertEqual((r['status'], r['raw_intervals'], r['intervals']), ('oos', 1, 0))
 
     def test_sync_and_dump(self):
         self.pair()

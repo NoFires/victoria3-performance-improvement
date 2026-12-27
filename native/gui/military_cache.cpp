@@ -60,13 +60,17 @@ void WINAPI on_sel_refresh(void* self) {
     orig_sel_refresh(self);
 }
 
+UiLogic query_owner() noexcept {
+    return __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0 &&
+        __atomic_load_n(reinterpret_cast<const int32_t*>(image + 0x54658c8), __ATOMIC_ACQUIRE)
+        ? live_logic(image) : UiLogic{};
+}
+
 template<uint8_t Mode>
 int32_t WINAPI on_query(const unsigned char* formation) {
     QueryFn fn = orig_query[Mode];
     if (!formation) return fn(formation);
-    const UiLogic owner = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0 &&
-        __atomic_load_n(reinterpret_cast<const int32_t*>(image + 0x54658c8), __ATOMIC_ACQUIRE)
-        ? live_logic(image) : UiLogic{};
+    const UiLogic owner = query_owner();
     if (session_reset::changed(tl_session) || tl_owner != owner) {
         tl_cache.clear();
         tl_owner = owner;
@@ -88,12 +92,12 @@ int32_t WINAPI on_query(const unsigned char* formation) {
     }
     misses.fetch_add(1, std::memory_order_relaxed);
     const int32_t res = fn(formation);
-    if (sel_epoch.load(std::memory_order_acquire) == se &&
-        v3::pace::command_epoch() == ce &&
-        session == session_reset::generation() && tl_owner == owner &&
-        __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0 &&
-        live_logic(image) == owner &&
-        load<uint32_t>(logic + 0x114) == logic_ver) {
+    if (sel_epoch.load(std::memory_order_acquire) != se || v3::pace::command_epoch() != ce) return res;
+    if (session != session_reset::generation() || tl_owner != owner || query_owner() != owner) {
+        tl_owner = {};
+        return res;
+    }
+    if (load<uint32_t>(logic + 0x114) == logic_ver) {
         tl_cache.store(fptr, fid, Mode, logic_ver, ce, se, res);
     }
     return res;

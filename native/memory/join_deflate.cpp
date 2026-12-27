@@ -4,7 +4,9 @@
 #include <MinHook.h>
 #include <atomic>
 #include <iterator>
+#include <memory>
 #include "join_deflate.hpp"
+#include "../population/migration_commit.hpp"
 #ifdef V3_PROFILE
 #include <wincrypt.h>
 #include "save_capacity.hpp"
@@ -40,10 +42,18 @@ Stage save_stage, pack_stage, zip_stage, sha_stage;
 combat_join::Eval orig_combat;
 combat_join::Primary orig_primary;
 std::atomic<uint64_t> combat_main{}, combat_other{}, combat_fallback{}, combat_cold{};
+struct StateList { const unsigned* ids; int capacity, size; };
+static_assert(offsetof(StateList, size) == 12);
+using States = const StateList* (WINAPI*)(const Byte*, const void*);
+States orig_states;
 struct Rebuild {
     static inline thread_local Rebuild* current{};
     Rebuild* outer = current;
     uint64_t gen{}, main{}, other{}, fallback{}, cold{};
+    uint64_t resync{};
+    unsigned small[16];
+    std::unique_ptr<unsigned[]> storage;
+    StateList view{};
     bool busy{};
     Rebuild() noexcept { current = this; }
     ~Rebuild() noexcept {
@@ -58,6 +68,61 @@ struct Rebuild {
 
 uint8_t role() noexcept {
     return __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
+}
+
+// A resync also issues a hotjoin command. Keep its rebuild on the original combat path.
+bool ordinary_join(uint64_t gen, Rebuild* frame = nullptr) noexcept {
+    using namespace session_reset;
+    const auto previous = history[(gen-1) % history_size].load(std::memory_order_acquire);
+    if (!previous || (previous >> 40) != gen-1) return false;
+    if (static_cast<Reset>(previous) != Reset::resync) return true;
+    if (frame) frame->resync = gen;
+    return false;
+}
+
+// Only the travel rebuild at 0xcbae92 consumes this view. It takes [0] and [12]
+// immediately and walks the IDs synchronously. Never change the manager's vector.
+const StateList* travel_view(const Byte* mgr, const StateList* list, const void* caller) noexcept {
+    using namespace migration_commit;
+    if (caller != image+0xcbae92 || !mgr || !list) return list;
+    auto* f = Rebuild::current;
+    if (!f || !f->resync || role() != 2 || f->resync != session_reset::generation() ||
+        !on_command_thread(f->resync, GetCurrentThreadId())) return list;
+    const auto app = load_u<const Byte*>(image+0x5c70d70);
+    const auto db = load_u<const Byte*>(image+rva_states_tbl);
+    const auto sentinel = load_u<const Byte*>(image+rva_null_state);
+    if (!app || load_u<int>(image+0x54658c8) != 2 ||
+        load_u<DWORD>(app+0x5d8) != GetCurrentThreadId() || load_u<int>(app+0x5dc) <= 0 ||
+        db != mgr+16 || !load_u<const void*>(db+0x20) || !sentinel ||
+        !list->ids || list->size <= 0 || list->size > list->capacity) return list;
+    auto* ids = f->small;
+    int kept = 0;
+    for (int i = 0; i < list->size; ++i) {
+        const auto id = list->ids[i];
+        if (lookup_id_table(db,id,sentinel) == sentinel) {
+            if (kept == i) {
+                if (static_cast<size_t>(list->size) > std::size(f->small)) {
+                    if (list->size > f->view.capacity) {
+                        f->storage.reset(new (std::nothrow) unsigned[list->size]);
+                        if (!f->storage) { f->view = {}; return list; }
+                    }
+                    ids = f->storage.get();
+                }
+                std::memcpy(ids, list->ids, i*sizeof(unsigned));
+            }
+        } else {
+            if (kept != i) ids[kept] = id;
+            ++kept;
+        }
+    }
+    if (kept == list->size) return list;
+    f->view = {ids, list->size, kept};
+    return &f->view;
+}
+
+const StateList* WINAPI on_states(const Byte* mgr, const void* region) {
+    const auto* list = orig_states(mgr,region);
+    return travel_view(mgr, list, __builtin_return_address(0));
 }
 
 #ifdef V3_PROFILE
@@ -76,7 +141,8 @@ void WINAPI on_h_phase(void* self) {
     const auto tid = GetCurrentThreadId();
     if (!on_command_thread(gen, tid)) return original(self);
     if constexpr (Return == 0xf9cd2d)
-        if (!rebuild.outer && mp_unlock::enabled(mp_unlock::kUnlockJoinCombat)) rebuild.gen = gen;
+        if (!rebuild.outer && ordinary_join(gen, &rebuild) && mp_unlock::enabled(mp_unlock::kUnlockJoinCombat))
+            rebuild.gen = gen;
     struct Timer {
         uint64_t gen, start;
         uint32_t tid;
@@ -96,7 +162,7 @@ void WINAPI on_rebuild(void* self) {
     const auto ret = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - reinterpret_cast<uintptr_t>(image);
     if (!rebuild.outer && self && ret == 0xf9cd2d && role() == 2) {
         const auto gen = session_reset::generation();
-        if (on_command_thread(gen, GetCurrentThreadId())) rebuild.gen = gen;
+        if (on_command_thread(gen, GetCurrentThreadId()) && ordinary_join(gen, &rebuild)) rebuild.gen = gen;
     }
     orig_rebuild(self);
 }
@@ -406,16 +472,20 @@ bool prepare(Byte* base) {
         if (std::memcmp(base + h.rva, h.bytes, 24)) return false;
     for (const auto& h : h_sites)
         if (std::memcmp(base + h.rva, h.bytes, 24)) return false;
+    for (const auto& h : travel_sites)
+        if (std::memcmp(base + h.rva, h.bytes, 24)) return false;
     const bool combat = mp_unlock::enabled(mp_unlock::kUnlockJoinCombat);
     if (combat && !combat_join::verified(base)) return false;
     image = base;
     void* const detours[] = {reinterpret_cast<void*>(on_save), reinterpret_cast<void*>(on_pack),
                              reinterpret_cast<void*>(on_zip),
                              reinterpret_cast<void*>(on_h_phase<0xf9cd2d, orig_rebuild, h_rebuild>),
-                             reinterpret_cast<void*>(on_h_phase<0x2dddaa2, orig_local, h_local>)};
+                             reinterpret_cast<void*>(on_h_phase<0x2dddaa2, orig_local, h_local>),
+                             reinterpret_cast<void*>(on_states)};
     void** const originals[] = {reinterpret_cast<void**>(&orig_save), reinterpret_cast<void**>(&orig_pack),
                                 reinterpret_cast<void**>(&orig_zip),
-                                reinterpret_cast<void**>(&orig_rebuild), reinterpret_cast<void**>(&orig_local)};
+                                reinterpret_cast<void**>(&orig_rebuild), reinterpret_cast<void**>(&orig_local),
+                                reinterpret_cast<void**>(&orig_states)};
     static_assert(std::size(hooks) == std::size(detours) && std::size(hooks) == std::size(originals));
     auto rollback = [&](size_t count) {
         for (size_t i = 0; i < count; ++i) {
@@ -434,12 +504,20 @@ bool prepare(Byte* base) {
 #else
 bool prepare_rebuild(Byte* base) {
     if (!base || std::memcmp(base + rebuild_hook.rva, rebuild_hook.bytes, 24) ||
+        std::memcmp(base + states_hook.rva, states_hook.bytes, 24) ||
         std::memcmp(base + rebuild_site.rva, rebuild_site.bytes, 24) ||
         !combat_join::verified(base)) return false;
+    for (const auto& h : travel_sites)
+        if (std::memcmp(base + h.rva, h.bytes, 24)) return false;
     image = base;
     if (MH_CreateHook(base + rebuild_hook.rva, reinterpret_cast<void*>(on_rebuild),
                       reinterpret_cast<void**>(&orig_rebuild)) != MH_OK) return false;
-    if (install_combat(base)) return true;
+    if (MH_CreateHook(base + states_hook.rva, reinterpret_cast<void*>(on_states),
+                      reinterpret_cast<void**>(&orig_states)) == MH_OK) {
+        if (install_combat(base)) return true;
+        MH_RemoveHook(base + states_hook.rva);
+        orig_states = nullptr;
+    }
     MH_RemoveHook(base + rebuild_hook.rva);
     orig_rebuild = nullptr;
     return false;

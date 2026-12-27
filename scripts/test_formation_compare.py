@@ -48,6 +48,110 @@ class FormationCompareTests(unittest.TestCase):
     def compare(self, **kw):
         return fc.compare(self.root, self.root, **kw)
 
+    def test_pop_blocks(self):
+        for side in (1, 2):
+            for seq in (1, 2):
+                self.add(side, 24*seq, seq)
+                p = self.root / f"pops-{side}-{seq:04d}.bin"
+                value = 44 if seq == 1 else 44 + side
+                p.write_bytes(fc.HEADER.pack(0x31505056, side, 24*seq, seq, 1, 2, value, 1, 0)
+                              + bytes(8) + fc.POP_BLOCK.pack(1, value))
+        result = self.compare()["pops"]
+        self.assertEqual(result["equal_prefix"], 1)
+        self.assertEqual(result["first_observed"],
+                         dict(logic_hour=48, blocks=[1], category_differs=True))
+        data = p.read_bytes()
+        for bad in (data[:-1], data + b'x', data[:40] + fc.POP_BLOCK.pack(0, 1) + data[48:],
+                    data[:36] + bytes([1]) + data[37:], data[:16] + bytes(8) + data[24:]):
+            p.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                self.compare()
+        p.unlink()
+        with self.assertRaises(ValueError):
+            self.compare()
+        (self.root / "pops-1-0002.bin").unlink()
+        with self.assertRaises(ValueError):
+            self.compare()
+
+    def test_population_object_binding(self):
+        for side in (1, 2):
+            self.add(side, 24)
+            endpoint = 42 + side
+            contents = [(0, 1, 3), (0, 2, 4), (2, 0, 8), (2, 0x5afb, endpoint),
+                        (2, 0x4eed, endpoint), (2, 0x5d65, endpoint), (2, 0x5af2, endpoint), (2, 2, endpoint)]
+            pops = fc.HEADER.pack(0x31505056, side, 24, 1, 1, 1, endpoint, 1, 0)
+            (self.root / f"pops-{side}-0001.bin").write_bytes(pops + fc.POP_BLOCK.pack(1, endpoint))
+            header = fc.OBJECTS.pack(0x314f5056, side, 24, 1, 1, len(contents), 0, endpoint, 0, 7)
+            payload = b"".join(fc.ROW.pack(*row) for row in contents)
+            path = self.root / f"objects-{side}-0001.bin"
+            path.write_bytes(header + payload)
+        self.assertEqual(self.compare()["pops"]["object"],
+                         dict(logic_hour=24, block=0, slot=2, field="0x5afb"))
+        for bad in (header + payload[:-1], header[:-8] + bytes(8) + payload,
+                    header + payload[:-4] + bytes(4), header + payload[12:24] + payload[12:]):
+            path.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                self.compare()
+
+    def test_population_object_common_prefix(self):
+        def write(side, first=8, tail=10, identity=7, last=900, omit=False, extra=(), live=False):
+            self.add(side, 24)
+            fields = [(0, 3), (0xe1, first), (0x5afb, 9), (0x27dd, 9)]
+            if not omit:
+                fields.append((0x330b, 10))
+            fields.extend(extra)
+            fields.extend((t, tail) for t in (0x27e3, 0x4eed, 0x5d65, 0x5af2, 2))
+            rows = [(846, *f) for f in fields]
+            rows += [(last, *f) for f in fields] if live else [(last, 1, tail), (last, 2, tail)]
+            pops = fc.HEADER.pack(0x31505056, side, 24, 1, 1, 1, tail, 1, 0)
+            (self.root / f"pops-{side}-0001.bin").write_bytes(pops + fc.POP_BLOCK.pack(1, tail))
+            header = fc.OBJECTS.pack(0x314f5056, side, 24, 1, 1, len(rows), 0, tail, 0, identity)
+            (self.root / f"objects-{side}-0001.bin").write_bytes(
+                header + b"".join(fc.ROW.pack(*row) for row in rows))
+
+        write(2)
+        write(1)
+        self.assertEqual(self.compare()["pops"]["object"], dict(logic_hour=24, block=0, equal=True))
+        shape = dict(slot=846, host_token="0x330b", client_token="0x27e3")
+        write(1, first=7, omit=True)
+        self.assertEqual(self.compare()["pops"]["object"],
+                         dict(logic_hour=24, block=0, slot=846, field="0xe1", shape_mismatch=shape))
+        write(1, tail=11, omit=True)
+        self.assertEqual(self.compare()["pops"]["object"],
+                         dict(logic_hour=24, block=0, slot=846, boundary="order_or_presence", shape_mismatch=shape))
+        for bad in (dict(identity=8), dict(last=901), dict(live=True),
+                    dict(extra=[(0x2fd5, 9)]), dict(extra=[(0x1234, 9)])):
+            write(1, first=7, omit=True, **bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.compare()
+
+    def test_tick_counts_match_hour_and_tick_across_chunks(self):
+        host, client = self.root / "host", self.root / "client"
+        host.mkdir()
+        client.mkdir()
+        for role, folder in ((1, client), (2, host)):
+            path = self.add(role, 102, generation=role)
+            path.rename(folder / path.name)
+            for i in range(3):
+                row = fc.TICK.pack(role, 102+6*i, role, 7+i, 80, 40+i*role, 78, 7, i)
+                (folder / f"tick-counts-{i:04d}.bin").write_bytes(row)
+        result = fc.compare(host, client)["tick_counts"]
+        with self.assertRaisesRegex(ValueError, "generation"):
+            fc.compare_ticks(host, client, 8, 9)
+        self.assertEqual(result["equal_prefix"], 1)
+        self.assertEqual(result["first_observed"], dict(logic_hour=108, tick=8, client_minus_host={"seed_count": -1}))
+        last = client / "tick-counts-0002.bin"
+        for row in (b"", b"short", fc.TICK.pack(1,114,2,9,80,42,78,7,2),
+                    fc.TICK.pack(1,114,1,10,80,42,78,7,2), fc.TICK.pack(1,114,1,9,80,42,78,7,1)):
+            last.write_bytes(row)
+            with self.assertRaises(ValueError):
+                fc.compare_ticks(host, client, 2, 1)
+        last.unlink()
+        self.assertEqual(fc.compare_ticks(host, client, 2, 1)["aligned_ticks"], 2)
+        (client / "tick-counts-0000.bin").unlink()
+        with self.assertRaises(ValueError):
+            fc.compare_ticks(host, client, 2, 1)
+
     def test_aligns_by_logic_hour_not_sequence_or_generation(self):
         self.add(2, 100)
         self.add(2, 172, seq=2)

@@ -71,6 +71,9 @@ if ($LASTEXITCODE -ne 0) { throw "Combat join test failed" }
 Build-Target native/diag/region_order_test.cpp @traceFlags -I "$mh\include" -o .local/region_order_test.exe
 & .local\region_order_test.exe
 if ($LASTEXITCODE -ne 0) { throw "Region order test failed" }
+Build-Target native/diag/auto_resync_test.cpp @traceFlags -o .local/auto_resync_test.exe
+& .local\auto_resync_test.exe
+if ($LASTEXITCODE -ne 0) { throw "Auto resync test failed" }
 Build-Target native/scheduling/session_reset_test.cpp native/scheduling/session_reset.cpp @traceFlags -I "$mh\include" -o .local/session_reset_test.exe
 & .local\session_reset_test.exe
 if ($LASTEXITCODE -ne 0) { throw "Session reset test failed" }
@@ -104,7 +107,7 @@ Build-Target native/scheduling/queue_test.cpp @traceFlags -o .local/queue_test.e
 Build-Target native/scheduling/pace_test.cpp @traceFlags -o .local/pace_test.exe
 Build-Target native/map/diorama_opt_test.cpp -o .local/diorama_opt_test.exe
 Build-Target native/map/marker_diff_test.cpp -o .local/marker_diff_test.exe
-Build-Target native/gui/military_cache_test.cpp -o .local/military_cache_test.exe
+Build-Target native/gui/military_cache_test.cpp @traceFlags -I "$mh\include" -o .local/military_cache_test.exe
 Build-Target native/gui/gui_update_fast_test.cpp -o .local/gui_update_fast_test.exe
 Build-Target native/ai/fast_paths_test.cpp -o .local/ai_fast_test.exe
 Build-Target native/ai/astar_fast_test.cpp -o .local/astar_fast_test.exe

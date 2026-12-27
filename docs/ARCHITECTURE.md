@@ -78,6 +78,8 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 
 ---
 
+调度集成测试会临时将测试进程限制到一个逻辑处理器，再恢复原掩码。允许掩码的最低位可能对应已停驻的处理器，调度器会跳过它。测试先只启动一个工作线程，用调度器给它分配的提示选取单核掩码，并检查该提示在原掩码内。停止探测后，把两个线程的初始提示设为同一处理器。收窄、恢复掩码时，工作线程保持可运行。每个阶段每隔 25 毫秒采样一次，达到预期分配数即停止，重试上限为 3 秒。停驻状态始终不允许双核分配时，多核断言仍会失败，应核对采样时的停驻状态和线程掩码。测试结束时还会检查两个线程的初始提示是否恢复。
+
 ## 2. 特性位完整清单（`native/scheduling/features.hpp`）
 
 `v3::feature::player = 3816307413915568132ULL` 仍选择原有 **27 项生产特性**。`v0.4.3` 正式包在 `mode == feature::player` 时自动安装下列三项优化，不占新位。普通 `Play.exe` 启动和使用相同掩码的 Release 基准都适用。历史五档成绩只覆盖当时的组合。
@@ -202,7 +204,7 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 | 地图与 GUI | `diorama_opt_test`, `marker_diff_test`, `military_cache_test`, `gui_update_fast_test` | 4 | 近景 0 帧恢复、标记差量、2048 槽 TLS 军事缓存失效、UI 控件树跳帧与 `0x4bc` 邮戳保护 |
 | AI 与寻路 | `ai_fast_test`, `astar_fast_test`, `supply_astar_fast_test`, `ship_queue_batch_fast_test` | 4 | 造船刷新作用域、跨代失效、重复编号和预算边界、定点 `isqrt` 逐位边界、A* 开放集与回退、补给双生 A* 与 `UpdateAI` 作用域缓存 |
 | 人口与迁移 | `pop_fast_test`, `pop_set_fast_test`, `cnpm_fast_test`, `growth_test`, `migration_test`, `migration_commit_test`, `population_test`, `pop_test` | 8 | 人口资质、IG/运动 `O(1)` 尾交换影子表、CNPM 归并确定性、迁移查找与提交缓存、离线人口模型核验 |
-| 经济与市场 | `state_trades_fast_test`, `market_delta_fast_test`, `queue_eval_fast_test` | 3 | 贸易按代失效 TLS 缓存、市场定点数溢出与裁剪、`0x08c60a0`/`0x09649b0` Robin-Hood 多投资方键隔离、`0x08f72b0` 全分支与 `QevDiagSnapshot` 契约 |
+| 经济与市场 | `state_trades_fast_test`, `market_delta_fast_test`, `queue_eval_fast_test` | 3 | 贸易按代失效 TLS 缓存、市场定点数溢出与裁剪、`0x08c60a0`/`0x09649b0` Robin-Hood 多投资方键隔离、本国两队列在同代索引重置后仍求和正确、政府队列超容量时回退、`0x08f72b0` 全分支与 `QevDiagSnapshot` 契约 |
 | 内存与存档 | `task_pool_test`, `save_capacity_test` | 2 | 任务对象池并发安全、存档缓冲预留策略 |
 | 会话重置 | `session_reset_test` | 1 | 入口签名拒绝、部分失败回滚、跨线程换代和异常展开 |
 | 进房与编队 | `combat_join_test`, `region_order_test` | 2 | 战斗单位修正的定点计算、区域成员与排序 |

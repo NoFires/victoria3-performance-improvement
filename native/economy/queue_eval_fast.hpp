@@ -1004,13 +1004,14 @@ inline bool try_eval_09649b0(const unsigned char* investor_rcx,
         // Branch A (0x09649f6..0x0964a2a): sum investor+0xba0 + investor+0xb28
         bool s1 = false;
         bool s2 = false;
-        if (!qindex.ensure_queue(inv_ep, q_ep, investor_rcx + 0xba0u, s1) ||
-            !qindex.ensure_queue(inv_ep, q_ep, investor_rcx + 0xb28u, s2)) {
-            return false;
-        }
+        const auto* priv = investor_rcx + 0xba0u;
+        const auto* govt = investor_rcx + 0xb28u;
+        if (!qindex.ensure_queue(inv_ep, q_ep, priv, s1)) return false;
+        // Building the second queue may reset the entire index, even in the same epoch.
+        const auto private_count = qindex.lookup_count(priv, state_id, btype_rdx);
+        if (!qindex.ensure_queue(inv_ep, q_ep, govt, s2)) return false;
         q_scans_out = (s1 ? 1u : 0u) + (s2 ? 1u : 0u);
-        out_count = qindex.lookup_count(investor_rcx + 0xba0u, state_id, btype_rdx) +
-                    qindex.lookup_count(investor_rcx + 0xb28u, state_id, btype_rdx);
+        out_count = private_count + qindex.lookup_count(govt, state_id, btype_rdx);
         return true;
     }
 
