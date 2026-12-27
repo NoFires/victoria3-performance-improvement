@@ -203,12 +203,16 @@ struct NeedDeltaOut {
 struct ScratchBuf {
     std::int64_t orig_w[kTlsScratchCap];
     std::int64_t new_w[kTlsScratchCap];
+#ifdef V3_PROFILE
+    std::uint64_t sparse[4]{}; // Unchanged, one change, multiple changes, fixed-clamp rows.
+#endif
 };
 
 // Pure zero-alloc exact replica of 0x10434d0(out, good, need, delta, orig, state_s).
 // Eliminates CGoodsMap copy + 0x148b030 merge + 2 heap arrays + 4*N 0x1489980 calls
 // + redundant 0x1043290 evals on untouched substitute goods.
 // Returns false on any guard failure so the caller falls back cleanly to orig_10434d0.
+template<bool Sparse = false>
 inline bool eval_10434d0_fast(NeedDeltaOut* out,
                               const unsigned char* good,
                               const unsigned char* need,
@@ -218,6 +222,9 @@ inline bool eval_10434d0_fast(NeedDeltaOut* out,
                               const unsigned char* goods_mgr,
                               std::int64_t global_div,
                               ScratchBuf* tls_scratch) noexcept {
+#ifndef V3_PROFILE
+    static_assert(!Sparse);
+#endif
     if (!out || !good || !need || !delta || !orig || !state_s || !goods_mgr) {
         return false;
     }
@@ -271,6 +278,9 @@ inline bool eval_10434d0_fast(NeedDeltaOut* out,
     std::uint64_t sum_orig_raw = 0;
     std::uint64_t sum_new_raw = 0;
     bool any_changed = false;
+    std::int32_t first_change = -1;
+    std::int64_t first_weight = 0;
+    std::int32_t dense_start = Sparse ? count : 0;
 
     for (std::int32_t j = 0; j < count; ++j) {
         const unsigned char* const entry = need_arr + static_cast<std::size_t>(j) * 0x28u;
@@ -303,6 +313,16 @@ inline bool eval_10434d0_fast(NeedDeltaOut* out,
                     const std::int64_t prod_new = price_product(diff_new, base_price);
                     new_w = (prod_new > 0) ? prod_new : 0LL;
                     if (new_w != orig_w) {
+                        if constexpr (Sparse) {
+                            sum_new_raw += static_cast<std::uint64_t>(new_w) - static_cast<std::uint64_t>(orig_w);
+                            // Keep one changed row inline. Only materialize the suffix from the second change.
+                            if (!any_changed) {
+                                first_change = j;
+                                first_weight = new_w;
+                            } else if (dense_start == count) {
+                                dense_start = j;
+                            }
+                        }
                         any_changed = true;
                     }
                 } else {
@@ -322,11 +342,17 @@ inline bool eval_10434d0_fast(NeedDeltaOut* out,
         }
 
         orig_buf[j] = orig_w;
-        new_buf[j] = new_w;
+        if (j >= dense_start) new_buf[j] = new_w;
         sum_orig_raw += static_cast<std::uint64_t>(orig_w);
-        sum_new_raw += static_cast<std::uint64_t>(new_w);
+        if constexpr (!Sparse) sum_new_raw += static_cast<std::uint64_t>(new_w);
     }
 
+    if constexpr (Sparse) {
+        sum_new_raw += sum_orig_raw;
+#ifdef V3_PROFILE
+        if (tls_scratch) ++tls_scratch->sparse[!any_changed ? 0 : (dense_start == count ? 1 : 2)];
+#endif
+    }
     const std::int64_t s_orig = static_cast<std::int64_t>(sum_orig_raw);
     const std::int64_t s_new = static_cast<std::int64_t>(sum_new_raw);
     out->target_orig_clamped = 0;
@@ -344,6 +370,13 @@ inline bool eval_10434d0_fast(NeedDeltaOut* out,
     std::uint64_t target_new_acc = 0;
     std::uint64_t sum_orig_acc = 0;
     std::uint64_t sum_new_acc = 0;
+    const auto fixed_clamp = [tls_scratch](std::int64_t lo, std::int64_t hi) {
+        if (!Sparse || lo != hi) return false;
+#ifdef V3_PROFILE
+        if (tls_scratch) ++tls_scratch->sparse[3];
+#endif
+        return true;
+    };
 
     if (!any_changed) {
         for (std::int32_t j = 0; j < count; ++j) {
@@ -356,7 +389,7 @@ inline bool eval_10434d0_fast(NeedDeltaOut* out,
             const std::int64_t lo_clamp = fixed_mul_100k(entry_weight, entry_min_frac);
             const std::int64_t hi_clamp = fixed_mul_100k(entry_weight, entry_max_frac);
             const std::int64_t ow = orig_buf[j];
-            const std::int64_t orig_scaled = (ow == 0)
+            const std::int64_t orig_scaled = (fixed_clamp(lo_clamp, hi_clamp) || ow == 0)
                 ? 0LL
                 : fixed_mul_100k(fixed_div_100k(ow, s_orig), entry_weight);
             const std::int64_t orig_clamped = clamp_exact(orig_scaled, lo_clamp, hi_clamp);
@@ -385,14 +418,15 @@ inline bool eval_10434d0_fast(NeedDeltaOut* out,
         const std::int64_t hi_clamp = fixed_mul_100k(entry_weight, entry_max_frac);
 
         const std::int64_t ow = orig_buf[j];
-        const std::int64_t orig_scaled = (ow == 0)
+        const bool fixed = fixed_clamp(lo_clamp, hi_clamp);
+        const std::int64_t orig_scaled = (fixed || ow == 0)
             ? 0LL
             : fixed_mul_100k(fixed_div_100k(ow, s_orig), entry_weight);
         const std::int64_t orig_clamped = clamp_exact(orig_scaled, lo_clamp, hi_clamp);
 
-        const std::int64_t nw = new_buf[j];
+        const std::int64_t nw = j >= dense_start ? new_buf[j] : (j == first_change ? first_weight : ow);
         std::int64_t new_clamped = orig_clamped;
-        if (!same_sum || nw != ow) {
+        if (!fixed && (!same_sum || nw != ow)) {
             const std::int64_t new_scaled = (nw == 0)
                 ? 0LL
                 : fixed_mul_100k(fixed_div_100k(nw, s_new), entry_weight);

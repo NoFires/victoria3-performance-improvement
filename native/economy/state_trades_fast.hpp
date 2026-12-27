@@ -38,6 +38,21 @@ struct PairCache {
     };
 
     Slot slots[Slots]{};
+#ifdef V3_PROFILE
+    Slot& probe(const void* a, const void* b) noexcept {
+        // Only the cost lookup instantiates this hint. Keep TradeBatch within its TLS budget.
+        static thread_local std::size_t last{};
+        if (slots[last].a != a || slots[last].b != b)
+            last = mix_pair(a, b) & (Slots - 1);
+        return slots[last];
+    }
+
+    static void refresh(Slot& slot, std::uint64_t epoch, const void* a, const void* b, Value value) noexcept {
+        // A new epoch always requires a native result, including after pointer reuse.
+        if (slot.a == a && slot.b == b && slot.value == value) slot.epoch = epoch;
+        else slot = {a, b, epoch, value};
+    }
+#endif
 
     bool lookup(std::uint64_t epoch, const void* a, const void* b, Value& out) const noexcept {
         if (epoch == 0) return false;

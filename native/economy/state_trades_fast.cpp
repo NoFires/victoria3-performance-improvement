@@ -7,6 +7,9 @@
 #include <cstring>
 #include <type_traits>
 #include "market_rows.hpp"
+#ifdef V3_PROFILE
+#include "../scheduling/features.hpp"
+#endif
 #include "state_trades_fast.hpp"
 #include "../scheduling/session_reset.hpp"
 
@@ -113,6 +116,21 @@ inline
 std::int64_t* cached_dd6260(const void* state, std::int64_t* out, const void* good) {
     auto& cache = tl_cache_dd6260.get();
     const std::uint64_t epoch = g_scope.epoch();
+#ifdef V3_PROFILE
+    if (epoch && feature::combined_schedule()) {
+        auto& slot = cache.probe(state, good);
+        if (slot.epoch == epoch && slot.a == state && slot.b == good) {
+            *out = slot.value;
+            record_hit(g_hits_dd6260, tl_cache_dd6260.pending);
+            return out;
+        }
+        auto* res = orig_dd6260(state, out, good);
+        if (res && g_scope.active() && g_scope.epoch() == epoch &&
+            !__atomic_load_n(image + kRvaMpFlag, __ATOMIC_ACQUIRE))
+            cache.refresh(slot, epoch, state, good, *res);
+        return res;
+    }
+#endif
     std::int64_t cached = 0;
     if (cache.lookup(epoch, state, good, cached)) {
         *out = cached;

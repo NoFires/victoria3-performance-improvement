@@ -5,6 +5,9 @@
 #include <cstring>
 #include <vector>
 #include "astar_fast.hpp"
+#ifdef V3_PROFILE
+#include "../scheduling/features.hpp"
+#endif
 
 namespace v3::supply_astar_fast {
 
@@ -63,6 +66,46 @@ inline void store_u(void* p, const T& v) noexcept {
 inline bool is_cbe060_caller_ret(std::uintptr_t ret_rva) noexcept {
     return ret_rva == rva_ret_cbcefd || ret_rva == rva_ret_cbd01f;
 }
+
+#ifdef V3_PROFILE
+// The country pair and epoch are fixed for one search. Reuse only the probe index, never a result.
+struct SearchPassProbe {
+    using Cache = astar_fast::EpochStatePassCache;
+    const std::uint64_t epoch;
+    const void* const land;
+    const void* const sea;
+    std::atomic<unsigned long long>& total;
+    const unsigned role;
+    const bool enabled = !role && epoch && feature::combined_schedule();
+    std::uint64_t last_key = UINT64_MAX;
+    std::uint32_t first = 0;
+    unsigned long long reused = 0;
+
+    ~SearchPassProbe() {
+        if (reused) total.fetch_add(reused, std::memory_order_relaxed);
+    }
+
+    bool lookup(const Cache& cache, std::uint32_t state, std::uint8_t sea_key, bool& out) noexcept {
+        if (!enabled) return cache.lookup(epoch, land, sea, state, sea_key, out);
+        const auto key = (static_cast<std::uint64_t>(state) << 8) | sea_key;
+        const bool repeated = key == last_key;
+        if (!repeated) {
+            first = Cache::slot_hash(land, sea, state, sea_key);
+            last_key = key;
+        }
+        const auto& entry = cache.entries[first];
+        if (entry.epoch != epoch) return false;
+        if (entry.land_country != land || entry.sea_country != sea ||
+            entry.state_id != state || entry.is_sea != sea_key)
+            return cache.lookup(epoch, land, sea, state, sea_key, out);
+        reused += repeated;
+        out = entry.result != 0;
+        return true;
+    }
+};
+
+unsigned long long schedule_reuses() noexcept;
+#endif
 
 inline const unsigned char* edge_other(const unsigned char* edge,
                                        const unsigned char* cur) noexcept {

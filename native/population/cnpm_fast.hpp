@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -53,6 +54,30 @@ constexpr std::size_t tls_off_ctx_id = 0x86f8;
 constexpr std::int32_t min_parallel_pops = 64;
 constexpr std::size_t min_chunk_pops = 32;
 constexpr unsigned max_workers = 8;
+
+// Compare only like-sized batches. A probe consumes its evidence and never trains itself.
+struct BatchFeedback {
+    std::uint64_t session{};
+    unsigned workers{}, slices{}, streak{};
+
+    static constexpr unsigned bucket(std::size_t rows, std::size_t others) noexcept {
+        const auto r = std::bit_width(rows / min_chunk_pops);
+        const auto m = std::bit_width(others);
+        return static_cast<unsigned>((r < 8 ? r : 7) * 8 + (m < 8 ? m : 7));
+    }
+
+    bool probe(std::uint64_t gen, unsigned w, unsigned base) noexcept {
+        if (session != gen || workers != w || slices != base) *this = {gen, w, base, 0};
+        if (streak < 3) return false;
+        streak = 0;
+        return true;
+    }
+
+    void observe(std::int64_t total, std::int64_t tail) noexcept {
+        // The final participant runs alone for at least one eighth of the batch.
+        streak = total > 0 && tail <= total && tail > (total - 1) / 8 ? streak + 1 : 0;
+    }
+};
 
 template<class T>
 inline T load_u(const void* p) noexcept {

@@ -63,6 +63,9 @@ alignas(64) std::atomic<unsigned long long> stat_fast_cbe060{0};
 alignas(64) std::atomic<unsigned long long> stat_fb_cbe060{0};
 alignas(64) std::atomic<unsigned long long> stat_hits_cc14c0{0};
 alignas(64) std::atomic<unsigned long long> stat_misses_cc14c0{0};
+#ifdef V3_PROFILE
+alignas(64) std::atomic<unsigned long long> stat_pass_reuses{};
+#endif
 
 thread_local std::uint32_t tl_updateai_depth = 0;
 thread_local std::uint64_t tl_session = 1;
@@ -498,6 +501,9 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
     EpochStatePassCache* ep_cache =
         (ai_epoch != 0ULL) ? &v3::astar_fast::tls_epoch_pass_cache() : nullptr;
     if (!ep_cache) tl_local_pass_cache.reset();
+#ifdef V3_PROFILE
+    SearchPassProbe probe{ai_epoch, land_country, sea_country, stat_pass_reuses, role};
+#endif
 
     if (tl_heap.capacity() < 1024) tl_heap.reserve(1024);
     tl_heap.clear();
@@ -513,8 +519,12 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
         const std::uint8_t sea_key = same_country ? 0u : (sea_edge ? 1u : 0u);
         bool cached = false;
         if (ep_cache) {
+#ifdef V3_PROFILE
+            if (probe.lookup(*ep_cache, state_id, sea_key, cached)) return cached;
+#else
             if (ep_cache->lookup(ai_epoch, land_country, sea_country, state_id, sea_key, cached))
                 return cached;
+#endif
         } else if (tl_local_pass_cache.lookup(state_id, sea_key, cached)) {
             return cached;
         }
@@ -844,6 +854,12 @@ bool prepare(unsigned char* base, bool enabled) {
     v3::astar_fast::enable_epoch_pass_cache(true);
     return true;
 }
+
+#ifdef V3_PROFILE
+unsigned long long schedule_reuses() noexcept {
+    return stat_pass_reuses.load(std::memory_order_relaxed);
+}
+#endif
 
 void stats(unsigned long long* out) {
     if (!out) return;

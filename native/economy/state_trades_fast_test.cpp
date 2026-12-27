@@ -162,6 +162,23 @@ static void test_collisions_and_return_out() {
     std::int64_t* ret = simulate_hit(collider->a, collider->b, &target);
     assert(ret == &target && target == collider->val);
     assert(simulate_hit(first->a, first->b, &target) == nullptr);
+#ifdef V3_PROFILE
+    auto& slot = tiny.probe(collider->a, collider->b);
+    assert(&slot == &tiny.slots[bucket0]);
+    assert(&tiny.probe(collider->a, collider->b) == &slot);
+    assert(!tiny.lookup(epoch + 1, collider->a, collider->b, got));
+    tiny.refresh(slot, epoch + 1, collider->a, collider->b, collider->val);
+    assert(tiny.lookup(epoch + 1, collider->a, collider->b, got) && got == collider->val);
+    // Re-entry can change the last index or overwrite the probed bucket.
+    for (const auto& e : entries) {
+        auto& other = tiny.probe(e.a, e.b);
+        tiny.refresh(other, epoch + 1, e.a, e.b, e.val);
+        assert(tiny.lookup(epoch + 1, e.a, e.b, got) && got == e.val);
+    }
+    tiny.refresh(slot, epoch + 2, first->a, first->b, -1);
+    assert(tiny.lookup(epoch + 2, first->a, first->b, got) && got == -1);
+    assert(!tiny.lookup(epoch + 2, collider->a, collider->b, got));
+#endif
 }
 
 static void test_multithread_concurrency() {

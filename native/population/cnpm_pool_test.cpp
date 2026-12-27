@@ -4,6 +4,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <atomic>
 #include <string>
 #ifdef NDEBUG
 #undef NDEBUG
@@ -39,10 +40,19 @@ inline unsigned char* test_tls_block() noexcept {
     return tls;
 }
 
+// Six timestamps per two-participant batch make a one-tick gap exceed 1/8.
+static BOOL test_counter(LARGE_INTEGER* out) {
+    static std::atomic<long long> ticks{};
+    out->QuadPart = ++ticks;
+    return TRUE;
+}
+
 #undef NOMINMAX
 #define V3_CNPM_POOL_TEST
 #define CreateThread create_helper
+#define QueryPerformanceCounter test_counter
 #include "cnpm_fast.cpp"
+#undef QueryPerformanceCounter
 #undef CreateThread
 
 #include <cstdio>
@@ -59,7 +69,7 @@ struct Pop {
 };
 
 WorkerPool* active_pool;
-HANDLE offloaded;
+HANDLE offloaded, caller_started;
 HANDLE stalled, rescued;
 bool stall_caller;
 unsigned generation;
@@ -75,8 +85,8 @@ std::uint8_t WINAPI can_pol(void* p) {
         auto* tls = test_tls_block();
         assert(tls && load_u<std::uint64_t>(tls + tls_off_prev_ctx) == generation);
         if (offloaded) {
-            if (caller) assert(WaitForSingleObject(offloaded, 5000) == WAIT_OBJECT_0);
-            else assert(SetEvent(offloaded));
+            assert(SetEvent(caller ? caller_started : offloaded));
+            assert(WaitForSingleObject(caller ? offloaded : caller_started, 5000) == WAIT_OBJECT_0);
         }
         if (stalled) {
             if (caller == stall_caller) {
@@ -161,7 +171,7 @@ void check_selection() {
     const auto select = [](const wchar_t* value, bool record, std::uint64_t mask) {
         SetEnvironmentVariableW(L"V3PERF_SCHEDULE", value);
         init_schedule(mask, record);
-        assert(!trace_pool.load() && schedule_mode.load() == 0);
+        assert(!schedule_tracing() && schedule_mode.load() == 0);
     };
     SetEnvironmentVariableW(L"V3PERF_TASK_TEST", L"4");
     select(L"3", true, mask);
@@ -192,7 +202,7 @@ int main() {
     for (unsigned mode = 0; mode <= 3; ++mode) {
         SetEnvironmentVariableW(L"V3PERF_SCHEDULE", std::to_wstring(mode).c_str());
         init_schedule(v3::feature::player, true);
-        assert(trace_pool.load() && schedule_mode.load() == mode);
+        assert(schedule_tracing() && schedule_mode.load() == mode);
         assert(batch_workers(31, 8, 9) == 1 && batch_workers(63, 1, 9) == 1);
         assert(batch_workers(32, 8, 0) == (mode == 3 ? 2u : 1u));
         assert(batch_workers(63, 8, 0) == (mode == 3 ? 2u : 1u));
@@ -230,12 +240,20 @@ int main() {
         check(mode, 256);
         check(mode, 64);
         if (mode == 3) {
-            offloaded = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            assert(offloaded);
-            check(mode, 32);
+            offloaded = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            caller_started = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            assert(offloaded && caller_started);
+            const auto probes = pool_stats.feedback_splits.load();
+            const auto split = pool_stats.split.load();
+            for (unsigned i = 0; i < 4; ++i) {
+                check(mode, 32, 2);
+                assert(pool_stats.feedback_splits == probes + (i == 3));
+            }
+            assert(pool_stats.split == split + 8);
             assert(pool_stats.small_helper_blocks.load() > 0);
             CloseHandle(offloaded);
-            offloaded = nullptr;
+            CloseHandle(caller_started);
+            offloaded = caller_started = nullptr;
             check_assistance();
             const auto assigned = pool_stats.assigned.load();
             check(mode, 513, 0, false, 12);
@@ -249,13 +267,17 @@ int main() {
             check(mode, i % 2 ? 97u : 513u, 0, (i & 4) != 0);
         }
         assert((pool_stats.stolen.load() > 0) == (mode == 3));
+        if (mode != 3) assert(!pool_stats.feedback_samples && !pool_stats.feedback_rejected);
     }
+    assert(pool_stats.feedback_samples > 0 && pool_stats.feedback_rejected > 0);
+    assert(pool_stats.batch_ticks >= pool_stats.tail_ticks);
     char buf[512]{};
     const auto written = pool_summary(buf, sizeof(buf));
     assert(written && written == std::strlen(buf));
-    assert(std::strstr(buf, "[diag_cnpm_pool] mode=3 batches=277 "));
+    assert(std::strstr(buf, "[diag_cnpm_pool] mode=3 batches=280 "));
     assert(std::strstr(buf, "weighted=36 ") && std::strstr(buf, "caller_assisted="));
     assert(std::strstr(buf, "last_budget=") && !std::strstr(buf, "last_budget=0"));
+    assert(std::strstr(buf, "feedback_samples=") && std::strstr(buf, "feedback_splits="));
     assert(pool_summary(buf, 4) == 0 && !buf[0]);
     std::puts("PASS CNPM worker growth, weighted nested ranges, two-way assistance, TLS and exact reduction");
 }

@@ -406,6 +406,11 @@ void test_10434d0_exact_and_edges() {
                                      state_s.raw, mgr.raw, gdiv, &scratch));
             NeedDeltaOut exp = oracle_10434d0(goods[63].raw, need, delta, orig, state_s, 128, gdiv);
             assert_out_eq(got, exp);
+#ifdef V3_PROFILE
+            assert(eval_10434d0_fast<true>(&got, goods[63].raw, need.raw, delta.raw, orig.raw,
+                                           state_s.raw, mgr.raw, gdiv, &scratch));
+            assert_out_eq(got, exp);
+#endif
         }
     }
 
@@ -518,8 +523,68 @@ void test_10434d0_exact_and_edges() {
                                  state_s.raw, tmgr.raw, gdiv, &scratch));
         NeedDeltaOut exp = oracle_10434d0(target, need, delta, orig, state_s, gcount, gdiv);
         assert_out_eq(got, exp);
+#ifdef V3_PROFILE
+        assert(eval_10434d0_fast<true>(&got, target, need.raw, delta.raw, orig.raw,
+                                       state_s.raw, tmgr.raw, gdiv, &scratch));
+        assert_out_eq(got, exp);
+#endif
     }
 }
+
+#ifdef V3_PROFILE
+void test_sparse_weights() {
+    std::vector<FakeGood> goods(3);
+    for (int i = 0; i < 3; ++i) goods[i].init(i, 1);
+    FakeGoodsMgr mgr;
+    mgr.init(goods);
+    FakeGoodsMap orig, state;
+    orig.init_alloc(3);
+    state.init_empty();
+    for (int i = 0; i < 3; ++i) orig.set_entry(i, 100000);
+    for (int n : {3, 64, 65, 1024}) {
+        FakeNeed need;
+        need.entries.resize(n);
+        need.entries[0].init(-10000, -10000, 100000, goods[0].raw);
+        for (int i = 1; i < n; ++i)
+            need.entries[i].init(100000, 0, 100000, goods[i == n - 1 ? 1 : 2].raw);
+        need.finalize();
+        for (int changes : {0, 1, 2, 3}) {
+            FakeGoodsMap delta;
+            delta.init_alloc(3);
+            if (changes >= 1) delta.set_entry(0, 50000);
+            if (changes >= 2) delta.set_entry(1, -50000);
+            if (changes == 3) delta.set_entry(2, -100000);
+            ScratchBuf scratch{};
+            for (auto& row : scratch.new_w) row = -1;
+            NeedDeltaOut out{};
+            assert(eval_10434d0_fast<true>(&out, goods[2].raw, need.raw, delta.raw, orig.raw,
+                                           state.raw, mgr.raw, 100000, &scratch));
+            assert_out_eq(out, oracle_10434d0(goods[2].raw, need, delta, orig, state, 3, 100000));
+            assert(scratch.sparse[changes < 2 ? changes : 2] == 1 && scratch.sparse[3] == 1);
+            if (changes == 1 && n == 3) assert(out.target_orig_clamped != out.target_new_clamped);
+            if (changes == 2) assert(out.sum_orig_raw == out.sum_new_raw);
+            if (n > 64) {
+                const int start = changes < 2 ? n : changes == 2 ? n - 1 : 1;
+                for (int j = 0; j < n; ++j) assert((scratch.new_w[j] == -1) == (j < start));
+            }
+        }
+        if (n == 3) {
+            // The old total wraps negative. A single changed row restores a positive total.
+            FakeGoodsMap delta;
+            delta.init_alloc(3);
+            delta.set_entry(0, -300000);
+            const auto max = std::numeric_limits<std::int64_t>::max();
+            orig.set_entry(0, max);
+            NeedDeltaOut out{};
+            assert(eval_10434d0_fast<true>(&out, goods[0].raw, need.raw, delta.raw, orig.raw,
+                                           state.raw, mgr.raw, 100000, nullptr));
+            assert_out_eq(out, oracle_10434d0(goods[0].raw, need, delta, orig, state, 3, 100000));
+            assert(out.sum_orig_raw < 0 && out.sum_new_raw == max - 100000);
+            orig.set_entry(0, 100000);
+        }
+    }
+}
+#endif
 
 void test_10434d0_fallbacks() {
     std::vector<FakeGood> goods(16);
@@ -566,6 +631,11 @@ void test_10434d0_fallbacks() {
 
     // Null sub_good pointer -> fallback
     store_pod<const unsigned char*>(need.entries[0].raw + 0x20, nullptr);
+#ifdef V3_PROFILE
+    assert(!eval_10434d0_fast<true>(&out, goods[0].raw, need.raw, delta.raw, orig.raw,
+                                    state_s.raw, mgr.raw, 100000LL, &scratch));
+    for (auto count : scratch.sparse) assert(count == 0);
+#endif
     assert(!eval_10434d0_fast(&out, goods[0].raw, need.raw, delta.raw, orig.raw,
                               state_s.raw, mgr.raw, 100000LL, &scratch));
     store_pod<const unsigned char*>(need.entries[0].raw + 0x20, goods[0].raw);
@@ -874,6 +944,9 @@ void test_gates_and_concurrency() {
 int main() {
     test_fixed_math();
     test_10434d0_exact_and_edges();
+#ifdef V3_PROFILE
+    test_sparse_weights();
+#endif
     test_10434d0_fallbacks();
     test_c89450_fast();
     test_gates_and_concurrency();

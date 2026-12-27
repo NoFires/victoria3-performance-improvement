@@ -36,6 +36,9 @@ if ($TaskTiming) {
     Build-Target native/profiling/predictions_test.cpp -o .local/predictions_test.exe
     & .local\predictions_test.exe
     if ($LASTEXITCODE -ne 0) { throw "Prediction test failed" }
+    Build-Target native/profiling/schedule_trace_test.cpp @traceFlags -o .local/schedule_trace_test.exe
+    & .local\schedule_trace_test.exe
+    if ($LASTEXITCODE -ne 0) { throw "Schedule trace test failed" }
     Build-Target native/memory/join_deflate_test.cpp native/memory/join_deflate.cpp @traceFlags -I "$mh\include" -lcrypt32 -o .local/join_deflate_test.exe
     & .local\join_deflate_test.exe
     if ($LASTEXITCODE -ne 0) { throw "Join compression test failed" }
@@ -111,7 +114,7 @@ Build-Target native/gui/military_cache_test.cpp @traceFlags -I "$mh\include" -o 
 Build-Target native/gui/gui_update_fast_test.cpp -o .local/gui_update_fast_test.exe
 Build-Target native/ai/fast_paths_test.cpp -o .local/ai_fast_test.exe
 Build-Target native/ai/astar_fast_test.cpp -o .local/astar_fast_test.exe
-Build-Target native/ai/supply_astar_fast_test.cpp -o .local/supply_astar_fast_test.exe
+Build-Target native/ai/supply_astar_fast_test.cpp @traceFlags -o .local/supply_astar_fast_test.exe
 Build-Target native/ai/ship_queue_batch_fast_test.cpp -o .local/ship_queue_batch_fast_test.exe
 Build-Target native/population/pop_fast_test.cpp -o .local/pop_fast_test.exe
 Build-Target native/population/pop_set_fast_test.cpp -o .local/pop_set_fast_test.exe

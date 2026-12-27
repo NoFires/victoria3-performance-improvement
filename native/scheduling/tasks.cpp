@@ -13,6 +13,9 @@
 #include "../diag_log.hpp"
 #include "../diag/mp_gui_diag.hpp"
 #include "../wait/policy.hpp"
+#ifdef V3_PROFILE
+#include "../profiling/schedule_trace.hpp"
+#endif
 
 bool prepare_save(unsigned char*, unsigned);
 void save_stats(unsigned long long*);
@@ -82,6 +85,7 @@ bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
 #ifdef V3_PROFILE
 void init_schedule(std::uint64_t, bool);
+bool schedule_tracing() noexcept;
 std::size_t pool_summary(char*, std::size_t);
 #endif
 }
@@ -90,9 +94,13 @@ bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
 #ifdef V3_PROFILE
 unsigned long long schedule_changes() noexcept;
+void sparse_stats(unsigned long long*) noexcept;
 #endif
 }
 namespace v3::supply_astar_fast {
+#ifdef V3_PROFILE
+unsigned long long schedule_reuses() noexcept;
+#endif
 bool ensure_updateai_scope(unsigned char*);
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
@@ -170,6 +178,11 @@ bool prepare_pool(unsigned char* image) {
 template<bool record>
 void WINAPI wait_one(void* handle) {
     if constexpr (record) waits.fetch_add(1, std::memory_order_relaxed);
+#ifdef V3_PROFILE
+    if (v3::schedule_trace::enabled)
+        return v3::schedule_trace::wait([&] { v3::wait::wait_task(handle, wait_policy); },
+                                        v3::schedule_trace::now);
+#endif
     v3::wait::wait_task(handle, wait_policy);
 }
 
@@ -259,11 +272,16 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     const char* failed_module = nullptr;
     MH_STATUS hook_st = MH_OK;
     const bool player = feature::player_paths(mode);
-    if (!v3::session_reset::prepare(image, player || (mode & feature::mp_resync_guard) != 0))
+    bool reset_sessions = player || (mode & feature::mp_resync_guard) != 0;
+#ifdef V3_PROFILE
+    v3::cnpm_fast::init_schedule(mode, record != FALSE);
+    v3::schedule_trace::enabled = v3::cnpm_fast::schedule_tracing();
+    reset_sessions |= v3::schedule_trace::enabled;
+#endif
+    if (!v3::session_reset::prepare(image, reset_sessions))
         failed_module = "prepare_mp_resync_guard";
 #ifdef V3_PROFILE
     v3::mp_unlock::init(mode, record != FALSE);
-    v3::cnpm_fast::init_schedule(mode, record != FALSE);
     if (!failed_module && !prepare_search(image, low_mode)) failed_module = "prepare_search";
     if (!failed_module && (mode & feature::timing) && !prepare_profile(image, low_mode)) failed_module = "prepare_profile";
     if (!failed_module && (mode & feature::opt_probe) && !prepare_opt_probe(image, mode)) failed_module = "prepare_opt_probe";
@@ -462,14 +480,18 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
     if (unlock) n += v3::region_order::summary(buf + n, cap - n);
 #else
     n += v3::cnpm_fast::pool_summary(buf + n, cap - n);
+    n += v3::schedule_trace::format(buf + n, cap - n);
     if (v3::feature::combined_schedule()) {
-        unsigned long long search[3]{};
+        unsigned long long search[3]{}, sparse[4]{};
         search_stats(search);
+        v3::market_delta_fast::sparse_stats(sparse);
         wrote = std::snprintf(buf + n, cap - n,
             "[diag_schedule] range_changes=%llu sorted_skips=%llu empty_retries=%llu "
-            "order_reuses=%llu direct_prices=%llu\n",
+            "order_reuses=%llu direct_prices=%llu sparse_zero=%llu sparse_one=%llu "
+            "sparse_many=%llu equal_limits=%llu supply_reuses=%llu\n",
             v3::growth::schedule_changes(), v3::migration_commit::schedule_skips(), search[0],
-            v3::migration_commit::schedule_reuses(), v3::market_delta_fast::schedule_changes());
+            v3::migration_commit::schedule_reuses(), v3::market_delta_fast::schedule_changes(),
+            sparse[0], sparse[1], sparse[2], sparse[3], v3::supply_astar_fast::schedule_reuses());
         if (wrote < 0 || static_cast<size_t>(wrote) >= cap - n) {
             buf[n] = '\0';
             return n;

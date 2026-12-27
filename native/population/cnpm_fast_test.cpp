@@ -11,7 +11,38 @@
 
 using namespace v3::cnpm_fast;
 
+static void check_feedback() {
+    static_assert(BatchFeedback::bucket(64, 2) == BatchFeedback::bucket(127, 3));
+    static_assert(BatchFeedback::bucket(64, 2) != BatchFeedback::bucket(128, 2));
+    static_assert(BatchFeedback::bucket(64, 2) != BatchFeedback::bucket(64, 4));
+    static_assert(BatchFeedback::bucket(SIZE_MAX, SIZE_MAX) < 64);
+    BatchFeedback history{};
+    auto train = [&] {
+        for (int i = 0; i < 3; ++i) {
+            assert(!history.probe(7, 4, 1));
+            history.observe(800, 100);
+        }
+    };
+    train();
+    assert(history.probe(7, 4, 1) && !history.probe(7, 4, 1));
+    train();
+    assert(!history.probe(8, 4, 1));
+    train();
+    assert(!history.probe(7, 2, 1));
+    train();
+    assert(!history.probe(7, 4, 2));
+    for (int tail : {-1, 0, 99, 801}) {
+        train();
+        history.observe(800, tail);
+        assert(!history.probe(7, 4, 1));
+    }
+    train();
+    history.observe(0, 0);
+    assert(!history.probe(7, 4, 1));
+}
+
 int main() {
+    check_feedback();
     // 1. Fixed-point multiply/divide, rounding & final support weighting.
     assert(fixed_mul_exact(50000, 200000) == 100000);
     assert(fixed_mul_exact(-50000, 200000) == -100000);

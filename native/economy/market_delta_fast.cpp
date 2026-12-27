@@ -63,6 +63,7 @@ struct PriceHits {
 thread_local PriceHits tl_price_hits{};
 #ifdef V3_PROFILE
 alignas(64) std::atomic<unsigned long long> direct_prices{};
+alignas(64) std::atomic<unsigned long long> sparse_totals[4]{};
 #endif
 
 template <std::size_t N>
@@ -87,6 +88,11 @@ NeedDeltaOut* WINAPI on_10434d0(NeedDeltaOut* out,
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
         reinterpret_cast<std::uintptr_t>(image));
     std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+    auto eval = &eval_10434d0_fast<false>;
+#ifdef V3_PROFILE
+    const bool sparse = !mp_flag && feature::combined_schedule();
+    if (sparse) eval = &eval_10434d0_fast<true>;
+#endif
     if (v3::mp_unlock::enabled_for_role(v3::mp_unlock::kUnlockMarketDelta, mp_flag)) {
         mp_flag = 0;
     }
@@ -95,8 +101,17 @@ NeedDeltaOut* WINAPI on_10434d0(NeedDeltaOut* out,
         const unsigned char* const mgr = mgr_pp ? *mgr_pp : nullptr;
         const std::int64_t global_div = __atomic_load_n(
             reinterpret_cast<const std::int64_t*>(image + kRvaGlobalDiv), __ATOMIC_RELAXED);
-        if (eval_10434d0_fast(out, good, need, delta, orig, state_s, mgr, global_div, &tl_scratch)) {
+        if (eval(out, good, need, delta, orig, state_s, mgr, global_div, &tl_scratch)) {
             record_hit(g_fast_10434d0, tl_pending_10434d0);
+#ifdef V3_PROFILE
+            if (sparse && !tl_pending_10434d0) {
+                for (unsigned i = 0; i < 4; ++i) {
+                    if (tl_scratch.sparse[i])
+                        sparse_totals[i].fetch_add(tl_scratch.sparse[i], std::memory_order_relaxed);
+                    tl_scratch.sparse[i] = 0;
+                }
+            }
+#endif
             return out;
         }
         g_fallback_10434d0.fetch_add(1, std::memory_order_relaxed);
@@ -218,6 +233,11 @@ void stats(unsigned long long* out) {
 }
 
 #ifdef V3_PROFILE
+void sparse_stats(unsigned long long* out) noexcept {
+    if (!out) return;
+    for (unsigned i = 0; i < 4; ++i) out[i] = sparse_totals[i].load(std::memory_order_relaxed);
+}
+
 unsigned long long schedule_changes() noexcept {
     return direct_prices.load(std::memory_order_relaxed);
 }

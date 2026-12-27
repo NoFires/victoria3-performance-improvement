@@ -168,6 +168,55 @@ int main() {
         assert(!cache.lookup(2, &c1, &cdef, 100, 0, out));
         cache.insert(2, &c1, &cdef, 100, 0, false);
         assert(cache.lookup(2, &c1, &cdef, 100, 0, out) && out == false);
+#ifdef V3_PROFILE
+        std::atomic<unsigned long long> total{};
+        auto compare = [&](SearchPassProbe& probe, std::uint32_t state, std::uint8_t sea) {
+            bool expected = false, actual = true;
+            const bool hit = cache.lookup(probe.epoch, probe.land, probe.sea, state, sea, expected);
+            assert(probe.lookup(cache, state, sea, actual) == hit);
+            if (hit) assert(actual == expected);
+        };
+        for (unsigned mode : {0u, 3u}) {
+            v3::feature::schedule_mode.store(mode);
+            for (unsigned role : {1u, 2u, 0u}) {
+                SearchPassProbe probe{2, &c1, &cdef, total, role};
+                compare(probe, 100, 0);
+                compare(probe, 100, 0);
+                assert(probe.reused == (mode == 3 && role == 0));
+                assert(total.load() == 0);
+            }
+        }
+        assert(total.load() == 1);
+        {
+            SearchPassProbe inactive{0, &c1, &cdef, total, 0};
+            compare(inactive, UINT32_MAX, 1);
+            compare(inactive, UINT32_MAX, 1);
+            SearchPassProbe probe{3, &c1, &cdef, total, 0};
+            compare(probe, UINT32_MAX, 1);
+            cache.insert(3, &c1, &cdef, UINT32_MAX, 1, true);
+            compare(probe, UINT32_MAX, 1);
+            cache.insert(3, &c1, &cdef, UINT32_MAX, 1, false);
+            compare(probe, UINT32_MAX, 1);
+            compare(probe, UINT32_MAX, 0);
+            compare(probe, UINT32_MAX, 1);
+            assert(probe.reused == 2);
+
+            // Displace the live key, then invalidate the head. Both must follow the normal probe chain.
+            auto& head = cache.entries[EpochStatePassCache::slot_hash(&c1, &cdef, UINT32_MAX, 1)];
+            head.land_country = &c2;
+            head.result = 1;
+            cache.insert(3, &c1, &cdef, UINT32_MAX, 1, false);
+            compare(probe, UINT32_MAX, 1);
+            head.land_country = &c1;
+            head.sea_country = &c2;
+            compare(probe, UINT32_MAX, 1);
+            head.epoch = 4;
+            compare(probe, UINT32_MAX, 1);
+            assert(probe.reused == 2);
+        }
+        assert(total.load() == 3);
+        v3::feature::schedule_mode.store(0);
+#endif
     }
 
     // 4. SupplyRouteKey live-field hashing (NO padding sensitivity!) & clean out precondition.

@@ -22,6 +22,7 @@
 #include "../economy/queue_eval_fast.hpp"
 #include "../diag/mp_gui_diag.hpp"
 #include "wall_profile.hpp"
+#include "schedule_trace.hpp"
 
 namespace v3::wall_profile {
 
@@ -871,6 +872,12 @@ void WINAPI hook_task_exec(P logic, const Byte* task) {
     if (ret != 0x1486d6d || !task) {
         orig_task_exec(logic, task);
         return;
+    }
+    if (schedule_trace::enabled) {
+        const auto rva = load<uintptr_t>(task + 8) - reinterpret_cast<uintptr_t>(image);
+        return schedule_trace::measure(rva,
+            [] { return __atomic_load_n(image + 0x5c9d578, __ATOMIC_ACQUIRE) == 0; },
+            [&] { orig_task_exec(logic, task); }, schedule_trace::now, schedule_trace::cpu);
     }
     auto& window = mp_gui_diag::week_task;
     if (window.image_size) {
@@ -2100,6 +2107,10 @@ bool prepare(unsigned char* base, bool enabled, bool hook_inner_stages, uint64_t
     mp_gui_diag::week_task.image_size = 0;
     if (!enabled) {
         active.store(false, std::memory_order_release);
+        if (schedule_trace::enabled) {
+            image = base;
+            return base && task_signature(base) && install_task_hook();
+        }
         if (!mp_gui_diag::week_tasks_enabled(active_mode)) return true;
         MODULEINFO info{};
         image = base;

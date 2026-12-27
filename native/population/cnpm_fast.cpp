@@ -12,6 +12,7 @@
 #include "cnpm_fast.hpp"
 #ifdef V3_PROFILE
 #include "../ai/mp_unlock.hpp"
+#include "../scheduling/session_reset.hpp"
 #include "../scheduling/topology.hpp"
 #endif
 
@@ -64,6 +65,7 @@ constexpr unsigned max_blocks = blocks_per_worker * pool_capacity;
 constexpr unsigned max_slices = 4;
 struct alignas(64) Cursor {
     std::atomic<unsigned> next{};
+    LARGE_INTEGER finished{};
 };
 struct alignas(64) Partial {
     Accum6 sum{};
@@ -74,7 +76,8 @@ struct PoolStats {
     std::atomic<unsigned> last_budget{};
     std::atomic<unsigned long long> batches{}, rows{}, requested{}, assigned{}, blocks{},
         helper_blocks{}, small_helper_blocks{}, stolen{}, skipped{}, wait_ticks{},
-        weighted{}, split{}, assisted{}, caller_assisted{};
+        weighted{}, split{}, assisted{}, caller_assisted{},
+        feedback_samples{}, feedback_splits{}, feedback_rejected{}, batch_ticks{}, tail_ticks{};
 } pool_stats;
 thread_local bool in_eval = false;
 struct EvalGuard {
@@ -235,9 +238,17 @@ public:
         if (total_workers <= 1 || num_helpers_ == 0) return out;
         const unsigned w = (total_workers <= num_helpers_ + 1) ? total_workers : (num_helpers_ + 1);
         unsigned blocks = w;
-        AcquireSRWLockExclusive(&lock_);
 #ifdef V3_PROFILE
         const auto mode = schedule_mode.load(std::memory_order_relaxed);
+        const auto session = mode == 3 ? session_reset::generation() : 0;
+        LARGE_INTEGER begin{};
+        if (mode == 3 && (!image || !__atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE)))
+            QueryPerformanceCounter(&begin);
+        BatchFeedback* history = nullptr;
+        bool probing = false;
+#endif
+        AcquireSRWLockExclusive(&lock_);
+#ifdef V3_PROFILE
         job_.queues = mode == 3 ? w : mode == 2 ? 1u : 0u;
         job_.admitted = 0;
         job_.open = true;
@@ -252,6 +263,11 @@ public:
                 const auto grain = min_chunk_pops / blocks_per_worker / (hc.other_count ? 2 : 1);
                 while (job_.slices < max_slices && n / blocks >= 2 * job_.slices * grain)
                     job_.slices *= 2;
+                for (unsigned i = 0; i < w; ++i) job_.queues_at[i].finished.QuadPart = 0;
+                history = &feedback_[BatchFeedback::bucket(n, hc.other_count)];
+                probing = history->probe(session, w, job_.slices) && begin.QuadPart > 0 &&
+                          w == total_workers && job_.slices < max_slices && n / blocks >= 4 * job_.slices;
+                if (probing) job_.slices *= 2;
                 if (job_.slices > 1) {
                     for (unsigned i = 0; i < blocks; ++i)
                         job_.children[i].next.store(1, std::memory_order_relaxed);
@@ -317,6 +333,32 @@ public:
                 if (job_.retry[i]) exec_chunk(i, false);
         }
         for (unsigned i = 0; i < blocks * job_.slices; ++i) out.add(job_.partials[i].sum);
+        if (history) {
+            LARGE_INTEGER finish{};
+            bool valid = QueryPerformanceCounter(&finish) && begin.QuadPart > 0 &&
+                         finish.QuadPart > begin.QuadPart && w == total_workers &&
+                         session == session_reset::generation() &&
+                         (!image || !__atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE));
+            LONGLONG last = 0, second = 0;
+            for (unsigned i = 0; i <= job_.admitted; ++i) {
+                const auto t = job_.queues_at[i].finished.QuadPart;
+                if (job_.retry[i] || (t && (t < begin.QuadPart || t > finish.QuadPart))) valid = false;
+                if (t > last) { second = last; last = t; }
+                else if (t > second) second = t;
+            }
+            if (probing) pool_stats.feedback_splits.fetch_add(1, std::memory_order_relaxed);
+            if (valid && second) {
+                const auto total = finish.QuadPart - begin.QuadPart;
+                const auto tail = last - second;
+                if (!probing) history->observe(total, tail);
+                pool_stats.feedback_samples.fetch_add(1, std::memory_order_relaxed);
+                pool_stats.batch_ticks.fetch_add(total, std::memory_order_relaxed);
+                pool_stats.tail_ticks.fetch_add(tail, std::memory_order_relaxed);
+            } else {
+                history->observe(0, 0);
+                pool_stats.feedback_rejected.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
 #else
         for (unsigned i = 0; i < blocks; ++i) out.add(job_.partials[i]);
 #endif
@@ -390,6 +432,9 @@ private:
             for (unsigned block = 0; block < blocks; ++block)
                 assisted += take_children(block);
         }
+        // Each admitted participant owns one timestamp until the batch joins.
+        if (queues > 1 && (done || assisted) && !QueryPerformanceCounter(&job_.queues_at[tid].finished))
+            job_.queues_at[tid].finished.QuadPart = -1;
         if (trace_pool.load(std::memory_order_relaxed)) {
             if (assisted) {
                 pool_stats.assisted.fetch_add(assisted, std::memory_order_relaxed);
@@ -445,6 +490,9 @@ private:
     CONDITION_VARIABLE work_cv_{};
     CONDITION_VARIABLE done_cv_{};
     WorkItem job_{};
+#ifdef V3_PROFILE
+    BatchFeedback feedback_[64]{};
+#endif
     WorkerArg worker_args_[pool_capacity - 1]{};
     HANDLE handles_[pool_capacity - 1]{};
     unsigned num_helpers_ = 0;
@@ -791,6 +839,10 @@ bool prepare(unsigned char* base, bool enabled) {
 }
 
 #ifdef V3_PROFILE
+bool schedule_tracing() noexcept {
+    return trace_pool.load(std::memory_order_acquire);
+}
+
 void init_schedule(std::uint64_t mode, bool record) {
     trace_pool.store(false, std::memory_order_relaxed);
     schedule_mode.store(0, std::memory_order_relaxed);
@@ -806,18 +858,22 @@ void init_schedule(std::uint64_t mode, bool record) {
 }
 
 std::size_t pool_summary(char* buf, std::size_t cap) {
-    if (!buf || !cap || !trace_pool.load(std::memory_order_acquire)) return 0;
+    if (!buf || !cap || !schedule_tracing()) return 0;
     const auto& s = pool_stats;
     LARGE_INTEGER hz{};
     QueryPerformanceFrequency(&hz);
     const auto n = std::snprintf(buf, cap,
         "[diag_cnpm_pool] mode=%u batches=%llu rows=%llu requested=%llu assigned=%llu blocks=%llu "
         "helper_blocks=%llu small_helper_blocks=%llu stolen=%llu skipped=%llu wait_ms=%.3f "
-        "weighted=%llu split=%llu assisted=%llu caller_assisted=%llu last_budget=%u\n",
+        "weighted=%llu split=%llu assisted=%llu caller_assisted=%llu last_budget=%u "
+        "feedback_samples=%llu feedback_splits=%llu feedback_rejected=%llu batch_ms=%.3f tail_ms=%.3f\n",
         schedule_mode.load(), s.batches.load(), s.rows.load(), s.requested.load(), s.assigned.load(),
         s.blocks.load(), s.helper_blocks.load(), s.small_helper_blocks.load(), s.stolen.load(), s.skipped.load(),
         hz.QuadPart ? 1000.0 * s.wait_ticks.load() / hz.QuadPart : 0.0,
-        s.weighted.load(), s.split.load(), s.assisted.load(), s.caller_assisted.load(), s.last_budget.load());
+        s.weighted.load(), s.split.load(), s.assisted.load(), s.caller_assisted.load(), s.last_budget.load(),
+        s.feedback_samples.load(), s.feedback_splits.load(), s.feedback_rejected.load(),
+        hz.QuadPart ? 1000.0 * s.batch_ticks.load() / hz.QuadPart : 0.0,
+        hz.QuadPart ? 1000.0 * s.tail_ticks.load() / hz.QuadPart : 0.0);
     if (n >= 0 && static_cast<std::size_t>(n) < cap) return static_cast<std::size_t>(n);
     buf[0] = '\0';
     return 0;
