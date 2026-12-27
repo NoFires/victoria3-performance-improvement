@@ -1,0 +1,96 @@
+"""Win64 integration checks for build.ps1. No game files are needed."""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+
+
+ROOT = Path(__file__).resolve().parent
+LOCAL = ROOT / '.local'
+CORE = Path('V3Performance')
+PLUGIN = Path('plugins/V3PerformanceLoader.dll')
+
+
+@unittest.skipUnless(os.name == 'nt', 'Win64 bootstrap')
+class BootstrapTest(unittest.TestCase):
+    def test_layout(self):
+        shared = {CORE / name for name in (
+            'V3Performance.dll', 'Play.exe', 'V3Memory.dll', 'V3Scheduler.dll',
+            'V3TaskQueue.dll')}
+        for folder, entry in [('dist', Path('version.dll')), ('dist-plugin', PLUGIN)]:
+            root = ROOT / folder
+            self.assertEqual({p.relative_to(root) for p in root.rglob('*') if p.is_file()},
+                             shared | {entry})
+            for name in shared:
+                self.assertEqual((ROOT / 'dist' / name).read_bytes(), (root / name).read_bytes())
+            launcher = (root / CORE / 'Play.exe').read_bytes()
+            for notice in ('LICENSE', 'third_party/minhook/LICENSE.txt'):
+                self.assertTrue((ROOT / notice).read_bytes() in launcher, f'{folder} missing {notice}')
+
+    def run_case(self, mode, active, *, env=None, age=None, consumed=False,
+                 host='victoria3.exe', missing_core=False):
+        with tempfile.TemporaryDirectory(dir=LOCAL, prefix='entry test ') as tmp:
+            path = Path(tmp)
+            layout = 'dist-plugin' if mode == 'plugin' else 'dist'
+            shutil.copytree(ROOT / layout, path, dirs_exist_ok=True)
+            if mode == 'both':
+                (path / PLUGIN.parent).mkdir()
+                shutil.copyfile(ROOT / 'dist-plugin' / PLUGIN, path / PLUGIN)
+            if missing_core:
+                (path / CORE / 'V3Performance.dll').unlink()
+            exe = path / host
+            shutil.copyfile(LOCAL / 'bootstrap_test.exe', exe)
+            token = path / CORE / '.launch_armed'
+            if age is not None:
+                token.write_bytes(f'v3perf_armed=1\nutc_sec={int(time.time()) - age}\n'.encode())
+            settings = os.environ.copy()
+            settings.pop('V3PERF_ACTIVE', None)
+            if env is not None:
+                settings['V3PERF_ACTIVE'] = env
+            subprocess.run([exe, mode, 'active' if active else 'idle'], cwd=path,
+                           env=settings, timeout=15, check=True)
+            self.assertEqual(token.exists(), age is not None and not consumed)
+            log = path / CORE / 'v3perf_error.log'
+            entry = 'version_dll' if mode == 'standard' else f'{mode}_entry'
+            if active:
+                # The real core rejects the fixture's size. This proves activation
+                # without disabling the game's build check or running any hooks.
+                stage = entry if missing_core else 'v3run'
+                reason = 'load_v3performance_failed' if missing_core else 'size_mismatch'
+                text = log.read_text(encoding='utf-8')
+                self.assertEqual(text.count('stage='), 1, text)
+                self.assertIn(f'stage={stage}\nreason={reason}\n', text)
+            elif age is not None and age > 900 and consumed:
+                text = log.read_text(encoding='utf-8')
+                self.assertEqual(text.count('stage='), 1, text)
+                self.assertIn(f'stage={entry}\nreason=armed_token_invalid_or_expired\n', text)
+                self.assertIn('detail=expired\n', text)
+                self.assertNotIn('session_active', text)
+            else:
+                self.assertFalse(log.exists())
+
+    def test_activation(self):
+        for mode in ('standard', 'plugin'):
+            with self.subTest(mode=mode):
+                self.run_case(mode, False)
+                self.run_case(mode, False, env='0', age=1)
+                self.run_case(mode, False, env='1', host='dowser.exe', age=1)
+                self.run_case(mode, False, age=1000, consumed=True)
+                self.run_case(mode, True, age=1, consumed=True)
+                self.run_case(mode, True, env='1', age=1, consumed=True)
+                self.run_case(mode, True, env='1')
+
+    def test_duplicate_entry(self):
+        self.run_case('both', True, env='1')
+
+    def test_missing_plugin_core(self):
+        self.run_case('plugin', True, env='1', missing_core=True)
+        self.run_case('standard', True, env='1', missing_core=True)
+
+
+if __name__ == '__main__':
+    unittest.main()

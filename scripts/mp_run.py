@@ -15,6 +15,10 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import v3
 from benchmark import mod_digest
+if __package__:
+    from .mp_compare import region_counters
+else:
+    from mp_compare import region_counters
 
 RESET = 1 << 62
 JOIN = 3 << 62
@@ -156,27 +160,13 @@ def prepare(a, run):
 
 
 def region_order_evidence(raw, meta):
-    # Record native counters, never infer activation or movement from the request.
     parts = [s for s in raw.split('===== V3Performance ') if f"\npid={meta['pid']}\n" in s]
-    if (not parts or 'reason=session_exit\n' not in parts[-1] or
-            any(sum(f'reason={reason}\n' in s for s in parts) != 1 for reason in ('session_active', 'session_exit'))):
-        return 'unknown'
-    lines = parts[-1].splitlines()
-    role = 2 if meta['role'] == 'host' else 1
-    runtime = rf"\[diag_runtime\] hooks_mask=0xfff active_mode={meta['mode']} mp_role=[0{role}] max_mp={role}\b"
-    for tag in ('[diag_runtime]', '[diag_formation]', '[diag_region_order]'):
-        if sum(line.startswith(tag) for line in lines) != 1:
-            return 'unknown'
-    if not any(re.match(runtime, line) for line in lines):
-        return 'unknown'
-    if not any(line.startswith('[diag_formation] enabled=1 ') for line in lines):
-        return 'unknown'
-    order = next(line for line in lines if line.startswith('[diag_region_order]'))
-    keys = ('enabled', 'added', 'moved', 'rejected', 'unowned', 'saved', 'failed')
-    pattern = r'\[diag_region_order\] ' + ' '.join(k + r'=([0-9]{1,10})' for k in keys)
-    if not (match := re.fullmatch(pattern, order)):
-        return 'unknown'
-    return dict(zip(keys, map(int, match.groups())))
+    return region_counters(parts, meta['mode'], meta['role'])
+
+
+def has_batch_order(task):
+    return (b'[diag_formation] enabled=' in task and b'[diag_region_order] enabled=' in task and
+            b'failed=%u ticks=%u batches=%u blocked=%u busy=%u' in task)
 
 
 def worker_counts(logs):
@@ -240,8 +230,8 @@ def start(a, run):
         raise ValueError('A matching TaskTiming installation with MP snapshots is required')
     if a.region_order:
         task = (mod / 'V3TaskQueue.dll').read_bytes()
-        if b'[diag_region_order] enabled=' not in task or b'[diag_formation] enabled=' not in task:
-            raise ValueError('TaskTiming with region ordering and formation diagnostics required')
+        if not has_batch_order(task):
+            raise ValueError('TaskTiming with batch region ordering and formation diagnostics required')
     meta = prepare(a, run)
     meta['active'] = int(bool(a.mode))
     meta['modules'] = {p.name: v3.digest(p) for p in paths if p.is_file()}

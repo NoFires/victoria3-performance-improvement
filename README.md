@@ -54,7 +54,7 @@
 
 1. 确认游戏为 **Steam Windows x64 正版 `1.15.3`**。
 2. 前往 [GitHub Releases](https://github.com/NoFires/victoria3-performance-improvement/releases) 下载 `V3Performance-*-win64-v3-1.15.3.zip`，按[排错指南](docs/TROUBLESHOOTING.md)对照同一版本的 `SHA256SUMS.txt` 核验压缩包。
-3. 将压缩包内的 `version.dll` 与 `V3Performance/` **直接解压**到 `Victoria 3\binaries\`（与 `victoria3.exe` 同级）：
+3. 标准包共 6 个文件。将 `version.dll` 和完整的 `V3Performance/` 文件夹**直接解压**到 `Victoria 3\binaries\`，与已有的 `victoria3.exe` 同级。
 
 ```text
 Victoria 3\binaries\
@@ -65,22 +65,21 @@ Victoria 3\binaries\
     ├── V3Performance.dll
     ├── V3Scheduler.dll
     ├── V3TaskQueue.dll
-    ├── V3Memory.dll
-    └── MinHook-LICENSE.txt
+    └── V3Memory.dll
 ```
 
 > [!IMPORTANT]
-> 请勿多套一层压缩包文件夹（例如 `Victoria 3\binaries\V3Performance-v0.3.1-...\V3Performance\Play.exe`），否则 `Play.exe` 无法在上级目录定位 `victoria3.exe`。请勿与其他同样占用 `binaries\version.dll` 的注入插件同时安装。
+> 不要多套一层目录，也不要覆盖第三方 `version.dll`。如果已有可信的插件宿主，能在启动早期加载 `plugins\V3PerformanceLoader.dll` 并保留至游戏退出，可以改用[源码构建的可选插件入口](CONTRIBUTING.md)。两个入口只能安装一个。
 
 **日常使用与卸载**
-- **正常启动**。保持 Steam 运行，双击 `Play.exe`。当前源码构建会写入一次性凭证，并用 `steam://rungameid/529340` 请求 Steam 启动游戏。若出现 Paradox 启动器，请选择播放集，在 15 分钟内进入游戏。`v0.4.2` 发布包默认直接调用启动器，两版均可用 `Play.exe --steam` 走 Steam。
+- **正常启动**。保持 Steam 运行。`v0.4.3` 双击 `Play.exe` 默认通过 `steam://rungameid/529340` 请求启动，与 `Play.exe --steam` 相同。若出现 Paradox 启动器，请选择播放集，在一次性凭证的 15 分钟有效期内进入游戏。
 - **跳过启动器**。`Play.exe --direct` 或 `Play.exe --quick` 直接启动 `victoria3.exe`，沿用已有 Mod 配置。游戏参数跟在后面，例如 `Play.exe --direct -continuelastsave`。
-- **带参数启动**。当前源码构建中，未指定模式的参数会传给 `launcher\dowser.exe`，也可用 `--launcher` 或 `--dowser` 显式选择它。固定 Steam 链接不传参。若 `--steam` 后还有参数，弹窗可选择保留参数直启游戏或取消。
-- **启动自检**：`Play.exe` 启动前会检查全部 5 个所需 DLL（含 Windows 11 智能应用控制识别）。
+- **带参数启动**。未指定模式的参数会传给 `launcher\dowser.exe`，也可用 `--launcher` 或 `--dowser` 显式选择它。固定 Steam 链接不传参。若 `--steam` 后还有参数，弹窗可选择保留参数直启游戏或取消。
+- **启动自检**。标准包会预检 5 个 DLL。若存在 `plugins\V3PerformanceLoader.dll`，也会检查该文件。
 - **临时停用**：退出游戏和启动器，确认 Steam 启动项未调用 `Play.exe`、游戏未继承 `V3PERF_ACTIVE=1`，且距最后一次运行 `Play.exe` 已超过 15 分钟（待一次性凭证过期）再从 Steam 库直接启动。按本次启动时间检查日志是否新增 `session_active`，仅看到 `launcher_platform=steam` 无法判断是否停用。
-- **彻底卸载**：关闭游戏后删除 `binaries\version.dll` 与 `binaries\V3Performance\` 即可（源码构建用户可执行 `./deploy.ps1 -Uninstall`）。
+- **卸载**。关闭游戏，先备份所需日志。标准包只移除本项目的 `binaries\version.dll` 与 `binaries\V3Performance\`。插件版请按[贡献指南](CONTRIBUTING.md)使用匹配构建执行 `./deploy.ps1 -Plugin -Uninstall`，保留第三方 `version.dll`。
 
-**确认补丁生效**：进入游戏后打开 `V3Performance\v3perf_error.log`，按 `timestamp_utc` 找到本次启动。出现 `stage=runtime` 和 `reason=session_active` 表示补丁运行时已激活。
+**确认补丁生效**：进入游戏后打开 `V3Performance\v3perf_error.log`，按 `timestamp_utc` 找到本次启动。出现 `stage=runtime` 和 `reason=session_active` 表示补丁运行时已激活。插件版还应在同一条记录中看到 `bootstrap=plugin_entry`。
 
 ## 报错排查与日志反馈
 
@@ -96,7 +95,7 @@ Victoria 3\binaries\
 | `size_mismatch` / `sha256_mismatch` | 本机 `victoria3.exe` 与 Steam 正版 `1.15.3` 不一致（如其他小版本、测试分支、非 Steam 版或已改写 EXE）。 |
 | `open_failed` / `hash_failed` | 检查 `victoria3.exe` 的读取权限和文件占用情况，关闭占用程序后重试。 |
 | `prepare_*` / `mh_*` | 游戏启动后运行时签名校验或钩子挂载失败，可能与其他注入工具/覆盖层冲突。 |
-| Steam 请求后没有出现游戏或启动器 | `ok_steam_uri` 只表示系统接收了请求。先确认没有游戏在启动，再试 `Play.exe --direct`。当前源码构建也可用 `Play.exe --launcher`。 |
+| Steam 请求后没有出现游戏或启动器 | `ok_steam_uri` 只表示系统接收了请求。先确认没有游戏在启动，再试 `Play.exe --direct`。也可用 `Play.exe --launcher` 直接调用 Paradox 启动器。 |
 
 参阅[详细排错指南](docs/TROUBLESHOOTING.md)。如果仍无法解决，请在 [GitHub Issues](https://github.com/NoFires/victoria3-performance-improvement/issues/new?template=bug_report.md) 描述复现步骤，附上发生时间和脱敏后的相关日志片段。未生成日志时请注明。
 
@@ -133,7 +132,7 @@ Victoria 3\binaries\
 <summary><b>兼容大型 Mod 与多人联机吗？</b></summary>
 
 - **常规 Mod**：已测试 *工业与财富 v3.0 DEV*、*Victorian Century* 和 *Cold War Project v0.3.1*。改写游戏 EXE 的 Mod 可能无法通过版本校验。
-- **多人联机**：本补丁主要面向单机模式验证；进入联机状态后，核心调度、渲染节流与主要模拟快路径（含 `astar_fast`、`pop_qual_fast`、`migration_direct_lookup`、`diplomacy_fast`、`modifiers` 等）均会自动回退原版。
+- **多人联机**：本补丁主要面向单机模式验证；进入联机状态后，核心调度、渲染节流与主要模拟快路径（含 `astar_fast`、`pop_qual_fast`、`migration_direct_lookup`、`diplomacy_fast`、`modifiers` 等）均会自动回退原版。造船判重与热加入加速仅供诊断构建实验，标准包未启用。VC 多人存档实测中仍出现军事编队不同步，详见[联机记录](RESULTS.md#双机进房与首周推进)。
 
 </details>
 
@@ -180,12 +179,11 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。当前版
 | 文件 | 作用 |
 |---|---|
 | `version.dll` | 转发 17 个系统版本查询导出。按游戏继承的激活标记或有效的一次性凭证加载优化模块 |
-| `V3Performance/Play.exe` | 校验游戏版本和 5 个 DLL，按启动模式请求 Steam、调用 Paradox 启动器或直启游戏 |
+| `V3Performance/Play.exe` | 校验游戏版本、标准包的 5 个 DLL 及存在时的插件入口，按启动模式请求 Steam、调用 Paradox 启动器或直启游戏 |
 | `V3Performance/V3Performance.dll` | 二次校验游戏版本、启用 27 项优化特性并协调采样调度 |
 | `V3Performance/V3Scheduler.dll` | 动态匹配活跃线程与物理核心（Windows 首选处理器提示） |
 | `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验与 27 项核心引擎/渲染优化实现 |
 | `V3Performance/V3Memory.dll` | 配置 mimalloc 按需提交及回收延迟 |
-| `V3Performance/MinHook-LICENSE.txt` | MinHook 1.3.4（BSD-2-Clause）许可声明 |
 
 </details>
 
@@ -263,5 +261,7 @@ python -B -m unittest test_v3 native.test_extract_pops
 </details>
 
 ## 许可协议
+
+运行 `Play.exe --licenses` 可查看项目及第三方许可全文，无需启动游戏。
 
 本项目源码采用 **MIT + No Capture License（MITNC-1.1，`LicenseRef-MITNC-1.1`）**，详见 [LICENSE](LICENSE)（基于行为约束的源码可用协议，规定了「No Capture」使用条款，非 OSI 开源协议）。`third_party/minhook` 保留原有 BSD-2-Clause 许可，见 [MinHook LICENSE](third_party/minhook/LICENSE.txt)。

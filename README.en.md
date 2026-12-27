@@ -50,7 +50,7 @@ The patch runs in memory and leaves existing game files and saves intact. If the
 
 1. Confirm that you have **Victoria 3 1.15.3 on Steam for Windows x64**.
 2. Download `V3Performance-*-win64-v3-1.15.3.zip` from [Releases](https://github.com/NoFires/victoria3-performance-improvement/releases). Check the archive against the same release’s `SHA256SUMS.txt`.
-3. Extract `version.dll` and the entire `V3Performance` folder directly into `Victoria 3\binaries\`. Avoid an extra folder level. If another plugin owns `version.dll`, do not overwrite it.
+3. The standard archive contains six files. Extract `version.dll` and the entire `V3Performance` folder directly into `Victoria 3\binaries\`. Avoid an extra folder level. If another plugin owns `version.dll`, do not overwrite it.
 4. Keep Steam running and open `V3Performance\Play.exe`. If the Paradox launcher appears, choose your playset and start the game within 15 minutes.
 
 ```text
@@ -62,19 +62,20 @@ Victoria 3\binaries\
     ├── V3Performance.dll
     ├── V3Scheduler.dll
     ├── V3TaskQueue.dll
-    ├── V3Memory.dll
-    └── MinHook-LICENSE.txt
+    └── V3Memory.dll
 ```
 
-**Confirm activation.** Find the current session by `timestamp_utc` in `V3Performance\v3perf_error.log`. Look for `stage=runtime` and `reason=session_active` in the same entry.
+**Optional plugin.** If you already have a trusted host that loads `plugins\V3PerformanceLoader.dll` early and keeps it loaded until the game exits, see [plugin deployment from source](CONTRIBUTING.en.md). Install only one entry and keep the third-party `version.dll` in place.
+
+**Confirm activation.** Find the current session by `timestamp_utc` in `V3Performance\v3perf_error.log`. Look for `stage=runtime` and `reason=session_active` in the same entry. For the optional plugin, also check for `bootstrap=plugin_entry` in that entry.
 
 | Action | How |
 |---|---|
-| Launch through Steam | The current source build uses Steam when you run `Play.exe` without arguments. Release `v0.4.2` opens the Paradox launcher directly by default. Use `Play.exe --steam` on either build to write a one-time 15-minute token and request launch via `steam://rungameid/529340`. |
+| Launch through Steam | In `v0.4.3`, opening `Play.exe` without arguments has the same effect as `Play.exe --steam`. It writes a one-time 15-minute token and requests launch via `steam://rungameid/529340`. |
 | Skip the launcher | `Play.exe --direct` and `Play.exe --quick` start `victoria3.exe` with the existing mod configuration. Append game arguments as in `Play.exe --direct -continuelastsave`. |
-| Pass arguments | In the current source build, arguments without a mode flag go to `launcher\dowser.exe`. Use `--launcher` or `--dowser` to select it explicitly. The fixed Steam link takes no arguments. With `--steam` and extra arguments, choose direct launch with those arguments or cancel. |
+| Pass arguments | Arguments without a mode flag go to `launcher\dowser.exe`. Use `--launcher` or `--dowser` to select it explicitly. The fixed Steam link takes no arguments. With `--steam` and extra arguments, choose direct launch with those arguments or cancel. |
 | Temporarily disable | Close the game and launcher. Check that Steam launch options omit `Play.exe` and the game does not inherit `V3PERF_ACTIVE=1`. Wait more than 15 minutes after the last `Play.exe` run for any pending token to expire. Launch from the Steam library and check for a new `session_active` record. The `launcher_platform=steam` field alone cannot confirm deactivation. |
-| Uninstall | Exit the game and remove only the patch’s `version.dll` and `V3Performance` folder. For source deployments, see [uninstall instructions](CONTRIBUTING.en.md#build-and-deploy). |
+| Uninstall | Exit the game and back up any logs you need. For the standard package, remove only the patch’s `version.dll` and `V3Performance` folder. For the optional plugin, follow the [source deployment instructions](CONTRIBUTING.en.md) and use `./deploy.ps1 -Plugin -Uninstall` with the matching build. Leave the third-party `version.dll` in place. |
 
 ## Troubleshooting
 
@@ -85,7 +86,7 @@ Open `V3Performance\v3perf_error.log` or, if the game folder is unwritable, `%TE
 | Game executable missing | Check that `victoria3.exe` sits one directory above `Play.exe`. |
 | Size or hash mismatch | Confirm the Steam build is 1.15.3. |
 | DLL missing or blocked, including `0xc0e90002` | Verify the archive and check Windows Security’s protection history. |
-| No game or launcher after a Steam request | `ok_steam_uri` only confirms Windows accepted the request. Check that the game is not already starting before trying `Play.exe --direct`. The current source build also supports `Play.exe --launcher`. |
+| No game or launcher after a Steam request | `ok_steam_uri` only confirms Windows accepted the request. Check that the game is not already starting before trying `Play.exe --direct`. Use `Play.exe --launcher` to start the Paradox launcher directly. |
 | Hook failure | Check for competing overlays or other injected modules. |
 
 See the [full troubleshooting guide](docs/en/TROUBLESHOOTING.md). To [report a problem](https://github.com/NoFires/victoria3-performance-improvement/issues/new?template=bug_report.md), include the time, steps to reproduce and a redacted log excerpt. Mention if no log was created.
@@ -104,7 +105,7 @@ After the first four game days, idle single-player Speed 5 normally renders ever
 
 **What about mods and multiplayer?**
 
-Tests include Industry & Wealth, Victorian Century and Cold War Project. Mods that change the executable may fail validation. Testing focuses on single-player. Core scheduling, render pacing and major simulation shortcuts fall back to original behavior in multiplayer.
+Tests include Industry & Wealth, Victorian Century and Cold War Project. Mods that change the executable may fail validation. Testing focuses on single-player. Core scheduling, render pacing and major simulation shortcuts fall back to original behavior in multiplayer. Ship queue deduplication and hot-join acceleration are experimental features available only in profiling builds. [Multiplayer tests](RESULTS.md#双机进房与首周推进) with the Victorian Century save still showed military formation desyncs.
 
 **Why is memory use similar?**
 
@@ -144,5 +145,7 @@ Both profiling and production builds write to `dist`. Read the [upgrade instruct
 Scheduling and allocation work draws on [TrueMultiThreadingStellaris](https://github.com/tom63001/TrueMultiThreadingStellaris). Runtime hooks use [MinHook 1.3.4](https://github.com/TsudaKageyu/minhook/tree/v1.3.4).
 
 ## License
+
+Run `Play.exe --licenses` to read the project and third-party licenses without starting the game.
 
 [MIT + No Capture 1.1](LICENSE) is a source-available license with additional use restrictions. MinHook retains its [BSD-2-Clause license](third_party/minhook/LICENSE.txt).

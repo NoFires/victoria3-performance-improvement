@@ -62,8 +62,9 @@ def engine_proof(meta, records):
         files = meta.get('files_verified', {})
         expected = {'version.dll'} | {str(Path('V3Performance') / name) for name in (
             'V3Performance.dll', 'V3TaskQueue.dll', 'V3Scheduler.dll', 'V3Memory.dll',
-            'Play.exe', 'MinHook-LICENSE.txt')}
-        if (set(files) != expected or not all(re.fullmatch('[a-f0-9]{64}', h) for h in files.values())
+            'Play.exe')}
+        legacy = expected | {str(Path('V3Performance/MinHook-LICENSE.txt'))}
+        if (set(files) not in (expected, legacy) or not all(re.fullmatch('[a-f0-9]{64}', h) for h in files.values())
                 or files[str(Path('V3Performance/V3TaskQueue.dll'))] != meta.get('queue_sha256')):
             raise ValueError('Incomplete or inconsistent installed module hashes')
         if any(int(r[8]) != mode for r in records):

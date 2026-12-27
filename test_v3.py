@@ -128,14 +128,16 @@ class MeasureTest(unittest.TestCase):
 
     def test_engine_proof(self):
         files = {str(Path('V3Performance') / name): 'a'*64 for name in ('V3Performance.dll',
-                 'V3TaskQueue.dll', 'V3Scheduler.dll', 'V3Memory.dll', 'Play.exe', 'MinHook-LICENSE.txt')}
+                 'V3TaskQueue.dll', 'V3Scheduler.dll', 'V3Memory.dll', 'Play.exe')}
         files['version.dll'] = 'b'*64
         meta = dict(pid=17, task_mode=260, queue_sha256='a'*64, files_verified=files)
         row = ['17', '100', '0000000140000000', '2', '1', '0', '10', '100', '260'] + ['0'] * 23
         row[12:14] = ['120', '128']
         row[19:21] = ['13', '12']
         self.assertEqual(compare.engine_proof(meta, [row])['migration_skipped'], 12)
-        for wrong in (dict(queue_sha256='b'*64), dict(files_verified={}),
+        legacy = files | {str(Path('V3Performance/MinHook-LICENSE.txt')): 'c'*64}
+        compare.engine_proof(meta | dict(files_verified=legacy), [row])
+        for wrong in (dict(files_verified=files | {'other.txt': 'c'*64}), dict(queue_sha256='b'*64), dict(files_verified={}),
                       dict(files_verified=files | {'version.dll': 'bad'})):
             with self.assertRaises(ValueError):
                 compare.engine_proof(meta | wrong, [row])

@@ -196,6 +196,78 @@ class MPTests(unittest.TestCase):
             self.assertEqual(run.region_order_evidence(wrong, meta), 'unknown')
             self.assertEqual(run.region_order_evidence(raw + '[diag_formation] enabled=0\n', meta), 'unknown')
 
+    def test_region_order_requires_batch_build(self):
+        old = (b'[diag_formation] enabled=%u\0[diag_region_order] enabled=%u added=%u moved=%u '
+               b'rejected=%u unowned=%u saved=%u failed=%u')
+        self.assertFalse(run.has_batch_order(old))
+        self.assertTrue(run.has_batch_order(old + b' ticks=%u batches=%u blocked=%u busy=%u\n'))
+
+    def ordered_pair(self):
+        self.pair()
+        for p in (self.host, self.client):
+            pid = p / 'pid.json'
+            run.save_json(pid, dict(json.loads(pid.read_text()), region_order=1, formation_trace=True))
+            with (p / 'diagnostics.log').open('a') as log:
+                log.write('[diag_formation] enabled=1 seen=4 saved=4 skipped=0 failed=0\n'
+                          '[diag_region_order] enabled=1 added=5 moved=' + ('0' if p == self.host else '2') +
+                          ' rejected=0 unowned=0 saved=5 failed=0 ticks=10 batches=3 blocked=0 busy=0\n')
+
+    def test_region_order_batch(self):
+        self.ordered_pair()
+        r = report.compare(self.host, self.client)
+        self.assertEqual(r['status'], 'observed')
+        for p in (self.host, self.client):
+            meta = json.loads((p / 'pid.json').read_text())
+            raw = (p / 'diagnostics.log').read_text()
+            order = run.region_order_evidence(raw, meta)
+            self.assertEqual(order, dict(enabled=1, added=5, moved=0 if p == self.host else 2, rejected=0,
+                                         unowned=0, saved=5, failed=0, ticks=10, batches=3, blocked=0, busy=0))
+            self.assertEqual(r[meta['role']]['region_order_observed'], order)
+            self.assertEqual(run.region_order_evidence(raw.replace(' busy=0', ''), meta), 'unknown')
+            self.assertEqual(run.region_order_evidence(raw.replace('ticks=10', 'ticks=4294967296'), meta), 'unknown')
+
+    def test_region_order_incomplete_pair(self):
+        self.ordered_pair()
+        log = self.client / 'diagnostics.log'
+        raw = log.read_text()
+        for before, after in [('diag_region_order', 'missing'), (' ticks=10 batches=3 blocked=0 busy=0', ''),
+                              ('enabled=1 added', 'enabled=0 added'), ('rejected=0', 'rejected=1'),
+                              ('unowned=0', 'unowned=1'), ('failed=0 ticks', 'failed=1 ticks'),
+                              ('busy=0', 'busy=1'), ('blocked=0', 'blocked=1'), ('ticks=10', 'ticks=2'),
+                              ('saved=5', 'saved=4'), ('batches=3', 'batches=0'), ('moved=2', 'moved=4'),
+                              ('moved=2', 'moved=0'), ('skipped=0 failed=0', 'skipped=1 failed=0')]:
+            with self.subTest(before=before, after=after):
+                log.write_text(raw.replace(before, after))
+                self.assertEqual(report.compare(self.host, self.client)['status'], 'incomplete')
+        log.write_text(raw)
+        pid = self.client / 'pid.json'
+        meta = json.loads(pid.read_text())
+        for changes in [dict(region_order=0), dict(region_order='1'), dict(formation_trace=False),
+                        dict(region_order_observed={'enabled': 1})]:
+            run.save_json(pid, dict(meta, **changes))
+            self.assertEqual(report.compare(self.host, self.client)['status'], 'incomplete')
+        log.write_text(raw.replace('oos=0/', 'oos=1/'))
+        self.assertEqual(report.compare(self.host, self.client)['status'], 'oos')
+
+    def test_region_order_archives(self):
+        self.ordered_pair()
+        pid = self.client / 'pid.json'
+        meta = json.loads(pid.read_text())
+        log = self.client / 'diagnostics.log'
+        raw = log.read_text()
+        # Older launchers failed to parse the new counters even when the native line survived.
+        run.save_json(pid, dict(meta, region_order_observed='unknown', formation_trace='formation-trace'))
+        self.assertEqual(report.compare(self.host, self.client)['status'], 'observed')
+        log.write_text(raw.split(' ticks=10')[0] + '\n')
+        r = report.compare(self.host, self.client)
+        self.assertEqual(r['client']['region_order'], 'legacy')
+        self.assertIn('unverified_region_order', r['issues'])
+        run.save_json(pid, dict(meta, region_order=0))
+        log.write_text(raw.split('[diag_region_order]')[0])
+        r = report.compare(self.host, self.client)
+        self.assertEqual(r['status'], 'incomplete')
+        self.assertIn('unverified_region_order', r['issues'])
+
     def test_join_combat_opt_in(self):
         args = run.parse(['client', '--mode', str(run.THREE), '--mp-unlock', '64'])
         self.assertEqual(run.child_env(args, self.client)['V3PERF_MP_UNLOCK'], '64')

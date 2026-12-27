@@ -2,7 +2,7 @@
 
 **简体中文** | [English](en/ARCHITECTURE.md)
 
-本文档面向外部贡献者与二次开发者，说明 **V3Performance（v0.4.2）** 的完整模块加载链、27 项生产特性位清单（含已淘汰位与避坑归档）、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
+本文档面向外部贡献者与二次开发者，说明 **V3Performance（v0.4.3）** 的完整模块加载链、27 项生产特性位清单（含已淘汰位与避坑归档）、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
 
 > 目标版本：《维多利亚 3》Steam Windows x64 `1.15.3`（映像校验与底层 RVA 细节见 [ENGINE_RE_NOTES.md](ENGINE_RE_NOTES.md)，后续开发蓝图见 [ROADMAP_SPECS.md](ROADMAP_SPECS.md)）。
 >
@@ -12,7 +12,7 @@
 
 ## 1. 模块组成与启动加载链
 
-发布包在 `<Victoria 3>\binaries\` 下增加 7 个文件，保留游戏原文件。Steam 库启动时，只有未继承激活标记且没有有效启动凭证，才会默认停留在转发层。
+标准发布包在 `<Victoria 3>\binaries\` 下增加 6 个文件，保留游戏原文件。从 Steam 库直接启动时，游戏未继承激活标记且没有有效启动凭证，代理才会默认停留在转发层。
 
 ```text
 <Victoria 3>\binaries\
@@ -22,11 +22,14 @@
     ├── V3Performance.dll             # 主控引擎（版本校验、VEH/UEF、1s 监控与日志落盘）
     ├── V3TaskQueue.dll               # MinHook 挂钩核心（27 项优化 + Stage M1 12 处只读诊断）
     ├── V3Scheduler.dll               # Windows CPU-Set 软亲和提示（不改硬亲和）
-    ├── V3Memory.dll                  # mimalloc 环境/选项只读回读与实验对象池
-    └── MinHook-LICENSE.txt           # MinHook BSD-2-Clause 许可
+    └── V3Memory.dll                  # mimalloc 环境/选项只读回读与实验对象池
 ```
 
-### 1.1 完整加载时序
+许可原文由 `native/licenses.rc` 直接读取仓库中的 `LICENSE` 和 `third_party/minhook/LICENSE.txt`，作为资源嵌入 `Play.exe`。在仓库根目录构建，确保 `windres.exe` 能定位两份原文。运行 `Play.exe --licenses` 可在游戏校验前查看。打包时检查两份原文是否完整，旧版七文件基准仍可在 `compare.py` 中读取。
+
+**可选插件入口**。源码构建的 `dist-plugin/` 也有 6 个文件。它用 `plugins\V3PerformanceLoader.dll` 替代本项目的 `version.dll`，共用 `V3Performance\` 中的 5 个文件。仅当已有可信的第三方 `version.dll` 和兼容宿主，能在游戏启动早期加载插件并保留至进程退出时，才按[贡献指南](../CONTRIBUTING.md)部署插件。不要同时安装两个入口。插件不转发系统 API，沿用相同的激活条件。在本次 `session_active` 记录中核对 `bootstrap=plugin_entry`。
+
+### 1.1 标准包加载时序
 
 ```mermaid
 flowchart TD
@@ -56,7 +59,7 @@ flowchart TD
     K -->|"4. 1s 后台巡检循环"| M["V3ScheduleSample (V3Scheduler.dll)<br/>V3MemorySnapshot (V3Memory.dll)<br/>V3HasPendingDiagAlert / 60s 活跃快照"]
 ```
 
-当前源码只识别未加引号的模式标志，忽略大小写，最后一个生效。`--help` 等其他参数按原顺序传递。`v0.4.2` 发布包默认直接调用 `dowser.exe`。
+`v0.4.3` 双击 `Play.exe` 默认请求 Steam。`v0.4.2` 默认直接调用 `dowser.exe`。模式标志不区分大小写，只有未加引号的标志才生效，以最后一个为准。`--help` 等其他参数按原顺序传递。
 
 `Play.exe` 在创建游戏或 `dowser.exe` 子进程前设置 `V3PERF_ACTIVE=1` 和三项 `MIMALLOC_*`。只有创建 `dowser.exe` 时才临时补齐缺失的 `SteamAppId`、`SteamGameId`。最多等 5 秒检查其退出码，非零即提供直启，零则再用最多 3 秒确认启动器或游戏存活。若写凭证失败，仍可创建 `dowser.exe`，已运行的启动器可能无法继承这些变量。回退弹窗出现前，`Play.exe` 会尝试清理本次写入的凭证。
 
@@ -66,7 +69,7 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 
 | 模块 | 核心源文件 | 职责与硬性约束 |
 |---|---|---|
-| `Play.exe` | `native/play.cpp`, `native/play_launch.hpp` | 无 `V3Memory.dll` 或独立 MinGW 运行时静态依赖。校验游戏版本，预检 `version.dll` 与 4 个核心 DLL 的非空大小（`<= 64 MiB`）及 x64 PE 头，用 `CryptHashCertificate2` 计算 SHA-256，并以 `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)` 检查加载策略。遇到 Win32 `4551` / `0xC0E90002` 或 `577` 时给出双语提示。 |
+| `Play.exe` | `native/play.cpp`, `native/play_launch.hpp` | 无 `V3Memory.dll` 或独立 MinGW 运行时静态依赖。校验游戏版本，检查 `version.dll`、4 个核心 DLL 和存在时的 `plugins\V3PerformanceLoader.dll` 的非空大小（`<= 64 MiB`）及 x64 PE 头，用 `CryptHashCertificate2` 计算 SHA-256，并以 `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)` 检查加载策略。遇到 Win32 `4551` / `0xC0E90002` 或 `577` 时给出双语提示。 |
 | `version.dll` | `native/bootstrap/version.cpp` | 转发 17 个系统导出到 `%SystemRoot%\System32\version.dll`。`DllMain` 只用栈缓冲检查激活标记及凭证是否存在，显式 `0` 直接返回。禁止在加载器锁内分配堆内存、获取 CRT 锁、打开文件或调用 `LoadLibrary`。`StartPerformance` 在加载器锁之外尝试消费 `.launch_armed`，凭证无效时记录 `armed_token_invalid_or_expired`。凭证激活只补齐缺失的 `MIMALLOC_*`，不保证早于游戏分配器初始化，实际值看 `mimalloc_opts`。工作线程记录 `V3PERF_ACTIVATE_VIA=env` 或 `token`，用 `GET_MODULE_HANDLE_EX_FLAG_PIN` 固定代理并加载 `V3Performance.dll`。 |
 | `V3Performance.dll` | `native/engine.cpp`, `native/build_id*.hpp`, `native/runtime_diag.hpp`, `native/diag_log.hpp` | 核验宿主 `victoria3.exe` 大小与 SHA-256；注册 VEH/UEF 崩溃捕获；调用 `V3StartTasks`；每秒轮询 CPU 拓扑与内存快照；玩家会话中（`!record && mode != memory_only`）每秒检查 `V3HasPendingDiagAlert()`（命中即落盘 `diag_alert`），每 60 秒比对活动计数指纹，变化时追加 `periodic_snapshot`；退出时在 `DLL_PROCESS_DETACH` 写入 `session_exit`。 |
 | `V3TaskQueue.dll` | `native/scheduling/tasks.cpp` 及各子系统 `.cpp` | 校验 `v3::feature::valid(mode)` 和每个入口的 24 字节签名。核心模块准备失败或 M3A 缺少必需观察槽时，整批执行 `MH_Uninitialize()`。其余 M1 诊断挂钩可逐项跳过。`MH_EnableHook(MH_ALL_HOOKS)` 失败时，先禁用已启用的入口，禁用失败只重试一次，再记录 `mh_enable_failed` 并返回失败。保留跳板至进程退出，避免仍在执行的回调访问已释放内存。`mh_status` 为启用结果，Win32 错误码仅为返回时的快照。首次禁用失败时另记 `rollback_status` 和 `rollback_retry_status`，后者非零表示仍可能有入口未恢复。导出 `V3StartTasks`、`V3TaskStats(19)`、`V3ExtraStats(43)`、`V3FormatDiagSummary`、`V3HasPendingDiagAlert`。 |
@@ -143,7 +146,7 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 
 ---
 
-## 3. 诊断日志架构（`v3perf_error.log` v0.4.2 + Stage M1 `mp_gui_diag`）
+## 3. 诊断日志架构（`v3perf_error.log` v0.4.3 + Stage M1 `mp_gui_diag`）
 
 v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活 → 运行期卡顿/报错/联机异常 → 崩溃/退出收尾”的全链路零配置诊断文件。
 
@@ -186,7 +189,7 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 
 | 类别 | 测试目标（`build.ps1` / `unittest`） | 数量 | 覆盖重点 |
 |---|---|---:|---|
-| 启动器与诊断 | `build_id_test`, `mp_gui_diag_test`, `play_test` | 3 | PE 解析、运行计数格式化、`v0.4.2` 日志快照、OOS 读写锁竞争及释放后复核、14 天/Top-8 排除暂停时间、FNV 日志去重与 `\Users\<user>\` 脱敏、8 线程并发、`.launch_armed` 令牌/时钟偏移、默认 Steam 与 `--direct`/`--launcher` 参数解析、`dowser` 回退决策、Smart App Control 错误码 |
+| 启动器与诊断 | `build_id_test`, `mp_gui_diag_test`, `play_test` | 3 | PE 解析、运行计数格式化、运行时日志快照、OOS 读写锁竞争及释放后复核、14 天/Top-8 排除暂停时间、FNV 日志去重与 `\Users\<user>\` 脱敏、8 线程并发、`.launch_armed` 令牌/时钟偏移、默认 Steam 与 `--direct`/`--launcher` 参数解析、`dowser` 回退决策、Smart App Control 错误码 |
 | 调度、等待与节流 | `scheduler_test`, `queue_test`, `pace_test`, `wait_test` | 4 | CPU-Set 排序、`feature::valid()` 互斥与 `player` 位掩码、96h 开局宽限期与自适应节流、校准等待策略 |
 | 地图与 GUI | `diorama_opt_test`, `marker_diff_test`, `military_cache_test`, `gui_update_fast_test` | 4 | 近景 0 帧恢复、标记差量、2048 槽 TLS 军事缓存失效、UI 控件树跳帧与 `0x4bc` 邮戳保护 |
 | AI 与寻路 | `ai_fast_test`, `astar_fast_test`, `supply_astar_fast_test`, `ship_queue_batch_fast_test` | 4 | 造船刷新作用域、跨代失效、重复编号和预算边界、定点 `isqrt` 逐位边界、A* 开放集与回退、补给双生 A* 与 `UpdateAI` 作用域缓存 |

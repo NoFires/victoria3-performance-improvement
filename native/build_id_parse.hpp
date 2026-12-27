@@ -9,7 +9,7 @@
 
 namespace v3::diag {
 
-constexpr const char* kPatchVersion = "v0.4.2";
+constexpr const char* kPatchVersion = "v0.4.3";
 constexpr uint64_t kExpectedExeSize = 100431480ULL;
 constexpr const char* kExpectedExeSha256 =
     "e7fe351a1428a6fc402c3c3369e682671a3483c76cebc1969df50c84e8056a25";
@@ -139,12 +139,12 @@ inline bool iequals_ascii(const char* a, const char* b) noexcept {
     return *a == '\0' && *b == '\0';
 }
 
-inline bool is_v3perf_module_name(const char* basename) noexcept {
+inline bool is_v3perf_module_name(const char* basename, bool external_loader = false) noexcept {
     return iequals_ascii(basename, "V3TaskQueue.dll") ||
            iequals_ascii(basename, "V3Performance.dll") ||
            iequals_ascii(basename, "V3Scheduler.dll") ||
            iequals_ascii(basename, "V3Memory.dll") ||
-           iequals_ascii(basename, "version.dll");
+           iequals_ascii(basename, external_loader ? "V3PerformanceLoader.dll" : "version.dll");
 }
 
 inline size_t format_runtime_counters(char* out, size_t cap,

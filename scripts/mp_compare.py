@@ -128,6 +128,54 @@ def unlock_evidence(parts, meta, active):
     return mask if terminal else 'unknown'
 
 
+def region_counters(parts, mode, role):
+    # A previous build ordered individual insertions. Its seven fields have different semantics.
+    if (not parts or 'reason=session_exit\n' not in parts[-1] or
+            any(sum(f'reason={reason}\n' in s for s in parts) != 1 for reason in ('session_active', 'session_exit'))):
+        return 'unknown'
+    lines = parts[-1].splitlines()
+    role = 2 if role == 'host' else 1
+    runtime = rf"\[diag_runtime\] hooks_mask=0xfff active_mode={mode} mp_role=[0{role}] max_mp={role}\b"
+    for tag in ('[diag_runtime]', '[diag_formation]', '[diag_region_order]'):
+        if sum(line.startswith(tag) for line in lines) != 1:
+            return 'unknown'
+    if not any(re.match(runtime, line) for line in lines):
+        return 'unknown'
+    if not any(line.startswith('[diag_formation] enabled=1 ') for line in lines):
+        return 'unknown'
+    order = next(line for line in lines if line.startswith('[diag_region_order]'))
+    keys = ('enabled', 'added', 'moved', 'rejected', 'unowned', 'saved', 'failed')
+    if ' ticks=' in order:
+        keys += ('ticks', 'batches', 'blocked', 'busy')
+    pattern = r'\[diag_region_order\] ' + ' '.join(k + r'=([0-9]{1,10})' for k in keys)
+    if not (match := re.fullmatch(pattern, order)):
+        return 'unknown'
+    counters = dict(zip(keys, map(int, match.groups())))
+    return counters if max(counters.values()) < 1 << 32 else 'unknown'
+
+
+def region_order(parts, meta, role, info):
+    requested = meta.get('region_order', 0)
+    archived = meta.get('region_order_observed')
+    if type(requested) is int and not requested and archived is None and not any(
+            '[diag_region_order]' in s for s in parts):
+        return 'disabled'
+    c = info['region_order_observed'] = region_counters(parts, meta['mode'], role)
+    if (type(requested) is not int or requested != 1 or not meta.get('formation_trace') or
+            not meta['mode'] & (1 << 62) or info['activation'] != 'active' or
+            c == 'unknown' or archived not in (None, 'unknown', c)):
+        return 'unknown'
+    if 'ticks' not in c:
+        return 'legacy'
+    # One row per item, at least one immovable first item per successful batch.
+    if (c['enabled'] != 1 or any(c[k] for k in ('rejected', 'unowned', 'failed', 'blocked', 'busy')) or
+            not 0 < c['batches'] <= c['ticks'] or not c['batches'] <= c['added'] <= 256 * c['batches'] or
+            c['moved'] > c['added'] - c['batches'] or not c['added'] == c['saved'] <= 4096 or
+            not re.search(r'(?m)^\[diag_formation\] enabled=1 seen=([1-9]\d*) saved=\1 skipped=0 failed=0$', parts[-1])):
+        return 'incomplete'
+    return 'batch'
+
+
 def diagnostics(parts, meta, role, info):
     issues = info['issues']
     if not meta['mode']:
@@ -291,6 +339,9 @@ def endpoint(folder, role):
     info['mp_unlock'] = unlock_evidence(parts, meta, info['activation'])
     if info['mp_unlock'] == 'unknown':
         info['issues'].append('unverified_mp_unlock')
+    info['region_order'] = region_order(parts, meta, role, info)
+    if info['region_order'] not in ('disabled', 'batch'):
+        info['issues'].append('unverified_region_order')
     return meta, info, ticks, times, samples, rows
 
 
@@ -304,6 +355,10 @@ def compare(host, client):
         if key not in a or key not in b or a[key] != b[key]:
             warnings.append('unverified_' + key)
     reports = [s[1] for s in sides]
+    if reports[0]['region_order'] != reports[1]['region_order']:
+        warnings.append('unverified_region_order')
+    elif reports[0]['region_order'] == 'batch' and not any(r['region_order_observed']['moved'] for r in reports):
+        warnings.append('region_order_no_moves')
     raw = sorted(set(sides[0][2]).intersection(sides[1][2]))
     common = raw
     if any(r['oos'] for r in reports):

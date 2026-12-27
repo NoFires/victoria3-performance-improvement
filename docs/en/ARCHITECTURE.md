@@ -2,13 +2,13 @@
 
 [简体中文](../ARCHITECTURE.md) | **English** · [Home](../../README.en.md)
 
-This guide covers the v0.4.2 startup sequence, all 27 default features, retired experiments, runtime diagnostics and offline tests. It targets Victoria 3 **1.15.3 on Steam for Windows x64**. See the [engine notes](ENGINE_RE_NOTES.md) for image checks and relative virtual addresses (RVAs), the [roadmap](ROADMAP_SPECS.md) for proposals, and the [contribution guide](../../CONTRIBUTING.en.md) for development requirements.
+This guide covers the v0.4.3 startup sequence, all 27 default features, retired experiments, runtime diagnostics and offline tests. It targets Victoria 3 **1.15.3 on Steam for Windows x64**. See the [engine notes](ENGINE_RE_NOTES.md) for image checks and relative virtual addresses (RVAs), the [roadmap](ROADMAP_SPECS.md) for proposals, and the [contribution guide](../../CONTRIBUTING.en.md) for development requirements.
 
 Keep public, redacted architecture notes, research findings and plans in `docs/`. Keep private test saves, raw logs, intermediate builds and local toolchain settings in the Git-ignored `.local/` directory.
 
 ## 1. Modules and startup
 
-The release adds seven files under `<Victoria 3>\binaries\`. It leaves the original game files intact. A normal Steam launch without an activation flag or token only uses the proxy's forwarding functions.
+The standard release adds six files under `<Victoria 3>\binaries\`. It leaves the original game files intact. A normal Steam launch without an activation flag or token only uses the proxy's forwarding functions.
 
 ```text
 <Victoria 3>\binaries\
@@ -18,11 +18,14 @@ The release adds seven files under `<Victoria 3>\binaries\`. It leaves the origi
     ├── V3Performance.dll             # Build checks, crash handlers, monitoring and logs
     ├── V3TaskQueue.dll               # MinHook, 27 features and 12 Stage M1 diagnostic sites
     ├── V3Scheduler.dll               # Windows ideal-processor hints
-    ├── V3Memory.dll                  # mimalloc settings, snapshots and experimental pool
-    └── MinHook-LICENSE.txt           # BSD-2-Clause license
+    └── V3Memory.dll                  # mimalloc settings, snapshots and experimental pool
 ```
 
-### 1.1 Launch sequence
+The build embeds both license texts from the repository in `Play.exe` via `native/licenses.rc`. Run `Play.exe --licenses` to view them before game validation. Packaging verifies both resources. Historical seven-file benchmark records remain readable.
+
+**Optional plugin entry.** The source build also produces six files in `dist-plugin/`. This layout replaces the project's `version.dll` with `plugins\V3PerformanceLoader.dll` and keeps the same five files in `V3Performance\`. Use the [plugin deployment instructions](../../CONTRIBUTING.en.md) only with an existing trusted third-party `version.dll` and a compatible host that loads the plugin early and keeps it loaded until the game exits. Install only one entry. The plugin uses the same activation checks and has no system API forwarders. Verify `bootstrap=plugin_entry` in this session's `session_active` record.
+
+### 1.1 Standard launch sequence
 
 ```mermaid
 flowchart TD
@@ -52,7 +55,7 @@ flowchart TD
     K -->|"Monitor once per second"| M["V3ScheduleSample and V3MemorySnapshot. Check alerts and activity in player sessions."]
 ```
 
-The current build recognizes unquoted mode flags without regard to case. The last mode flag wins. Other arguments, including `--help`, retain their order. Release `v0.4.2` starts `dowser.exe` by default.
+In `v0.4.3`, opening `Play.exe` without arguments requests launch through Steam. Release `v0.4.2` started `dowser.exe` directly. Mode flags are case-insensitive and must be unquoted. The last flag wins. Other arguments, including `--help`, retain their order.
 
 Before creating a game or `dowser.exe` process, `Play.exe` sets `V3PERF_ACTIVE=1` and three `MIMALLOC_*` variables. It temporarily supplies missing `SteamAppId` and `SteamGameId` values only when creating `dowser.exe`. It watches for an exit for up to five seconds. A nonzero exit offers direct launch. A zero exit triggers a check for a running launcher or game for up to three more seconds. If the token write fails, `dowser.exe` can still start, but an existing launcher may miss the environment changes. Before offering direct launch, `Play.exe` tries to remove any token it wrote for this attempt.
 
@@ -62,7 +65,7 @@ Steam URI requests are asynchronous. `ok_steam_uri` only confirms Windows accept
 
 | Module | Source | Behavior |
 |---|---|---|
-| `Play.exe` | `native/play.cpp`, `native/play_launch.hpp` | No static import of `V3Memory.dll` or a separate MinGW runtime. Checks the game build, x64 PE headers and nonzero sizes up to 64 MiB for `version.dll` and the four core DLLs. Computes SHA-256 with `CryptHashCertificate2` and checks loading policy with `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)`. Reports possible Smart App Control blocks (Win32 `4551` / `0xC0E90002` and `577`) in English and Chinese. |
+| `Play.exe` | `native/play.cpp`, `native/play_launch.hpp` | No static import of `V3Memory.dll` or a separate MinGW runtime. Checks the game build, x64 PE headers and nonzero sizes up to 64 MiB for `version.dll`, the four core DLLs and `plugins\V3PerformanceLoader.dll` when present. Computes SHA-256 with `CryptHashCertificate2` and checks loading policy with `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)`. Reports possible Smart App Control blocks (Win32 `4551` / `0xC0E90002` and `577`) in English and Chinese. |
 | `version.dll` | `native/bootstrap/version.cpp` | Forwards 17 exports to `%SystemRoot%\System32\version.dll`. `DllMain` checks activation and token presence using stack buffers. An explicit `0` skips activation. Avoid heap allocation, CRT locks, file opens and `LoadLibrary` here. Outside the loader lock, `StartPerformance` tries to consume `.launch_armed` and logs `armed_token_invalid_or_expired` for an invalid token. Token activation fills in missing `MIMALLOC_*` variables. The allocator may already have initialized, so check `mimalloc_opts`. The worker sets `V3PERF_ACTIVATE_VIA` to `env` or `token`, pins the proxy with `GET_MODULE_HANDLE_EX_FLAG_PIN` and loads `V3Performance.dll`. |
 | `V3Performance.dll` | `native/engine.cpp`, `native/build_id*.hpp`, `native/runtime_diag.hpp`, `native/diag_log.hpp` | Checks the size and SHA-256 of `victoria3.exe`, installs vectored and unhandled exception handlers (VEH/UEF), and invokes `V3StartTasks` outside memory-only mode. Samples CPU topology and memory every second. Player sessions also check for pending alerts each second and activity every 60 seconds. `DLL_PROCESS_DETACH` triggers `session_exit`. |
 | `V3TaskQueue.dll` | `native/scheduling/tasks.cpp` and subsystem implementations | Checks `v3::feature::valid(mode)` and verifies machine-code signatures, typically 24 bytes, before `MH_CreateHook`. Core preparation failure rolls back the batch with `MH_Uninitialize()`. `mp_gui_diag::prepare` skips individual failed diagnostic sites. `MH_EnableHook(MH_ALL_HOOKS)` activates the batch. Exports `V3StartTasks`, `V3TaskStats(19)`, `V3ExtraStats(43)`, `V3FormatDiagSummary` and `V3HasPendingDiagAlert`. |
@@ -137,7 +140,7 @@ Other switches outside the default mask include `batch` (0–1), `pool` (3), `gr
 | `pop_religion_dedup` / `pop_remove_sse2` | Deduplication and SSE2 removal | Removed after isolated 1902 regressions of 0.154 s and 0.496 s respectively. |
 | `vc_task_grain` / `invest_dedup` | Country chunk sizes and investment deduplication | In VC 1878, the longest tasks were inside individual countries or markets. Deduplication found only 103 matches. Both were removed. |
 
-## 3. Runtime diagnostics in v0.4.2
+## 3. Runtime diagnostics in v0.4.3
 
 `V3Performance\v3perf_error.log` covers activation, stalls, errors, multiplayer events, crashes and shutdown without additional configuration.
 
@@ -171,7 +174,7 @@ Other switches outside the default mask include `batch` (0–1), `pool` (3), `gr
 
 | Area | Test targets | Count | Coverage |
 |---|---|---:|---|
-| Launcher and diagnostics | `build_id_test`, `mp_gui_diag_test`, `play_test` | 3 | PE parsing, counter formatting including all 43 extra slots, v0.4.2 snapshots, pause exclusion from first 14 and slowest 8 days, FNV deduplication, `\Users\<user>\` redaction, eight-thread concurrency, `.launch_armed` and clock skew, default Steam and `--direct`/`--launcher` argument parsing, `dowser` fallback and Smart App Control errors |
+| Launcher and diagnostics | `build_id_test`, `mp_gui_diag_test`, `play_test` | 3 | PE parsing, counter formatting including all 43 extra slots, runtime snapshots, pause exclusion from first 14 and slowest 8 days, FNV deduplication, `\Users\<user>\` redaction, eight-thread concurrency, `.launch_armed` and clock skew, default Steam and `--direct`/`--launcher` argument parsing, `dowser` fallback and Smart App Control errors |
 | Scheduling, waiting and pacing | `scheduler_test`, `queue_test`, `pace_test`, `wait_test` | 4 | CPU set ordering, `feature::valid()` exclusions, `player` mask, 96-hour grace period, adaptive pacing and calibrated waits |
 | Map and UI | `diorama_opt_test`, `marker_diff_test`, `military_cache_test`, `gui_update_fast_test` | 4 | Same-frame restoration at close zoom, marker differences, 2,048-slot TLS cache invalidation, widget traversal skipping and `0x4bc` stamps |
 | AI and paths | `ai_fast_test`, `astar_fast_test`, `supply_astar_fast_test` | 3 | Bit-exact `isqrt` boundaries, A* open sets and fallback, both supply searches and `UpdateAI` caches |
