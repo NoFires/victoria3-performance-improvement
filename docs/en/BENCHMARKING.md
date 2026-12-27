@@ -42,6 +42,12 @@ The standard commands run the default feature set. At startup, `benchmark.py` cl
 
 The public CLI has no option to select a single experimental feature. A development harness must pass both `V3PERF_TEST_TRACE` and `V3PERF_TASK_TEST` to the game process at launch. Check the recorded mode in column 9 of `engine.csv` (`r[8]` in [compare.py](../../compare.py)) against the intended bitmask before attributing any gain to a single optimization.
 
+## Preserve the complete error history
+
+The game keeps five rotated error logs. During a replay, `benchmark.py` copies closed segments to `error-history/`. At exit, it records their ordered SHA-256 digests followed by the digest of the final `error.log` in `run.json`. Keep the entire run directory together locally.
+
+Comparison requires an explicit integer exit code of zero. Each rotation counts once, including segments with identical contents. Errors cover the whole run, including warm-up and the wait for the checkpoint. Repeat runs with a missing segment, lost rotation or digest mismatch. A legacy run without a manifest must have `error.log`, no archive directory and fewer than five consecutively numbered backup logs.
+
 ## Interpret the results
 
 - **Simulation.** Check that [compare.py](../../compare.py) reports `same_simulation` as true and both `added_errors` and `removed_errors` as `{}`. Empty differences mean the runs had matching errors. Existing errors may remain.

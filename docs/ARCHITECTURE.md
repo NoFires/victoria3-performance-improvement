@@ -193,7 +193,7 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 
 ## 4. 离线单元测试矩阵
 
-每次 `./build.ps1` 构建自动编译并运行全部 C++ 单元测试（Release **32 项**，`-TaskTiming` **36 项**）。基础 Python 离线单测 13 项，另有 37 项联机脚本测试和 11 项编队样本测试。
+每次 `./build.ps1` 构建自动编译并运行全部 C++ 单元测试（Release **32 项**，`-TaskTiming` **36 项**）。基础 Python 离线单测 29 项，另有 37 项联机脚本测试和 11 项编队样本测试。
 
 | 类别 | 测试目标（`build.ps1` / `unittest`） | 数量 | 覆盖重点 |
 |---|---|---:|---|
@@ -208,5 +208,5 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 | 进房与编队 | `combat_join_test`, `region_order_test` | 2 | 战斗单位修正的定点计算、区域成员与排序 |
 | 房主重建（仅 Release） | `join_rebuild_test` | +1 | 房主重建的签名校验、部分失败回滚与异常清理 |
 | 探针与热加入（仅 `-TaskTiming`） | `predictions_test`, `join_deflate_test`, `mp_unlock_test`, `updateai_commit_probe_test`, `formation_trace_test` | +5 | 解锁条件、提交边界与失效样本、预测统计、压缩作用域、传输配置和军编采样。评分去重由 `queue_eval_fast_test` 覆盖 |
-| Python 离线单测 | `test_v3.py` (11) + `native/test_extract_pops.py` (2) | 13 | 版本校验、CSV 32–92 列向后兼容、轮转日志解析、海战令牌归一化比较、Mod 摘要校验、人口提取校验 |
+| Python 离线单测 | `test_v3.py` (27) + `native/test_extract_pops.py` (2) | 29 | 版本校验、CSV 32–92 列向后兼容、轮转日志归档与摘要校验、退出码、海战令牌归一化比较、Mod 摘要校验、人口提取校验 |
 | 联机脚本 | `scripts/test_mp.py`, `scripts/test_formation_compare.py` | 48 | 实验配置与双端证据一致性、编队缓存与并行数据库采样覆盖、区域成员和次序、启动参数、激活证据、共同窗口、慢命令去重、365 日制和旧采样时钟校验 |

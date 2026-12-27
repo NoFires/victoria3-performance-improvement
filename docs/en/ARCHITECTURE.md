@@ -180,7 +180,7 @@ Other switches outside the default mask include `batch` (0–1), `pool` (3), `gr
 
 ## 4. Offline test matrix
 
-[build.ps1](../../build.ps1) runs 32 C++ tests in a normal build or 36 with `-TaskTiming`. Run the 13 base Python tests, 37 multiplayer script tests and 11 formation comparison tests separately. The tests do not require a running game.
+[build.ps1](../../build.ps1) runs 32 C++ tests in a normal build or 36 with `-TaskTiming`. Run the 29 base Python tests, 37 multiplayer script tests and 11 formation comparison tests separately. The tests do not require a running game.
 
 | Area | Test targets | Count | Coverage |
 |---|---|---:|---|
@@ -195,5 +195,5 @@ Other switches outside the default mask include `batch` (0–1), `pool` (3), `gr
 | Joining and formations | `combat_join_test`, `region_order_test` | 2 | Fixed-point combat modifiers, region membership and ordering |
 | Release only | `join_rebuild_test` | +1 | Host rebuild signature checks, rollback on partial installation and cleanup on exceptions |
 | Profiling only | `predictions_test`, `join_deflate_test`, `mp_unlock_test`, `updateai_commit_probe_test`, `formation_trace_test` | +5 | Predictions, compression, transfer limits, experiment selection, AI changes and formation sampling |
-| Python | `test_v3.py` (11), `native/test_extract_pops.py` (2) | 13 | Build checks, historical CSV formats spanning 32–92 columns, rotating logs, naval battle token normalization, Mod digests and population extraction |
+| Python | `test_v3.py` (27), `native/test_extract_pops.py` (2) | 29 | Build checks, historical CSV formats spanning 32–92 columns, rotated log archives, digest checks, exit status, naval battle token normalization, Mod digests and population extraction |
 | Multiplayer scripts | `scripts/test_mp.py`, `scripts/test_formation_compare.py` | 48 | Startup options, activation evidence, shared intervals and missing data |
