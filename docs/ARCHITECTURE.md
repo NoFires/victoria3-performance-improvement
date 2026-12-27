@@ -202,7 +202,7 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 | 地图与 GUI | `diorama_opt_test`, `marker_diff_test`, `military_cache_test`, `gui_update_fast_test` | 4 | 近景 0 帧恢复、标记差量、2048 槽 TLS 军事缓存失效、UI 控件树跳帧与 `0x4bc` 邮戳保护 |
 | AI 与寻路 | `ai_fast_test`, `astar_fast_test`, `supply_astar_fast_test`, `ship_queue_batch_fast_test` | 4 | 造船刷新作用域、跨代失效、重复编号和预算边界、定点 `isqrt` 逐位边界、A* 开放集与回退、补给双生 A* 与 `UpdateAI` 作用域缓存 |
 | 人口与迁移 | `pop_fast_test`, `pop_set_fast_test`, `cnpm_fast_test`, `growth_test`, `migration_test`, `migration_commit_test`, `population_test`, `pop_test` | 8 | 人口资质、IG/运动 `O(1)` 尾交换影子表、CNPM 归并确定性、迁移查找与提交缓存、离线人口模型核验 |
-| 经济与市场 | `state_trades_fast_test`, `market_delta_fast_test`, `queue_eval_fast_test` | 3 | 贸易按代失效 TLS 缓存、市场定点数溢出与裁剪、`0x08c60a0`/`0x09649b0` Robin-Hood 多投资方键隔离、`0x08f72b0` 全分支与 `QevDiagSnapshot` 契约 |
+| 经济与市场 | `state_trades_fast_test`, `market_delta_fast_test`, `queue_eval_fast_test` | 3 | 贸易按代失效 TLS 缓存、市场定点数溢出与裁剪、`0x08c60a0`/`0x09649b0` Robin-Hood 多投资方键隔离、本国两队列在同代索引重置后仍求和正确、政府队列超容量时回退、`0x08f72b0` 全分支与 `QevDiagSnapshot` 契约 |
 | 内存与存档 | `task_pool_test`, `save_capacity_test` | 2 | 任务对象池并发安全、存档缓冲预留策略 |
 | 会话重置 | `session_reset_test` | 1 | 入口签名拒绝、部分失败回滚、跨线程换代和异常展开 |
 | 进房与编队 | `combat_join_test`, `region_order_test` | 2 | 战斗单位修正的定点计算、区域成员与排序 |
