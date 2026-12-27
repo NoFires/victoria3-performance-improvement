@@ -65,7 +65,7 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --quiet psutil
-          python -B -m unittest test_v3 native.test_extract_pops
+          python -B -m unittest test_v3 native.test_extract_pops test_benchmark_custom test_benchmark_install test_benchmark_save test_compare_custom
 
       - name: Package release archive and SHA256SUMS.txt
         id: package
