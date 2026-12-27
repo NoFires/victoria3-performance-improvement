@@ -1,4 +1,4 @@
-name: Build and Release Win64
+name: CI
 
 on:
   push:
@@ -13,16 +13,88 @@ on:
         required: false
         default: ''
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-windows:
+  docs:
+    name: Docs and metadata
+    runs-on: ubuntu-latest
+    outputs:
+      scope: ${{ steps.changes.outputs.scope }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Select PR checks
+        id: changes
+        if: github.event_name == 'pull_request'
+        shell: python
+        run: |
+          import os, subprocess
+
+          # Compare the test merge to its base parent. Count both paths of a rename.
+          diff = subprocess.check_output(['git', 'diff', '--no-renames', '--name-only', '-z', 'HEAD^1', 'HEAD'])
+          paths = [p for p in diff.split(b'\0') if p and not p.endswith(b'.md')]
+          scope = 'all'
+          if not paths:
+              scope = 'docs'
+          elif all(p.endswith(b'.py') and p != b'test_bootstrap.py' for p in paths):
+              scope = 'python'
+          print('PR checks:', scope)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('scope=' + scope, file=output)
+      - run: python -m pip install -r scripts/docs-requirements.txt
+      - name: Check documentation and release metadata
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            python -B scripts/check_docs.py --tag "$GITHUB_REF_NAME"
+          else
+            python -B scripts/check_docs.py
+          fi
+
+  tests:
+    name: Python and deployment tests
+    needs: docs
+    if: needs.docs.outputs.scope != 'docs'
     runs-on: windows-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --quiet psutil
+      - name: Run Python regressions
+        run: >-
+          python -B -m unittest test_v3 native.test_extract_pops test_tick_timer
+          test_benchmark_custom test_benchmark_install test_benchmark_save test_compare_custom
+          scripts.test_mp scripts.test_formation_compare scripts.test_pop_delta
+      - name: Check standard and plugin deployment using fixtures
+        run: ./test_deploy.ps1
 
+  win64:
+    name: Win64 (${{ matrix.build }})
+    needs: docs
+    if: needs.docs.outputs.scope != 'docs' && needs.docs.outputs.scope != 'python'
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [Standard, TaskTiming]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Setup MSYS2 UCRT64 toolchain
         id: msys2
         uses: msys2/setup-msys2@v2
@@ -37,38 +109,17 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Check documentation and release metadata
-        shell: pwsh
-        run: |
-          python -m pip install -r scripts/docs-requirements.txt
-          if ($LASTEXITCODE -ne 0) { throw "Documentation dependencies failed" }
-          if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            python scripts/check_docs.py --tag $env:GITHUB_REF_NAME
-          } else {
-            python scripts/check_docs.py
-          }
-
-      - name: Build and verify profiling build (-TaskTiming)
+      - name: Build and run native tests
         shell: pwsh
         run: |
           $toolchain = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'ucrt64\bin'
-          ./build.ps1 -TaskTiming -Toolchain $toolchain
-
-      - name: Build and test production Win64 release
-        shell: pwsh
-        run: |
-          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
-          $toolchain = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'ucrt64\bin'
-          ./build.ps1 -Toolchain $toolchain
-
-      - name: Run Python unit tests
-        shell: pwsh
-        run: |
-          python -m pip install --quiet psutil
-          python -B -m unittest test_v3 native.test_extract_pops test_benchmark_custom test_benchmark_install test_benchmark_save test_compare_custom
+          ./build.ps1 -TaskTiming:('${{ matrix.build }}' -eq 'TaskTiming') -Toolchain $toolchain
+      - name: Verify both loader layouts and embedded notices
+        run: python -B -m unittest test_bootstrap
 
       - name: Package release archive and SHA256SUMS.txt
         id: package
+        if: github.event_name != 'pull_request' && matrix.build == 'Standard'
         env:
           INPUT_TAG: ${{ inputs.tag }}
         shell: pwsh
@@ -123,6 +174,7 @@ jobs:
           echo "zip_name=$zipName" >> $env:GITHUB_OUTPUT
 
       - name: Upload build artifact
+        if: steps.package.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: V3Performance-${{ steps.package.outputs.tag }}-win64
@@ -130,14 +182,31 @@ jobs:
             release_out/${{ steps.package.outputs.zip_name }}
             release_out/SHA256SUMS.txt
 
+  publish:
+    name: Publish version tag
+    needs: [tests, win64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: V3Performance-${{ github.ref_name }}-win64
+          path: release_out
       - name: Publish GitHub Release on version tag
-        if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $zipName = '${{ steps.package.outputs.zip_name }}'
+          $zipName = (Get-Item 'release_out/*.zip').Name
           $zipPath = "release_out/$zipName"
           $sumsPath = "release_out/SHA256SUMS.txt"
           $notesFile = "release_out/NOTES.md"
