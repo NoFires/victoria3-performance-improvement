@@ -1,13 +1,15 @@
-#include "state_trades_fast.hpp"
+#include "state_trades_tls.hpp"
 
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <atomic>
+#include <barrier>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace st = v3::state_trades_fast;
@@ -88,6 +90,28 @@ static void test_epoch_invalidation() {
     assert(!bool_cache.lookup(scope.epoch(), a, b, bv));
 }
 
+static void test_reset_during_trade() {
+    st::ScopeState scope;
+    st::PairCache<std::uint8_t, 4> cache;
+    std::uint8_t value = 0;
+    std::int64_t out = 0;
+    {
+        st::ScopeGuard old(scope);
+        cache.store(scope.epoch(), &scope, &cache, 1);
+        ++v3::session_reset::g_session_gen;
+        assert(!scope.active());
+        scope.trade_epoch.fetch_add(1, std::memory_order_acq_rel);
+        st::ScopeGuard nested(scope);
+        for (auto role : {2, 1, 0}) {
+            assert(!st::gate_941960(scope.active(), role, st::kRet941960SiteA, &scope, &cache));
+            assert(!st::gate_dd6260(scope.active(), role, st::kRetDd6260Site, &scope, &out, &cache));
+        }
+    }
+    assert(!scope.active() && scope.active_depth.load() == 0);
+    st::ScopeGuard fresh(scope);
+    assert(scope.active() && !cache.lookup(scope.epoch(), &scope, &cache, value));
+}
+
 static void test_collisions_and_return_out() {
     st::PairCache<std::int64_t, 4> tiny;
     const std::uint64_t epoch = 7;
@@ -139,31 +163,57 @@ static void test_collisions_and_return_out() {
     assert(simulate_hit(first->a, first->b, &target) == nullptr);
 }
 
-static void test_thread_cache() {
-    using Local = st::ThreadCache<std::int64_t, 4>;
+static void test_tls_session_reset() {
+    constexpr std::uint64_t epoch = 7;
+    const int market = 0, goods[st::MarketRows::columns + 1]{};
     std::atomic<unsigned long long> published{0};
-    const int key = 0;
-    auto check = [&](int worker) {
-        assert(Local::view.pending == 0 && !Local::view.cache);
-        auto& direct = Local::get<false>();
-        assert(!Local::view.cache);
-        std::int64_t value = 0;
-        assert(!direct.lookup(1, &key, &key, value));
-        direct.store(1, &key, &key, worker);
-        for (int i = 1; i <= 129; ++i) {
-            auto& cached = Local::get<true>();
-            assert(&cached == &direct);
-            assert(cached.lookup(1, &key, &key, value) && value == worker);
-            assert(!cached.lookup(2, &key, &key, value));
-            Local::record_hit(published);
-            assert(Local::view.pending == static_cast<unsigned>(i % 64));
+    std::barrier sync(2);
+
+    auto worker = [&](int id) {
+        auto& trades = st::tl_cache_941960;
+        auto& costs = st::tl_cache_dd6260;
+        assert(!trades.table && !costs.table && !trades.pending && !costs.pending);
+        auto& batch = trades.get();
+        assert(trades.table == &batch && !costs.table);
+        auto& prices = costs.get();
+        assert(costs.table == &prices);
+        // Reset one MarketRows table and one overflow table, with identical keys on both threads.
+        if (id == 2) {
+            for (const auto& good : goods) batch.store(epoch, &market, &good, 0);
+            assert(batch.legacy_epoch == epoch);
         }
+        batch.store(epoch, &market, goods, static_cast<std::uint8_t>(id));
+        prices.store(epoch, &market, goods, -id);
+        sync.arrive_and_wait();
+
+        std::uint8_t trade = 0;
+        std::int64_t price = 0;
+        for (int i = 0; i < 63; ++i) {
+            assert(trades.get().lookup(epoch, &market, goods, trade) && trade == id);
+            assert(costs.get().lookup(epoch, &market, goods, price) && price == -id);
+            st::record_hit(published, trades.pending);
+        }
+        assert(trades.pending == 63 && costs.pending == 0 && published.load() == 0);
+        sync.arrive_and_wait();
+        if (id == 1) ++v3::session_reset::g_session_gen;
+        sync.arrive_and_wait();
+
+        // Keep epoch and keys fixed so the session change alone must invalidate both tables.
+        assert(&trades.get() == &batch && !batch.lookup(epoch, &market, goods, trade));
+        assert(&costs.get() == &prices && !prices.lookup(epoch, &market, goods, price));
+        batch.store(epoch, &market, goods, 42);
+        prices.store(epoch, &market, goods, 123);
+        assert(batch.legacy_epoch == 0);
+        assert(trades.get().lookup(epoch, &market, goods, trade) && trade == 42);
+        assert(costs.get().lookup(epoch, &market, goods, price) && price == 123);
+        st::record_hit(published, trades.pending);
+        assert(trades.pending == 0);
     };
-    std::thread a(check, 1), b(check, 2);
+    std::thread a(worker, 1), b(worker, 2);
     a.join();
     b.join();
-    assert(published.load() == 256);
-    assert(Local::view.pending == 0 && !Local::view.cache);
+    assert(published.load() == 128);
+    assert(!st::tl_cache_941960.table && !st::tl_cache_dd6260.table);
 }
 
 static void test_multithread_concurrency() {
@@ -229,12 +279,121 @@ static void test_multithread_concurrency() {
     assert(total_hits.load(std::memory_order_relaxed) > 0);
 }
 
+static void test_market_rows_and_trade_batch() {
+    using Legacy = st::PairCache<std::uint8_t, st::kBoolCacheSlots>;
+    using Cache = st::TradeBatch<Legacy>;
+    static_assert(sizeof(Cache) <= 65536 + 16);
+    static_assert(std::is_trivially_destructible_v<Cache>);
+    static_assert(std::is_nothrow_default_constructible_v<st::MarketRows>);
+
+    static int markets[400], goods[400];
+
+    // Single-thread null/zero guards and full 0..255 byte range.
+    {
+        st::MarketRows mr{};
+        std::uint8_t out = 0x5a;
+        assert(!mr.lookup(0, markets, goods, out) && out == 0x5a);
+        assert(!mr.lookup(1, nullptr, goods, out) && out == 0x5a);
+        assert(!mr.lookup(1, markets, nullptr, out) && out == 0x5a);
+        assert(mr.store(0, markets, goods, 1));
+        assert(mr.store(1, nullptr, goods, 1));
+        assert(mr.store(1, markets, nullptr, 1));
+        assert(!mr.lookup(1, markets, goods, out) && out == 0x5a);
+        // Full 0..255 byte range (4 markets x 64 goods = 256 distinct values at low load factor).
+        for (unsigned m = 0; m < 4; ++m) {
+            for (unsigned g = 0; g < 64; ++g) {
+                const auto v = static_cast<std::uint8_t>(m * 64 + g);
+                assert(mr.store(1, &markets[m], &goods[g], v));
+            }
+        }
+        for (unsigned m = 0; m < 4; ++m) {
+            for (unsigned g = 0; g < 64; ++g) {
+                const auto v = static_cast<std::uint8_t>(m * 64 + g);
+                assert(mr.lookup(1, &markets[m], &goods[g], out) && out == v);
+            }
+        }
+        // >256 goods (or >12 probe steps) falls back cleanly (returns false).
+        bool overflowed = false;
+        for (unsigned i = 64; i < 400; ++i) {
+            if (!mr.store(1, &markets[0], &goods[i], 0xaa)) {
+                overflowed = true;
+                break;
+            }
+        }
+        assert(overflowed);
+        mr.invalidate();
+        assert(!mr.lookup(1, &markets[0], &goods[0], out));
+    }
+
+    // 8 threads: full byte values, changing order, 4 epochs, same-epoch reset, both overflows.
+    auto worker = [](unsigned id) {
+        thread_local Cache cache;
+        std::uint8_t out = 41;
+        assert(!cache.lookup(0, markets, goods, out) && out == 41);
+        assert(!cache.lookup(1, nullptr, goods, out) && out == 41);
+        assert(!cache.lookup(1, markets, nullptr, out) && out == 41);
+        cache.store(0, markets, goods, 1);
+        cache.store(1, nullptr, goods, 1);
+        cache.store(1, markets, nullptr, 1);
+        for (std::uint64_t epoch = 1; epoch <= 4; ++epoch) {
+            for (unsigned round = 0; round < 2; ++round) {
+                unsigned hits = 0;
+                for (unsigned pass = 0; pass < 32; ++pass) {
+                    for (unsigned m = 0; m < 16; ++m) {
+                        for (unsigned i = 0; i < 96; ++i) {
+                            const auto g = (i + pass) % 96;
+                            const auto wanted = static_cast<std::uint8_t>(
+                                m * 13 + g * 17 + id + epoch * 19 + round);
+                            if (cache.lookup(epoch, &markets[m], &goods[g], out)) {
+                                ++hits;
+                                assert(out == wanted);
+                            } else {
+                                cache.store(epoch, &markets[m], &goods[g], wanted);
+                            }
+                        }
+                    }
+                }
+                assert(hits == 31 * 16 * 96);
+                // Overflow >256 goods (round==0) or >128 markets (round==1) triggers Legacy fallback.
+                for (unsigned i = 0; i < 400; ++i) {
+                    auto* a = markets + (round ? i : 0);
+                    auto* b = goods + (round ? 0 : i);
+                    const auto v = static_cast<std::uint8_t>(i + id);
+                    cache.store(epoch, a, b, v);
+                    assert(cache.lookup(epoch, a, b, out) && out == v);
+                }
+                assert(cache.legacy_epoch == epoch);
+                if (!round) {
+                    cache.invalidate();
+                    assert(cache.legacy_epoch == 0);
+                    assert(!cache.lookup(epoch, markets, &goods[399], out));
+                    // Re-overflow in the same epoch after invalidate() cleanly retries MarketRows -> Legacy.
+                    for (unsigned i = 0; i < 400; ++i) {
+                        cache.store(epoch, &markets[0], &goods[i], static_cast<std::uint8_t>(i ^ id));
+                        assert(cache.lookup(epoch, &markets[0], &goods[i], out) &&
+                               out == static_cast<std::uint8_t>(i ^ id));
+                    }
+                    assert(cache.legacy_epoch == epoch);
+                    cache.invalidate();
+                    assert(!cache.lookup(epoch, &markets[0], &goods[399], out));
+                }
+            }
+        }
+    };
+
+    std::thread workers[8];
+    for (unsigned i = 0; i < 8; ++i) workers[i] = std::thread(worker, i);
+    for (auto& t : workers) t.join();
+}
+
 int main() {
     test_gates();
     test_epoch_invalidation();
     test_collisions_and_return_out();
-    test_thread_cache();
     test_multithread_concurrency();
-    std::puts("PASS state_trades_fast gates, epoch invalidation, collisions, per-thread counters, and 8-thread concurrency");
+    test_reset_during_trade();
+    test_tls_session_reset();
+    test_market_rows_and_trade_batch();
+    std::puts("PASS state_trades_fast gates, epoch invalidation, collisions, 8-thread concurrency, TLS session reset, MarketRows/TradeBatch");
     return 0;
 }

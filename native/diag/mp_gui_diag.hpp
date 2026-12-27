@@ -6,6 +6,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
+#ifdef V3_PROFILE
+#include <optional>
+#include "../scheduling/features.hpp"
+#endif
 
 namespace v3::mp_gui_diag {
 
@@ -244,7 +249,7 @@ inline bool match_users_prefix(const char* s, std::size_t rem, char& sep_out) no
 }
 
 // Copies up to dst_cap-1 sanitized bytes from src[0..clamped_len), stripping CR/LF/control chars
-// and redacting Windows user profile paths (\Users\<name>\ -> \Users\<user>\).
+// and redacting user profile names and long decimal identifiers (including SteamID64).
 inline std::size_t sanitize_and_redact(char* dst, std::size_t dst_cap,
                                        const char* src, std::size_t src_len) noexcept {
     if (!dst || dst_cap == 0) return 0;
@@ -265,15 +270,24 @@ inline std::size_t sanitize_and_redact(char* dst, std::size_t dst_cap,
                 dst[out++] = repl[k];
             }
             i += 7; // past "\Users\"
-            // Skip username segment up to next separator, whitespace, quote, or end.
-            while (i < src_len && src[i] != '\0' &&
-                   src[i] != '\\' && src[i] != '/' &&
-                   src[i] != ' ' && src[i] != '\t' &&
-                   src[i] != '\r' && src[i] != '\n' &&
-                   src[i] != '"' && src[i] != '\'' &&
-                   src[i] != ')' && src[i] != ']' && src[i] != ',') {
+            while (i < src_len && (src[i] == '\\' || src[i] == '/')) ++i;
+            // Spaces, apostrophes and punctuation can be part of a profile name.
+            while (i < src_len && static_cast<unsigned char>(src[i]) >= 0x20u &&
+                   src[i] != '\\' && src[i] != '/' && src[i] != '"') {
                 ++i;
             }
+            continue;
+        }
+        if (src[i] >= '0' && src[i] <= '9') {
+            std::size_t end = i + 1;
+            while (end < src_len && src[end] >= '0' && src[end] <= '9') ++end;
+            if (end - i >= 17) {
+                constexpr char repl[] = "<id>";
+                for (std::size_t k = 0; k < sizeof(repl) - 1 && out < limit; ++k) dst[out++] = repl[k];
+            } else {
+                while (i < end && out < limit) dst[out++] = src[i++];
+            }
+            i = end;
             continue;
         }
         unsigned char ch = static_cast<unsigned char>(src[i++]);
@@ -288,9 +302,8 @@ inline std::size_t sanitize_and_redact(char* dst, std::size_t dst_cap,
     return out;
 }
 
-inline bool contains_oos_invalid_cmd(const char* s) noexcept {
-    if (!s) return false;
-    return std::strstr(s, "Out of sync! Invalid command") != nullptr;
+inline bool contains_oos_invalid_cmd(std::string_view s) noexcept {
+    return s.find("Out of sync! Invalid command") != std::string_view::npos;
 }
 
 inline void copy_cstr_bounded(char* dst, std::size_t cap, const char* src, std::size_t max_src) noexcept {
@@ -364,6 +377,140 @@ struct BufWriter {
     }
 };
 
+#ifdef V3_PROFILE
+// VC 1878.10.6 00:00 was observed at 60257952h. The command for that
+// interval enters at phase 42. Controls one day either side enter at 18/66.
+constexpr int kWeekPhase[] = {42, 48, 54, 66, 18};
+constexpr int kTaskOnly = 5;
+constexpr int week_slot(std::uint64_t mode, unsigned role, unsigned id, int nested, int h,
+                        bool all_tasks = false) noexcept {
+    if (!(mode & feature::mp_resync_guard) || nested || id != 0x308a || h <= 0)
+        return -1;
+    // Client commands may be slow too. Only the host contributes to the phase tables.
+    if (role != 2) return role == 1 && all_tasks ? kTaskOnly : -1;
+    for (int i = 0; i < 5; ++i) if (h % 168 == kWeekPhase[i]) return i;
+    return all_tasks ? kTaskOnly : -1;
+}
+
+// Only the command owner writes pending rows. Commit them under week_lock
+// after the existing role, generation and clock checks have succeeded.
+constexpr bool week_tasks_enabled(std::uint64_t mode) noexcept {
+    constexpr auto need = feature::smart_pace | feature::mp_resync_guard;
+    return feature::valid(mode) && (mode & need) == need &&
+           !(mode & (feature::timing | feature::wall_profile | feature::opt_probe));
+}
+constexpr int week_task_group(int slot) noexcept {
+    if (slot < 0 || slot >= kTaskOnly) return -1;
+    const int phase = kWeekPhase[slot];
+    return phase == 42 ? 0 : phase == 18 ? 1 : phase == 66 ? 2 : -1;
+}
+struct TaskTime {
+    std::uint32_t key{}, calls{};
+    std::uint64_t ticks{};
+};
+struct WeekTaskWindow {
+    std::uint32_t image_size{};
+    std::atomic<std::uint32_t> owner{};
+    unsigned count{}, lost{};
+    TaskTime pending[512]{};
+    void begin(int slot, std::uint32_t tid) noexcept {
+        count = lost = 0;
+        if (image_size && slot >= 0 && slot <= kTaskOnly) owner.store(tid, std::memory_order_release);
+    }
+    template<class Run, class Clock>
+    void time(std::uint32_t tid, std::uintptr_t key, Run run, Clock now) {
+        owner.store(0, std::memory_order_release); // Nested tasks belong to the outer span.
+        const auto a = now();
+        try {
+            run();
+        } catch (...) {
+            ++lost;
+            owner.store(tid, std::memory_order_release);
+            throw;
+        }
+        const auto b = now();
+        if (!key || key >= image_size || a <= 1 || b < a || count == 512) ++lost;
+        else pending[count++] = {static_cast<std::uint32_t>(key), 1, static_cast<std::uint64_t>(b - a)};
+        owner.store(tid, std::memory_order_release);
+    }
+};
+inline WeekTaskWindow week_task{};
+struct WeekTaskReport {
+    std::uint64_t n{}, lost{}, ticks{};
+    TaskTime top[4]{};
+};
+struct WeekTaskTable {
+    TaskTime by_key[512]{};
+    std::uint64_t lost{};
+    void commit(const WeekTaskWindow& src) noexcept {
+        lost += src.lost;
+        for (unsigned i = 0; i < src.count; ++i) {
+            const auto& in = src.pending[i];
+            unsigned pos = (in.key * 2654435761u) >> 23;
+            unsigned tries = 0;
+            while (tries < 512 && by_key[pos].key && by_key[pos].key != in.key) {
+                pos = (pos + 1) & 511;
+                ++tries;
+            }
+            if (tries == 512) { ++lost; continue; }
+            auto& r = by_key[pos];
+            r.key = in.key;
+            ++r.calls;
+            r.ticks += in.ticks;
+        }
+    }
+    WeekTaskReport report() const noexcept {
+        WeekTaskReport out{};
+        out.lost = lost;
+        for (auto r : by_key) {
+            if (!r.key) continue;
+            out.n += r.calls;
+            out.ticks += r.ticks;
+            for (auto& best : out.top) if (r.ticks > best.ticks) std::swap(r, best);
+        }
+        return out;
+    }
+};
+
+struct SlowCommand {
+    std::uint64_t seq{}, begin{}, end{};
+    int h{};
+    WeekTaskReport tasks{};
+    unsigned role = 2;
+};
+struct WeekPoint {
+    std::uint64_t at{}, owner{}, process{}, qev{}, inv{}, ig{}, mov{};
+};
+struct RemoveSamples {
+    std::uint64_t calls[2]{}, ticks[2]{}, owner_calls{}, owner_ticks{}, counter_ticks{};
+};
+struct WeekRow {
+    WeekPoint total{};
+    RemoveSamples samples{};
+    std::uint64_t calls{}, peak_begin{}, peak_end{};
+    int peak_h{};
+};
+
+// A separate stream per calling thread. Do not consume game RNG or use
+// periodic sample positions that can alias the IG/movement iteration order.
+inline bool sample_remove(std::uint32_t& x) noexcept {
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    return !(x & 255u);
+}
+inline std::atomic<std::uint64_t> week_live{};
+void on_remove_sample(std::uint64_t token, bool ig, std::uint64_t a,
+                      std::uint64_t b, std::uint64_t c) noexcept;
+struct WeekScope {
+    WeekPoint start{};
+    int slot = -1;
+    explicit WeekScope(int index) noexcept;
+    void finish(int h, bool valid, unsigned role = 2) noexcept;
+    ~WeekScope() noexcept { if (slot >= 0) finish(0, false); }
+};
+#endif
+
 struct DiagState {
     std::atomic<std::uint32_t> hooks_mask{0};
     std::atomic<std::uint64_t> active_mode{0};
@@ -377,6 +524,11 @@ struct DiagState {
     std::atomic<std::uint32_t> cur_tooltip_cnt{0};
     std::atomic<std::uint32_t> cur_dirty_150{0};
     std::atomic<std::uint32_t> cur_recent_input{0};
+    std::atomic<std::uint32_t> last_raw_state{0}; // bits: 0=in_game, 1=raw_running, 2=pause_obj_ok, 3=pause_byte, 4=first_start_pending
+    std::atomic<std::uint8_t> has_initial_tick{0};
+    std::atomic<std::uint8_t> tick_advanced{0};
+    std::atomic<std::int32_t> initial_tick_hours{0};
+    std::atomic<std::int32_t> last_seen_tick_hours{0};
 
     // Speed / interactive / warmup counters
     std::atomic<std::uint64_t> frames_speed[5]{};
@@ -473,15 +625,210 @@ struct DiagState {
     std::uint32_t freeze_write_idx = 0;
     std::uint32_t freeze_count = 0;
     FreezeEntry freezes[kFreezeRingCap]{};
+    FreezeEntry freeze_peak{}; // Lifetime maximum, independent of reset_window.
 
     // MP OOS / Disconnect / Click-drop state (guarded by mp_lock)
     std::atomic_flag mp_lock = ATOMIC_FLAG_INIT;
     OosReport oos{};
+    std::atomic<bool> oos_detail_lost{};
+#ifdef V3_PROFILE
+    struct SyncChecks {
+        std::uint64_t checks{}, equal{};
+        std::uint32_t first_tick{}, last_tick{}, first_diff_tick{};
+        std::optional<std::int32_t> first_hour, last_hour, first_diff_hour;
+        double first_s{}, last_s{}, first_diff_s{};
+    } sync_checks{};
+    std::atomic<std::uint64_t> sync_skipped{}, sync_lost{};
+
+    bool track_checks() const noexcept {
+        return (active_mode.load(std::memory_order_relaxed) & feature::mp_resync_guard) != 0;
+    }
+
+    std::atomic_flag week_lock = ATOMIC_FLAG_INIT;
+    std::atomic<std::uint64_t> week_lost{}, sample_lost{};
+    WeekRow week[5]{};
+    WeekTaskTable task_tables[3]{};
+    std::atomic<std::uint64_t> slow_lost{};
+    std::uint64_t slow_count{};
+    SlowCommand slow[4]{}; // All-time peak plus the last three individual commands.
+    RemoveSamples current{};
+    std::uint32_t owner_id{};
+
+    void lose_week(int slot) noexcept {
+        (slot == kTaskOnly ? slow_lost : week_lost).fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Keep the scratch hash table off the ordinary command path. The phase table
+    // is cumulative, so its top keys cannot be used to reconstruct this command.
+    [[gnu::noinline]] void save_slow(int h, std::uint64_t begin, std::uint64_t end, unsigned role) noexcept {
+        WeekTaskTable one{};
+        one.commit(week_task);
+        auto& row = slow[1 + slow_count % 3];
+        row = {++slow_count, begin, end, h, one.report(), role};
+        if (end - begin > slow[0].end - slow[0].begin) slow[0] = row;
+    }
+
+    void on_week(int slot, int h, const WeekPoint& a, const WeekPoint& b, unsigned role = 2) noexcept {
+        const auto freq = qpf.load(std::memory_order_relaxed);
+        const bool long_cmd = week_task.image_size && freq && b.at > a.at && (b.at - a.at) / 2 >= freq;
+        if (slot == kTaskOnly && a.at && b.at > a.at && !long_cmd) return;
+        SpinGuard g(week_lock, 1);
+        if (!g.locked || slot < 0 || slot > kTaskOnly || !a.at || b.at <= a.at ||
+            a.at < start_qpc.load(std::memory_order_relaxed) || b.owner < a.owner ||
+            b.process < a.process || b.qev < a.qev || b.inv < a.inv ||
+            b.ig < a.ig || b.mov < a.mov) {
+            lose_week(slot);
+            return;
+        }
+        if (long_cmd) save_slow(h, a.at, b.at, role);
+        if (slot == kTaskOnly) return;
+        const int group = week_task_group(slot);
+        if (week_task.image_size && group >= 0) task_tables[group].commit(week_task);
+        auto& r = week[slot];
+        ++r.calls;
+        r.total.at += b.at - a.at;
+        r.total.owner += b.owner - a.owner;
+        r.total.process += b.process - a.process;
+        r.total.qev += b.qev - a.qev;
+        r.total.inv += b.inv - a.inv;
+        r.total.ig += b.ig - a.ig;
+        r.total.mov += b.mov - a.mov;
+        if (b.at - a.at > r.peak_end - r.peak_begin) {
+            r.peak_h = h;
+            r.peak_begin = a.at;
+            r.peak_end = b.at;
+        }
+        for (int i = 0; i < 2; ++i) {
+            r.samples.calls[i] += current.calls[i];
+            r.samples.ticks[i] += current.ticks[i];
+        }
+        r.samples.owner_calls += current.owner_calls;
+        r.samples.owner_ticks += current.owner_ticks;
+        r.samples.counter_ticks += current.counter_ticks;
+    }
+
+    void write_week(BufWriter& w, std::uint64_t freq) noexcept {
+        WeekRow rows[5];
+        WeekTaskReport reports[3]{};
+        SlowCommand commands[4]{};
+        std::uint64_t count{};
+        {
+            SpinGuard g(week_lock, 1);
+            if (!g.locked || !freq) return w.printf("[diag_week] unavailable=1\n");
+            std::memcpy(rows, week, sizeof(rows));
+            count = slow_count;
+            if (count) std::memcpy(commands, slow, sizeof(commands));
+            if (week_task.image_size)
+                for (int i = 0; i < 3; ++i) reports[i] = task_tables[i].report();
+        }
+        w.printf("[diag_week] lost=%llu sample_lost=%llu id=0x308a sample=1/256\n",
+                 week_lost.load(), sample_lost.load());
+        const auto write_tasks = [&](const WeekTaskReport& tasks) {
+            w.printf(" n=%llu ms=%.1f lost=%llu top_rva_n_ms=",
+                     tasks.n, qpc_to_ms(tasks.ticks, freq), tasks.lost);
+            for (const auto& e : tasks.top) if (e.key)
+                w.printf("%s%x/%u/%.1f", &e == tasks.top ? "" : ",", e.key, e.calls, qpc_to_ms(e.ticks, freq));
+            w.printf("\n");
+        };
+        for (int i = 0; i < 5; ++i) {
+            const auto& r = rows[i];
+            if (!r.calls) continue;
+            const auto& t = r.total;
+            const auto& s = r.samples;
+            w.printf("phase=%d n=%llu wall_ms=%.1f owner_ms=%.1f process_ms=%.1f qev_ms=%.1f inv_ms=%.1f "
+                     "ig_fb=%llu mov_fb=%llu peak_h=%d peak_ms=%.0f..%.0f "
+                     "ig_sample=%llu/%.3fms mov_sample=%llu/%.3fms owner_sample=%llu/%.3fms count_ms=%.3f\n",
+                     kWeekPhase[i], r.calls, qpc_to_ms(t.at, freq), t.owner / 10000.0, t.process / 10000.0,
+                     qpc_to_ms(t.qev, freq), qpc_to_ms(t.inv, freq), t.ig, t.mov, r.peak_h,
+                     rel_seconds(r.peak_begin, freq) * 1000, rel_seconds(r.peak_end, freq) * 1000,
+                     s.calls[0], qpc_to_ms(s.ticks[0], freq), s.calls[1], qpc_to_ms(s.ticks[1], freq),
+                     s.owner_calls, qpc_to_ms(s.owner_ticks, freq), qpc_to_ms(s.counter_ticks, freq));
+            const int group = week_task_group(i);
+            if (week_task.image_size && group >= 0) {
+                w.printf("tasks_phase=%d", kWeekPhase[i]);
+                write_tasks(reports[group]);
+            }
+        }
+        if (count || slow_lost.load()) {
+            w.printf("[diag_slow] count=%llu lost=%llu\n", count, slow_lost.load());
+            for (const auto& cmd : commands) {
+                if (!cmd.seq || (&cmd != commands && cmd.seq == commands[0].seq)) continue;
+                w.printf("tasks_slow=%llu role=%u h=%d span_ms=%.0f..%.0f wall_ms=%.1f",
+                         cmd.seq, cmd.role, cmd.h, rel_seconds(cmd.begin, freq) * 1000,
+                         rel_seconds(cmd.end, freq) * 1000, qpc_to_ms(cmd.end - cmd.begin, freq));
+                write_tasks(cmd.tasks);
+            }
+        }
+    }
+
+    struct NetCall {
+        std::atomic<std::uint64_t> peak{}, zero{};
+    } net_ser, net_cmd, net_xfer, net_send;
+    std::atomic<std::uint64_t> net_bad_time{};
+
+    void on_net_return(NetCall& call, std::uint64_t begin, std::uint64_t end, bool ok) noexcept {
+        if (!track_checks()) return;
+        if (!ok) call.zero.fetch_add(1, std::memory_order_relaxed);
+        const auto base = start_qpc.load(std::memory_order_relaxed);
+        const auto hz = qpf.load(std::memory_order_relaxed);
+        if (!base || !hz || begin < base || end < begin) {
+            net_bad_time.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        // One coherent peak across callers. High half = rounded duration, low = end + 1.
+        const auto elapsed = qpc_to_ms(end - begin, hz) + 0.5;
+        const auto stop = qpc_to_ms(end - base, hz) + 0.5;
+        if (stop >= UINT32_MAX) {
+            net_bad_time.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        atomic_max_u64(call.peak, (static_cast<std::uint64_t>(elapsed) << 32) |
+                                  (static_cast<std::uint64_t>(stop) + 1));
+    }
+
+    static void write_peak(BufWriter& w, const char* name, const NetCall& call) noexcept {
+        const auto peak = call.peak.load(std::memory_order_relaxed);
+        if (!peak) return w.printf(" %s_peak_ms=na", name);
+        const auto stop = static_cast<std::uint32_t>(peak) - 1u;
+        w.printf(" %s_peak_ms=%u..%u", name, stop - static_cast<std::uint32_t>(peak >> 32), stop);
+    }
+
+    void on_sync_check(bool valid, bool equal, std::uint32_t tick, std::uint64_t now,
+                       std::uint64_t freq, std::optional<std::int32_t> hour = {}) noexcept {
+        if (!valid || !freq || !now) {
+            sync_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        SpinGuard g(mp_lock, 1);
+        if (!g.locked) {
+            sync_lost.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        auto& s = sync_checks;
+        const auto t = rel_seconds(now, freq);
+        if (!equal && s.checks == s.equal) {
+            s.first_diff_tick = tick;
+            s.first_diff_hour = hour;
+            s.first_diff_s = t;
+        }
+        if (s.checks++ == 0) {
+            s.first_tick = tick;
+            s.first_hour = hour;
+            s.first_s = t;
+        }
+        s.last_tick = tick;
+        s.last_hour = hour;
+        s.last_s = t;
+        s.equal += equal;
+    }
+#endif
     std::atomic<std::uint64_t> discon_total{};
     std::uint32_t discon_write_idx = 0;
     std::uint32_t discon_count = 0;
     DisconnectEntry disconnects[kDisconnectCap]{};
     std::atomic<std::uint64_t> click_drop_total{};
+    std::atomic<std::uint64_t> system_no_serial{};
+    std::atomic<std::uint64_t> astar_mp_bypass{};
     std::uint32_t click_drop_count = 0;
     ClickDropEntry click_drops[kClickDropCap]{};
 
@@ -515,6 +862,7 @@ struct DiagState {
                 e.recent_input = static_cast<std::uint8_t>(cur_recent_input.load(std::memory_order_relaxed));
                 e.dur_ms = dur_ms;
                 e.tooltip_cnt = cur_tooltip_cnt.load(std::memory_order_relaxed);
+                if (dur_ms >= kAlertFreezeMs && dur_ms > freeze_peak.dur_ms) freeze_peak = e;
                 freeze_write_idx = (freeze_write_idx + 1u) % kFreezeRingCap;
                 if (freeze_count < kFreezeRingCap) ++freeze_count;
             }
@@ -541,17 +889,72 @@ struct DiagState {
         top_8_days[pos] = rec;
     }
 
+    void observe_role(std::uint8_t mp_role) noexcept {
+        last_mp_role.store(mp_role, std::memory_order_relaxed);
+        atomic_max_u32(max_mp_role, mp_role);
+    }
+
+    void record_raw_state(bool in_game, bool raw_running, bool pause_obj_ok,
+                          bool pause_byte, bool first_start_pending) noexcept {
+        const std::uint32_t bits =
+            (in_game ? 1u : 0u) |
+            (raw_running ? 2u : 0u) |
+            (pause_obj_ok ? 4u : 0u) |
+            (pause_byte ? 8u : 0u) |
+            (first_start_pending ? 16u : 0u);
+        last_raw_state.store(bits, std::memory_order_relaxed);
+    }
+
+    bool compute_effective_running(bool in_game, bool raw_running,
+                                   bool first_start_pending, std::uint8_t mp_role,
+                                   std::int32_t tick_hours) noexcept {
+        if (!in_game) {
+            has_initial_tick.store(0u, std::memory_order_relaxed);
+            tick_advanced.store(0u, std::memory_order_relaxed);
+            initial_tick_hours.store(0, std::memory_order_relaxed);
+            last_seen_tick_hours.store(0, std::memory_order_relaxed);
+            return false;
+        }
+        bool advanced = tick_advanced.load(std::memory_order_relaxed) != 0;
+        if (has_initial_tick.load(std::memory_order_relaxed) == 0) {
+            initial_tick_hours.store(tick_hours, std::memory_order_relaxed);
+            last_seen_tick_hours.store(tick_hours, std::memory_order_relaxed);
+            has_initial_tick.store(1u, std::memory_order_relaxed);
+            advanced = false;
+        } else {
+            const std::int32_t init_h = initial_tick_hours.load(std::memory_order_relaxed);
+            const std::int32_t prev_h = last_seen_tick_hours.load(std::memory_order_relaxed);
+            if (tick_hours < prev_h) {
+                initial_tick_hours.store(tick_hours, std::memory_order_relaxed);
+                tick_advanced.store(0u, std::memory_order_relaxed);
+                advanced = false;
+            } else if (!advanced && tick_hours > init_h) {
+                tick_advanced.store(1u, std::memory_order_relaxed);
+                advanced = true;
+            }
+            last_seen_tick_hours.store(tick_hours, std::memory_order_relaxed);
+        }
+        return raw_running && (!first_start_pending || mp_role != 0u || advanced);
+    }
+
     void on_graphics_sample(std::uint64_t now_qpc, std::uint64_t freq,
                             bool in_game, bool running, std::int32_t speed,
                             std::uint8_t mp_role, std::int32_t tick_hours,
                             bool recent_input, bool pacing_armed,
                             bool past_startup_grace, std::uint64_t gfx_qpc_dur,
-                            std::uint64_t qev_qpc_total) noexcept {
+                            std::uint64_t qev_qpc_total,
+                            bool has_raw_flags = false, bool raw_running = false,
+                            bool pause_obj_ok = false, bool pause_byte = false,
+                            bool first_start_pending = false) noexcept {
         if (freq == 0) freq = qpf.load(std::memory_order_relaxed);
         last_tick_hours.store(tick_hours, std::memory_order_relaxed);
-        last_mp_role.store(mp_role, std::memory_order_relaxed);
-        atomic_max_u32(max_mp_role, mp_role);
+        observe_role(mp_role);
         cur_recent_input.store(recent_input ? 1u : 0u, std::memory_order_relaxed);
+        if (has_raw_flags) {
+            record_raw_state(in_game, raw_running, pause_obj_ok, pause_byte, first_start_pending);
+            running = compute_effective_running(in_game, raw_running, first_start_pending,
+                                                mp_role, tick_hours);
+        }
 
         if (!in_game) {
             frames_menu.fetch_add(1, std::memory_order_relaxed);
@@ -609,6 +1012,7 @@ struct DiagState {
                 if (!is_running) {
                     // NEVER accumulate paused or menu time into DayRecord::dur_ms!
                     prev_was_running = false;
+                    if (!in_game) day_open = false;
                 } else {
                     const std::int32_t day_id = floor_div_24(tick_hours);
                     if (!day_open) {
@@ -718,6 +1122,10 @@ struct DiagState {
     }
 
     void on_mp_click_drop(std::uint32_t cmd_id, std::int32_t tick_hours) noexcept {
+        if (cmd_id == 0x5b23 || cmd_id == 0x29b8 || cmd_id == 0x308a || cmd_id == 0x5b22) {
+            system_no_serial.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         click_drop_total.fetch_add(1, std::memory_order_relaxed);
         SpinGuard g(mp_lock);
         if (!g.locked) return;
@@ -753,11 +1161,13 @@ struct DiagState {
         const std::int32_t tick_h = last_tick_hours.load(std::memory_order_relaxed);
 
         char clean_msg[kLogMsgMax]{};
+        bool invalid_cmd_oos = false;
         if (msg && msg->ptr && msg->len > 0) {
             const std::size_t clamped = msg->len <= kMaxPdxMsgLen ? msg->len : kMaxPdxMsgLen;
-            sanitize_and_redact(clean_msg, sizeof(clean_msg), msg->ptr, clamped);
+            const auto n = sanitize_and_redact(clean_msg, sizeof(clean_msg), msg->ptr, clamped);
+            invalid_cmd_oos = contains_oos_invalid_cmd({clean_msg, n}) ||
+                (clamped >= kLogMsgMax && contains_oos_invalid_cmd({msg->ptr, clamped}));
         }
-        const bool invalid_cmd_oos = contains_oos_invalid_cmd(clean_msg);
         if (invalid_cmd_oos) {
             const std::uint64_t prev = invalid_cmd_oos_count.fetch_add(1, std::memory_order_relaxed);
             if (prev == 0) {
@@ -813,11 +1223,11 @@ struct DiagState {
         if (already_latched) return;
         {
             SpinGuard g(mp_lock);
-            if (g.locked) {
-                if (!oos.detected) {
-                    oos.detected = true;
-                    oos.first_oos_rel_s = rel_seconds(now_qpc, freq);
-                }
+            if (!g.locked) {
+                oos_detail_lost.store(true, std::memory_order_relaxed);
+            } else if (!oos.detected) {
+                oos.detected = true;
+                oos.first_oos_rel_s = rel_seconds(now_qpc, freq);
             }
         }
         critical_alert_seq.fetch_add(1, std::memory_order_release);
@@ -842,7 +1252,9 @@ struct DiagState {
 
         {
             SpinGuard g(mp_lock);
-            if (g.locked) {
+            if (!g.locked) {
+                oos_detail_lost.store(true, std::memory_order_relaxed);
+            } else {
                 if (!oos.detected) {
                     oos.detected = true;
                     oos.first_oos_rel_s = rel_seconds(now_qpc, freq);
@@ -1008,13 +1420,19 @@ struct DiagState {
             }
         }
 
-        w.printf("[diag_runtime] hooks_mask=0x%x active_mode=%llu mp_role=%u max_mp=%u uptime_s=%.1f days=%u",
+        const std::uint32_t rs = last_raw_state.load(std::memory_order_relaxed);
+        w.printf("[diag_runtime] hooks_mask=0x%x active_mode=%llu mp_role=%u max_mp=%u uptime_s=%.1f days=%u raw_state=ig:%u,run:%u,pobj:%u,pb:%u,fsp:%u",
                  hooks_mask.load(std::memory_order_relaxed),
                  static_cast<unsigned long long>(active_mode.load(std::memory_order_relaxed)),
                  last_mp_role.load(std::memory_order_relaxed),
                  max_mp_role.load(std::memory_order_relaxed),
                  rel_seconds(now_qpc, freq),
-                 snap_days);
+                 snap_days,
+                 (rs & 1u) ? 1u : 0u,
+                 (rs & 2u) ? 1u : 0u,
+                 (rs & 4u) ? 1u : 0u,
+                 (rs & 8u) ? 1u : 0u,
+                 (rs & 16u) ? 1u : 0u);
         if (day_ok) {
             w.printf(" day_hist=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
                      static_cast<unsigned long long>(snap_hist[0]),
@@ -1094,11 +1512,17 @@ struct DiagState {
         std::uint32_t snap_cd_n = 0;
         ClickDropEntry snap_cd[kClickDropCap]{};
         bool mp_ok = false;
+#ifdef V3_PROFILE
+        SyncChecks checks{};
+#endif
         {
             SpinGuard g(mp_lock, 2000);
             if (g.locked) {
                 mp_ok = true;
                 snap_oos = oos;
+#ifdef V3_PROFILE
+                checks = sync_checks;
+#endif
                 snap_dc_n = discon_count;
                 snap_dc_w = discon_write_idx;
                 std::memcpy(snap_dc, disconnects, sizeof(snap_dc));
@@ -1106,8 +1530,10 @@ struct DiagState {
                 std::memcpy(snap_cd, click_drops, sizeof(snap_cd));
             }
         }
-        w.printf("[diag_mp] oos=%u/%.1fs dump=%u sync=%u mis=%u discon=%llu inv_cmd_oos=%llu lag=%llu/blk=%llu/max_stk=%llu/ht=%u/bnd=%d click_drops=%llu join_ser=%llu/%.1fms xfer=%llu steam=%llu/%lluB/stalls=%llu\n",
-                 snap_oos.detected ? 1u : 0u,
+        const bool lost = oos_detail_lost.load(std::memory_order_relaxed);
+        const char* status = snap_oos.detected || lost ? "1" : mp_ok ? "0" : "unknown";
+        w.printf("[diag_mp] oos=%s/%.1fs dump=%u sync=%u mis=%u discon=%llu inv_cmd_oos=%llu lag=%llu/blk=%llu/max_stk=%llu/ht=%u/bnd=%d click_drops=%llu system_no_serial=%llu join_ser=%llu/%.1fms xfer=%llu steam=%llu/%lluB/stalls=%llu astar_mp_bypass=%llu snapshot_ok=%u dump_scope=client_diff native_dump=unknown\n",
+                 status,
                  snap_oos.first_oos_rel_s,
                  snap_oos.dump_count,
                  snap_oos.sync_tick,
@@ -1120,18 +1546,66 @@ struct DiagState {
                  lag_last_host_tick.load(std::memory_order_relaxed),
                  lag_last_bound.load(std::memory_order_relaxed),
                  static_cast<unsigned long long>(click_drop_total.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(system_no_serial.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(host_ser_calls.load(std::memory_order_relaxed)),
                  qpc_to_ms(host_ser_qpc_total.load(std::memory_order_relaxed), freq),
                  static_cast<unsigned long long>(xfer_start_calls.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(steam_send_calls.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(steam_send_bytes.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(steam_send_stalls.load(std::memory_order_relaxed)));
+                 static_cast<unsigned long long>(steam_send_stalls.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(astar_mp_bypass.load(std::memory_order_relaxed)),
+                 mp_ok && !lost ? 1u : 0u);
+#ifdef V3_PROFILE
+        if (track_checks()) {
+            const auto skipped = sync_skipped.load(), dropped = sync_lost.load();
+            if (!mp_ok) w.printf("[diag_sync] unavailable=1\n");
+            else {
+                w.printf("[diag_sync] checks=%llu equal=%llu skipped=%llu lost=%llu first_tick=%u last_tick=%u first_s=%.3f last_s=%.3f",
+                         checks.checks, checks.equal, skipped, dropped,
+                         checks.first_tick, checks.last_tick, checks.first_s, checks.last_s);
+                const auto hour = [&](const char* key, std::optional<std::int32_t> h) {
+                    if (h) w.printf(" %s=%d", key, *h);
+                    else w.printf(" %s=unknown", key);
+                };
+                hour("first_hour", checks.first_hour);
+                hour("last_hour", checks.last_hour);
+                if (checks.checks != checks.equal) {
+                    w.printf(" first_diff_tick=%u", checks.first_diff_tick);
+                    hour("first_diff_hour", checks.first_diff_hour);
+                    w.printf(" first_diff_s=%.3f\n", checks.first_diff_s);
+                } else w.printf(" first_diff_tick=unknown first_diff_hour=unknown first_diff_s=unknown\n");
+            }
+            w.printf("[diag_net] send_total_ms=%.1f bad_time=%llu",
+                     qpc_to_ms(steam_send_qpc_total.load(), freq), net_bad_time.load());
+            write_peak(w, "ser", net_ser);
+            write_peak(w, "sess", net_cmd);
+            write_peak(w, "xfer", net_xfer);
+            write_peak(w, "send", net_send);
+            constexpr auto required = kHookPdxLog | kHookOosDetected | kHookOosDump |
+                kHookSessCmdExec | kHookHotjoinSer | kHookXferStart | kHookSteamSend;
+            const auto missing = required & ~hooks_mask.load(std::memory_order_relaxed);
+            const char* evidence = !mp_ok || skipped || dropped || lost ? "incomplete" :
+                !checks.checks && max_mp_role.load() != 1 ? "na" :
+                !checks.checks || (missing & kHookOosDump) ? "missing" : "observed";
+            w.printf("\n[diag_error] pdx_errors=%llu ser_zero=%llu xfer_null=%llu send_zero=%llu "
+                     "missing_hooks=0x%x oos_detail_lost=%u client_checks=%s\n",
+                     pdx_error_logs.load(), net_ser.zero.load(), net_xfer.zero.load(),
+                     net_send.zero.load(), missing, lost ? 1u : 0u, evidence);
+            write_week(w, freq);
+        }
+#endif
         if (mp_ok) {
             if (snap_oos.mismatch_count > 0) {
                 w.printf("oos_diff:");
                 const std::uint32_t lim = std::min(snap_oos.mismatch_count, 8u);
                 for (std::uint32_t i = 0; i < lim; ++i) {
                     const OosMismatch& m = snap_oos.mismatches[i];
+#ifdef V3_PROFILE
+                    if (track_checks()) {
+                        w.printf(" [%u:%s]", m.idx, m.cat);
+                        continue;
+                    }
+#endif
                     w.printf(" [%u:%s %08x!=%08x]", m.idx, m.cat, m.local_val, m.remote_val);
                 }
                 w.printf("\n");
@@ -1161,6 +1635,7 @@ struct DiagState {
         std::uint32_t snap_fr_n = 0;
         std::uint32_t snap_fr_w = 0;
         FreezeEntry snap_fr[kFreezeRingCap]{};
+        FreezeEntry peak{};
         bool fr_ok = false;
         {
             SpinGuard g(freeze_lock, 2000);
@@ -1169,26 +1644,35 @@ struct DiagState {
                 snap_fr_n = freeze_count;
                 snap_fr_w = freeze_write_idx;
                 std::memcpy(snap_fr, freezes, sizeof(snap_fr));
+                peak = freeze_peak;
                 if (reset_window) {
                     freeze_count = 0;
                     freeze_write_idx = 0;
                 }
             }
         }
+        const double max_ms = qpc_to_ms(freeze_max_qpc.load(std::memory_order_relaxed), freq);
         w.printf("[diag_freezes] total=%llu max_ms=%.1f\n",
-                 static_cast<unsigned long long>(freeze_total.load(std::memory_order_relaxed)),
-                 qpc_to_ms(freeze_max_qpc.load(std::memory_order_relaxed), freq));
+                 static_cast<unsigned long long>(freeze_total.load(std::memory_order_relaxed)), max_ms);
+        const auto write_freeze = [&](const FreezeEntry& f) {
+            w.printf("t=%.1fs h=%d kind=%s dur=%.1fms mp=%u tt=%u d150=%u inp=%u\n",
+                     f.rel_s, f.tick_hours, freeze_kind_name(f.kind), f.dur_ms,
+                     static_cast<unsigned>(f.mp_role), f.tooltip_cnt,
+                     static_cast<unsigned>(f.dirty_150), static_cast<unsigned>(f.recent_input));
+        };
         if (fr_ok && snap_fr_n > 0) {
             const std::uint32_t show = std::min(snap_fr_n, 10u);
             for (std::uint32_t k = 0; k < show; ++k) {
                 const std::uint32_t idx =
                     (snap_fr_w + kFreezeRingCap - show + k) % kFreezeRingCap;
-                const FreezeEntry& f = snap_fr[idx];
-                w.printf("t=%.1fs h=%d kind=%s dur=%.1fms mp=%u tt=%u d150=%u inp=%u\n",
-                         f.rel_s, f.tick_hours, freeze_kind_name(f.kind), f.dur_ms,
-                         static_cast<unsigned>(f.mp_role), f.tooltip_cnt,
-                         static_cast<unsigned>(f.dirty_150), static_cast<unsigned>(f.recent_input));
+                write_freeze(snap_fr[idx]);
             }
+        }
+
+        if (max_ms >= kAlertFreezeMs) {
+            w.printf("[diag_freeze_peak] ");
+            if (fr_ok && peak.dur_ms == max_ms) write_freeze(peak);
+            else w.printf("unavailable=1\n");
         }
 
         // PDX logs section
@@ -1240,8 +1724,22 @@ struct DiagState {
 };
 
 // Shared hook observer slots (Auditor Fix #4: single shared hook for M1 + future M3-Join).
-using HotjoinSerObserver = void (*)(void* self, void* out_buf, bool is_post, bool result) noexcept;
+// Before the call, valid marks the verified Save return site. Afterwards it is the native result.
+using HotjoinSerObserver = void (*)(void* self, void* out_buf, bool is_post, bool valid) noexcept;
 using XferStartObserver = void (*)(void* mgr, const void* info, bool is_post, void* result) noexcept;
+#ifdef V3_PROFILE
+struct XferStartScope {
+    XferStartObserver obs;
+    void* mgr;
+    const void* info;
+    void* result{};
+    XferStartScope(XferStartObserver fn, void* m, const void* i) noexcept : obs(fn), mgr(m), info(i) {
+        if (obs) obs(mgr, info, false, nullptr);
+    }
+    // Balance the observer even if native transfer creation unwinds.
+    ~XferStartScope() noexcept { if (obs) obs(mgr, info, true, result); }
+};
+#endif
 using SteamSendObserver = void (*)(void* ctx, const void* peer, const void* data,
                                    std::uint32_t size, std::uint8_t reliable,
                                    bool is_post, bool result) noexcept;
@@ -1251,10 +1749,20 @@ void set_xfer_start_observer(XferStartObserver cb) noexcept;
 void set_steam_send_observer(SteamSendObserver cb) noexcept;
 
 // Runtime module entry points (implemented in mp_gui_diag.cpp).
-void prepare(unsigned char* base, std::uint64_t mode) noexcept;
+std::uint32_t prepare(unsigned char* base, std::uint64_t mode) noexcept;
 bool is_167fca0_hooked() noexcept;
+#ifdef V3_PROFILE
+std::uint64_t start_qpc() noexcept;
+#endif
 std::size_t format_summary(char* buf, std::size_t cap, bool reset_window) noexcept;
 bool has_pending_alert() noexcept;
+
+struct GraphicsRawFlags {
+    bool raw_running = false;
+    bool pause_obj_ok = false;
+    bool pause_byte = false;
+    bool first_start_pending = false;
+};
 
 // Feeders called from pace.cpp and gui_update_fast.cpp.
 void on_graphics_sample(std::int64_t now_qpc, std::int64_t qpf,
@@ -1262,8 +1770,15 @@ void on_graphics_sample(std::int64_t now_qpc, std::int64_t qpf,
                         std::uint8_t mp_role, std::int32_t tick_hours,
                         bool recent_input, bool pacing_armed,
                         bool past_startup_grace, std::int64_t gfx_qpc_dur) noexcept;
+void on_graphics_sample(std::int64_t now_qpc, std::int64_t qpf,
+                        bool in_game, bool running, std::int32_t speed,
+                        std::uint8_t mp_role, std::int32_t tick_hours,
+                        bool recent_input, bool pacing_armed,
+                        bool past_startup_grace, std::int64_t gfx_qpc_dur,
+                        GraphicsRawFlags raw_flags) noexcept;
 void on_gui_update_sample(std::uint32_t tooltip_cnt, bool dirty_150,
                           bool focus_same, bool recent_input, bool skipped) noexcept;
 void on_mp_click_drop(std::uint32_t cmd_id, std::int32_t tick_hours) noexcept;
+void on_mp_astar_bypass() noexcept;
 
 } // namespace v3::mp_gui_diag

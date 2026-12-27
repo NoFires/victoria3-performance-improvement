@@ -10,6 +10,13 @@
 #include "mp_gui_diag.hpp"
 #include "../economy/queue_eval_fast.hpp"
 #include "../scheduling/features.hpp"
+#ifdef V3_PROFILE
+#include "formation_trace.hpp"
+#include "region_order.hpp"
+#include "../scheduling/join_transfer.hpp"
+#include "../scheduling/session_reset.hpp"
+#include "../population/pop_set_fast.hpp"
+#endif
 
 namespace v3::mp_gui_diag {
 namespace {
@@ -29,7 +36,7 @@ using NakamaFinFn = void (WINAPI*)(void*);
 using NakamaHandleFn = void (WINAPI*)(const void*);
 using SteamP2PFailFn = void (WINAPI*)(void*, const void*);
 using MpHostGateFn = std::uint8_t (WINAPI*)(void*);
-using SessCmdExecFn = std::uint8_t (WINAPI*)(void*, std::uint8_t);
+using SessCmdExecFn = std::uint32_t (WINAPI*)(void*, std::uint8_t);
 using HotjoinSerFn = std::uint8_t (WINAPI*)(void*, void*);
 using XferStartFn = void* (WINAPI*)(void*, const void*);
 using SteamSendFn = std::uint8_t (WINAPI*)(void*, const void*, const void*, std::uint32_t, std::uint8_t);
@@ -84,7 +91,30 @@ void WINAPI hook_oos_detected(void* ctx) {
     orig_oos_detected(ctx);
 }
 
+#ifdef V3_PROFILE
+// Client logic clock observed during comparison, not a packet timestamp or the last graphics frame.
+std::optional<std::int32_t> sync_hour(std::uint64_t generation) noexcept {
+    const auto app_slot = reinterpret_cast<const std::uintptr_t*>(g_image + 0x5c70d70);
+    const auto app = __atomic_load_n(app_slot, __ATOMIC_ACQUIRE);
+    const auto self = GetCurrentProcess();
+    std::uintptr_t logic{}, again{};
+    std::int32_t hour{};
+    if (!app || !ReadProcessMemory(self, reinterpret_cast<const void*>(app + 0x608), &logic, sizeof(logic), nullptr) ||
+        !logic || !ReadProcessMemory(self, reinterpret_cast<const void*>(logic + 8), &hour, sizeof(hour), nullptr) ||
+        !ReadProcessMemory(self, reinterpret_cast<const void*>(app + 0x608), &again, sizeof(again), nullptr) ||
+        again != logic || __atomic_load_n(app_slot, __ATOMIC_ACQUIRE) != app ||
+        __atomic_load_n(g_image + 0x5c9d578, __ATOMIC_RELAXED) != 1 ||
+        session_reset::generation() != generation) return {};
+    return hour;
+}
+#endif
+
 void WINAPI hook_oos_dump(void* mgr_v, const void* remote_v, const void* meta) {
+#ifdef V3_PROFILE
+    const bool track = g_state.track_checks() && g_image && __atomic_load_n(g_image + 0x5c9d578, __ATOMIC_RELAXED) == 1;
+    const DWORD saved_error = track ? GetLastError() : 0;
+    bool checked = false;
+#endif
     if (mgr_v && remote_v) {
         const auto* mgr = static_cast<const unsigned char*>(mgr_v);
         const auto* remote = static_cast<const unsigned char*>(remote_v);
@@ -94,6 +124,9 @@ void WINAPI hook_oos_dump(void* mgr_v, const void* remote_v, const void* meta) {
             const std::int32_t remote_cnt = load_pod<std::int32_t>(remote + 0x0c);
             const auto* local_u32 = load_pod<const std::uint32_t*>(mgr + 0x08);
             const auto* remote_u32 = load_pod<const std::uint32_t*>(remote + 0x00);
+#ifdef V3_PROFILE
+            const auto generation = track ? session_reset::generation() : 0;
+#endif
             const std::uint32_t sync_tick = load_pod<std::uint32_t>(mgr + 0x80);
 
             bool differs = (local_cnt != remote_cnt);
@@ -102,6 +135,13 @@ void WINAPI hook_oos_dump(void* mgr_v, const void* remote_v, const void* meta) {
                                        static_cast<std::size_t>(local_cnt) * sizeof(std::uint32_t)) != 0);
             }
 
+#ifdef V3_PROFILE
+            if (track && local_cnt > 0 && remote_cnt > 0 && local_u32 && remote_u32) {
+                const auto now = qpc_now();
+                g_state.on_sync_check(true, !differs, sync_tick, now, g_qpf, sync_hour(generation));
+                checked = true;
+            }
+#endif
             if (differs) {
                 const auto* cats_base = load_pod<const unsigned char*>(mgr + 0x50);
                 const std::int32_t cat_cnt_raw = load_pod<std::int32_t>(mgr + 0x5c);
@@ -127,6 +167,12 @@ void WINAPI hook_oos_dump(void* mgr_v, const void* remote_v, const void* meta) {
             }
         }
     }
+#ifdef V3_PROFILE
+    if (track) {
+        if (!checked) g_state.on_sync_check(false, false, 0, 0, g_qpf);
+        SetLastError(saved_error);
+    }
+#endif
     orig_oos_dump(mgr_v, remote_v, meta);
 }
 
@@ -170,31 +216,52 @@ std::uint8_t WINAPI hook_mp_host_gate(void* sync_mgr) {
     return blocked;
 }
 
-std::uint8_t WINAPI hook_sess_cmd_exec(void* session, std::uint8_t flag) {
+std::uint32_t WINAPI hook_sess_cmd_exec(void* session, std::uint8_t flag) {
+    // M2 without smart_pace has no graphics callback to sample the multiplayer role.
+    const auto mode = g_state.active_mode.load(std::memory_order_relaxed);
+    if (g_image && (mode & (feature::mp_resync_guard | feature::smart_pace)) == feature::mp_resync_guard)
+        g_state.observe_role(__atomic_load_n(g_image + 0x5c9d578, __ATOMIC_RELAXED));
     const std::uint64_t t0 = qpc_now();
-    const std::uint8_t res = orig_sess_cmd_exec(session, flag);
+    const auto res = orig_sess_cmd_exec(session, flag);
     const std::uint64_t t1 = qpc_now();
-    g_state.on_sess_cmd(t1 > t0 ? (t1 - t0) : 0ULL, t1, g_qpf);
+#ifdef V3_PROFILE
+    g_state.on_net_return(g_state.net_cmd, t0, t1, true); // Zero commands is valid.
+#endif
+    g_state.on_sess_cmd(t0 && t1 > t0 ? (t1 - t0) : 0ULL, t1, g_qpf);
     return res;
 }
+static_assert(sizeof(hook_sess_cmd_exec(nullptr, 0)) == 4); // 0x36777b9 consumes EAX, not AL.
 
 std::uint8_t WINAPI hook_hotjoin_ser(void* self, void* out_buf) {
     const auto obs = g_hotjoin_ser_obs.load(std::memory_order_acquire);
-    if (obs) obs(self, out_buf, false, false);
+    if (obs) obs(self, out_buf, false, g_image && __builtin_return_address(0) == g_image + 0x2de36e0);
     const std::uint64_t t0 = qpc_now();
     const std::uint8_t res = orig_hotjoin_ser(self, out_buf);
     const std::uint64_t t1 = qpc_now();
-    g_state.on_hotjoin_ser(t1 > t0 ? (t1 - t0) : 0ULL, t1, g_qpf);
+#ifdef V3_PROFILE
+    g_state.on_net_return(g_state.net_ser, t0, t1, res != 0);
+#endif
+    g_state.on_hotjoin_ser(t0 && t1 > t0 ? (t1 - t0) : 0ULL, t1, g_qpf);
     if (obs) obs(self, out_buf, true, res != 0);
     return res;
 }
 
 void* WINAPI hook_xfer_start(void* mgr, const void* info) {
     const auto obs = g_xfer_start_obs.load(std::memory_order_acquire);
+#ifdef V3_PROFILE
+    XferStartScope scope(obs, mgr, info);
+#else
     if (obs) obs(mgr, info, false, nullptr);
-    g_state.on_xfer_start(qpc_now());
+#endif
+    const auto t0 = qpc_now();
+    g_state.on_xfer_start(t0);
     void* res = orig_xfer_start(mgr, info);
+#ifdef V3_PROFILE
+    scope.result = res;
+    if (g_state.track_checks()) g_state.on_net_return(g_state.net_xfer, t0, qpc_now(), res != nullptr);
+#else
     if (obs) obs(mgr, info, true, res);
+#endif
     return res;
 }
 
@@ -205,7 +272,10 @@ std::uint8_t WINAPI hook_steam_send(void* ctx, const void* peer, const void* dat
     const std::uint64_t t0 = qpc_now();
     const std::uint8_t res = orig_steam_send(ctx, peer, data, size, reliable);
     const std::uint64_t t1 = qpc_now();
-    g_state.on_steam_send(size, t1 > t0 ? (t1 - t0) : 0ULL, g_qpf);
+#ifdef V3_PROFILE
+    g_state.on_net_return(g_state.net_send, t0, t1, res != 0);
+#endif
+    g_state.on_steam_send(size, t0 && t1 > t0 ? (t1 - t0) : 0ULL, g_qpf);
     if (obs) obs(ctx, peer, data, size, reliable, true, res != 0);
     return res;
 }
@@ -221,6 +291,7 @@ std::uintptr_t WINAPI hook_inv_score_167(void* pool, std::int32_t mode) {
 template <std::size_t N, typename Fn>
 void try_hook_one(unsigned char* base, std::size_t rva, const char (&sig)[N],
                   Fn detour, Fn& orig, std::uint32_t bit, std::uint32_t& mask) noexcept {
+    static_assert(N == 25);
     if (!matches(base, rva, sig)) return;
     if (MH_CreateHook(base + rva, reinterpret_cast<void*>(detour),
                       reinterpret_cast<void**>(&orig)) == MH_OK) {
@@ -242,14 +313,18 @@ void set_steam_send_observer(SteamSendObserver cb) noexcept {
     g_steam_send_obs.store(cb, std::memory_order_release);
 }
 
-void prepare(unsigned char* base, std::uint64_t mode) noexcept {
-    if (!base) return;
+std::uint32_t prepare(unsigned char* base, std::uint64_t mode) noexcept {
+    if (!base) return 0;
     g_image = base;
     LARGE_INTEGER freq{};
     if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
         g_qpf = static_cast<std::uint64_t>(freq.QuadPart);
     }
     g_state.init(qpc_now(), g_qpf, mode);
+#ifdef V3_PROFILE
+    v3::formation_trace::prepare(base, (mode & feature::mp_resync_guard) != 0);
+    v3::region_order::prepare(base, (mode & feature::mp_resync_guard) != 0);
+#endif
 
     std::uint32_t mask = 0;
 
@@ -299,11 +374,80 @@ void prepare(unsigned char* base, std::uint64_t mode) noexcept {
     }
 
     g_state.hooks_mask.store(mask, std::memory_order_release);
+    return mask;
 }
 
 bool is_167fca0_hooked() noexcept {
     return (g_state.hooks_mask.load(std::memory_order_acquire) & kHookInvScore167) != 0;
 }
+
+#ifdef V3_PROFILE
+static WeekPoint week_point() noexcept {
+    const auto time = [](FILETIME v) {
+        return (std::uint64_t(v.dwHighDateTime) << 32) | v.dwLowDateTime;
+    };
+    FILETIME begin{}, end{}, user{}, kernel{};
+    if (!GetThreadTimes(GetCurrentThread(), &begin, &end, &kernel, &user)) return {};
+    const auto owner = time(user) + time(kernel);
+    if (!GetProcessTimes(GetCurrentProcess(), &begin, &end, &kernel, &user)) return {};
+    unsigned long long pop[4]{};
+    pop_set_fast::stats(pop);
+    return {qpc_now(), owner, time(user) + time(kernel), queue_eval_fast::qev_0918_qpc_total(),
+            g_state.inv_167_qpc_total.load(std::memory_order_relaxed), pop[1], pop[3]};
+}
+
+WeekScope::WeekScope(int index) noexcept {
+    if (index < 0) return;
+    SpinGuard guard(g_state.week_lock, 1);
+    if (!guard.locked || week_live.load(std::memory_order_acquire)) {
+        g_state.lose_week(index);
+        return;
+    }
+    start = index == kTaskOnly ? WeekPoint{qpc_now()} : week_point();
+    if (!start.at) {
+        g_state.lose_week(index);
+        return;
+    }
+    g_state.current = {};
+    g_state.owner_id = GetCurrentThreadId();
+    slot = index;
+    week_task.begin(slot, g_state.owner_id);
+    // Reserve the task owner without enabling remove sampling on every tick.
+    week_live.store(index == kTaskOnly ? UINT64_MAX : start.at, std::memory_order_release);
+}
+
+void WeekScope::finish(int h, bool valid, unsigned role) noexcept {
+    if (slot < 0) return;
+    week_task.owner.store(0, std::memory_order_release);
+    const auto end = !valid ? WeekPoint{} : slot == kTaskOnly ? WeekPoint{qpc_now()} : week_point();
+    week_live.store(UINT64_MAX, std::memory_order_release);
+    g_state.on_week(slot, h, start, end, role);
+    week_live.store(0, std::memory_order_release);
+    slot = -1;
+}
+
+void on_remove_sample(std::uint64_t token, bool ig, std::uint64_t a,
+                      std::uint64_t b, std::uint64_t c) noexcept {
+    SpinGuard guard(g_state.week_lock, 1);
+    if (!guard.locked || !a || b < a || c < b || token != week_live.load(std::memory_order_acquire)) {
+        g_state.sample_lost.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    auto& s = g_state.current;
+    const auto i = ig ? 0 : 1;
+    ++s.calls[i];
+    s.ticks[i] += c - b;
+    s.counter_ticks += b - a;
+    if (GetCurrentThreadId() == g_state.owner_id) {
+        ++s.owner_calls;
+        s.owner_ticks += c - b;
+    }
+}
+
+std::uint64_t start_qpc() noexcept {
+    return g_state.start_qpc.load(std::memory_order_relaxed);
+}
+#endif
 
 std::size_t format_summary(char* buf, std::size_t cap, bool reset_window) noexcept {
     v3::queue_eval_fast::QevDiagSnapshot snap{};
@@ -317,11 +461,36 @@ std::size_t format_summary(char* buf, std::size_t cap, bool reset_window) noexce
     qev.ungated_08c60a0_calls = snap.ungated_08c60a0_calls;
     qev.ungated_09649b0_calls = snap.ungated_09649b0_calls;
     qev.ungated_0dda1c0_calls = snap.ungated_0dda1c0_calls;
+#ifdef V3_PROFILE
+    if (buf && cap) {
+        auto n = v3::formation_trace::summary(buf, cap);
+        n += v3::region_order::summary(buf + n, cap - n);
+        if (g_state.active_mode.load(std::memory_order_relaxed) & feature::mp_join_fast)
+            n += join_transfer::summary(buf + n, cap - n);
+        return n + g_state.format_summary(buf + n, cap - n, reset_window, qpc_now(), g_qpf, qev);
+    }
+#endif
     return g_state.format_summary(buf, cap, reset_window, qpc_now(), g_qpf, qev);
 }
 
 bool has_pending_alert() noexcept {
     return g_state.has_pending_alert(qpc_now(), g_qpf);
+}
+
+void on_graphics_sample(std::int64_t now_qpc, std::int64_t qpf,
+                        bool in_game, bool running, std::int32_t speed,
+                        std::uint8_t mp_role, std::int32_t tick_hours,
+                        bool recent_input, bool pacing_armed,
+                        bool past_startup_grace, std::int64_t gfx_qpc_dur,
+                        GraphicsRawFlags raw_flags) noexcept {
+    const std::uint64_t now_u = now_qpc > 0 ? static_cast<std::uint64_t>(now_qpc) : 0ULL;
+    const std::uint64_t qpf_u = qpf > 0 ? static_cast<std::uint64_t>(qpf) : g_qpf;
+    const std::uint64_t gfx_u = gfx_qpc_dur > 0 ? static_cast<std::uint64_t>(gfx_qpc_dur) : 0ULL;
+    const std::uint64_t qev_qpc = v3::queue_eval_fast::qev_0918_qpc_total();
+    g_state.on_graphics_sample(now_u, qpf_u, in_game, running, speed, mp_role, tick_hours,
+                               recent_input, pacing_armed, past_startup_grace, gfx_u, qev_qpc,
+                               true, raw_flags.raw_running, raw_flags.pause_obj_ok,
+                               raw_flags.pause_byte, raw_flags.first_start_pending);
 }
 
 void on_graphics_sample(std::int64_t now_qpc, std::int64_t qpf,
@@ -344,6 +513,10 @@ void on_gui_update_sample(std::uint32_t tooltip_cnt, bool dirty_150,
 
 void on_mp_click_drop(std::uint32_t cmd_id, std::int32_t tick_hours) noexcept {
     g_state.on_mp_click_drop(cmd_id, tick_hours);
+}
+
+void on_mp_astar_bypass() noexcept {
+    g_state.astar_mp_bypass.fetch_add(1, std::memory_order_relaxed);
 }
 
 } // namespace v3::mp_gui_diag

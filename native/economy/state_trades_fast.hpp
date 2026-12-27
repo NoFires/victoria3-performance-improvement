@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include "../scheduling/session_reset.hpp"
 
 namespace v3::state_trades_fast {
 
@@ -58,40 +59,17 @@ struct PairCache {
     }
 };
 
-// One cache per query type and thread. Reading stats must not instantiate
-// the large slot arrays on a thread that never executes a trade query.
-template <typename Value, std::size_t Slots>
-struct ThreadCache {
-    using Cache = PairCache<Value, Slots>;
-    struct View {
-        Cache* cache = nullptr;
-        std::uint64_t pending = 0;
-    };
-    static inline thread_local Cache storage{};
-    static inline thread_local View view{};
-
-    template <bool Reuse>
-    static Cache& get() noexcept {
-        if constexpr (!Reuse) return storage;
-        if (!view.cache) view.cache = &storage;
-        return *view.cache;
-    }
-
-    static void record_hit(std::atomic<unsigned long long>& global) noexcept {
-        if ((++view.pending & 63u) == 0) {
-            global.fetch_add(64, std::memory_order_relaxed);
-            view.pending = 0;
-        }
-    }
-};
-
 struct ScopeState {
     std::atomic<std::uint32_t> active_depth{0};
     std::atomic<std::uint64_t> trade_epoch{1};
+    std::atomic<std::uint64_t> session{1};
 
     void enter() noexcept {
+        const auto entering_session = session_reset::generation();
         trade_epoch.fetch_add(1, std::memory_order_acq_rel);
-        active_depth.fetch_add(1, std::memory_order_acq_rel);
+        // A reset invalidates the whole batch until the last old guard exits.
+        if (active_depth.fetch_add(1, std::memory_order_acq_rel) == 0)
+            session.store(entering_session, std::memory_order_release);
     }
 
     void exit() noexcept {
@@ -100,7 +78,8 @@ struct ScopeState {
     }
 
     bool active() const noexcept {
-        return active_depth.load(std::memory_order_acquire) != 0;
+        return active_depth.load(std::memory_order_acquire) != 0 &&
+               session.load(std::memory_order_acquire) == session_reset::generation();
     }
 
     std::uint64_t epoch() const noexcept {
@@ -136,7 +115,7 @@ inline bool gate_dd6260(bool active, std::uint8_t mp_flag, std::uintptr_t ret_rv
            state != nullptr && out != nullptr && good != nullptr;
 }
 
-bool prepare(unsigned char* base, bool enable_cache, bool reuse_tls);
+bool prepare(unsigned char* base, bool enable_cache);
 // out[0] = hits_941960, out[1] = hits_dd6260
 void stats(unsigned long long* out);
 

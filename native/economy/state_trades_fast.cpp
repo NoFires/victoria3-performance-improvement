@@ -5,7 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
-#include "state_trades_fast.hpp"
+#include "state_trades_tls.hpp"
 
 namespace v3::state_trades_fast {
 namespace {
@@ -28,9 +28,6 @@ ScopeState g_scope{};
 alignas(64) std::atomic<unsigned long long> g_hits_941960{0};
 alignas(64) std::atomic<unsigned long long> g_hits_dd6260{0};
 
-using Trade = ThreadCache<std::uint8_t, kBoolCacheSlots>;
-using Cost = ThreadCache<std::int64_t, kValueCacheSlots>;
-
 template <std::size_t N>
 bool matches(const unsigned char* base, std::size_t rva, const char (&bytes)[N]) noexcept {
     return std::memcmp(base + rva, bytes, N - 1) == 0;
@@ -41,70 +38,94 @@ void WINAPI on_de08e0(void* self) {
     orig_de08e0(self);
 }
 
-template <bool Reuse>
+#ifdef V3_PROFILE
+__attribute__((noinline))
+#else
+inline
+#endif
+std::uint8_t cached_941960(const void* market, const void* good) {
+    auto& cache = tl_cache_941960.get();
+    const std::uint64_t epoch = g_scope.epoch();
+    std::uint8_t cached = 0;
+    if (cache.lookup(epoch, market, good, cached)) {
+        record_hit(g_hits_941960, tl_cache_941960.pending);
+        return cached;
+    }
+    const std::uint8_t result = orig_941960(market, good);
+    if (epoch != 0 && g_scope.epoch() == epoch) {
+        cache.store(epoch, market, good, result);
+    }
+    return result;
+}
+
 std::uint8_t WINAPI on_941960(const void* market, const void* good) {
     const auto ret_rva = static_cast<std::uintptr_t>(
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
         reinterpret_cast<std::uintptr_t>(image));
     const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
-    if (gate_941960(g_scope.active(), mp_flag, ret_rva, market, good)) {
-        const std::uint64_t epoch = g_scope.epoch();
-        std::uint8_t cached = 0;
-        auto& cache = Trade::get<Reuse>();
-        if (cache.lookup(epoch, market, good, cached)) {
-            Trade::record_hit(g_hits_941960);
-            return cached;
-        }
-        const std::uint8_t result = orig_941960(market, good);
-        if (epoch != 0 && g_scope.epoch() == epoch) {
-            cache.store(epoch, market, good, result);
-        }
-        return result;
-    }
+#ifdef V3_PROFILE
+    if (mp_flag) return orig_941960(market, good);
+#endif
+    if (gate_941960(g_scope.active(), mp_flag, ret_rva, market, good))
+        return cached_941960(market, good);
     return orig_941960(market, good);
 }
 
-template <bool Reuse>
+#ifdef V3_PROFILE
+__attribute__((noinline))
+#else
+inline
+#endif
+std::int64_t* cached_dd6260(const void* state, std::int64_t* out, const void* good) {
+    auto& cache = tl_cache_dd6260.get();
+    const std::uint64_t epoch = g_scope.epoch();
+    std::int64_t cached = 0;
+    if (cache.lookup(epoch, state, good, cached)) {
+        *out = cached;
+        record_hit(g_hits_dd6260, tl_cache_dd6260.pending);
+        return out;
+    }
+    std::int64_t* const res = orig_dd6260(state, out, good);
+    if (res != nullptr && epoch != 0 && g_scope.epoch() == epoch) {
+        cache.store(epoch, state, good, *res);
+    }
+    return res;
+}
+
 std::int64_t* WINAPI on_dd6260(const void* state, std::int64_t* out, const void* good) {
     const auto ret_rva = static_cast<std::uintptr_t>(
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
         reinterpret_cast<std::uintptr_t>(image));
     const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
-    if (gate_dd6260(g_scope.active(), mp_flag, ret_rva, state, out, good)) {
-        const std::uint64_t epoch = g_scope.epoch();
-        std::int64_t cached = 0;
-        auto& cache = Cost::get<Reuse>();
-        if (cache.lookup(epoch, state, good, cached)) {
-            *out = cached;
-            Cost::record_hit(g_hits_dd6260);
-            return out;
-        }
-        std::int64_t* const res = orig_dd6260(state, out, good);
-        if (res != nullptr && epoch != 0 && g_scope.epoch() == epoch) {
-            cache.store(epoch, state, good, *res);
-        }
-        return res;
-    }
+#ifdef V3_PROFILE
+    if (mp_flag) return orig_dd6260(state, out, good);
+#endif
+    if (gate_dd6260(g_scope.active(), mp_flag, ret_rva, state, out, good))
+        return cached_dd6260(state, out, good);
     return orig_dd6260(state, out, good);
 }
 
 } // namespace
 
-bool prepare(unsigned char* base, bool enable_cache, bool reuse_tls) {
+void reset_session() noexcept {
+    g_scope.trade_epoch.fetch_add(1, std::memory_order_acq_rel);
+}
+
+bool prepare(unsigned char* base, bool enable_cache) {
     if (!enable_cache) return true;
     if (!base) return false;
     image = base;
 
     if (!matches(base, kRvaUpdateStateTrades,
-                 "\x48\x89\x5c\x24\x08\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d") ||
+                 "\x48\x89\x5c\x24\x08\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\xac\x24\x00\xee\xff\xff") ||
         !matches(base, kRvaHasTrade,
-                 "\x4c\x8b\xdc\x41\x54\x41\x55\x48\x83\xec\x68\x0f\xb6\x42\x40\x4c\x8b\xe2") ||
+                 "\x4c\x8b\xdc\x41\x54\x41\x55\x48\x83\xec\x68\x0f\xb6\x42\x40\x4c\x8b\xe2\x4c\x8b\xe9\xa8\x02\x0f") ||
         !matches(base, 0xdd6b9eu,
                  "\xe8\xbd\xad\xb6\xff\x84\xc0\x0f\x84\xc8") ||
         !matches(base, 0xdd7228u,
                  "\xe8\x33\xa7\xb6\xff\x34\x01\x75\x59\x84") ||
         !matches(base, kRvaGoodCost,
-                 "\x48\x89\x5c\x24\x10\x57\x48\x83\xec\x20\x48\x8b\x89\x28\x19\x00") ||
+                 "\x48\x89\x5c\x24\x10\x57\x48\x83\xec\x20\x48\x8b\x89\x28\x19\x00\x00\x48\x8b\xfa\x49\x8b\x58\x50") ||
         !matches(base, 0xda43a7u,
                  "\xe8\xb4\x1e\x03\x00\x4c\x8b\x00\x4d\x89\x46\x38")) {
         return false;
@@ -113,8 +134,8 @@ bool prepare(unsigned char* base, bool enable_cache, bool reuse_tls) {
     const std::uintptr_t hooks[3] = {kRvaUpdateStateTrades, kRvaHasTrade, kRvaGoodCost};
     void* const detours[3] = {
         reinterpret_cast<void*>(on_de08e0),
-        reinterpret_cast<void*>(reuse_tls ? on_941960<true> : on_941960<false>),
-        reinterpret_cast<void*>(reuse_tls ? on_dd6260<true> : on_dd6260<false>),
+        reinterpret_cast<void*>(on_941960),
+        reinterpret_cast<void*>(on_dd6260),
     };
     void** const origs[3] = {
         reinterpret_cast<void**>(&orig_de08e0),
@@ -136,8 +157,10 @@ bool prepare(unsigned char* base, bool enable_cache, bool reuse_tls) {
 
 void stats(unsigned long long* out) {
     if (!out) return;
-    out[0] = g_hits_941960.load(std::memory_order_relaxed) + Trade::view.pending;
-    out[1] = g_hits_dd6260.load(std::memory_order_relaxed) + Cost::view.pending;
+    // An inactive hook has no hits. Avoid first-use MinGW TLS allocation during DLL detach.
+    if (!image) { out[0] = out[1] = 0; return; }
+    out[0] = g_hits_941960.load(std::memory_order_relaxed) + tl_cache_941960.pending;
+    out[1] = g_hits_dd6260.load(std::memory_order_relaxed) + tl_cache_dd6260.pending;
 }
 
 } // namespace v3::state_trades_fast

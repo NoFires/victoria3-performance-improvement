@@ -63,7 +63,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
     const std::wstring log_dir = v3::diag::join_path(exe_dir, L"V3Performance");
     const BuildCheck check = check_build(exe);
     if (!check.ok) {
-        std::string details = "exe_path=" + v3::diag::wide_to_utf8(exe) + "\n";
+        std::string details = "exe_name=" + v3::diag::module_basename_utf8(exe) + "\n";
         details += v3::diag::read_launcher_settings_fields(exe_dir);
         details += format_build_check(check);
         v3::diag::append_error_log(log_dir, "v3run", check.reason, check.win32_error, details);
@@ -103,10 +103,14 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
         return;
     }
     if (mode != v3::feature::memory_only) v3::diag::runtime::mark_tasks_ready();
+    bool run_scheduler = !length;
+    if (record && length && (mode & v3::feature::mp_resync_guard)) {
+        wchar_t opt[2]{};
+        run_scheduler = GetEnvironmentVariableW(L"V3PERF_TEST_SCHEDULER", opt, 2) == 1 && opt[0] == L'1';
+    }
 #ifdef V3_PROFILE
     const auto profile = std::wstring(trace) + L".timings";
 #endif
-    const bool schedule = v3::feature::sample_scheduler(mode, length != 0);
     bool logged_session = false;
     bool logged_mem_warn = false;
     bool logged_zero_cores = false;
@@ -117,9 +121,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
     uint64_t last_snap_fp = 0;
     bool has_snap_fp = false;
     for (;;) {
-        // Isolated probes change one path at a time. A regular Play launch
-        // combines the selected task work with live CPU topology updates.
-        const unsigned active = schedule ? V3ScheduleSample() : 0;
+        const unsigned active = run_scheduler ? V3ScheduleSample() : 0;
         if (!logged_session) {
             int init_vals[3]{};
             const BOOL init_ready = V3MemorySnapshot(init_vals);
@@ -135,7 +137,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
             }
             logged_session = true;
         }
-        if (schedule) {
+        if (run_scheduler) {
             if (active == 0) {
                 if (++zero_core_streak == 5 && !logged_zero_cores) {
                     v3::diag::runtime::log_runtime_warning(
@@ -203,6 +205,8 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
         }
         if (record) {
 #ifdef V3_PROFILE
+            if ((mode & v3::feature::mp_resync_guard) && sample_tick % 60u == 0u)
+                v3::diag::runtime::log_diag_snapshot("mp_snapshot", FALSE);
             if (mode & (v3::feature::timing | v3::feature::opt_probe | v3::feature::wall_profile))
                 V3FlushProfile(profile.c_str());
 #endif

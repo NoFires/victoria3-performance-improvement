@@ -40,9 +40,7 @@ Keep the hardware, graphics backend, mod contents and load order, autosave inter
 
 The standard commands run the default feature set. At startup, `benchmark.py` clears inherited `V3PERF_*` variables. `Play.exe` also clears experimental settings. Setting `V3PERF_TASK_TEST` in the shell alone has no effect.
 
-For the trade cache experiment, run `base`, `tuned` and `tuned --trade-tls` on the same fixture, for example with `--year 1894`. Compare each tuned run against the baseline normally. Use `python -B compare.py "<default-tuned>" "<trade-tuned>" --trade-tls` to isolate bit 62 on the same build. Both tuned runs retain live scheduling and 75 columns. The candidate requires `"trade_tls": true` in `run.json` and mode `8427993432342956036` in column 9.
-
-Measure the increases in columns 49 and 50 over the timed window. These counters record hits in batches of 64. Without query totals they cannot establish hit rates. Compare matching weekly update dates separately from the overall window. Time for a whole day includes other tasks. Misses may cost more even when a hit takes fewer TLS lookups.
+The public CLI has no option to select a single experimental feature. A development harness must pass both `V3PERF_TEST_TRACE` and `V3PERF_TASK_TEST` to the game process at launch. Check the recorded mode in column 9 of `engine.csv` (`r[8]` in [compare.py](../../compare.py)) against the intended bitmask before attributing any gain to a single optimization.
 
 ## Interpret the results
 

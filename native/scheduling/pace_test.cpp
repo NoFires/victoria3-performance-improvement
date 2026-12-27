@@ -7,8 +7,33 @@
 #include <cstdio>
 #include <initializer_list>
 
+static void test_late_completion_after_reset() {
+    using namespace v3::pace;
+    std::atomic<unsigned long long> dispatched{100}, completed{99};
+    const auto old = dispatched.load();
+    complete_through(completed, dispatched.load());
+    assert(completed.load() == 100);
+    ++dispatched;
+    complete_through(completed, old);
+    assert(completed.load() < dispatched.load());
+    complete_through(completed, dispatched.load());
+    complete_through(completed, old);
+    assert(completed.load() == 101);
+}
+
 int main() {
     using namespace v3::pace;
+    test_late_completion_after_reset();
+    assert(settled_game_phase(4ULL | (6ULL << 32)));
+    for (uint64_t next : {0ULL, 1ULL, 2ULL, 3ULL, 4ULL, 5ULL, 7ULL, 0xffffffffULL})
+        assert(!settled_game_phase(4ULL | (next << 32)));
+    assert(!settled_game_phase(6ULL | (6ULL << 32)));
+    assert(!settled_game_phase(6ULL | (4ULL << 32)));
+    unsigned char pause[0x21]{};
+    assert(!live_pause_byte(false, true, pause));
+    assert(!live_pause_byte(true, false, pause));
+    assert(!live_pause_byte(true, true, nullptr));
+    assert(live_pause_byte(true, true, pause) == pause + 0x20);
     constexpr long long hz = 10'000'000LL;
     constexpr long long pace50 = hz / 20;
     PaceState base{true, true, true, true, false, false, 4, hz * 10 + pace50 / 2, hz * 10, hz * 10, pace50, hz};

@@ -10,24 +10,29 @@
 
 ### 1.1 现状与未覆盖热点
 
-- `queue_eval_fast`（bit 61）已将 `0x0918e00` 压缩 `13.3×`（`28.28 s → 2.12 s`），但 *Cold War Project* 2009 中 `0x5c73650`（`HandleAutonomousInvestment`）在 `0x0927dd0` 之外仍占 **`~8.27 s`**（*Victorian Century* 1878 中 `0x167fca0` 占 `~9.1 s` 墙钟、`0x164d390` 占 `~11.36 s` CPU）。
-- **已查明覆盖缺口**：`0x167fca0` 的并行工作线程经 `0x167f6b0 -> 0x166afe0 -> 0x166b2d0 -> 0x164d390`（以及 `0x166cae5`）在 **`0x0918e00` 作用域之外**高频调用 `0x09649b0` 与 `0x08c60a0`：
+- `queue_eval_fast`（bit 61）已将 `0x0918e00` 压缩 `13.3×`（`28.28 s → 2.12 s`）。*Cold War Project* 2009 旧记录中的 `~8.27 s` 是任务 `0x5c73650` 活跃时间与 `0x0927dd0` 探针的差值，不能据此归因于队列扫描。
+- **已查明覆盖缺口**：`0x167fca0` 的并行工作线程经 `0x167f6b0 -> 0x166afe0 -> 0x166b2d0 -> 0x164d390` 以及相邻的 `0x166ca70` 分支，在 **`0x0918e00` 作用域之外**高频调用 `0x09649b0` 与 `0x08c60a0`：
   - `0x164d731`：`0x8c6540 -> 0x09649b0(owner, btype, state) -> 0x08c60a0 × 2`
   - `0x164d75a`：`0x16a8420` 遍历 `owner+0x300` 所有海外投资方并逐一调用 `0x09649b0`
 - 由于当前 `queue_eval_fast` 仅在 `0x0918e00` 内激活 `tl_scope`，`0x167fca0` 并行工作线程内的上述调用全部回退到原版 `O(Q)` / `O(B)` 线性扫描，而 **`0x167fca0` 对所有建造队列严格只读**（无 `0x08f78f0` 翻转、无 push/pop/重分配，工作线程仅写互不重叠的候选槽）。
 
 ### 1.2 两步实施规格（Gate 1 通过）
 
-1. **Step 1（`-DV3_PROFILE` 归因探针，零 Release 影响）**：
-   - 在 `queue_eval_fast.cpp` 的 `#ifdef V3_PROFILE` 下为 `on_08c60a0`/`on_09649b0` 的未门控回退路径增加 QPC 计时（0 新增钩子），配合 `wall_profile` 的 `V3PERF_INNER_HOOKS=1`（`inner_08e3930`、`inner_167fca0`、`inner_166b2d0`、`inner_164d390`）量化 `(A)` 队列扫描 vs `(B)/(C)` `0x164d390`/`0x166b2d0` 纯数学开销。
+1. **Step 1（已实现，仅 `-DV3_PROFILE`）**：
+   - 按[单项实验](BENCHMARKING.md#单项优化实验)传入 `V3PERF_TASK_TEST=3816377782659745796`（27 项默认位加 `wall_profile`）、`V3PERF_INNER_HOOKS=1` 和 `V3PERF_WALL_WIN=0,32`。原来 49、50、54 任一启用都关闭整组内层探针。现在另选 4 个有 24B 签名的投资入口，保留原互斥，队列回退直接在已有 2 个钩子计时。核对 `engine.csv` 第 9 列、`engine.csv.timings.wall_profile` 的 `w8_score=1 full_inner=0`、`inner_skip_167fca0=0`、`w6_skip_qev2=1` 和四个 `inner_*` 的非零调用数。
+   - `w8_score_08c60a0_self` 与 `w8_score_09649b0_self` 只统计同一线程位于评分循环或评估函数内的回退，逐层扣除嵌套调用。将这两行与 `w8_164d390_self`、`w8_166b2d0_self` 相加作为占比分母。其余 `w8_other_*` 单列，`loop_*` 和 `eval_kind*` 是子分组，不能重复相加。线程累计时间包含等待和插桩开销，不能从外层 `inner_167fca0` 墙钟中扣减。[CWP 实测](../RESULTS.md#自治投资评分归因)支持走 2B。
    - *(注：v0.4.2 已在 Release 级 `QevDiagSnapshot` 中内置 `ungated_08c60a0_calls` / `ungated_09649b0_calls` / `ungated_0dda1c0_calls` 与 `inv_167fca0_ms` 遥测，可直接从玩家日志获取实机触发量！)*
 2. **Step 2A（若 `(A)` 占优：工作线程 `score_epoch` 只读快路径）**：
    - 挂钩 `0x167fca0(void* pool_rcx, int32_t mode_edx)`（SP 门控 `[base+0x5c9d578] == 0`）：
      - **审核硬约束 #1**：入口处先 `g_score_epoch.fetch_add(1, acq_rel)` 再 `g_score_depth.fetch_add(1, acq_rel)`，出口处递减 `g_score_depth` 并再次递增 `g_score_epoch`。工作线程快路径**严格门控**为 `!tl_scope.active() && g_score_depth.load(acquire) == 1 && mp_flag == 0`（任何重入或并发 `depth > 1` 立即安全回退），绑定独立的 `score_epoch` 槽位；**绝不在 `0x0918e00` 之外启用 `0x0dda1c0`/`0x1867ba0`/`0x08f72b0`**。
      - **审核硬约束 #2（防钩子冲突）**：`native/profiling/wall_profile.cpp` 与 `native/diag/mp_gui_diag.cpp` 均可能挂钩 `0x167fca0`，必须通过共享回调或互斥守卫避免二次 `MH_CreateHook`。
-3. **Step 2B（若 `(B)/(C)` 纯数学占优）**：深入拆解 `0x164d390` 内部高频标量查询（`0x1653190`、`0x148aa40`、`0x67f9d0`/`0x67c1e0`/`0x2c55170`）及 `0x167fca0` `mode==2` 增量重算冗余。
+3. **Step 2B（当前方向）**：`0x167fca0` 的 `mode==2` 统计来自入口 EDX。`0x166b2d0` 以返回点 `0x166b20a` / `0x166b244` 分本国和海外，`0x164d390` 以自己的 EDX 分 kind，包含来自其他循环的调用。不能把发起线程的 TLS 当作工作线程的 mode。
+   - 第五个入口 `0x1664580` 只在本国顶层逐州循环、返回 `0x166ae24` 时记录。同一循环内相邻的国家和建筑类型指针相同计为 `repeat`，AL 改变计为 `changed`。两者是总查询的子集，已包含在逐州循环自身耗时中。不能据此跨循环复用，缺失数据库时原函数还可能记录错误。
+   - 逐州资格查询重复部分在 CWP 中仅 18 ms，停止扩展。两轮[估价实测](../RESULTS.md#自治投资评分归因)中，`0x164de56 → 0x0c86710` 分别占 `kind=1` 自身的 49.31% 和 51.52%，参数结构 `+0x20` 与 `+0x30` 相等的空范围均未命中。经估价函数嵌套及直接进入 `0x0c8d1d0` 的两条路径合计分别占 4.04% 和 4.07%，暂不缓存。累加对象及订单会被更新，不能跳过外层调用。
+   - `w8_kind1_0c86710_1043ce0` 统计估价作用域内 `0x0c877e1 → 0x1043ce0` 的需求差值计算，实测占估价的 14.03%。空范围、嵌套定价和需求差值均为估价子项，不与估价总计相加。`w8_kind1_0c8d1d0_direct` 只统计来自 `0x164fd79` 的独立调用。优先拆分估价扣除嵌套定价及需求差值后剩余的 78.96%，保留原版定点数运算顺序。
+   - `0x1653190` 写三个指针，`0x67f9d0` / `0x67c1e0` / `0x2c55170` 涉及字符串生命周期，`0x148aa40` 是短位图查询，均未证明可安全省略。候选入口 `0x166afe0` 在 `0x166b087` 更新随机序列，禁止跳过整项重评。
 
-### 1.3 已核验 24B PE 签名（`W8-INV-SCORE`，13/13 全部通过）
+### 1.3 已核验 24B PE 签名（`W8-INV-SCORE`）
 
 | RVA | 角色 | 已核验 24B 入口签名 |
 |---|---|---|
@@ -40,6 +45,7 @@
 | `0x166b2d0` | 单国/投资方评分循环 | `488bc448895808488950105556574154415541564157488d` |
 | `0x164d390` | 建筑盈利与队列占用核心 | `48895c24084c894c24204c89442418895424105556574154` |
 | `0x16a8420` | 汇总海外投资方队列占用 | `48895c24104889742418574883ec20488b9900030000488b` |
+| `0x1664580` | 本国逐州资格查询 | `48895c24104889742418574883ec20488bfa488bf1488b89` |
 | `0x08e3930` | 自治投资主流程 | `48895c2410555657415641574883ec60410fb64028498bf0` |
 | `0x08e3df0` | 自治投资辅助步骤 | `40534883ec20448b8170020000488bd941ffc04489817002` |
 | `0x09292a0` | 自治投资后置处理 | `48895c240848896c24184889742420574881ec7001000048` |
@@ -68,40 +74,45 @@
 
 ### 2.3 `g_session_gen` 与两层清理架构（Gate 1 锁顺序铁律）
 
-**绝不可只清空当前调用线程的 TLS**（其他工作线程会残留旧缓存）。新增 `session_reset.hpp` 维护 `alignas(64) std::atomic<uint64_t> g_session_gen{1}`，在以上 5 处主钩子触发 `reset_all_caches()`：
+Release 和 `-TaskTiming` 仅在显式打开 bit 62 时注册五处主钩子。销毁前、初始化后、重同步前各重置一次，读档与热加入在原调用前后均重置。嵌套读档可推进多代，代数只用于检测失效，不能当作读档次数。入口签名不符或创建失败则整批撤销。未启用时会话代恒为 1，默认 27 位与联机门控保持原样。仅 `-TaskTiming` 记录换代原因和热加入计时。
 
 1. **原子代递增**：`g_session_gen.fetch_add(1, acq_rel)`。
 2. **同步全局清理（绝不获取任何游戏锁，仅允许获取自有叶级锁或做原子写）**：
-   - `pop_set_fast`（60）：获取自有叶级 `g_ig_table->lock` / `g_mov_table->lock` 清空 `.map`。
+   - `pop_set_fast`（60）：依次单独获取自有叶级 `g_ig_table->lock` / `g_mov_table->lock` 清空 `.map`，绝不嵌套。
    - `supply_astar_fast`（58）：递增 `g_updateai_epoch`。
-   - `state_trades_fast`（49）：递增 `g_scope.trade_epoch`。
+   - `state_trades_fast`（49）：递增 `g_scope.trade_epoch`。仅最外层入口绑定会话代，跨代后仍存活的作用域和嵌套调用均走原版，直到最后一个旧作用域退出。不可在重置时清零深度，否则旧作用域退出会造成下溢。
    - `military_gui_cache`（42）：递增 `sel_epoch`。
-   - `pace`（32/52/53）：递增 `cmd_epoch`，通过原子标志重置 `WarmupTracker`、`last_dispatch_qpc`、`dispatch_seq/completed_seq` 与 `pacing_armed`。
-3. **跨 9 个有状态 TLS 模块的按线程懒清理**（每线程入口判定 `if (tl_seen_gen != cur_gen) { tl_seen_gen = cur_gen; reset_tls(); }`）：
-   - `astar_fast`（43）、`supply_astar_fast`（58）、`migration_commit_fast`（50）、`queue_eval_fast`（61，递增全部 5 个 `tl_scope` 代并清索引/备忘）、`state_trades_fast`（49）、`migration`（11/45）、`military_gui_cache`（42）、`map_diorama_opt`（40）、`gui_update_fast`（53）。
+   - `pace`（32/52/53）：递增 `cmd_epoch`，清空派发时间与节流状态。M2 保持派发序号跨局单调递增，重置时将完成序号推进至当前派发序号。迟到的旧完成序号无法结清新局首个 tick，也不能回退已完成的序号。`WarmupTracker` 与帧时间由图形线程下次进入时清理。
+     - 1.15.3 的普通帧在 `0x36ace74`、`0x36ace83` 依次分派逻辑和图形回调。此顺序只覆盖一次分派，尚未证明所有入口都由同一线程写入且无重入。离线强制在检查会话代后、写回前重置，旧轮询仍可写回派发状态，旧帧仍可重新启用节流。实机是否存在该交错及其与 OOS 的关系均未证实，按代标记这些状态的方案仍限离线验证。
+3. **9 个有状态模块的处理**：
+   - `astar_fast`、`supply_astar_fast`、`migration_commit_fast`、`queue_eval_fast`、`state_trades_fast`、`military_gui_cache`、`map_diorama_opt`、`gui_update_fast` 在各线程入口检查会话代。补给寻路须同时清除旧槽位，单独重设 arena 会让旧槽命中新数据。
+   - `migration` 的两次复制与查表之间若跨代，直接清空 TLS 绑定会留下空的最终表。M2 实验不挂查找入口，最终表使用已有 `copy_slots` 完整复制，不符合布局时调用原版。其余模式保留原有查找策略。
 4. **联机 27 位分级策略（`4 + 19 + 4 = 27`）**：
    - **4 项无条件启用（无 `0x5c9d578` 门控）**：`wait`（2）、`release_short_label`（33）、`yield_fast_skip`（38）、`fast_isqrt`（36）。
-   - **19 项 Tier-1 单机门控计算/缓存/地图/面板缓存位**（`copy_slots`、`modifiers`、`pricing_grain`、`market_grain`、`construction_grain`、`diplomacy_fast`、`map_diorama_opt`、`marker_diff_fast`、`military_gui_cache`、`astar_fast`、`pop_qual_fast`、`migration_direct_lookup`、`state_trades_fast`、`migration_commit_fast`、`cnpm_fast`、`market_delta_fast`、`supply_astar_fast`、`pop_set_fast`、`queue_eval_fast`）：M2 落地后具备跨局零污染条件，但**必须通过双机实测 0-OOS 门禁后**才允许解除 `0x5c9d578 == 0` 限制。
+   - **19 项 Tier-1 单机门控计算/缓存/地图/面板缓存位**（`copy_slots`、`modifiers`、`pricing_grain`、`market_grain`、`construction_grain`、`diplomacy_fast`、`map_diorama_opt`、`marker_diff_fast`、`military_gui_cache`、`astar_fast`、`pop_qual_fast`、`migration_direct_lookup`、`state_trades_fast`、`migration_commit_fast`、`cnpm_fast`、`market_delta_fast`、`supply_astar_fast`、`pop_set_fast`、`queue_eval_fast`）：保留 `0x5c9d578 == 0` 限制。双端实测零 OOS 后才可分批评估。
    - **4 项 Tier-2 长期保持 SP-only 位**：`smart_pace`（32）、`adaptive_pace`（52）、`gui_update_skip`（53，存在离散 UI tick 偏斜风险）、`compact_save`（21，涉及网络热加入内存流）。
+
+双机复核时，启用 M3A 才会输出 `[diag_join] gen`。它从 1 开始累计所有重置，单份退出快照不能分辨触发原因。`[diag_gui_pace] grace_tr` 只统计预热完成的次数。验证联机节流门控时须覆盖预热后的五速无输入区间，按同一进程前后快照核对 `spd1..5` 第五项增长、`armed` 分子与 `frames_paced`、`gui_upd_skips` 不增长。仅三速或暂停时这几项也可能为零。
 
 ---
 
 ## 3. 联机三期：`Stage M3A`（`mp_join_fast`）与 `Stage M3B`（跨文件名本地存档复用 / 增量同步）
 
-### 3.1 `Stage M3A`：100% 兼容原版客户端的进房/热加入提速（Gate 1 通过）
+### 3.1 `Stage M3A` 进房与热加入实验
 
-无需客户端安装补丁即可生效，聚焦主机压缩、重复热加入复用与安全传输解限：
+仅 `-TaskTiming` 可显式启用 bit 63，依赖 bit 62。与 `smart_pace` 共用 `0x6c2360` 一个休眠入口，和另占该入口的 `timing` 互斥。只开 bit 62、63 时，`pace` 不挂命令、图形和派发轮询入口，也不创建唤醒事件。尚未通过双端验证，不能据此承诺兼容性或速度。
 
-1. **主机 RFC-1951 快速压缩**：
-   - 挂钩真实 zlib 入口 `deflateInit2_`（`0x424db70`，注意引擎内部封装 `0x3ba7780` 强制 `method=8, windowBits=-15, memLevel=9, strategy=0`）。
-   - **仅在** `HostHotJoin_Save`（`0x2de35e0`）与 `HostHotJoin_PackSend`（`0x2de3870`）的 TLS 作用域内将压缩等级钳位至 `level = 1`（`Z_BEST_SPEED`，或后续替换为兼容 RFC-1951 裸 deflate 流的 `libdeflate`），输出 100% 标准 deflate 字节流，原版客户端通过 `0x424b420`（`inflateInit2_`）无感解压。
-2. **L1 主机同刻压缩存档缓存**：
-   - 在 `HostHotJoin_Save` / `HostHotJoin_PackSend` 之间按 `(save_date, checksum, uncompressed_len, sha256)` 缓存已压缩的 `join_save_{}` ZIP 字节流；大厅多人同时加入或同刻重连时直接复用，跳过重复序列化与单线程压缩。
-3. **安全分片解限与传输期轮询提频（审核硬约束）**：
-   - `GetTransferConfig`（`0x3668d60`）：**严禁**跳过 `0x3668e75` 强行使用 `1,024,000 B`（超出 `0x3b6cc68` `0x80000 = 524,288 B` 硬上限）。须将 `filechunksize` 严格限制在 **`<= 491,520 B`（`0x78000`）** 并适当提高 `simultaneouschunks`。
-   - 对 `CJominiFastFileTransfer`（`0x4aabd88`）：对原版对端保持 `0x400`（`1 KiB`）标准片长不变，优先通过干净的函数钩子（而非裸 `.text` 字节补丁）提升每 tick 突发上限（原 `0x3667ea0` 硬限 256 片/tick）。
-   - 仅当活跃传输数非零（`*(int32_t*)(base + 0x544cf90 + 0x5c) > 0`，或由 `FTMgr_Create`/`FTMgr_Remove` 原子维护）时，在 `0x3677430` 将 `83.33 ms` 轮询缩短至 `4–8 ms` 并在 `pace.cpp::on_sleep`（`0x3677837`）将 `5 ms` 休眠钳至 `1 ms`；无传输时 0 额外 CPU 占用。
-4. **共享钩子防冲突**：`0x366bae0`、`0x3695090`、`0x3b6cb60` 已由 Stage M1 `mp_gui_diag` 挂钩，M3A **必须**通过 `set_xfer_start_observer` / `set_hotjoin_ser_observer` / `set_steam_send_observer` 挂载，严禁二次 `MH_CreateHook`。
+1. **房主压缩**。仅 `mp==2`、同一会话代、同一对象的 `HostHotJoin_Save → HostHotJoin_PackSend`，且输入流、两个返回点 `0x2de3770` / `0x2de3adf`、方法 8 和等级 9 均匹配时，将 ZIP 写入函数第五个参数改为 1。引擎继续生成归档、CRC 和原始 DEFLATE 流。压缩任务可能切到工作线程，不能在 `deflateInit2_` 上依赖房主线程 TLS。
+2. **同刻命中观测**。只比较上一次成功打包的会话代、日期、ZIP CRC、原始长度与序列化输入 SHA-256。传输名逐次变化，不能直接回放整份 ZIP。复用压缩载荷还需要保证目标缓冲区扩容失败时可回退，未验证前不跳过序列化或压缩。
+3. **分片**。只在 Steam 接口的传输创建调用点读取已初始化配置的线程副本。非 FastFT 时房主将超过 `0x78000` 的片长限制到 491,520 B，客户端仅在原并发数为 1 或 2 时加一。保留 `0x80000` 发包上限检查、FastFT 的 1 KiB 与每次 256 片限制，不写全局预设。
+4. **轮询**。只有角色 1 或 2 且管理器 `[base+0x544cf90+0x5c] > 0` 时，才将返回点 `0x3677837` 的 5 ms 休眠改为 1 ms。会话线程还要求轮询目标 `[session+0x3e8]` 非空，才读取时钟并尝试对 8 ms 到 1/12 s 的间隔提前触发原生轮询。目标为空时直接执行原函数，不改上次轮询时间。世界锁等待仍可能阻塞网络泵。
+5. **验证**。复用 M1 的 `xfer_start`、`hotjoin_ser`、`steam_send` 三处观察槽。三者缺一则撤销实验。`[diag_join]` 中 `ser` 记录成功序列化次数，`zip_calls` 仅统计返回点 `0x2de3adf`，等于降级别尝试 `fast` 加四类拒绝数。按首个失败条件分别记入 `bad_role`（非房主）、`bad_scope`（TLS 作用域或输入流不匹配）、`bad_gen`（会话换代）、`bad_args`（归档、名称、方法或等级不符）。`new_keys/repeat_keys/bypass` 仅记录降级别后的键比较结果。`cfg` 为配置调整数，`polls` 为提前轮询尝试数，`oversized` 为超限发送尝试数。必须另测原版客户端、双端安装、重复热加入和断连恢复，核对解压字节、首个同步点、OOS、无效命令及进房总耗时。
+
+   `fast_ms` 和 `fallback_ms` 分别累计上述返回点降级别和保留原参数时的原生 ZIP 成员写入耗时，包含返回失败的尝试，不含日期查询、SHA-256、归档收尾或网络传输。回退可能由方法或等级不符触发，不能作为等级 9 对照。仅降级别写入成功、获得起始日期且会话代、房主、流与游标通过检查时，读取本地头。要求方法 8、标志 0、原始长度一致，且 30 B 固定头、成员名、扩展区和压缩载荷恰好占满当前逻辑长度。`zip_valid` 统计通过校验的样本，`zip_raw_B` 与 `zip_deflate_B` 只累计这些样本的原始字节和 DEFLATE 载荷字节，独立于后续键比较。单次加入取操作前后摘要差值，结合 M1 `join_ser` 分析序列化。进房总时长及网络完成情况仍需双端测量。
+
+#### 离线压缩对照
+
+用 2009 公开档解出的 `gamestate`（261,849,206 B）模拟原生分块。zlib 1.2.13 使用 1 MiB 块、前块末尾 32 KiB 字典、`windowBits=-15`、`memLevel=9`，中间块 `Z_SYNC_FLUSH`，末块 `Z_FINISH`。等级 9 和 1 分别得到 57,995,308 B 和 75,257,337 B。两种载荷分别以 `join_save_9`、`join_save_10` 重新生成头和中央目录，CRC 及解压结果均与输入一致，整包哈希随成员名变化。等级 1 多传约 29.8%，双端需比较压缩、传输和应用的总时间。此实验未使用游戏的工作线程或热加入网络载荷。
 
 #### 已核验 24B PE 签名（`Stage M3A` 核心入口）
 
@@ -109,12 +120,13 @@
 |---|---|---|
 | `deflateInit2_` | `0x424db70` | `4053574154415641574883ec20488b84248000000041bf01` |
 | `EngineDeflateWrap` | `0x3ba7780` | `4056574881ecb800000033ffc744243858000000b8020000` |
+| `ZipWrite` | `0x3ba8dd0` | `48895c2408488974241048897c2418554154415541564157` |
 | `HostHotJoin_Save` | `0x2de35e0` | `48895c2408488974241855574156488d6c24b94881ec0001` |
 | `HostHotJoin_PackSend` | `0x2de3870` | `48895c2410488974241848897c2420554154415541564157` |
 | `SaveMgr_Save` | `0x3689550` | `48895c241848897424204889542410574154415541564157` |
 | `ClientJoin_Tick` | `0x2de4c20` | `48895c2418555657488d6c24b94881ec90000000488bd933` |
 | `ClientFT_Callback` | `0x2de6ae0` | `488bc44889580848897018488978205541564157488da838` |
-| `ClientHotJoin_Apply` | `0x2de5760` | `488bc448895808488970104c89401855574156488d68d848` |
+| `ClientJoin_AutoConnect` | `0x2de5760` | `488bc448895808488970104c89401855574156488d68d848` |
 | `GetTransferConfig` | `0x3668d60` | `48895c240848896c2418565741564881ec800000008be945` |
 | `InitTransferCfg` | `0x3668990` | `48895c2410488974241855574156488d6c24b94881ecd000` |
 | `FTMgr_Remove` | `0x366c030` | `48895c24084889742418574881ec80000000488bf2488bf9` |
@@ -122,6 +134,14 @@
 | `SteamMaxPktCheck` | `0x3b6cc68` | `4181f9000008000f86c30000004c897d20488d4550488945` |
 
 ### 3.2 `Stage M3B`：跨文件名本地存档复用 / 增量同步（待独立协议 Gate 1）
+
+**当前评审结论为暂不通过。** 公开测试档覆盖 `SAV0100` 文本（1894、1902 解包后）、`SAV0103` 单成员 ZIP（1878、1920）和 `SAV0105` 双成员 ZIP（2009）。例如 2009 的整个文件为 64,164,820 B，解压的 `gamestate` 为 261,849,206 B。必须分别记录本地文件、序列化输入和网络 ZIP 的长度与摘要。模拟归一化哈希不能验证网络字节。即使同刻重连，房主也在 `0x2de389f` 读取并递增传输序号，`join_save_{}` 的变化会影响 ZIP 本地头、中央目录和偏移。
+
+通过评审前须用同一 tick 的双端样本核实以下条件。
+
+1. 按[客户端接收与读档](ENGINE_RE_NOTES.md#27-客户端接收与读档)核实网络流的借用期、解压缓冲区的交接与释放、最终读档和校验范围。原生回调未根据解压返回值决定是否发布，失败回退必须在发布之前完成。M1 三个观察槽都会继续调用原函数，不能取消或替换载荷。
+2. 证明原版可忽略的能力声明通道。未知对端直接走原版，不能发送自定义探测包。仅在已知双方支持后异步协商 300 ms，用会话代与传输标识丢弃迟到响应，验证取消后只重试和应用一次。
+3. 索引只在本地处理，不能接受远端提供的路径、跟随越界链接或上传目录及完整哈希列表。重读基线时再验长度和哈希。限制差量解压长度、指令数和每段复制边界，损坏、过期、缺档、换局与断线均须验证全量回退。
 
 在 M1 → M2 → M3A 全部稳定落地后，面向双端均安装 V3Performance 的重型联机存档（50–250 MB）：
 
@@ -136,7 +156,7 @@
 
 ## 4. 交互式 GUI 实机验证框架（Interactive GUI Verification Harness）
 
-当前自动化基准以观察者模式运行，未覆盖玩家高频打开左侧面板、悬停复杂提示框、缩放镜头与多国点击等真实交互路径（因此 `military_gui_cache`、`gui_update_skip` 提示框失效、`tooltip_bypass` 与联机静默丢点击亟需独立回归框架）。
+当前自动化基准以观察者模式运行，未覆盖玩家高频打开左侧面板、悬停复杂提示框、缩放镜头与多国点击等真实交互路径（因此 `military_gui_cache`、`gui_update_skip` 提示框失效、`tooltip_bypass` 与联机输入响应亟需独立回归框架）。
 
 ### 4.1 非无头交互压测设计
 
@@ -150,5 +170,5 @@
    - 进程退出码 `0`，零 `runtime_crash`，零 `astar_fallback_detected` / `mimalloc_opts_mismatch`；
    - `[diag_freezes]` 中 `gfx` 卡顿为 0（或无 `>= 1500 ms` 告警）；
    - `gui_hits > 0`、`gui_upd_runs > 0`、`gui_upd_skips > 0` 且 `[diag_gui_pace]` 中的 `tt_max > 0`；
-   - 联机/LAN 压测场景下 `ClickDropEntry` 异常丢点击为 0、OOS 计数为 0；
+   - 联机时核对两端实际操作与游戏状态，确认无输入丢失、无 OOS。`system_no_serial` 单列四种系统命令的计数未变事件。`click_drops` 只用于按命令 ID 追查其余事件，须结合操作记录复核。
    - 日志中经正则扫描确认 0 个人用户路径或明文 SteamID 泄露。

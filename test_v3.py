@@ -1,4 +1,3 @@
-from collections import Counter
 import datetime as dt
 import io
 import json
@@ -32,35 +31,7 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(before, v3.os.environ)
         v3.launch(v3.EXE, tuned=False)
         self.assertEqual(start.call_args.args[0], [str(v3.EXE)])
-        for name in ('V3PERF_ACTIVE', 'V3PERF_TEST_TRACE', 'V3PERF_TASK_TEST'):
-            before.pop(name, None)
         self.assertEqual(start.call_args.kwargs['env'], before)
-
-    @patch('v3.psutil.Popen')
-    @patch('v3.check_game')
-    def test_trade_tls_is_explicit(self, _, start):
-        self.assertEqual(v3.TRADE_TLS_MODE, 8427993432342956036)
-        args = dict(test_args=['-handsoff'], trace=Path('engine.csv'))
-        for profile in ('base', 'seed1914'):
-            with self.assertRaises(ValueError):
-                benchmark.replay(profile, trade_tls=True)
-        for missing in (dict(tuned=False), dict(test_args=()), dict(trace=None)):
-            with self.assertRaises(ValueError):
-                v3.launch(v3.EXE, trade_tls=True, **(args | missing))
-        start.assert_not_called()
-        trace, mode = 'V3PERF_TEST_TRACE', 'V3PERF_TASK_TEST'
-        with patch.dict(v3.os.environ, {trace: 'stale.csv', mode: str(v3.TRADE_TLS_MODE)}):
-            for opts in ({}, dict(tuned=False), args | dict(tuned=False)):
-                v3.launch(v3.EXE, **opts)
-                self.assertNotIn(mode, start.call_args.kwargs['env'])
-                self.assertNotIn(trace, start.call_args.kwargs['env'])
-            v3.launch(v3.EXE, **args)
-            self.assertNotIn(mode, start.call_args.kwargs['env'])
-            self.assertEqual(start.call_args.kwargs['env'][trace], 'engine.csv')
-            v3.launch(v3.EXE, **args, trade_tls=True)
-            self.assertEqual(start.call_args.kwargs['env'][mode], str(v3.TRADE_TLS_MODE))
-            self.assertEqual(start.call_args.kwargs['env'][trace], 'engine.csv')
-            self.assertEqual(v3.os.environ[trace], 'stale.csv')
 
 
 class MeasureTest(unittest.TestCase):
@@ -561,32 +532,6 @@ class MeasureTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare.engine_proof(meta, [bad75_qev])
 
-        # A retired experiment shared bit 62. Check the explicit marker and every compact row.
-        trade = meta | dict(task_mode=v3.TRADE_TLS_MODE, trade_tls=True)
-        row = row75_qev.copy()
-        row[8] = str(v3.TRADE_TLS_MODE)
-        empty = row[:48] + ['0', '0'] + row[50:]
-        proof = compare.engine_proof(trade, [empty, row])
-        self.assertEqual((proof['trade_treaty_hits'], proof['trade_cap_hits']), (12000, 9000))
-        for bad in (meta | dict(task_mode=v3.TRADE_TLS_MODE), trade | dict(trade_tls=1),
-                    trade | dict(trade_tls=False), trade | dict(task_mode=0),
-                    meta | dict(trade_tls=True), trade | dict(task_mode=v3.TRADE_TLS_MODE | (1 << 63))):
-            with self.assertRaises(ValueError):
-                compare.engine_proof(bad, [row[:8] + [str(bad['task_mode'])] + row[9:]])
-        for rows in ([row[:-1]], [row + ['0'] * 17], [row75_qev, row], [row, empty, row],
-                     [row[:3] + ['0'] + row[4:]], [bad75_qev[:8] + row[8:9] + bad75_qev[9:]]):
-            with self.assertRaises(ValueError):
-                compare.engine_proof(trade, rows)
-        for i in (48, 49):
-            for value in ('0', '-1', 'x', str(1 << 64)):
-                with self.assertRaises(ValueError):
-                    compare.engine_proof(trade, [row[:i] + [value] + row[i+1:]])
-
-        # Historical 92-column records remain valid outside a trade pair.
-        for rows in ([row75_qev + ['0'] * 17], [row75_qev, row75_qev[:48] + ['1'] + row75_qev[49:]]):
-            with self.assertRaises(ValueError):
-                compare.engine_proof(meta, rows, trade_pair=True)
-
         # Historical 92-col row still accepted for both v0.4.0 mode and v3.TASK_MODE.
         meta['task_mode'] = v040_mode
         row_player = row92.copy()
@@ -607,57 +552,6 @@ class MeasureTest(unittest.TestCase):
         row_player_b61[88:92] = ['32000', '4000', '19000', '6000']
         proof_player_b61 = compare.engine_proof(meta, [row_player_b61])
         self.assertEqual(proof_player_b61['task_mode'], 3816307413915568132)
-
-    @patch('compare.inspect_run')
-    def test_compare_trade_tls(self, inspect):
-        v3.LOCAL.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=v3.LOCAL) as temp:
-            left, right = Path(temp) / 'default', Path(temp) / 'trade'
-            meta = dict(command=['victoria3.exe', '-userdir=test'], allocator=v3.ALLOCATOR,
-                        files_verified={'version.dll': 'a'*64}, save_sha256='input', settings_sha256='same',
-                        task_mode=v3.TASK_MODE, exit_code=0)
-            candidate = meta | dict(task_mode=v3.TRADE_TLS_MODE, trade_tls=True)
-            for folder, info in ((left, meta), (right, candidate)):
-                folder.mkdir()
-                (folder / 'run.json').write_text(json.dumps(info))
-                (folder / 'content_load.json').write_text('{}')
-            a = dict(task_mode=v3.TASK_MODE, max_ideal_cores=4, renderer='DX11', mods=[], mods_sha256='mods',
-                     workers=['8'], state_sha256='original', simulation_sha256='original',
-                     trade_treaty_hits=12000, trade_cap_hits=9000, seconds=10, private_mib=1, working_set_mib=1)
-            b = dict(a, task_mode=v3.TRADE_TLS_MODE, seconds=8)
-            errors = Counter()
-            inspect.side_effect = lambda path, **kwargs: (a, Counter()) if path == left else (b, errors)
-            args = [str(left), str(right), '--trade-tls']
-            with patch('sys.stdout', new_callable=io.StringIO) as output:
-                self.assertEqual(compare.main(args), 0)
-                self.assertEqual(json.loads(output.getvalue())['speedup'], 1.25)
-                with patch.dict(b, simulation_sha256='changed'):
-                    self.assertEqual(compare.main(args), 1)
-                errors.update(new=1)
-                self.assertEqual(compare.main(args), 1)
-            with self.assertRaises(ValueError):
-                compare.compare(left, right)
-            with self.assertRaises(ValueError):
-                compare.compare(right, left, trade_tls=True)
-            for run in (a, b):
-                for bad in (dict(task_mode=0), dict(workers=[]), dict(workers=['4']), dict(mods_sha256=None)):
-                    with patch.dict(run, bad), self.assertRaises(ValueError):
-                        compare.compare(left, right, trade_tls=True)
-            for bad in (meta | dict(task_mode=v3.TRADE_TLS_MODE), candidate | dict(trade_tls=1),
-                        candidate | dict(exit_code=False), candidate | dict(exit_code=1), candidate | dict(allocator={}),
-                        candidate | dict(files_verified={}), candidate | dict(save_sha256='other')):
-                (right / 'run.json').write_text(json.dumps(bad))
-                with self.assertRaises(ValueError):
-                    compare.compare(left, right, trade_tls=True)
-
-            # The unflagged baseline comparison must remain available for acceptance.
-            (left / 'run.json').write_text(json.dumps(meta | dict(allocator={}, task_mode=0)))
-            (right / 'run.json').write_text(json.dumps(candidate))
-            vanilla = {k: v for k, v in a.items() if k not in ('task_mode', 'max_ideal_cores')}
-            inspect.side_effect = lambda path, **kwargs: (vanilla if path == left else b, Counter())
-            self.assertTrue(compare.compare(left, right)['same_simulation'])
-            with self.assertRaises(ValueError):
-                compare.compare(left, right, trade_tls=True)
 
     def test_compare_conditions(self):
         a = dict(command=['victoria3.exe', '-userdir=A', '-handsoff'], settings_sha256='a')

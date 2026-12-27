@@ -17,7 +17,6 @@ TASK_MODE = (4 | 2048 | 32768 | 2097152 | 268435456 | 2147483648 |
              (1 << 43) | (1 << 44) | (1 << 45) |
              (1 << 49) | (1 << 50) | (1 << 52) | (1 << 53) | (1 << 54) |
              (1 << 55) | (1 << 58) | (1 << 60) | (1 << 61))  # Must match feature::player.
-TRADE_TLS_MODE = TASK_MODE | (1 << 62)
 ALLOCATOR = {
     'MIMALLOC_EAGER_COMMIT': '0',
     'MIMALLOC_DECOMMIT_DELAY': '10',
@@ -38,27 +37,21 @@ def check_game(exe):
         raise RuntimeError('已有 V3 进程，未启动或修改任何游戏。')
 
 
-def launch(exe, *, tuned=True, test_args=(), trace=None, trade_tls=False):
-    if trade_tls and not (tuned and test_args and trace):
-        raise ValueError('贸易缓存实验需要记录引擎数据的 tuned 基准')
+def launch(exe, *, tuned=True, test_args=(), trace=None):
     check_game(exe)
     cmd = [str(exe), *test_args]
     env = os.environ.copy()
-    # Python callers may bypass the CLI environment cleanup.
-    env.pop('V3PERF_TEST_TRACE', None)
-    env.pop('V3PERF_TASK_TEST', None)
     if tuned:
         env['V3PERF_ACTIVE'] = '1'
         env.update(ALLOCATOR)
     else:
         env.pop('V3PERF_ACTIVE', None)
+        env.pop('V3PERF_TEST_TRACE', None)
     info = subprocess.STARTUPINFO()
     if test_args:
         env['TMP'] = env['TEMP'] = str(LOCAL)
         if tuned and trace:
             env['V3PERF_TEST_TRACE'] = str(trace)
-            if trade_tls:
-                env['V3PERF_TASK_TEST'] = str(TRADE_TLS_MODE)
         info.dwFlags = subprocess.STARTF_USESHOWWINDOW
         info.wShowWindow = 0
     return psutil.Popen(cmd, cwd=exe.parent, env=env, startupinfo=info)

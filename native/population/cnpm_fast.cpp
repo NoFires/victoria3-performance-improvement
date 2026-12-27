@@ -174,7 +174,8 @@ public:
         unsigned created = 0;
         for (unsigned i = 0; i < helpers && i < max_workers - 1; ++i) {
             worker_args_[i].pool = this;
-            worker_args_[i].tid = i + 1;
+            // run() waits for helpers 1..created, even if an earlier CreateThread failed.
+            worker_args_[i].tid = created + 1;
             HANDLE h = CreateThread(nullptr, 0, worker_entry, &worker_args_[i], 0, nullptr);
             if (h) {
                 handles_[created++] = h;

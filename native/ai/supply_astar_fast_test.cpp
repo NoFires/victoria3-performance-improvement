@@ -244,6 +244,8 @@ int main() {
 
         assert(cache.insert(1, k_pos, true, hdr_pos, segs, 2, 912, 1467));
         assert(cache.insert(1, k_neg, false, hdr_neg, nullptr, 0, 0, 0));
+        assert(!cache.insert(0, k_pos, true, hdr_pos, segs, 2, 912, 1467));
+        assert(!cache.lookup(0, k_pos) && !cache.lookup(0, k_neg));
 
         const auto* h1 = cache.lookup(1, k_pos);
         assert(h1 && h1->found && h1->seg_count == 2 && h1->f58 == 912 && h1->f60 == 1467);
@@ -268,8 +270,15 @@ int main() {
         // Epoch bump resets arena & invalidates all prior entries in O(1).
         cache.begin_epoch(2);
         assert(cache.entry_count() == 0 && cache.arena_size() == 0);
+        assert(!cache.lookup(1, k_pos) && !cache.lookup(1, k_neg));
         assert(cache.lookup(2, k_pos) == nullptr);
         assert(cache.lookup(2, k_neg) == nullptr);
+
+        assert(cache.insert(2, k_pos, true, hdr_pos, segs, 2, 912, 1467));
+        cache.reset_session();
+        cache.begin_epoch(2);
+        assert(!cache.lookup(2, k_pos) && cache.arena_size() == 0);
+        assert(cache.insert(2, k_pos, true, hdr_pos, segs, 2, 912, 1467));
     }
 
     // 6. 8-thread independent TLS cache stress test.
