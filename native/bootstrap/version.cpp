@@ -53,57 +53,71 @@ void SetEnvIfUnset(const wchar_t* name, const wchar_t* value) noexcept {
   }
 }
 
-bool ConsumeValidArmedToken(const std::wstring& token_path,
+bool ConsumeValidArmedToken(const wchar_t* token_path,
                             DWORD& out_err,
-                            std::string& out_details) {
+                            char (&out_details)[256]) noexcept {
   out_err = 0;
-  out_details.clear();
+  out_details[0] = '\0';
   char buf[256]{};
   DWORD got = 0;
-  HANDLE f = CreateFileW(token_path.c_str(), GENERIC_READ,
+  HANDLE f = CreateFileW(token_path, GENERIC_READ,
                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (f == INVALID_HANDLE_VALUE) {
     out_err = GetLastError();
-    out_details = "detail=open_failed\n";
+    std::snprintf(out_details, sizeof(out_details), "detail=open_failed\n");
     return false;
   }
   const BOOL ok = ReadFile(f, buf, sizeof(buf) - 1, &got, nullptr);
   const DWORD read_err = ok ? 0 : GetLastError();
   CloseHandle(f);
   // One-shot token: always delete immediately so expired/used tokens never re-trigger.
-  DeleteFileW(token_path.c_str());
+  DeleteFileW(token_path);
   if (!ok || got == 0) {
     out_err = read_err;
-    char line[96]{};
-    std::snprintf(line, sizeof(line), "detail=read_failed_or_empty\nbytes_read=%lu\n",
+    std::snprintf(out_details, sizeof(out_details),
+                  "detail=read_failed_or_empty\nbytes_read=%lu\n",
                   static_cast<unsigned long>(got));
-    out_details = line;
     return false;
   }
 
   std::int64_t token_sec = 0;
   if (!v3::play_launch::parse_armed_token(std::string_view(buf, got), token_sec)) {
-    char line[96]{};
-    std::snprintf(line, sizeof(line), "detail=parse_failed\nbytes_read=%lu\n",
+    std::snprintf(out_details, sizeof(out_details),
+                  "detail=parse_failed\nbytes_read=%lu\n",
                   static_cast<unsigned long>(got));
-    out_details = line;
     return false;
   }
   const std::int64_t now_sec = CurrentUtcSec();
   if (!v3::play_launch::is_armed_token_valid(token_sec, now_sec)) {
-    char line[192]{};
-    std::snprintf(line, sizeof(line),
+    std::snprintf(out_details, sizeof(out_details),
                   "detail=%s\ntoken_utc_sec=%lld\nnow_utc_sec=%lld\nage_sec=%lld\nwindow_sec=%lld\n",
                   now_sec < token_sec ? "future_skew" : "expired",
                   static_cast<long long>(token_sec),
                   static_cast<long long>(now_sec),
                   static_cast<long long>(now_sec - token_sec),
                   static_cast<long long>(v3::play_launch::kArmedWindowSec));
-    out_details = line;
     return false;
   }
   return true;
+}
+
+// Builds <dir>\V3Performance\.launch_armed into a stack buffer (zero heap allocations).
+bool BuildTokenPathStack(const wchar_t* exe_path, std::size_t dir_len,
+                         wchar_t (&out_path)[1088]) noexcept {
+  constexpr wchar_t kSuffix[] = L"\\V3Performance\\.launch_armed";
+  constexpr std::size_t kSuffixLen = (sizeof(kSuffix) / sizeof(wchar_t)) - 1;
+  if (dir_len + kSuffixLen + 1 > 1088) return false;
+  for (std::size_t i = 0; i < dir_len; ++i) out_path[i] = exe_path[i];
+  for (std::size_t i = 0; i <= kSuffixLen; ++i) out_path[dir_len + i] = kSuffix[i];
+  return true;
+}
+
+const wchar_t* FindLastSlash(const wchar_t* path, DWORD len) noexcept {
+  for (DWORD i = len; i > 0; --i) {
+    if (path[i - 1] == L'\\' || path[i - 1] == L'/') return path + (i - 1);
+  }
+  return nullptr;
 }
 
 // Loader-lock-safe stack-only check for DllMain (no heap allocation, no CRT locks, no file open).
@@ -111,44 +125,56 @@ bool HasArmedTokenFileLoaderSafe() noexcept {
   wchar_t exe_path[1024]{};
   const DWORD n = GetModuleFileNameW(nullptr, exe_path, 1024);
   if (!n || n >= 1024) return false;
-  const wchar_t* slash = nullptr;
-  for (DWORD i = n; i > 0; --i) {
-    if (exe_path[i - 1] == L'\\' || exe_path[i - 1] == L'/') {
-      slash = exe_path + (i - 1);
-      break;
-    }
-  }
+  const wchar_t* slash = FindLastSlash(exe_path, n);
   if (!slash || !v3::play_launch::is_victoria3_basename(slash + 1)) return false;
 
-  constexpr wchar_t kSuffix[] = L"\\V3Performance\\.launch_armed";
-  constexpr std::size_t kSuffixLen = (sizeof(kSuffix) / sizeof(wchar_t)) - 1;
-  const std::size_t dir_len = static_cast<std::size_t>(slash - exe_path);
-  if (dir_len + kSuffixLen + 1 > 1088) return false;
-
   wchar_t token_path[1088]{};
-  for (std::size_t i = 0; i < dir_len; ++i) token_path[i] = exe_path[i];
-  for (std::size_t i = 0; i <= kSuffixLen; ++i) token_path[dir_len + i] = kSuffix[i];
-
+  if (!BuildTokenPathStack(exe_path, static_cast<std::size_t>(slash - exe_path), token_path)) {
+    return false;
+  }
   const DWORD attr = GetFileAttributesW(token_path);
   return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
 DWORD WINAPI StartPerformance(LPVOID param) {
   const auto mode = reinterpret_cast<std::uintptr_t>(param);
-  wchar_t path[32768]{};
-  const auto n = GetModuleFileNameW(nullptr, path, 32768);
-  if (!n || n >= 32768) return 0;
-  const auto slash = wcsrchr(path, L'\\');
-  if (!slash || _wcsicmp(slash + 1, L"victoria3.exe")) return 0;
+  // Zero-allocation fast path for typical Windows paths so MIMALLOC_* env vars are set
+  // in microseconds before early victoria3.exe allocations latch stock defaults.
+  wchar_t short_path[1024]{};
+  DWORD n = GetModuleFileNameW(nullptr, short_path, 1024);
+  const wchar_t* path_ptr = short_path;
+  std::wstring long_path_buf;
+  if (n >= 1024) {
+    long_path_buf.resize(32768);
+    n = GetModuleFileNameW(nullptr, long_path_buf.data(), 32768);
+    if (!n || n >= 32768) return 0;
+    path_ptr = long_path_buf.c_str();
+  } else if (!n) {
+    return 0;
+  }
 
-  std::wstring directory(path, slash - path);
-  const std::wstring perf_dir = directory + L"\\V3Performance";
-  const std::wstring token_path = perf_dir + L"\\" + v3::play_launch::kArmedTokenName;
+  const wchar_t* slash = FindLastSlash(path_ptr, n);
+  if (!slash || !v3::play_launch::is_victoria3_basename(slash + 1)) return 0;
+  const std::size_t dir_len = static_cast<std::size_t>(slash - path_ptr);
+
+  wchar_t stack_token_path[1088]{};
+  std::wstring heap_token_path;
+  const wchar_t* token_path_ptr = nullptr;
+  if (BuildTokenPathStack(path_ptr, dir_len, stack_token_path)) {
+    token_path_ptr = stack_token_path;
+  } else {
+    heap_token_path.assign(path_ptr, dir_len);
+    heap_token_path += L"\\V3Performance\\";
+    heap_token_path += v3::play_launch::kArmedTokenName;
+    token_path_ptr = heap_token_path.c_str();
+  }
 
   if (mode == kActivateByToken) {
     DWORD tok_err = 0;
-    std::string tok_details;
-    if (!ConsumeValidArmedToken(token_path, tok_err, tok_details)) {
+    char tok_details[256]{};
+    if (!ConsumeValidArmedToken(token_path_ptr, tok_err, tok_details)) {
+      std::wstring perf_dir(path_ptr, dir_len);
+      perf_dir += L"\\V3Performance";
       v3::diag::append_error_log(perf_dir, kStage,
                                  "armed_token_invalid_or_expired", tok_err, tok_details);
       return 0;
@@ -161,21 +187,23 @@ DWORD WINAPI StartPerformance(LPVOID param) {
   } else {
     SetEnvironmentVariableW(L"V3PERF_ACTIVATE_VIA", L"env");
     // Also consume any leftover one-shot token when launched via inherited V3PERF_ACTIVE=1
-    // (e.g., Play.exe -> fresh dowser.exe -> victoria3.exe), so a later vanilla Steam run stays clean.
-    DeleteFileW(token_path.c_str());
+    // (e.g., Play.exe --launcher -> fresh dowser.exe -> victoria3.exe), so later vanilla runs stay clean.
+    DeleteFileW(token_path_ptr);
   }
 
   HMODULE pinned = nullptr;
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                           reinterpret_cast<LPCWSTR>(&StartPerformance), &pinned)) return 0;
 
+  std::wstring perf_dir(path_ptr, dir_len);
+  perf_dir += L"\\V3Performance";
   const auto dll = perf_dir + L"\\V3Performance.dll";
   const auto module = LoadLibraryExW(dll.c_str(), nullptr,
       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (!module) {
     const DWORD err = GetLastError();
-    std::string details = "exe_path=" + v3::diag::wide_to_utf8(path) + "\n";
-    details += "dll_path=" + v3::diag::wide_to_utf8(dll.c_str()) + "\n";
+    std::string details = "exe_name=" + v3::diag::module_basename_utf8(path_ptr) + "\n";
+    details += "dll_name=" + v3::diag::module_basename_utf8(dll.c_str()) + "\n";
     v3::diag::append_error_log(perf_dir, kStage, "load_v3performance_failed", err, details);
     return 0;
   }
@@ -183,7 +211,7 @@ DWORD WINAPI StartPerformance(LPVOID param) {
   const auto run = reinterpret_cast<Run>(GetProcAddress(module, "V3Run"));
   if (!run) {
     const DWORD err = GetLastError();
-    std::string details = "dll_path=" + v3::diag::wide_to_utf8(dll.c_str()) + "\n";
+    std::string details = "dll_name=" + v3::diag::module_basename_utf8(dll.c_str()) + "\n";
     v3::diag::append_error_log(perf_dir, kStage, "missing_v3run_export", err, details);
     return 0;
   }

@@ -9,11 +9,12 @@
 #include <cwchar>
 #include "features.hpp"
 #include "pace.hpp"
-#include "../ai/command_ids.hpp"
+#include "session_reset.hpp"
 #include "../diag/mp_gui_diag.hpp"
 
 #ifdef V3_PROFILE
 #include "../profiling/wall_profile.hpp"
+#include "join_transfer.hpp"
 namespace v3::opt_probe {
 void on_yield_enter(uintptr_t ret_rva, unsigned char enabled, unsigned char limited) noexcept;
 void on_yield_after(uintptr_t ret_rva, unsigned char active) noexcept;
@@ -127,6 +128,7 @@ bool has_recent_foreground_input() noexcept {
 
 void WINAPI on_poll(unsigned char* p) {
     if (__builtin_return_address(0) != image + 0xf9d874 || !p) return orig_poll(p);
+    const auto session = session_reset::generation();
     const int32_t before = load<int32_t>(p + 0xd8);
 #ifdef V3_PROFILE
     const bool wp_on = v3::wall_profile::active.load(std::memory_order_relaxed);
@@ -142,13 +144,29 @@ void WINAPI on_poll(unsigned char* p) {
     }
 #endif
     orig_poll(p);
+    if (session != session_reset::generation()) return;
     const int32_t after = load<int32_t>(p + 0xd8);
     const uint8_t pending = load<uint8_t>(p + 0x10a);
+    const bool advanced = after > before && __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0;
+    const long long adv = advanced ? qpc_now() : 0;
+    if (session != session_reset::generation()) return;
     last_pending.store(pending != 0, std::memory_order_relaxed);
-    if (after > before && __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0) {
-        const long long adv = qpc_now();
+    unsigned long long seq = 0;
+    if (advanced) {
         last_dispatch_qpc.store(adv, std::memory_order_relaxed);
-        dispatch_seq.fetch_add(1, std::memory_order_release);
+        seq = dispatch_seq.fetch_add(1, std::memory_order_release) + 1;
+    }
+    // A concurrent reset may have retired the queue before this publication.
+    if (session != session_reset::generation()) {
+        if (advanced) {
+            complete_through(completed_seq, seq);
+            long long stale = adv;
+            if (!last_dispatch_qpc.compare_exchange_strong(stale, 0, std::memory_order_release)) return;
+        }
+        last_pending.store(false, std::memory_order_release);
+        return;
+    }
+    if (advanced) {
         idle_skips.store(0, std::memory_order_relaxed);
 #ifdef V3_PROFILE
         v3::wall_profile::on_poll_advance(adv);
@@ -162,7 +180,19 @@ void WINAPI on_poll(unsigned char* p) {
 #endif
 }
 
+inline bool record_completion(unsigned long long seq, uint64_t session) noexcept {
+    if (active_mode & feature::mp_resync_guard) {
+        if (session != session_reset::generation() ||
+            !last_dispatch_qpc.load(std::memory_order_acquire)) return false;
+        complete_through(completed_seq, seq);
+        return true;
+    }
+    completed_seq.store(seq, std::memory_order_release);
+    return true;
+}
+
 void WINAPI on_command(void* cmd, unsigned id, int nested) {
+    const auto session = session_reset::generation();
 #ifdef V3_PROFILE
     const long long wp_cmd_t0 = v3::wall_profile::on_command_enter();
 #endif
@@ -183,15 +213,19 @@ void WINAPI on_command(void* cmd, unsigned id, int nested) {
             }
         }
     }
+#ifdef V3_PROFILE
+    mp_gui_diag::WeekScope week(mp_gui_diag::week_slot(active_mode, mp_role, id, nested, cmd_tick_hours,
+                                                     mp_gui_diag::week_task.image_size != 0));
+#endif
     cmd_epoch.fetch_add(1, std::memory_order_release);
-    if (v3::ai::command_ids::active) {
-        v3::ai::command_ids::CommandScope scope(id, nested, mp_role);
-        orig_command(cmd, id, nested);
-    } else {
-        orig_command(cmd, id, nested);
-    }
+    orig_command(cmd, id, nested);
     cmd_epoch.fetch_add(1, std::memory_order_release);
-    if (has_serial_before && image) {
+#ifdef V3_PROFILE
+    if (week.slot >= 0)
+        week.finish(cmd_tick_hours, session == session_reset::generation() &&
+                    __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == mp_role, mp_role);
+#endif
+    if (has_serial_before && image && session == session_reset::generation()) {
         const auto* app = load<const unsigned char*>(image + 0x5c70d70);
         const auto* logic = app ? load<const unsigned char*>(app + 0x608) : nullptr;
         if (logic) {
@@ -209,27 +243,33 @@ void WINAPI on_command(void* cmd, unsigned id, int nested) {
     v3::wall_profile::on_command_exit(id, nested, wp_cmd_t0);
 #endif
     if ((active_mode & feature::smart_pace) && !nested && (id == 0x308a || id == 0x5b22) &&
+        session == session_reset::generation() &&
         __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0) {
         const auto* q = load<const unsigned char*>(image + 0x5c9d6c0);
         const bool queue_empty = !q || (!load<int32_t>(q + 0x24) &&
                                         !load<int32_t>(q + 0x0c) &&
                                         !load<int32_t>(q + 0x6c));
         if (queue_empty || id == 0x5b22) {
-            completed_seq.store(dispatch_seq.load(std::memory_order_acquire), std::memory_order_release);
+            record_completion(dispatch_seq.load(std::memory_order_acquire), session);
         }
         if (wake_main) SetEvent(wake_main);
     }
 }
 
 void WINAPI on_sleep(const int64_t* ms) {
-    if (__builtin_return_address(0) == image + 0x3677837 && ms &&
+    const auto session = session_reset::generation();
+#ifdef V3_PROFILE
+    if ((active_mode & feature::mp_join_fast) && __builtin_return_address(0) == image + 0x3677837 &&
+        ms && *ms == 5 && join_transfer::active()) {
+        const int64_t short_sleep = 1;
+        return orig_sleep(&short_sleep);
+    }
+#endif
+    if ((active_mode & feature::smart_pace) && __builtin_return_address(0) == image + 0x3677837 && ms &&
         __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0 &&
         (*ms == 1 || *ms == 5)) {
         const auto dseq = dispatch_seq.load(std::memory_order_acquire);
-        if (dseq > 0) {
-            completed_seq.store(dseq, std::memory_order_release);
-            if (wake_main) SetEvent(wake_main);
-        }
+        if (dseq > 0 && record_completion(dseq, session) && wake_main) SetEvent(wake_main);
         if (pacing_armed.load(std::memory_order_acquire) && wake_session) {
             const DWORD res = WaitForSingleObject(wake_session, static_cast<DWORD>(*ms));
             if (res == WAIT_OBJECT_0) {
@@ -242,23 +282,56 @@ void WINAPI on_sleep(const int64_t* ms) {
     orig_sleep(ms);
 }
 
+bool settled_game(const unsigned char* app) noexcept {
+    return app && settled_game_phase(__atomic_load_n(
+        reinterpret_cast<const uint64_t*>(app + 0x588), __ATOMIC_ACQUIRE));
+}
+
+void disarm_frame() noexcept {
+    pacing_armed.store(false, std::memory_order_release);
+    past_startup_grace_atomic.store(false, std::memory_order_release);
+    last_render_qpc_atomic.store(0, std::memory_order_release);
+    recent_input_atomic.store(false, std::memory_order_release);
+    effective_pace_ticks_atomic.store(0, std::memory_order_release);
+    idle_skips.store(0, std::memory_order_release);
+}
+
+// Only the graphics thread owns the non-atomic frame history.
+void discard_frame() noexcept {
+    disarm_frame();
+    warmup_tracker.reset();
+    last_gfx_ticks = last_render_qpc = 0;
+}
+
 void WINAPI on_graphics(unsigned char* p) {
     if (__builtin_return_address(0) != image + 0x36ace86 || !p) return orig_graphics(p);
+    static uint64_t seen = 1;
+    const auto session = session_reset::generation();
+    if (seen != session) {
+        seen = session;
+        discard_frame();
+    }
     const uint8_t mp_role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
     const bool single_player = mp_role == 0u;
+    const auto* published_app = load<const unsigned char*>(image + 0x5c70d70);
     const auto* app = load<const unsigned char*>(p + 0x28);
-    const bool in_game = app && load<int32_t>(app + 0x588) == 4;
-    const auto* logic = app ? load<const unsigned char*>(app + 0x608) : nullptr;
+    const bool in_game = settled_game(app);
+    const bool engine_running = __atomic_load_n(image + 0x5c9d6db, __ATOMIC_ACQUIRE) != 0;
+    const auto* logic = in_game && engine_running ? load<const unsigned char*>(app + 0x608) : nullptr;
     const int speed = logic ? load<int32_t>(logic + 0x70) : -1;
     const auto* pause_obj = load<const unsigned char*>(image + 0x5c70d28);
+    const bool pause_obj_ok = pause_obj != nullptr;
+    const auto* pause_flag = live_pause_byte(logic != nullptr, engine_running, pause_obj);
+    const bool pause_byte = pause_flag && load<uint8_t>(pause_flag) != 0;
     const int32_t tick_date = logic ? load<int32_t>(logic + 8) : 0;
     const bool first_start_pending = !logic || load<uint8_t>(logic + 0x150) != 0;
-    const bool raw_running = __atomic_load_n(image + 0x5c9d6db, __ATOMIC_RELAXED) != 0 &&
-                             pause_obj && load<uint8_t>(pause_obj + 0x20) == 0;
+    const bool raw_running = pause_flag && !pause_byte;
     const bool sim_running = raw_running && !first_start_pending;
+    const v3::mp_gui_diag::GraphicsRawFlags raw_flags{
+        raw_running, pause_obj_ok, pause_byte, first_start_pending
+    };
     const bool warmup_done = warmup_tracker.update_and_ready(
         in_game, raw_running, first_start_pending, tick_date);
-    past_startup_grace_atomic.store(warmup_done, std::memory_order_release);
     const bool running = sim_running && warmup_done;
     const long long now = qpc_now();
     const long long ld = last_dispatch_qpc.load(std::memory_order_relaxed);
@@ -278,22 +351,47 @@ void WINAPI on_graphics(unsigned char* p) {
                                               elapsed_since_dispatch, last_gfx_ticks,
                                               recent_input, adaptive_on)
                : pace_ticks;
-    recent_input_atomic.store(recent_input, std::memory_order_release);
-    effective_pace_ticks_atomic.store(eff_pace_ticks, std::memory_order_release);
-    pacing_armed.store(active, std::memory_order_release);
-
     const PaceState state{
         single_player, in_game, running, ld > 0, recent_input, in_flight, speed,
         now, ld, last_render_qpc, eff_pace_ticks, hz
     };
-    if (should_pace(state)) {
-        frames_paced.fetch_add(1, std::memory_order_relaxed);
-        v3::mp_gui_diag::on_graphics_sample(now, hz, in_game, sim_running, speed, mp_role,
-                                            tick_date, recent_input, active, warmup_done, 0LL);
+    const bool skip = should_pace(state);
+    // After native rendering only module slots are safe to inspect.
+    const auto changed = [&] {
+        return session_reset::generation() != session ||
+            (in_game && engine_running && (!__atomic_load_n(image + 0x5c9d6db, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(image + 0x5c9d578, __ATOMIC_ACQUIRE) != mp_role ||
+                load<const unsigned char*>(image + 0x5c70d70) != published_app ||
+                load<const unsigned char*>(image + 0x5c70d28) != pause_obj));
+    };
+    // Input and wait can both cross an unload. Never follow the saved logic/pause objects.
+    const auto invalid = [&] {
+        return changed() || (active && (load<const unsigned char*>(p + 0x28) != app ||
+            !settled_game(app) || load<const unsigned char*>(app + 0x608) != logic ||
+            session_reset::generation() != session));
+    };
+    bool invalidated = invalid();
+    if (!invalidated) {
+        past_startup_grace_atomic.store(warmup_done, std::memory_order_release);
+        recent_input_atomic.store(recent_input, std::memory_order_release);
+        effective_pace_ticks_atomic.store(eff_pace_ticks, std::memory_order_release);
+        pacing_armed.store(active, std::memory_order_release);
+        invalidated = session_reset::generation() != session;
+    }
+    if (skip && !invalidated) {
         const unsigned skips = in_flight ? 0u : idle_skips.fetch_add(1, std::memory_order_relaxed);
         const unsigned wait_ms = compute_wait_ms(now, last_render_qpc, eff_pace_ticks, hz, in_flight, skips);
         if (wait_ms > 0 && wake_main)
             MsgWaitForMultipleObjects(1, &wake_main, FALSE, wait_ms, QS_ALLINPUT);
+        invalidated = invalid();
+    }
+    if (invalidated) {
+        discard_frame();
+    } else if (skip) {
+        frames_paced.fetch_add(1, std::memory_order_relaxed);
+        v3::mp_gui_diag::on_graphics_sample(now, hz, in_game, sim_running, speed, mp_role,
+                                            tick_date, recent_input, active, warmup_done, 0LL,
+                                            raw_flags);
         return;
     }
     idle_skips.store(0, std::memory_order_relaxed);
@@ -305,13 +403,17 @@ void WINAPI on_graphics(unsigned char* p) {
 #ifdef V3_PROFILE
     v3::wall_profile::on_graphics_exit(wp_t0);
 #endif
+    frames_rendered.fetch_add(1, std::memory_order_relaxed);
+    if (invalidated) return;
     const long long done = qpc_now();
+    if (changed()) return discard_frame();
     last_gfx_ticks = done >= render_start ? (done - render_start) : 0LL;
     last_render_qpc = done;
     last_render_qpc_atomic.store(done, std::memory_order_release);
-    frames_rendered.fetch_add(1, std::memory_order_relaxed);
+    if (session_reset::generation() != session) return discard_frame();
     v3::mp_gui_diag::on_graphics_sample(done, hz, in_game, sim_running, speed, mp_role,
-                                        tick_date, recent_input, active, warmup_done, last_gfx_ticks);
+                                        tick_date, recent_input, active, warmup_done, last_gfx_ticks,
+                                        raw_flags);
 }
 
 inline unsigned char* init_inactive_yield(unsigned char* p) noexcept {
@@ -396,6 +498,16 @@ unsigned char* WINAPI short_label_begin(unsigned char* p, unsigned char enabled,
 }
 } // namespace
 
+void reset_session() noexcept {
+    // The graphics thread resets non-atomic frame history on its next entry.
+    cmd_epoch.fetch_add(1, std::memory_order_release);
+    last_dispatch_qpc.store(0, std::memory_order_release);
+    disarm_frame();
+    // Keep sequence numbers unique across sessions, retire the old dispatches.
+    complete_through(completed_seq, dispatch_seq.load(std::memory_order_acquire));
+    last_pending.store(false, std::memory_order_release);
+}
+
 uint64_t command_epoch() noexcept {
     return cmd_epoch.load(std::memory_order_acquire);
 }
@@ -421,9 +533,16 @@ bool prepare(unsigned char* base, uint64_t mode) {
 #endif
                  )) != 0;
     if (need_command_hook) {
-        if (!matches(base, 0x1097c70, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x55\x57\x41\x54\x41\x56") ||
+        if (!matches(base, 0x1097c70, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x55\x57\x41\x54\x41\x56\x41\x57\x48\x8d\x6c\x24\xd0\x48") ||
             MH_CreateHook(base + 0x1097c70, reinterpret_cast<void*>(on_command),
                           reinterpret_cast<void**>(&orig_command)) != MH_OK) return false;
+    }
+    // One shared sleep detour. Join-only mode needs no graphics, poll or wake events.
+    if (mode & (feature::smart_pace | feature::mp_join_fast)) {
+        if (!matches(base, 0x6c2360, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x57\x48\x83\xec\x20\x48\x8b\xf9\x48\x8d\x4c\x24\x30\xe8") ||
+            !matches(base, 0x3677832, "\xe8\x29\xab\x04\xfd\xb0\x01") ||
+            MH_CreateHook(base + 0x6c2360, reinterpret_cast<void*>(on_sleep),
+                          reinterpret_cast<void**>(&orig_sleep)) != MH_OK) return false;
     }
     if (mode & feature::smart_pace) {
         LARGE_INTEGER freq;
@@ -435,7 +554,7 @@ bool prepare(unsigned char* base, uint64_t mode) {
         pace_ticks = (hz * static_cast<long long>(pace_ms)) / 1000LL;
         pace_max_ticks = (hz * static_cast<long long>(pace_max_ms)) / 1000LL;
         effective_pace_ticks_atomic.store(pace_ticks, std::memory_order_relaxed);
-        if (!matches(base, 0xf9ecf0, "\x48\x89\x5c\x24\x18\x55\x56\x57\x48\x8d\x6c\x24\xb9") ||
+        if (!matches(base, 0xf9ecf0, "\x48\x89\x5c\x24\x18\x55\x56\x57\x48\x8d\x6c\x24\xb9\x48\x81\xec\x90\x00\x00\x00\xc5\xf8\x29\xb4") ||
             !matches(base, 0xf9d86f, "\xe8\x7c\x14\x00\x00") ||
             !matches(base, 0xf9ed4d, "\x0f\xb6\x05\x24\xe8\xcf\x04\xa8\xfd") ||
             !matches(base, 0xf9ed5c, "\x80\x3d\x78\xe9\xcf\x04\x00") ||
@@ -443,9 +562,8 @@ bool prepare(unsigned char* base, uint64_t mode) {
             !matches(base, 0xf9edb4, "\x48\x8b\x05\x6d\x1f\xcd\x04\x80\x78\x20\x00\x0f") ||
             !matches(base, 0xf9ee09, "\x8b\x70\x08\x39\xb3\xd8\x00\x00\x00") ||
             !matches(base, 0xf9eead, "\x89\xbb\xd0\x00\x00\x00\x89\xb3\xd8\x00\x00\x00") ||
-            !matches(base, 0x6c2360, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x57\x48\x83\xec\x20") ||
-            !matches(base, 0x3677832, "\xe8\x29\xab\x04\xfd\xb0\x01") ||
-            !matches(base, 0x23dc8b0, "\x48\x89\x5c\x24\x18\x55\x56\x57\x41\x56\x41\x57\x48\x81\xec\xb0") ||
+            !matches(base, 0x23dc8b0, "\x48\x89\x5c\x24\x18\x55\x56\x57\x41\x56\x41\x57\x48\x81\xec\xb0\x00\x00\x00\xc5\xf8\x29\xb4\x24") ||
+            !matches(base, 0x36aee70, "\x8b\x81\x8c\x05\x00\x00\x89\x81\x88\x05\x00\x00\xc7\x81\x8c\x05\x00\x00\x06\x00\x00\x00\xc3\xcc") ||
             !matches(base, 0x36ace83, "\xff\x50\x20\x48\x8b\x9e\x18\x05\x00\x00") ||
             !matches(base, 0x239ddec, "\x48\x8b\x88\x08\x06\x00\x00\x80\xb9\x50\x01\x00\x00\x00\x0f\x84") ||
             !matches(base, 0x0cb3cc3, "\xc6\x86\x50\x01\x00\x00\x00") ||
@@ -455,8 +573,6 @@ bool prepare(unsigned char* base, uint64_t mode) {
         if (!wake_session || !wake_main) return false;
         if (MH_CreateHook(base + 0xf9ecf0, reinterpret_cast<void*>(on_poll),
                           reinterpret_cast<void**>(&orig_poll)) != MH_OK ||
-            MH_CreateHook(base + 0x6c2360, reinterpret_cast<void*>(on_sleep),
-                          reinterpret_cast<void**>(&orig_sleep)) != MH_OK ||
             MH_CreateHook(base + 0x23dc8b0, reinterpret_cast<void*>(on_graphics),
                           reinterpret_cast<void**>(&orig_graphics)) != MH_OK) return false;
     }
@@ -471,7 +587,7 @@ bool prepare(unsigned char* base, uint64_t mode) {
             std::memcmp(base + 0x147bc0b, gate, sizeof(gate)) ||
             std::memcmp(base + 0xe6c7cd, "\xe8\x7e\xf3\x60\0\x48\x8d\x4d\xa7\xe8\xf5\xf4\x60\0", 14)) return false;
         if (mode & feature::yield_fast_skip) {
-            if (!matches(base, 0x147be00, "\x48\x81\xec\xa8\x00\x00\x00\x80\x3d\xbf\x45\x7c\x04\x00\x74\x0d") ||
+            if (!matches(base, 0x147be00, "\x48\x81\xec\xa8\x00\x00\x00\x80\x3d\xbf\x45\x7c\x04\x00\x74\x0d\x80\x3d\x5d\xe7\xfb\x03\x00\x74") ||
                 !matches(base, 0x147bcd0, "\x48\x83\xec\x28\x80\x39\x00\x48\x89\x5c\x24\x38\x48\x8b\xd9\x0f") ||
                 !matches(base, 0x8eec48, "\xe8\x03\xcf\xb8\x00\x48\x8d\x8c\x24\xf0\x00\x00\x00\xe8\x76\xd0\xb8\x00") ||
                 !matches(base, 0x9bbf13, "\xe8\x38\xfc\xab\x00\x48\x8d\x4c\x24\x40\xe8\xae\xfd\xab\x00") ||

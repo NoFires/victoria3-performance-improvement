@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include "market_delta_fast.hpp"
+#include "../ai/mp_unlock.hpp"
 
 namespace v3::market_delta_fast {
 namespace {
@@ -75,7 +76,10 @@ NeedDeltaOut* WINAPI on_10434d0(NeedDeltaOut* out,
     const auto ret_rva = static_cast<std::uintptr_t>(
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
         reinterpret_cast<std::uintptr_t>(image));
-    const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+    std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+    if (v3::mp_unlock::enabled_for_role(v3::mp_unlock::kUnlockMarketDelta, mp_flag)) {
+        mp_flag = 0;
+    }
     if (gate_10434d0(mp_flag, ret_rva, out, good, need, delta, orig, state_s)) {
         unsigned char** const mgr_pp = fn_7d0400();
         const unsigned char* const mgr = mgr_pp ? *mgr_pp : nullptr;
@@ -97,7 +101,10 @@ std::int64_t* WINAPI on_c89450(std::int64_t* out,
     const auto ret_rva = static_cast<std::uintptr_t>(
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
         reinterpret_cast<std::uintptr_t>(image));
-    const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+    std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+    if (v3::mp_unlock::enabled_for_role(v3::mp_unlock::kUnlockMarketDelta, mp_flag)) {
+        mp_flag = 0;
+    }
     if (gate_c89450(mp_flag, ret_rva, out, good, state_or_tc, maps)) {
         unsigned char** const mgr_pp = fn_7d0400();
         const unsigned char* const mgr = mgr_pp ? *mgr_pp : nullptr;
@@ -120,7 +127,7 @@ bool prepare(unsigned char* base, bool enabled) {
     image = base;
 
     if (!matches(base, kRvaFn10434d0,
-                 "\x48\x89\x5c\x24\x20\x4c\x89\x44\x24\x18\x48\x89\x54\x24\x10\x55\x56\x57\x41\x54") ||
+                 "\x48\x89\x5c\x24\x20\x4c\x89\x44\x24\x18\x48\x89\x54\x24\x10\x55\x56\x57\x41\x54\x41\x55\x41\x56") ||
         !matches(base, kRvaSite1043dfd,
                  "\xe8\xce\xf6\xff\xff\x48\x39\x74\x24\x50\x0f\x8e\x7d\x06\x00\x00") ||
         !matches(base, kRvaFn1043290,
@@ -130,7 +137,7 @@ bool prepare(unsigned char* base, bool enabled) {
         !matches(base, kRvaFn1043ce0,
                  "\x4c\x8b\xdc\x4d\x89\x4b\x20\x49\x89\x4b\x08\x53\x55\x56\x57\x41\x54\x41\x55\x41") ||
         !matches(base, kRvaFnC89450,
-                 "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x48\x89\x74\x24\x20\x57\x41\x54\x41\x55") ||
+                 "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x48\x89\x74\x24\x20\x57\x41\x54\x41\x55\x41\x56\x41\x57") ||
         !matches(base, kRvaSiteC8c293,
                  "\xe8\xb8\xd1\xff\xff\x48\x63\x5d\x10\x8b\xcb\xe8\xdd\xd6\x7f\x00") ||
         !matches(base, kRvaSiteC895d7,
@@ -185,6 +192,7 @@ bool prepare(unsigned char* base, bool enabled) {
 
 void stats(unsigned long long* out) {
     if (!out) return;
+    if (!image) { out[0] = out[1] = out[2] = out[3] = 0; return; }
     out[0] = g_fast_10434d0.load(std::memory_order_relaxed) + tl_pending_10434d0;
     out[1] = g_fallback_10434d0.load(std::memory_order_relaxed);
     out[2] = g_fast_c89450.load(std::memory_order_relaxed) + tl_pending_c89450;

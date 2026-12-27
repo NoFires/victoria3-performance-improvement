@@ -8,7 +8,10 @@
 #include <cstring>
 #include <vector>
 #include "../scheduling/features.hpp"
+#include "../scheduling/session_reset.hpp"
+#include "../diag/mp_gui_diag.hpp"
 #include "astar_fast.hpp"
+#include "mp_unlock.hpp"
 
 namespace v3::astar_fast {
 namespace {
@@ -90,15 +93,27 @@ struct ReentryGuard {
 };
 
 bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
+    const auto role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
+    if (role && !v3::mp_unlock::enabled_for_role(v3::mp_unlock::kUnlockAstar, role)) {
+        mp_gui_diag::on_mp_astar_bypass();
+        return orig_astar(self, query);
+    }
     const uintptr_t base_addr = reinterpret_cast<uintptr_t>(image);
     const uintptr_t ret_rva = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - base_addr;
     if (tl_in_astar || ret_rva != 0xCC1743u || !self || !query ||
-        __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) != 0 ||
         load<uintptr_t>(self) != base_addr + 0x478FEF0u) {
         astar_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return orig_astar(self, query);
     }
     ReentryGuard guard;
+    thread_local uint64_t seen = 1;
+    if (session_reset::changed(seen)) {
+        tl_cache.reset();
+        tl_heap.clear();
+        tl_mark.clear();
+        tl_g_score.clear();
+        tl_came_from.clear();
+    }
 
     const auto* self_8 = load<const unsigned char*>(self + 8);
     const auto* graph = load<const unsigned char*>(self + 0x10);
@@ -401,7 +416,7 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
 bool prepare(unsigned char* base, uint64_t mode) {
     if (!(mode & feature::astar_fast)) return true;
     image = base;
-    if (!matches(base, 0xCBEE30, "\x48\x89\x54\x24\x10\x55\x53\x56\x57\x41\x54\x41\x55\x41\x56\x41") ||
+    if (!matches(base, 0xCBEE30, "\x48\x89\x54\x24\x10\x55\x53\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\x6c\x24\xe1\x48\x81") ||
         !matches(base, 0xCC173E, "\xe8\xed\xd6\xff\xff\x0f\xb6\xd8") ||
         !matches(base, 0xCC159C, "\x48\x8d\x05\x4d\xe9\xac\x03\x48\x89\x44\x24\x70") ||
         !matches(base, 0x7DE3F0, "\x48\x89\x5c\x24\x08\x48\x89\x6c\x24\x10\x48\x89\x74\x24\x18\x57") ||
@@ -452,6 +467,10 @@ uint64_t current_updateai_epoch() noexcept {
 
 EpochStatePassCache& tls_epoch_pass_cache() noexcept {
     thread_local EpochStatePassCache tl_epoch_cache{};
+    thread_local uint64_t seen = 1;
+    if (session_reset::changed(seen)) {
+        for (auto& entry : tl_epoch_cache.entries) entry.epoch = 0;
+    }
     return tl_epoch_cache;
 }
 

@@ -1,4 +1,3 @@
-from collections import Counter
 import datetime as dt
 import io
 import json
@@ -32,59 +31,7 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(before, v3.os.environ)
         v3.launch(v3.EXE, tuned=False)
         self.assertEqual(start.call_args.args[0], [str(v3.EXE)])
-        for key in ('V3PERF_ACTIVE', 'V3PERF_TEST_TRACE', 'V3PERF_TASK_TEST', 'V3PERF_COMMAND_AUDIT'):
-            before.pop(key, None)
         self.assertEqual(start.call_args.kwargs['env'], before)
-
-    @patch.dict(v3.os.environ, {}, clear=True)
-    @patch('v3.psutil.Popen')
-    @patch('v3.check_game')
-    def test_command_id_index_requires_traced_tuned_run(self, _, start):
-        args = dict(test_args=['-handsoff'], trace=Path('engine.csv'))
-        for profile in ('base', 'seed1914'):
-            with self.assertRaises(ValueError):
-                benchmark.replay(profile, command_id_index=True)
-        for missing in (dict(tuned=False), dict(test_args=()), dict(trace=None)):
-            with self.assertRaises(ValueError):
-                v3.launch(v3.EXE, command_id_index=True, **(args | missing))
-        start.assert_not_called()
-        v3.launch(v3.EXE, command_id_index=True, **args)
-        env = start.call_args.kwargs['env']
-        self.assertEqual(env['V3PERF_TEST_TRACE'], 'engine.csv')
-        self.assertEqual(env['V3PERF_TASK_TEST'], str(v3.TASK_MODE | (1 << 63)))
-        v3.launch(v3.EXE, **args)
-        self.assertNotIn('V3PERF_TASK_TEST', start.call_args.kwargs['env'])
-        stale = dict(V3PERF_TASK_TEST=str(v3.COMMAND_ID_MODE), V3PERF_COMMAND_AUDIT='1',
-                     V3PERF_TEST_TRACE='stale.csv')
-        with patch.dict(v3.os.environ, stale):
-            for kwargs in ({}, dict(tuned=False), args):
-                v3.launch(v3.EXE, **kwargs)
-                child = start.call_args.kwargs['env']
-                self.assertNotIn('V3PERF_TASK_TEST', child)
-                self.assertNotIn('V3PERF_COMMAND_AUDIT', child)
-                self.assertEqual(child.get('V3PERF_TEST_TRACE'), 'engine.csv' if kwargs == args else None)
-            self.assertEqual(dict(v3.os.environ), stale)
-
-    @patch.dict(v3.os.environ, {'V3PERF_COMMAND_AUDIT': '1', 'V3PERF_TASK_TEST': '4'}, clear=True)
-    @patch('v3.psutil.Popen')
-    @patch('v3.check_game')
-    def test_explicit_command_id_audit(self, _, start):
-        args = dict(test_args=['-handsoff'], trace=Path('engine.csv'))
-        for profile in ('base', 'seed1914'):
-            with self.assertRaises(ValueError):
-                benchmark.replay(profile, command_id_audit=True)
-        for missing in (dict(tuned=False), dict(test_args=()), dict(trace=None)):
-            with self.assertRaises(ValueError):
-                v3.launch(v3.EXE, command_id_audit=True, **(args | missing))
-        start.assert_not_called()
-        for indexed in (False, True):
-            v3.launch(v3.EXE, **args, command_id_index=indexed)
-            self.assertNotIn('V3PERF_COMMAND_AUDIT', start.call_args.kwargs['env'])
-            v3.launch(v3.EXE, **args, command_id_index=indexed, command_id_audit=True)
-            env = start.call_args.kwargs['env']
-            self.assertEqual(env['V3PERF_COMMAND_AUDIT'], '1')
-            self.assertEqual(env.get('V3PERF_TASK_TEST'), str(v3.COMMAND_ID_MODE) if indexed else None)
-        self.assertEqual(v3.os.environ['V3PERF_TASK_TEST'], '4')
 
 
 class MeasureTest(unittest.TestCase):
@@ -585,58 +532,6 @@ class MeasureTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare.engine_proof(meta, [bad75_qev])
 
-        # Only the explicit 0x604D candidate extends the compact schema.
-        indexed = meta | dict(task_mode=v3.COMMAND_ID_MODE)
-        initial = row75_qev + ['0'] * 4
-        initial[8] = str(v3.COMMAND_ID_MODE)
-        self.assertEqual(compare.engine_proof(indexed, [initial])['command_id_fast_calls'], 0)
-        row79 = initial[:75] + ['3', '9', '1200', '88']
-        proof = compare.engine_proof(indexed, [initial, row79])
-        self.assertEqual((proof['command_id_fast_calls'], proof['command_id_fallback_calls'],
-                          proof['command_id_indexed_items'], proof['command_id_duplicates'],
-                          proof['qev_o1_hits']), (3, 9, 1200, 88, 500000))
-        with self.assertRaises(ValueError):
-            compare.engine_proof(meta, [row75_qev + ['0'] * 4])
-        for bad in (row79[:75], row79[:-1], row79 + ['0'], row75_qev + ['0'] * 4,
-                    row79[:70] + ['0'] * 4 + row79[74:]):
-            with self.assertRaises(ValueError):
-                compare.engine_proof(indexed, [bad])
-        for i in range(75, 79):
-            for value in ('0', '-1', 'x', str(1 << 64)):
-                bad = row79.copy()
-                bad[i] = value
-                with self.assertRaises(ValueError):
-                    compare.engine_proof(indexed, [row79, bad, row79])
-
-        # Audit columns are appended after the regular compact layout in each arm.
-        tail = ['12', '1700', '1500', '543', '210', '0']
-        expected = dict(calls=12, inputs=1700, outputs=1500, shape_hash=543, output_hash=210, rejected=0)
-        for info, base in ((meta, row75_qev), (indexed, row79)):
-            audited = info | dict(command_id_audit=True)
-            done = base + tail
-            earlier = base + ['10', '1600', '1200', '900', str((1 << 64) - 1), '0']
-            proof = compare.engine_proof(audited, [earlier, done, done])
-            self.assertEqual(proof['command_id_audit'], expected)
-            self.assertEqual(proof['qev_o1_hits'], 500000)
-            for bad in (info, info | dict(command_id_audit='1'), audited | dict(task_mode=4)):
-                with self.assertRaises(ValueError):
-                    compare.engine_proof(bad, [done, done])
-            for rows in ([base, base], [done], [earlier, done], [done, earlier, earlier],
-                         [done, done[:-1]], [done, done + ['0']], [base + ['0'] * 6] * 2,
-                         [done[:70] + ['0'] * 4 + done[74:]] * 2):
-                with self.assertRaises(ValueError):
-                    compare.engine_proof(audited, rows)
-            for i, value in ((0, '0'), (1, '0'), (2, '0'), (2, '1701'),
-                             (3, '-1'), (4, str(1 << 64)), (5, '1')):
-                bad = done.copy()
-                bad[-6 + i] = value
-                with self.assertRaises(ValueError):
-                    compare.engine_proof(audited, [bad, bad])
-        for counts in (['0', '12', '1200', '88'], ['3', '8', '1200', '88'],
-                       ['3', '9', '0', '0'], ['3', '9', '1501', '88']):
-            with self.assertRaises(ValueError):
-                compare.engine_proof(indexed | dict(command_id_audit=True), [initial[:75] + counts + tail] * 2)
-
         # Historical 92-col row still accepted for both v0.4.0 mode and v3.TASK_MODE.
         meta['task_mode'] = v040_mode
         row_player = row92.copy()
@@ -657,69 +552,6 @@ class MeasureTest(unittest.TestCase):
         row_player_b61[88:92] = ['32000', '4000', '19000', '6000']
         proof_player_b61 = compare.engine_proof(meta, [row_player_b61])
         self.assertEqual(proof_player_b61['task_mode'], 3816307413915568132)
-
-    @patch('compare.inspect_run')
-    def test_compare_command_id_index(self, inspect):
-        v3.LOCAL.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=v3.LOCAL) as temp:
-            left, right = Path(temp) / 'default', Path(temp) / 'index'
-            meta = dict(command=['victoria3.exe', '-userdir=test'], allocator=v3.ALLOCATOR, exit_code=0,
-                        files_verified={'version.dll': 'a'*64}, save_sha256='input', settings_sha256='same')
-            for path in (left, right):
-                path.mkdir()
-                (path / 'run.json').write_text(json.dumps(meta))
-                (path / 'content_load.json').write_text('{}')
-            a = dict(task_mode=v3.TASK_MODE, max_ideal_cores=4, renderer='DX11', mods=[], mods_sha256='mods',
-                     workers=['8'], state_sha256='original', simulation_sha256='original',
-                     seconds=10, private_mib=1, working_set_mib=1)
-            b = dict(a, task_mode=v3.COMMAND_ID_MODE, simulation_sha256='changed', seconds=8)
-            inspect.side_effect = lambda path: ((a, Counter(old=1)) if path == left else (b, Counter(new=2)))
-            result = compare.compare(left, right, command_id_index=True)
-            self.assertEqual(result['speedup'], 1.25)
-            self.assertFalse(result['same_simulation'])
-            self.assertEqual(result['added_errors'], {'new': 2})
-            self.assertEqual(result['removed_errors'], {'old': 1})
-            with self.assertRaises(ValueError):
-                compare.compare(left, right)
-            with self.assertRaises(ValueError):
-                compare.compare(right, left, command_id_index=True)
-            for bad in (dict(task_mode=v3.TASK_MODE), dict(max_ideal_cores=0), dict(workers=['4'])):
-                with patch.dict(b, bad), self.assertRaises(ValueError):
-                    compare.compare(left, right, command_id_index=True)
-            for bad in (dict(exit_code=None), dict(exit_code=False), dict(exit_code=1),
-                        dict(command_id_audit=True), dict(allocator={'other': '1'}),
-                        dict(files_verified={}), dict(save_sha256='other')):
-                (right / 'run.json').write_text(json.dumps(meta | bad))
-                with self.assertRaises(ValueError):
-                    compare.compare(left, right, command_id_index=True)
-
-            for folder in (left, right):
-                (folder / 'run.json').write_text(json.dumps(meta | dict(command_id_audit=True)))
-            audit = dict(calls=4, inputs=12, outputs=7, shape_hash=110, output_hash=1234, rejected=0)
-            a['command_id_audit'] = b['command_id_audit'] = audit
-            with self.assertRaises(ValueError):
-                compare.compare(left, right)
-            result = compare.compare(left, right, command_id_index=True)
-            self.assertTrue(result['same_command_id_audit'])
-            self.assertTrue(result['diagnostic_only'])
-            self.assertNotIn('speedup', result)
-            self.assertFalse(result['same_simulation'])
-            b['command_id_audit'] = audit | dict(output_hash=9999)
-            result = compare.compare(left, right, command_id_index=True)
-            self.assertFalse(result['same_command_id_audit'])
-            self.assertFalse(result['same_simulation'])
-            self.assertEqual(result['added_errors'], {'new': 2})
-            self.assertEqual(result['removed_errors'], {'old': 1})
-
-            # An audit discrepancy alone must fail after printing the complete result.
-            b['simulation_sha256'] = a['simulation_sha256']
-            inspect.side_effect = lambda path: (a if path == left else b, Counter())
-            args = [str(left), str(right), '--command-id-index']
-            with patch('sys.stdout', new_callable=io.StringIO) as output:
-                self.assertEqual(compare.main(args), 1)
-                self.assertFalse(json.loads(output.getvalue())['same_command_id_audit'])
-                b['command_id_audit'] = audit
-                self.assertEqual(compare.main(args), 0)
 
     def test_compare_conditions(self):
         a = dict(command=['victoria3.exe', '-userdir=A', '-handsoff'], settings_sha256='a')

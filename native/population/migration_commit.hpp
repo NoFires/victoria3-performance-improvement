@@ -771,11 +771,13 @@ inline bool compute_ef070_into_vec(const CommitEnv& env, MarketCache& mc,
         const std::uint64_t skey = (static_cast<std::uint64_t>(dst_id) << 32) | culture_id;
         bool ins = false;
         auto& score = mc.dst_score_cache.get_or_insert(skey, ins);
+        const auto dst_attr = load_u<std::int64_t>(dst + off_state_attraction);
         if (ins) {
-            const auto dst_attr = load_u<std::int64_t>(dst + off_state_attraction);
             const auto mult = env.dst_culture_mult(dst, culture_id, env.user);
             score = fixed_mul_exact(dst_attr, mult);
         }
+        // Preserve score-cache insertions. Stable sorting a subsequence keeps every surviving tie.
+        if (dst_attr <= src_attr) continue;
         mc.sorted_dsts.push_back(SortedDst{dst, score, dst_id});
     }
 
@@ -794,7 +796,6 @@ inline bool compute_ef070_into_vec(const CommitEnv& env, MarketCache& mc,
 
     for (const auto& sd : mc.sorted_dsts) {
         const auto dst_attr = load_u<std::int64_t>(sd.dst + off_state_attraction);
-        if (dst_attr <= src_attr) continue;
         if (!have_src_meta) {
             src_discrim = cached_is_discriminated(env, mc, src_state, culture_id);
             src_homeland = cached_has_homeland(env, mc, culture, culture_id, src_state);

@@ -50,8 +50,8 @@ The patch runs in memory and leaves existing game files and saves intact. If the
 
 1. Confirm that you have **Victoria 3 1.15.3 on Steam for Windows x64**.
 2. Download `V3Performance-*-win64-v3-1.15.3.zip` from [Releases](https://github.com/NoFires/victoria3-performance-improvement/releases). Check the archive against the same release’s `SHA256SUMS.txt`.
-3. Extract `version.dll` and the entire `V3Performance` folder directly into `Victoria 3\binaries\`. Avoid an extra folder level. If another plugin owns `version.dll`, do not overwrite it.
-4. Keep Steam running. Open `V3Performance\Play.exe`, choose your mod playset in the Paradox launcher and start the game.
+3. The standard archive contains six files. Extract `version.dll` and the entire `V3Performance` folder directly into `Victoria 3\binaries\`. Avoid an extra folder level. If another plugin owns `version.dll`, do not overwrite it.
+4. Keep Steam running and open `V3Performance\Play.exe`. If the Paradox launcher appears, choose your playset and start the game within 15 minutes.
 
 ```text
 Victoria 3\binaries\
@@ -65,14 +65,17 @@ Victoria 3\binaries\
     └── V3Memory.dll
 ```
 
-**Confirm activation.** Find the current session by `timestamp_utc` in `V3Performance\v3perf_error.log`. Look for `stage=runtime` and `reason=session_active` in the same entry.
+**Optional plugin.** If you already have a trusted host that loads `plugins\V3PerformanceLoader.dll` early and keeps it loaded until the game exits, see [plugin deployment from source](CONTRIBUTING.en.md). Install only one entry and keep the third-party `version.dll` in place.
+
+**Confirm activation.** Find the current session by `timestamp_utc` in `V3Performance\v3perf_error.log`. Look for `stage=runtime` and `reason=session_active` in the same entry. For the optional plugin, also check for `bootstrap=plugin_entry` in that entry.
 
 | Action | How |
 |---|---|
-| Skip the launcher | Run `Play.exe --direct` or `Play.exe --quick`. The active playset stays selected. Additional game arguments such as `-continuelastsave` are forwarded. |
-| Activate through Steam | Run `Play.exe --steam`. |
-| Temporarily disable | Launch from your Steam library without running `Play.exe`. If you opened the launcher through the patch but never started the game, close it and let the one-use token expire. It lasts 15 minutes from creation. |
-| Uninstall | Exit the game and remove only the patch’s `version.dll` and `V3Performance` folder. For source deployments, see [uninstall instructions](CONTRIBUTING.en.md#build-and-deploy). |
+| Launch through Steam | In `v0.4.3`, opening `Play.exe` without arguments has the same effect as `Play.exe --steam`. It writes a one-time 15-minute token and requests launch via `steam://rungameid/529340`. |
+| Skip the launcher | `Play.exe --direct` and `Play.exe --quick` start `victoria3.exe` with the existing mod configuration. Append game arguments as in `Play.exe --direct -continuelastsave`. |
+| Pass arguments | Arguments without a mode flag go to `launcher\dowser.exe`. Use `--launcher` or `--dowser` to select it explicitly. The fixed Steam link takes no arguments. With `--steam` and extra arguments, choose direct launch with those arguments or cancel. |
+| Temporarily disable | Close the game and launcher. Check that Steam launch options omit `Play.exe` and the game does not inherit `V3PERF_ACTIVE=1`. Wait more than 15 minutes after the last `Play.exe` run for any pending token to expire. Launch from the Steam library and check for a new `session_active` record. The `launcher_platform=steam` field alone cannot confirm deactivation. |
+| Uninstall | Exit the game and back up any logs you need. For the standard package, remove only the patch’s `version.dll` and `V3Performance` folder. For the optional plugin, follow the [source deployment instructions](CONTRIBUTING.en.md) and use `./deploy.ps1 -Plugin -Uninstall` with the matching build. Leave the third-party `version.dll` in place. |
 
 ## Troubleshooting
 
@@ -83,7 +86,7 @@ Open `V3Performance\v3perf_error.log` or, if the game folder is unwritable, `%TE
 | Game executable missing | Check that `victoria3.exe` sits one directory above `Play.exe`. |
 | Size or hash mismatch | Confirm the Steam build is 1.15.3. |
 | DLL missing or blocked, including `0xc0e90002` | Verify the archive and check Windows Security’s protection history. |
-| Launcher closes immediately | Try `Play.exe --direct`. Since v0.4.2, the launcher can also offer this fallback. |
+| No game or launcher after a Steam request | `ok_steam_uri` only confirms Windows accepted the request. Check that the game is not already starting before trying `Play.exe --direct`. Use `Play.exe --launcher` to start the Paradox launcher directly. |
 | Hook failure | Check for competing overlays or other injected modules. |
 
 See the [full troubleshooting guide](docs/en/TROUBLESHOOTING.md). To [report a problem](https://github.com/NoFires/victoria3-performance-improvement/issues/new?template=bug_report.md), include the time, steps to reproduce and a redacted log excerpt. Mention if no log was created.
@@ -102,7 +105,7 @@ After the first four game days, idle single-player Speed 5 normally renders ever
 
 **What about mods and multiplayer?**
 
-Tests include Industry & Wealth, Victorian Century and Cold War Project. Mods that change the executable may fail validation. Testing focuses on single-player. Core scheduling, render pacing and major simulation shortcuts fall back to original behavior in multiplayer.
+Tests include Industry & Wealth, Victorian Century and Cold War Project. Mods that change the executable may fail validation. We recommend the same `v0.4.3` package, game version and mod load order for the host and all clients. Existing single-player restrictions still apply. In an [earlier VC 1878 multiplayer test](RESULTS.md#双机进房与首周推进), sync check 264 found differences in seven categories including Pops, even though military formation records matched at that point. Desyncs remain possible.
 
 **Why is memory use similar?**
 
@@ -110,15 +113,24 @@ DX11 driver allocations, terrain and loading buffers still account for much of t
 
 ## Optimizations
 
-The [default configuration](native/scheduling/features.hpp) enables **27 features**. The [architecture guide](docs/en/ARCHITECTURE.md) lists each feature bit, module and test.
+There is one `v0.4.3` release package. Run `Play.exe` as usual. The [original mask](native/scheduling/features.hpp) still selects **27 features**. Three additional optimizations activate automatically according to your role.
+
+- **Ship queues.** Single-player games, hosts and clients deduplicate entries per traversal and reuse ship statistics within each refresh.
+- **Military formations.** Single-player games, hosts and clients sort pending regions after parallel tasks finish.
+- **Join state rebuild.** Only the host reuses lookup work for combat unit modifiers when rebuilding local state as a player joins.
+
+The release keeps summary counters. It excludes M3A ZIP and transfer experiments, raw formation samples and experimental timing probes. See the [architecture guide](docs/en/ARCHITECTURE.md) for activation conditions.
 
 | Area | What changes |
 |---|---|
-| Rendering and scheduling | Pace idle frames, skip redundant UI work, tune waits and suggest available physical cores to Windows. |
-| Construction and trade | Cache queue counts and investment evaluations, reuse trade queries and update changed market inputs. |
-| Population and politics | Batch migration commits, index population sets and parallelize movement evaluation while preserving merge order. |
-| AI and supply | Reuse pathfinding storage and route queries, reduce temporary allocations and tune work distribution. |
-| Map, interface and saves | Defer invisible entities, cache military queries and reserve compressed save buffers. |
+| Construction queue and weekly updates | Add O(1) queue-count indices, foreign-investment bucketing, tooltip-free fast paths (`queue_eval_fast`) and finer construction parallelism (`construction_grain`) to cut heavy late-game weekly peaks (such as *Cold War Project* `109.96 s → 15.91 s`) without changing build order or results. |
+| Rendering and scheduling | Pace idle Speed-5 frames (`smart_pace`, `adaptive_pace`), skip redundant idle UI tree walks (`gui_update_skip`), avoid redundant lock yields and short-label allocations (`yield_fast_skip`, `release_short_label`), calibrate waits (`wait`), suggest available physical cores to Windows (`V3Scheduler.dll`), and tune mimalloc decommit delays (`V3Memory.dll`). |
+| Economy, trade and markets | Reuse read-only trade-treaty and goods-cost queries within state trade scopes (`state_trades_fast`), inline unchanged market delta work with zero heap allocations (`market_delta_fast`), and refine pricing and market parallelism (`pricing_grain`, `market_grain`). |
+| Population and politics | Batch economic migration commits with zero-copy lookups (`migration_commit_fast`, `migration_direct_lookup`, `copy_slots`), maintain O(1) pop-set removal indices (`pop_set_fast`), parallelize movement evaluation with deterministic merge order (`cnpm_fast`), and streamline pop qualification updates (`pop_qual_fast`). |
+| AI, pathfinding and diplomacy | Reuse A* generation markers, passability and supply-route caches (`astar_fast`, `supply_astar_fast`), remove temporary diplomacy allocations (`diplomacy_fast`), use exact SSE2 integer square roots (`fast_isqrt`), and refine modifier parallelism (`modifiers`). |
+| Map, interface and saves | Defer out-of-view and fog diorama syncs without dropping models (`map_diorama_opt`), short-circuit unchanged map markers (`marker_diff_fast`), cache read-only military panel queries (`military_gui_cache`), and pre-reserve compressed save buffers (`compact_save`). |
+
+- **Launch preflight and read-only diagnostics (`v0.4.2`):** `Play.exe` verifies all five DLLs (including Smart App Control checks) and offers direct-launch fallback on failure, while built-in `mp_gui_diag` records weekly breakdowns, stall peaks and GUI/multiplayer errors to `v3perf_error.log` without changing gameplay or counting toward the 27 feature bits.
 
 ## Development
 

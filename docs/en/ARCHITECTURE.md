@@ -2,13 +2,13 @@
 
 [简体中文](../ARCHITECTURE.md) | **English** · [Home](../../README.en.md)
 
-This guide covers the v0.4.2 startup sequence, all 27 default features, retired experiments, runtime diagnostics and offline tests. It targets Victoria 3 **1.15.3 on Steam for Windows x64**. See the [engine notes](ENGINE_RE_NOTES.md) for image checks and relative virtual addresses (RVAs), the [roadmap](ROADMAP_SPECS.md) for proposals, and the [contribution guide](../../CONTRIBUTING.en.md) for development requirements.
+This guide covers the v0.4.3 startup sequence, the original 27 feature bits and three role-based optimizations, retired experiments, runtime diagnostics and offline tests. It targets Victoria 3 **1.15.3 on Steam for Windows x64**. See the [engine notes](ENGINE_RE_NOTES.md) for image checks and relative virtual addresses (RVAs), the [roadmap](ROADMAP_SPECS.md) for proposals, and the [contribution guide](../../CONTRIBUTING.en.md) for development requirements.
 
 Keep public, redacted architecture notes, research findings and plans in `docs/`. Keep private test saves, raw logs, intermediate builds and local toolchain settings in the Git-ignored `.local/` directory.
 
 ## 1. Modules and startup
 
-The release adds six files under `<Victoria 3>\binaries\`. It leaves the original game files intact. A normal Steam launch without an activation flag or token only uses the proxy's forwarding functions.
+The standard release adds six files under `<Victoria 3>\binaries\`. It leaves the original game files intact. A normal Steam launch without an activation flag or token only uses the proxy's forwarding functions.
 
 ```text
 <Victoria 3>\binaries\
@@ -16,29 +16,37 @@ The release adds six files under `<Victoria 3>\binaries\`. It leaves the origina
 └── V3Performance\
     ├── Play.exe                      # Launcher and preflight checks
     ├── V3Performance.dll             # Build checks, crash handlers, monitoring and logs
-    ├── V3TaskQueue.dll               # MinHook, 27 features and 12 Stage M1 diagnostic sites
+    ├── V3TaskQueue.dll               # MinHook, 27 feature bits, three automatic optimizations and M1 diagnostics
     ├── V3Scheduler.dll               # Windows ideal-processor hints
     └── V3Memory.dll                  # mimalloc settings, snapshots and experimental pool
 ```
 
 The build embeds both license texts from the repository in `Play.exe` via `native/licenses.rc`. Run `Play.exe --licenses` to view them before game validation. Packaging verifies both resources. Historical seven-file benchmark records remain readable.
 
-### 1.1 Launch sequence
+**Optional plugin entry.** The source build also produces six files in `dist-plugin/`. This layout replaces the project's `version.dll` with `plugins\V3PerformanceLoader.dll` and keeps the same five files in `V3Performance\`. Use the [plugin deployment instructions](../../CONTRIBUTING.en.md) only with an existing trusted third-party `version.dll` and a compatible host that loads the plugin early and keeps it loaded until the game exits. Install only one entry. The plugin uses the same activation checks and has no system API forwarders. Verify `bootstrap=plugin_entry` in this session's `session_active` record.
+
+### 1.1 Standard launch sequence
 
 ```mermaid
 flowchart TD
-    A["Play.exe"] -->|"Check five DLLs, PE headers, SHA-256 and Windows loading policy"| B["Set MIMALLOC_* and V3PERF_ACTIVE=1"]
-    B -->|"--direct or --quick"| D["Start victoria3.exe directly"]
-    B -->|"Default or --steam"| T["Set Steam app variables and try to write a 900-second .launch_armed token"]
-    T -->|"Default"| C["Start launcher/dowser.exe and monitor for early exit"]
-    T -->|"--steam with token"| E["ShellExecute steam://rungameid/529340"]
-    C -->|"Missing dowser and token available"| E
-    C -->|"Launch failure or early exit without a live launcher or game"| F["Offer direct launch in a bilingual dialog"]
+    A["Play.exe parses arguments and checks the game and five DLLs"] --> B{"Launch route"}
+    B -->|"No arguments or --steam alone"| T["Write a 900-second .launch_armed token"]
+    B -->|"--steam with arguments"| F["Launch directly with arguments or cancel"]
+    T -->|"Token written"| E["ShellExecuteW requests steam://rungameid/529340"]
+    T -->|"Write failed"| F
+    E -->|"Request failed, attempt token cleanup"| F
+    B -->|"--direct or --quick"| D["Set activation and allocator variables, start victoria3.exe with arguments"]
+    B -->|"--launcher, --dowser or arguments without a mode"| C{"Is dowser.exe present?"}
+    C -->|"Yes"| LCH["Prepare the child environment, try to write a token, start dowser.exe with arguments"]
+    C -->|"No, without arguments"| T
+    C -->|"No, with arguments"| F
+    LCH -->|"Creation or early exit check failed"| F
     F -->|"Accept"| D
-    C --> G["victoria3.exe loads the local version.dll"]
+    LCH -->|"If the launcher starts the game"| G["victoria3.exe loads the local version.dll"]
     D --> G
-    E --> G
-    G --> H{"DllMain sees V3PERF_ACTIVE=1 or a token file?"}
+    E -->|"If Steam starts the game"| G
+    S["Launch from Steam library"] --> G
+    G --> H{"V3PERF_ACTIVE=1, or unset with a token file?"}
     H -->|"No"| I["Forward 17 Windows version APIs only"]
     H -->|"Yes"| J["CreateThread runs StartPerformance outside the loader lock"]
     J -->|"No inherited activation and invalid token"| I
@@ -47,12 +55,18 @@ flowchart TD
     K -->|"Monitor once per second"| M["V3ScheduleSample and V3MemorySnapshot. Check alerts and activity in player sessions."]
 ```
 
+In `v0.4.3`, opening `Play.exe` without arguments requests launch through Steam. Release `v0.4.2` started `dowser.exe` directly. Mode flags are case-insensitive and must be unquoted. The last flag wins. Other arguments, including `--help`, retain their order.
+
+Before creating a game or `dowser.exe` process, `Play.exe` sets `V3PERF_ACTIVE=1` and three `MIMALLOC_*` variables. It temporarily supplies missing `SteamAppId` and `SteamGameId` values only when creating `dowser.exe`. It watches for an exit for up to five seconds. A nonzero exit offers direct launch. A zero exit triggers a check for a running launcher or game for up to three more seconds. If the token write fails, `dowser.exe` can still start, but an existing launcher may miss the environment changes. Before offering direct launch, `Play.exe` tries to remove any token it wrote for this attempt.
+
+Steam URI requests are asynchronous. `ok_steam_uri` only confirms Windows accepted the request. Activation relies on the one-time token. The launcher and Steam services may still be unavailable.
+
 ### 1.2 Module responsibilities and constraints
 
 | Module | Source | Behavior |
 |---|---|---|
-| `Play.exe` | `native/play.cpp`, `native/play_launch.hpp` | No static import of `V3Memory.dll` or separate MinGW runtime. Uses `CRYPT32.dll`, `KERNEL32.dll`, `USER32.dll` and UCRT. Sets `MIMALLOC_EAGER_COMMIT=0`, `MIMALLOC_DECOMMIT_DELAY=10` and `MIMALLOC_SEGMENT_DECOMMIT_DELAY=100`. Opens `version.dll` and four core DLLs, verifies nonzero sizes up to 64 MiB and x64 PE headers, computes SHA-256 with `CryptHashCertificate2` and checks `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)`. Reports possible Windows 11 Smart App Control blocks (Win32 `4551` / `0xC0E90002` and `577`) in English and Chinese. Waits up to 5 seconds for `dowser.exe` to exit, then checks for a surviving launcher or game for up to 3 seconds. Direct mode inherits activation without creating a token. |
-| `version.dll` | `native/bootstrap/version.cpp` | Forwards 17 exports to `%SystemRoot%\System32\version.dll`. Under the loader lock, `DllMain` checks activation with stack buffers, `GetEnvironmentVariableW` and `GetFileAttributesW`. Avoid heap allocation, CRT locks, file opens and `LoadLibrary` here. Outside the lock, `StartPerformance` removes any leftover token on inherited activation or reads, deletes and validates the one-shot token. An invalid token logs `reason=armed_token_invalid_or_expired`. On success the worker sets `V3PERF_ACTIVATE_VIA` to `env` or `token`, pins the proxy with `GET_MODULE_HANDLE_EX_FLAG_PIN` and loads `V3Performance.dll`. |
+| `Play.exe` | `native/play.cpp`, `native/play_launch.hpp` | No static import of `V3Memory.dll` or a separate MinGW runtime. Checks the game build, x64 PE headers and nonzero sizes up to 64 MiB for `version.dll`, the four core DLLs and `plugins\V3PerformanceLoader.dll` when present. Computes SHA-256 with `CryptHashCertificate2` and checks loading policy with `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)`. Reports possible Smart App Control blocks (Win32 `4551` / `0xC0E90002` and `577`) in English and Chinese. |
+| `version.dll` | `native/bootstrap/version.cpp` | Forwards 17 exports to `%SystemRoot%\System32\version.dll`. `DllMain` checks activation and token presence using stack buffers. An explicit `0` skips activation. Avoid heap allocation, CRT locks, file opens and `LoadLibrary` here. Outside the loader lock, `StartPerformance` tries to consume `.launch_armed` and logs `armed_token_invalid_or_expired` for an invalid token. Token activation fills in missing `MIMALLOC_*` variables. The allocator may already have initialized, so check `mimalloc_opts`. The worker sets `V3PERF_ACTIVATE_VIA` to `env` or `token`, pins the proxy with `GET_MODULE_HANDLE_EX_FLAG_PIN` and loads `V3Performance.dll`. |
 | `V3Performance.dll` | `native/engine.cpp`, `native/build_id*.hpp`, `native/runtime_diag.hpp`, `native/diag_log.hpp` | Checks the size and SHA-256 of `victoria3.exe`, installs vectored and unhandled exception handlers (VEH/UEF), and invokes `V3StartTasks` outside memory-only mode. Samples CPU topology and memory every second. Player sessions also check for pending alerts each second and activity every 60 seconds. `DLL_PROCESS_DETACH` triggers `session_exit`. |
 | `V3TaskQueue.dll` | `native/scheduling/tasks.cpp` and subsystem implementations | Checks `v3::feature::valid(mode)` and verifies machine-code signatures, typically 24 bytes, before `MH_CreateHook`. Core preparation failure rolls back the batch with `MH_Uninitialize()`. `mp_gui_diag::prepare` skips individual failed diagnostic sites. `MH_EnableHook(MH_ALL_HOOKS)` activates the batch. Exports `V3StartTasks`, `V3TaskStats(19)`, `V3ExtraStats(43)`, `V3FormatDiagSummary` and `V3HasPendingDiagAlert`. |
 | `V3Scheduler.dll` | `native/scheduling/worker.cpp`, `topology.hpp` | Reads `GetProcessDefaultCpuSets` and `GetSystemCpuSetInformation`. Uses recent per-thread CPU cycle deltas to give active workers `SetThreadIdealProcessorEx` hints. Leaves hard affinity masks and explicit thread CPU sets unchanged. |
@@ -60,9 +74,17 @@ flowchart TD
 
 ## 2. Feature bits
 
-[features.hpp](../../native/scheduling/features.hpp) defines `v3::feature::player = 3816307413915568132ULL`. The project tested candidate features in isolation and checked the default combination for simulation consistency across five saves.
+[features.hpp](../../native/scheduling/features.hpp) defines `v3::feature::player = 3816307413915568132ULL`. In `v0.4.3`, Release installs three additional optimizations whenever `mode == feature::player`. This applies to normal `Play.exe` sessions and benchmarks with the same mask, independent of trace recording. The historical five-save results cover the configuration tested at the time.
 
-### 2.1 The 27 default features
+| Optimization | Single-player | Host | Client | Scope |
+|---|---|---|---|---|
+| Ship queue | Yes | Yes | Yes | Deduplicate full IDs per traversal and reuse ship statistics within one refresh. Keep native building refreshes and version updates. |
+| Join state rebuild | No | Yes | No | Reuse lookup work for combat unit modifiers only during the host's hot-join rebuild. |
+| Military formation region order | Yes | Yes | Yes | Sort pending regions by template index after native parallel tasks finish. Keep the same members. |
+
+Check `[diag_mp_unlock] mask=0x60 ship_hook=1` and `[diag_region_order] enabled=1` for installation. `[ship_queue_batch]` and `[diag_join_combat]` report actual usage. Release excludes M3A ZIP and transfer experiments, raw formation samples and experimental timing probes. We recommend using the same package on both ends. In an earlier VC 1878 test, sync check 264 reported differences in seven categories including Pops while military formation records matched. Region ordering cannot guarantee that the entire game stays in sync.
+
+### 2.1 The original 27 feature bits
 
 **SP only** indicates a single-player check, `[base + 0x5c9d578] == 0`. Source paths are relative to `native/`. TLS means thread-local storage.
 
@@ -105,10 +127,13 @@ flowchart TD
 - `audit_lookup`, `direct_lookup` and the production `migration_direct_lookup` all require `copy_slots`. Select at most one. `observe_save` conflicts with `compact_save`.
 - Select at most one search mode (`observe_search`, `pause_search` or `adaptive_search`). None can run with `pricing_grain` or `market_grain`.
 - `opt_probe` (37) conflicts with `timing`, `wall_profile`, `map_diorama_opt` and `military_gui_cache`. `wall_profile` (46) conflicts with `timing` and `opt_probe` and skips inner probes that overlap active optimizations.
+- `mp_join_fast` (63) requires `mp_resync_guard` (62) and conflicts with `timing`. It shares the sleep hook with `smart_pace` (32) but works without it. Without bit 32 the session command callback samples the multiplayer role, while frame and weekly task data remain unavailable.
+
+Both builds accept an explicit bit 62 for session resets. Release also installs the reset hooks for the player mask, but only the explicit bit 62 mode switches to full migration table copies. Release rejects bit 63. Existing single-player restrictions on the original features still apply.
+
+`-TaskTiming` keeps explicit controls. With a trace and bit 62, select `V3PERF_MP_UNLOCK=32` plus bit 61 for ship queues or `V3PERF_MP_UNLOCK=64` plus bit 63 for the host rebuild. Use `96` for both only with `16140901068790824960`. In profiling builds, region sorting applies only to multiplayer and requires `V3PERF_REGION_ORDER=1` with bit 62. Raw formation traces require a separate output directory.
 
 Other switches outside the default mask include `batch` (0–1), `pool` (3), `growth` (4), `init_rows` (5), `memory_only` (6, standalone), `migration` (8), `quick_wait` (14, incompatible with `wait`) and `smart_lock_gate` (39, requires `smart_pace`).
-
-Bit 63 (`command_id_index`) is a single-player benchmark experiment. It requires the command scope from `smart_pace`. Only the traced `player | command_id_index` mask enables the index. It retains live CPU scheduling for a direct comparison with the default. Normal play installs no index hook.
 
 ### 2.3 Retired experiments and negative results
 
@@ -125,7 +150,7 @@ Bit 63 (`command_id_index`) is a single-player benchmark experiment. It requires
 | `pop_religion_dedup` / `pop_remove_sse2` | Deduplication and SSE2 removal | Removed after isolated 1902 regressions of 0.154 s and 0.496 s respectively. |
 | `vc_task_grain` / `invest_dedup` | Country chunk sizes and investment deduplication | In VC 1878, the longest tasks were inside individual countries or markets. Deduplication found only 103 matches. Both were removed. |
 
-## 3. Runtime diagnostics in v0.4.2
+## 3. Runtime diagnostics in v0.4.3
 
 `V3Performance\v3perf_error.log` covers activation, stalls, errors, multiplayer events, crashes and shutdown without additional configuration.
 
@@ -137,7 +162,7 @@ Bit 63 (`command_id_index`) is a single-player benchmark experiment. It requires
 2. **Player snapshots.** `native/engine.cpp` runs these checks only with `!record && mode != memory_only`, avoiding additional snapshot writes during `V3PERF_TEST_TRACE` benchmarks.
    - Every second, `V3HasPendingDiagAlert()` checks for out-of-sync (OOS) events, `Out of sync! Invalid command`, Nakama or Steam disconnects and stalls of at least 1,500 ms. Pending events trigger a `diag_alert` snapshot. Stall alerts have a 15-second cooldown.
    - Every 60 seconds, activity detection fingerprints `task[0..18]`, `extra[0]`, `extra[2..21]` and `extra[24..42]`. It excludes `frames_rendered` and `gui_upd_skips/runs`, which can advance during pauses and menus. Only a changed fingerprint triggers `periodic_snapshot`.
-3. **Crashes and shutdown.** In `native/runtime_diag.hpp`, VEH/UEF use the atomic `g_crash_logged` guard and `static char buf[8192]` to avoid duplicate reports and limit stack use during `STACK_OVERFLOW`. `log_session_exit()` records final state at process exit.
+3. **Crashes and shutdown.** In `native/runtime_diag.hpp`, VEH/UEF use the atomic `g_crash_logged` guard and `static char buf[kReportBytes]` (16 KiB) to avoid duplicate reports and limit stack use during `STACK_OVERFLOW`. `log_session_exit()` records final state at process exit.
 
 **Counter format.** The runtime reads **62 slots** from `V3TaskStats[19]` and `V3ExtraStats[43]`. [format_runtime_counters](../../native/build_id_parse.hpp) emits **49 fields** from six task slots (`3, 4, 15, 17, 18, 0`) and all 43 extra slots, including `trade_*`, `mc_*`, `gui_upd_*`, `cnpm_*`, `mkt_*`, `sup_*`, `pop_*` and `qev_*`. The activity fingerprint uses a separate selection.
 
@@ -155,16 +180,20 @@ Bit 63 (`command_id_index`) is a single-player benchmark experiment. It requires
 
 ## 4. Offline test matrix
 
-[build.ps1](../../build.ps1) compiles and runs 28 C++ tests in a normal build or 29 with `-TaskTiming`. The 16 Python tests run separately. Neither suite requires a running game or access to its installation directory.
+[build.ps1](../../build.ps1) runs 32 C++ tests in a normal build or 36 with `-TaskTiming`. Run the 13 base Python tests, 37 multiplayer script tests and 11 formation comparison tests separately. The tests do not require a running game.
 
 | Area | Test targets | Count | Coverage |
 |---|---|---:|---|
-| Launcher and diagnostics | `build_id_test`, `mp_gui_diag_test`, `play_test` | 3 | PE parsing, counter formatting including all 43 extra slots, v0.4.2 snapshots, pause exclusion from first 14 and slowest 8 days, FNV deduplication, `\Users\<user>\` redaction, eight-thread concurrency, `.launch_armed` and clock skew, `dowser` fallback and Smart App Control errors |
+| Launcher and diagnostics | `build_id_test`, `mp_gui_diag_test`, `play_test` | 3 | PE parsing, counter formatting including all 43 extra slots, runtime snapshots, pause exclusion from first 14 and slowest 8 days, FNV deduplication, `\Users\<user>\` redaction, eight-thread concurrency, `.launch_armed` and clock skew, default Steam and `--direct`/`--launcher` argument parsing, `dowser` fallback and Smart App Control errors |
 | Scheduling, waiting and pacing | `scheduler_test`, `queue_test`, `pace_test`, `wait_test` | 4 | CPU set ordering, `feature::valid()` exclusions, `player` mask, 96-hour grace period, adaptive pacing and calibrated waits |
 | Map and UI | `diorama_opt_test`, `marker_diff_test`, `military_cache_test`, `gui_update_fast_test` | 4 | Same-frame restoration at close zoom, marker differences, 2,048-slot TLS cache invalidation, widget traversal skipping and `0x4bc` stamps |
-| AI and paths | `ai_fast_test`, `astar_fast_test`, `supply_astar_fast_test`, `first_seen_test` | 4 | Ordered ID lookup, collisions, epoch wrap, reentrancy, bit-exact `isqrt` boundaries, A* open sets and fallback, both supply searches and `UpdateAI` caches |
+| AI and paths | `ai_fast_test`, `astar_fast_test`, `supply_astar_fast_test`, `ship_queue_batch_fast_test` | 4 | Ship queue deduplication and refresh scope, bit-exact `isqrt` boundaries, A* open sets and fallback, both supply searches and `UpdateAI` caches |
 | Population and migration | `pop_fast_test`, `pop_set_fast_test`, `cnpm_fast_test`, `growth_test`, `migration_test`, `migration_commit_test`, `population_test`, `pop_test` | 8 | Qualifications, O(1) shadow indexes for interest groups and movements, deterministic CNPM merging, migration lookups and commits, offline population model |
 | Economy and markets | `state_trades_fast_test`, `market_delta_fast_test`, `queue_eval_fast_test` | 3 | Trade cache generations, fixed-point overflow and clamping, Robin Hood key isolation across investors at `0x08c60a0` and `0x09649b0`, all `0x08f72b0` branches and the `QevDiagSnapshot` contract |
 | Memory and saves | `task_pool_test`, `save_capacity_test` | 2 | Concurrent task object pooling and save buffer reservation |
-| Profiling only | `predictions_test` | +1 | Prediction model consistency under `-DV3_PROFILE` |
-| Python | `test_v3.py` (14), `native/test_extract_pops.py` (2) | 16 | Build checks, historical CSV formats spanning 32–92 columns, rotating logs, ordered command output checks, naval battle token normalization, Mod digests and population extraction |
+| Session lifecycle | `session_reset_test` | 1 | Signature rejection, rollback, cross-thread invalidation and exception unwinding |
+| Joining and formations | `combat_join_test`, `region_order_test` | 2 | Fixed-point combat modifiers, region membership and ordering |
+| Release only | `join_rebuild_test` | +1 | Host rebuild signature checks, rollback on partial installation and cleanup on exceptions |
+| Profiling only | `predictions_test`, `join_deflate_test`, `mp_unlock_test`, `updateai_commit_probe_test`, `formation_trace_test` | +5 | Predictions, compression, transfer limits, experiment selection, AI changes and formation sampling |
+| Python | `test_v3.py` (11), `native/test_extract_pops.py` (2) | 13 | Build checks, historical CSV formats spanning 32–92 columns, rotating logs, naval battle token normalization, Mod digests and population extraction |
+| Multiplayer scripts | `scripts/test_mp.py`, `scripts/test_formation_compare.py` | 48 | Startup options, activation evidence, shared intervals and missing data |
