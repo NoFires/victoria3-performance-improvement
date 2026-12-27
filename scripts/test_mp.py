@@ -268,6 +268,23 @@ class MPTests(unittest.TestCase):
         self.assertEqual(r['status'], 'incomplete')
         self.assertIn('unverified_region_order', r['issues'])
 
+    def test_ship_join_only(self):
+        mode = run.QUEUE_RESET | run.THREE
+        for role in ('host', 'client'):
+            flags = ['--new-game', '--room', 'Test'] if role == 'host' else []
+            a = run.parse([role, '--mode', str(mode), '--mp-unlock', '96', *flags])
+            self.assertEqual(run.child_env(a, self.client)['V3PERF_MP_UNLOCK'], '96')
+        meta = dict(mode=mode, mp_unlock=96)
+        line = 'reason=session_exit\n[diag_mp_unlock] mask=0x60 ship_hook=1\n'
+        self.assertEqual(report.unlock_evidence([line], meta, 'active'), 96)
+        for bad in ('', line.replace('ship_hook=1','ship_hook=0'), line.replace('0x60','0x40'),
+                    line.replace('session_exit','snapshot')):
+            self.assertEqual(report.unlock_evidence([bad], meta, 'active'), 'unknown')
+        for other in (*[mode ^ (1 << bit) for bit in (32,61,62,63)], run.FULL):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                run.parse(['client', '--mode', str(other), '--mp-unlock', '96'])
+            self.assertEqual(report.unlock_evidence([line], dict(meta,mode=other), 'active'), 'unknown')
+
     def test_join_combat_opt_in(self):
         args = run.parse(['client', '--mode', str(run.THREE), '--mp-unlock', '64'])
         self.assertEqual(run.child_env(args, self.client)['V3PERF_MP_UNLOCK'], '64')

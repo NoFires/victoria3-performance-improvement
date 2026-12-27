@@ -2,7 +2,7 @@
 
 **简体中文** | [English](en/ARCHITECTURE.md)
 
-本文档面向外部贡献者与二次开发者，说明 **V3Performance（v0.4.3）** 的完整模块加载链、27 项生产特性位清单（含已淘汰位与避坑归档）、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
+本文档面向外部贡献者与二次开发者，说明 **V3Performance（v0.4.3）** 的完整模块加载链、原有 27 个特性位和三项按角色启用的优化、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
 
 > 目标版本：《维多利亚 3》Steam Windows x64 `1.15.3`（映像校验与底层 RVA 细节见 [ENGINE_RE_NOTES.md](ENGINE_RE_NOTES.md)，后续开发蓝图见 [ROADMAP_SPECS.md](ROADMAP_SPECS.md)）。
 >
@@ -20,7 +20,7 @@
 └── V3Performance\
     ├── Play.exe                      # 防呆启动器（零 V3Memory.dll 静态依赖）
     ├── V3Performance.dll             # 主控引擎（版本校验、VEH/UEF、1s 监控与日志落盘）
-    ├── V3TaskQueue.dll               # MinHook 挂钩核心（27 项优化 + Stage M1 12 处只读诊断）
+    ├── V3TaskQueue.dll               # MinHook、原有 27 位、三项自动优化与 M1 诊断
     ├── V3Scheduler.dll               # Windows CPU-Set 软亲和提示（不改硬亲和）
     └── V3Memory.dll                  # mimalloc 环境/选项只读回读与实验对象池
 ```
@@ -80,9 +80,17 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 
 ## 2. 特性位完整清单（`native/scheduling/features.hpp`）
 
-默认玩家组合 `v3::feature::player = 3816307413915568132ULL`（**27 项生产特性**），全部经过单点隔离筛选与 5 存档确定性核验。
+`v3::feature::player = 3816307413915568132ULL` 仍选择原有 **27 项生产特性**。`v0.4.3` 正式包在 `mode == feature::player` 时自动安装下列三项优化，不占新位。普通 `Play.exe` 启动和使用相同掩码的 Release 基准都适用。历史五档成绩只覆盖当时的组合。
 
-### 2.1 27 项默认启用的生产特性
+| 优化 | 单机 | 房主 | 客户端 | 范围 |
+|---|---|---|---|---|
+| 造船队列 | 是 | 是 | 是 | 单次遍历按完整编号判重，单次刷新内复用舰船统计。保留原生建筑刷新和版本更新。 |
+| 进房状态重建 | 否 | 是 | 否 | 仅在热加入的房主重建阶段复用战斗单位修正计算中的查表工作。 |
+| 军事编队区域排序 | 是 | 是 | 是 | 原生并行任务汇合后，按模板序号整理待更新区域，保留原有成员。 |
+
+正式包通过 `[diag_mp_unlock] mask=0x60 ship_hook=1` 和 `[diag_region_order] enabled=1` 标明已安装。`[ship_queue_batch]` 和 `[diag_join_combat]` 记录实际调用。正式包不启用 M3A 的 ZIP 压缩与网络传输实验，不输出原始编队样本或实验计时。建议联机双方使用同一份正式包。旧版 VC 1878 双机第 264 次校验报告人口等 7 类差异，当时军事编队记录相同。区域排序不能保证全局同步。
+
+### 2.1 原有 27 个生产特性位
 
 | 子系统 | Bit | 常量名 | 对应实现 | SP 门控 (`0x5c9d578==0`) | 核心机制 |
 |---|---:|---|---|:-:|---|
@@ -122,11 +130,11 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
   - `opt_probe`（bit 37，与 `timing`、`wall_profile`、`map_diorama_opt`、`military_gui_cache` 互斥）。`VirtualAlloc` 和 `VirtualFree` 缺少已核验的 24 字节入口签名，两项均停用。`[direction4_virtual_alloc]` 保留列头，`va_hooks=0 not_sampled` 表示未采样，不输出零计数。mimalloc 大块分配探针（`0x4404a20`）独立校验，查看 `mi_hook` 判定是否启用。
   - `wall_profile`（bit 46，与 `timing`、`opt_probe` 互斥；启用时跳过与已启用优化位冲突的内层探针）。
   - [热加入实验](ROADMAP_SPECS.md) `mp_join_fast`（bit 63）要求 `mp_resync_guard`（bit 62），与 `timing` 互斥。
-- **M2 会话重置**。Release 与 `-TaskTiming` 均可显式启用 bit 62。给游戏进程同时传入 `V3PERF_TEST_TRACE` 与 `V3PERF_TASK_TEST=8427993432342956036`（默认组合加 bit 62），核对 `engine.csv` 第 9 列。Release 下保留跨会话缓存失效和迁移表完整复制，仍拒绝 bit 63，不含换代历史、`[diag_sync]` 和 `[diag_join]`。默认组合仍为 `3816307413915568132`，27 个特性位、单机限制与 19/43 列统计接口均不变。
-- **造船队列与 AI 提交**。造船优化只链接到 `-TaskTiming`，须同时显式选择 bit 61、62、追踪文件及 `V3PERF_MP_UNLOCK=32`。沿用 bit 61 的普通队列求值，未复用退役位。仅在单次刷新内复用舰船统计，在单次队列遍历内按完整编号判重。每次命令的原生建筑刷新和版本更新都保留。AI 目标耗时探针另需 `V3PERF_AI_PROBE=1`、追踪文件、显式 bit 62 且不启用联机计算实验。只启用 M2 不会拆分 AI 提交。生产配置不加载这两组实验钩子。
+- **M2 会话重置**。Release 与 `-TaskTiming` 均可显式启用 bit 62。给游戏进程同时传入 `V3PERF_TEST_TRACE` 与 `V3PERF_TASK_TEST=8427993432342956036`（原有掩码加 bit 62），核对 `engine.csv` 第 9 列。正式包的玩家掩码也安装会话复位，但只在显式增加 bit 62 时切换为迁移表完整复制。Release 拒绝 bit 63，不含换代历史、`[diag_sync]` 和 `[diag_join]`。保留原有单机限制与 19/43 列统计接口。
+- **造船队列与 AI 提交**。在 `-TaskTiming` 下单独启用造船优化须显式选择 bit 61、62、追踪文件及 `V3PERF_MP_UNLOCK=32`。普通队列求值仍按 bit 61 的单机条件执行。AI 目标耗时探针另需 `V3PERF_AI_PROBE=1`、追踪文件、显式 bit 62 且不启用联机计算实验。正式包不含该探针。
 - **M3A 热加入**。仅 `-TaskTiming` 接受 `13835058055282163712`（bit 62、63），可与 `4611686018427387904`（仅 bit 62）配对测进房。bit 63 仍需 bit 62，可省略 bit 32。bit 32 和 bit 63 各自与另占休眠入口的 `timing` 互斥。未开 bit 32 时，会话命令入口记录角色，仍缺图形帧和周段任务样本。
-- **房主重建实验**。`-TaskTiming` 下另需 bit 62、63、追踪文件及独立的 `V3PERF_MP_UNLOCK=64`。不得与造船实验值 32 合开。仅在热加入房主同代、同一命令线程、最外层 `h_rebuild` 内，优化已核验调用点的无提示文本战斗单位修正计算。每个键只计算一次散列，再按原顺序查询各表，保留重复键、原生引用计数和定点乘法。跨次调用不保留查表结果。客户端与平时的模拟仍走原函数。
-- **军事编队区域顺序**。仅 `-TaskTiming` 显式开启 M2、`V3PERF_REGION_ORDER=1` 且角色为房主或客户端时，才在原生任务汇合后、逻辑线程仍持有世界锁时，按模板序号整理整批待更新区域。保留原生追加、去重和成员集合。先在临时副本校验，重复键、空项、换代、重入、热加入期间或超过容量和 256 项上限均不回写。双端需要同包同开关，不能由单端相等推定整个对局同步。
+- **房主重建**。`-TaskTiming` 单独测试时需 bit 62、63、追踪文件及 `V3PERF_MP_UNLOCK=64`。唯一允许的联合实验是掩码恰好为 `16140901068790824960`（32、61、62、63）时显式设置 `V3PERF_MP_UNLOCK=96`，同时验证造船。仅在热加入房主同代、同一命令线程、最外层 `h_rebuild` 内，优化已核验调用点的无提示文本战斗单位修正计算。每个键只计算一次散列，再按原顺序查询各表，保留重复键、原生引用计数和定点乘法。跨次调用不保留查表结果。客户端与平时的模拟仍走原函数。
+- **军事编队区域顺序**。`-TaskTiming` 仅在联机时生效，须显式开启 M2 和 `V3PERF_REGION_ORDER=1`。在原生任务汇合后、逻辑线程仍持有世界锁时，按模板序号整理整批待更新区域。保留原生追加、去重和成员集合。先在临时副本校验，重复键、空项、换代、重入、热加入期间或超过容量和 256 项上限均不回写。双端需要同包同开关，不能由单端相等推定整个对局同步。
 - **未进默认组合的保留开关**：`batch`（bits 0–1）、`pool`（bit 3）、`growth`（bit 4）、`init_rows`（bit 5）、`memory_only`（bit 6，独占模式）、`migration`（bit 8）、`quick_wait`（bit 14，与 `wait` 互斥）、`smart_lock_gate`（bit 39，依赖 `smart_pace`，见下节淘汰说明）。
 
 ### 2.3 已淘汰/清理的实验位与历史死路（请勿重复踩坑）
@@ -185,7 +193,7 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 
 ## 4. 离线单元测试矩阵
 
-每次 `./build.ps1` 构建自动编译并运行全部 C++ 单元测试（Release **29 项**，`-TaskTiming` **36 项**）。基础 Python 离线单测 13 项，另有 32 项联机脚本测试和 11 项编队样本测试。
+每次 `./build.ps1` 构建自动编译并运行全部 C++ 单元测试（Release **32 项**，`-TaskTiming` **36 项**）。基础 Python 离线单测 13 项，另有 37 项联机脚本测试和 11 项编队样本测试。
 
 | 类别 | 测试目标（`build.ps1` / `unittest`） | 数量 | 覆盖重点 |
 |---|---|---:|---|
@@ -197,6 +205,8 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 | 经济与市场 | `state_trades_fast_test`, `market_delta_fast_test`, `queue_eval_fast_test` | 3 | 贸易按代失效 TLS 缓存、市场定点数溢出与裁剪、`0x08c60a0`/`0x09649b0` Robin-Hood 多投资方键隔离、`0x08f72b0` 全分支与 `QevDiagSnapshot` 契约 |
 | 内存与存档 | `task_pool_test`, `save_capacity_test` | 2 | 任务对象池并发安全、存档缓冲预留策略 |
 | 会话重置 | `session_reset_test` | 1 | 入口签名拒绝、部分失败回滚、跨线程换代和异常展开 |
-| 探针与热加入（仅 `-TaskTiming`） | `predictions_test`, `join_deflate_test`, `mp_unlock_test`, `updateai_commit_probe_test`, `combat_join_test`, `formation_trace_test`, `region_order_test` | +7 | 解锁条件、提交边界与失效样本、预测统计、压缩作用域、传输配置、战斗单位定点计算、军编采样和区域顺序。评分去重由 `queue_eval_fast_test` 覆盖 |
+| 进房与编队 | `combat_join_test`, `region_order_test` | 2 | 战斗单位修正的定点计算、区域成员与排序 |
+| 房主重建（仅 Release） | `join_rebuild_test` | +1 | 房主重建的签名校验、部分失败回滚与异常清理 |
+| 探针与热加入（仅 `-TaskTiming`） | `predictions_test`, `join_deflate_test`, `mp_unlock_test`, `updateai_commit_probe_test`, `formation_trace_test` | +5 | 解锁条件、提交边界与失效样本、预测统计、压缩作用域、传输配置和军编采样。评分去重由 `queue_eval_fast_test` 覆盖 |
 | Python 离线单测 | `test_v3.py` (11) + `native/test_extract_pops.py` (2) | 13 | 版本校验、CSV 32–92 列向后兼容、轮转日志解析、海战令牌归一化比较、Mod 摘要校验、人口提取校验 |
-| 联机脚本 | `scripts/test_mp.py`, `scripts/test_formation_compare.py` | 43 | 实验配置与双端证据一致性、编队缓存与并行数据库采样覆盖、区域成员和次序、启动参数、激活证据、共同窗口、慢命令去重、365 日制和旧采样时钟校验 |
+| 联机脚本 | `scripts/test_mp.py`, `scripts/test_formation_compare.py` | 48 | 实验配置与双端证据一致性、编队缓存与并行数据库采样覆盖、区域成员和次序、启动参数、激活证据、共同窗口、慢命令去重、365 日制和旧采样时钟校验 |

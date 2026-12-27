@@ -38,6 +38,10 @@ unsigned removed = 0;
 void WINAPI access_state() {}
 void WINAPI command(void* cmd) {
     assert(cmd == image);
+    const auto gen = sr::generation();
+    const auto event = sr::history[gen % sr::history_size].load();
+    assert((event >> 40) == gen && static_cast<std::uint32_t>(event >> 8) == GetCurrentThreadId());
+    assert(sr::active_hotjoins.load() == ((event & 255u) == 'H' ? 1u : 0u));
     ticks += 300;
     if (unwind) throw 1;
 }
@@ -100,19 +104,21 @@ int main() {
     assert(sr::generation() == 5);
     reinterpret_cast<CommandFn>(detours[3])(image);
     reinterpret_cast<CommandFn>(detours[4])(image);
-    assert(sr::generation() == 8);
-#ifdef V3_PROFILE
+    assert(sr::generation() == 8 && !sr::active_hotjoins.load());
     constexpr unsigned char sequence[] = "LDIFRHh"; // Load failed after Destroy/Init, resync, hotjoin.
     for (std::uint64_t gen = 2; gen <= 8; ++gen) {
         const auto event = sr::history[gen % sr::history_size].load();
         assert((event >> 40) == gen && (event & 255u) == sequence[gen - 2]);
         assert(static_cast<std::uint32_t>(event >> 8) == GetCurrentThreadId());
     }
-#endif
     for (const auto n : resets) assert(n == 7);
     sync.arrive_and_wait();
     for (auto& worker : workers) worker.join();
     const auto hotjoin = reinterpret_cast<CommandFn>(detours[4]);
+    std::thread(hotjoin, image).join();
+    const auto joined = sr::history[sr::generation() % sr::history_size].load();
+    assert((joined & 255u) == 'h' && static_cast<std::uint32_t>(joined >> 8) != GetCurrentThreadId());
+    assert(!sr::active_hotjoins.load());
 #ifdef V3_PROFILE
     assert(!jd::hotjoin_clock && !jd::h_in.calls && !jd::h_cmd.calls && !jd::h_out.calls);
     jd::hotjoin_clock = []() noexcept { return ticks; };
@@ -132,7 +138,8 @@ int main() {
     for (const auto n : resets) assert(n == before + 1);
 #ifdef V3_PROFILE
     assert(jd::h_in.calls == 2 && jd::h_cmd.calls == 2 && jd::h_out.calls == 2);
-    assert(jd::h_cmd.failed == 1 && !sr::active_hotjoins.load());
-    assert((sr::history[sr::generation() % sr::history_size].load() & 255u) == 'U');
+    assert(jd::h_cmd.failed == 1);
 #endif
+    assert(!sr::active_hotjoins.load());
+    assert((sr::history[sr::generation() % sr::history_size].load() & 255u) == 'U');
 }

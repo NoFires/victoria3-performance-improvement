@@ -9,6 +9,10 @@ inline constexpr std::uintptr_t kRetRefresh = 0xd51a4c;
 inline constexpr std::uintptr_t kRetCapacity = 0xd4d374;
 inline constexpr std::uintptr_t kRetQueue = 0xd4e2ae;
 
+constexpr bool player_role(std::uint8_t role) noexcept {
+    return role <= 2; // single player, client or host
+}
+
 struct Session {
     std::uint64_t gen;
     std::uint8_t role;
@@ -110,8 +114,8 @@ inline std::int64_t* scalar(Context& ctx, std::uintptr_t ret, std::int64_t* out,
 
 bool prepare(unsigned char* base, bool enabled);
 void stats(unsigned long long* out) noexcept; // hits, misses, fallbacks
-#ifdef V3_PROFILE
 void pass_stats(unsigned long long* out) noexcept; // successful passes, emitted queue entries
+#ifdef V3_PROFILE
 void timing_stats(unsigned long long* out) noexcept; // inclusive refresh and native scalar us
 #endif
 

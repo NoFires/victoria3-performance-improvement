@@ -1,27 +1,30 @@
-#ifdef V3_PROFILE
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#include <wincrypt.h>
 #include <MinHook.h>
 #include <atomic>
 #include <iterator>
 #include "join_deflate.hpp"
+#ifdef V3_PROFILE
+#include <wincrypt.h>
 #include "save_capacity.hpp"
 #include "../ai/mp_unlock.hpp"
+#endif
 #include "combat_join.hpp"
 
 namespace v3::join_deflate {
 namespace {
 using Byte = unsigned char;
 using Save = void (WINAPI*)(void*);
+Save orig_rebuild;
+Byte* image;
+#ifdef V3_PROFILE
 using Pack = void (WINAPI*)(void*, void*);
 using Zip = bool (WINAPI*)(Byte*, Byte*, const void*, int, int);
 Save orig_save;
-Save orig_rebuild, orig_local;
+Save orig_local;
 Pack orig_pack;
 Zip orig_zip;
-Byte* image;
 thread_local Scope scope{};
 std::atomic<uint64_t> fast{}, hits{}, misses{}, bypass{};
 std::atomic<uint64_t> bad_role{}, bad_scope{}, bad_gen{}, bad_args{};
@@ -33,6 +36,7 @@ std::atomic<uint64_t> fast_qpc{}, fallback_qpc{}, zip_valid{}, raw_bytes{}, defl
 std::atomic_flag busy{};
 Key previous{};
 Stage save_stage, pack_stage, zip_stage, sha_stage;
+#endif
 combat_join::Eval orig_combat;
 combat_join::Primary orig_primary;
 std::atomic<uint64_t> combat_main{}, combat_other{}, combat_fallback{}, combat_cold{};
@@ -52,13 +56,14 @@ struct Rebuild {
     }
 };
 
+uint8_t role() noexcept {
+    return __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
+}
+
+#ifdef V3_PROFILE
 uint64_t now_qpc() noexcept {
     LARGE_INTEGER q{};
     return QueryPerformanceCounter(&q) && q.QuadPart > 0 ? static_cast<uint64_t>(q.QuadPart) : 0;
-}
-
-uint8_t role() noexcept {
-    return __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
 }
 
 // Both native callbacks take one pointer and return void. Time the command thread only.
@@ -85,6 +90,17 @@ void WINAPI on_h_phase(void* self) {
     original(self);
     timer.done = true;
 }
+#else
+void WINAPI on_rebuild(void* self) {
+    Rebuild rebuild;
+    const auto ret = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - reinterpret_cast<uintptr_t>(image);
+    if (!rebuild.outer && self && ret == 0xf9cd2d && role() == 2) {
+        const auto gen = session_reset::generation();
+        if (on_command_thread(gen, GetCurrentThreadId())) rebuild.gen = gen;
+    }
+    orig_rebuild(self);
+}
+#endif
 
 struct CombatGuard {
     bool& flag;
@@ -137,6 +153,19 @@ combat_join::Q* WINAPI on_combat(Byte* unit, combat_join::Q* out, const combat_j
     return orig_combat(unit, out, a, b, text, extra, flags);
 }
 
+bool install_combat(Byte* base) {
+    if (MH_CreateHook(base + 0xa9d5c0, reinterpret_cast<void*>(on_combat),
+                      reinterpret_cast<void**>(&orig_combat)) != MH_OK) return false;
+    if (MH_CreateHook(base + 0xa9ef00, reinterpret_cast<void*>(on_primary),
+                      reinterpret_cast<void**>(&orig_primary)) != MH_OK) {
+        MH_RemoveHook(base + 0xa9d5c0);
+        orig_combat = nullptr;
+        return false;
+    }
+    return true;
+}
+
+#ifdef V3_PROFILE
 template<class T>
 T load(const Byte* p) noexcept {
     T value;
@@ -312,8 +341,10 @@ bool WINAPI on_zip(Byte* archive, Byte* input, const void* name, int method, int
         bypass.fetch_add(1, std::memory_order_relaxed);
     return ok;
 }
+#endif
 } // namespace
 
+#ifdef V3_PROFILE
 void on_serial(void* out, bool post, bool valid) noexcept {
     if (!scope.owner) return;
     const auto prev = scope.serial;
@@ -350,6 +381,7 @@ Stats stats() noexcept {
             fast_qpc.load(), fallback_qpc.load(), zip_valid.load(), raw_bytes.load(), deflate_bytes.load(),
             bad_gen_args.load(), fresh.load(), save_stage.snapshot(), pack_stage.snapshot(), zip_stage.snapshot(), sha_stage.snapshot()};
 }
+#endif
 
 bool combat_scope() noexcept {
     auto* f = Rebuild::current;
@@ -364,6 +396,7 @@ void combat_stats(unsigned long long* out) noexcept {
     out[3] = combat_cold.load(std::memory_order_relaxed);
 }
 
+#ifdef V3_PROFILE
 bool prepare(Byte* base) {
     if (!base || std::memcmp(base + 0x2de376b, "\xe8\x00\x01\x00\x00", 5) ||
         std::memcmp(base + zip_call, "\xe8\xf1\x52\xdc\x00", 5)) return false;
@@ -394,17 +427,22 @@ bool prepare(Byte* base) {
     for (size_t i = 0; i < std::size(hooks); ++i)
         if (MH_CreateHook(base + hooks[i].rva, detours[i], originals[i]) != MH_OK)
             return rollback(i);
-    if (combat && MH_CreateHook(base + 0xa9d5c0, reinterpret_cast<void*>(on_combat),
-                                reinterpret_cast<void**>(&orig_combat)) != MH_OK)
-        return rollback(std::size(hooks));
-    if (combat && MH_CreateHook(base + 0xa9ef00, reinterpret_cast<void*>(on_primary),
-                                reinterpret_cast<void**>(&orig_primary)) != MH_OK) {
-        MH_RemoveHook(base + 0xa9d5c0);
-        orig_combat = nullptr;
-        return rollback(std::size(hooks));
-    }
+    if (combat && !install_combat(base)) return rollback(std::size(hooks));
     hotjoin_clock = now_qpc;
     return true;
 }
-} // namespace v3::join_deflate
+#else
+bool prepare_rebuild(Byte* base) {
+    if (!base || std::memcmp(base + rebuild_hook.rva, rebuild_hook.bytes, 24) ||
+        std::memcmp(base + rebuild_site.rva, rebuild_site.bytes, 24) ||
+        !combat_join::verified(base)) return false;
+    image = base;
+    if (MH_CreateHook(base + rebuild_hook.rva, reinterpret_cast<void*>(on_rebuild),
+                      reinterpret_cast<void**>(&orig_rebuild)) != MH_OK) return false;
+    if (install_combat(base)) return true;
+    MH_RemoveHook(base + rebuild_hook.rva);
+    orig_rebuild = nullptr;
+    return false;
+}
 #endif
+} // namespace v3::join_deflate

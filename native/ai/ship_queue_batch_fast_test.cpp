@@ -225,6 +225,8 @@ void exercise() {
 } // namespace
 
 int main() {
+    static_assert(sb::player_role(0) && sb::player_role(1) && sb::player_role(2));
+    static_assert(!sb::player_role(3) && !sb::player_role(255));
     queue_tests::exercise();
     test_native_order_and_lifetime();
     test_guards_and_invalidation();

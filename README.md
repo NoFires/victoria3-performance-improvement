@@ -132,7 +132,7 @@ Victoria 3\binaries\
 <summary><b>兼容大型 Mod 与多人联机吗？</b></summary>
 
 - **常规 Mod**：已测试 *工业与财富 v3.0 DEV*、*Victorian Century* 和 *Cold War Project v0.3.1*。改写游戏 EXE 的 Mod 可能无法通过版本校验。
-- **多人联机**：本补丁主要面向单机模式验证；进入联机状态后，核心调度、渲染节流与主要模拟快路径（含 `astar_fast`、`pop_qual_fast`、`migration_direct_lookup`、`diplomacy_fast`、`modifiers` 等）均会自动回退原版。造船判重与热加入加速仅供诊断构建实验，标准包未启用。VC 多人存档实测中仍出现军事编队不同步，详见[联机记录](RESULTS.md#双机进房与首周推进)。
+- **多人联机**。建议房主和所有客户端安装同一份 `v0.4.3` 正式包，并保持游戏版本与 Mod 顺序一致。原有单机专用优化仍会回退。旧版 [VC 1878 双机实测](RESULTS.md#双机进房与首周推进)在第 264 次校验时出现人口等 7 类差异，当时军事编队记录相同。联机仍有不同步风险。
 
 </details>
 
@@ -145,7 +145,13 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。当前版
 
 ## 核心优化一览
 
-共包含 **27 项生产特性**（完整位掩码见 [native/scheduling/features.hpp](native/scheduling/features.hpp)，逐项位表与架构说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)）：
+`v0.4.3` 只发布一份正式包。照常运行 `Play.exe` 即可。除[原有掩码](native/scheduling/features.hpp)中的 **27 项生产特性** 外，还会按当前角色自动启用三项优化，无需设置环境变量。
+
+- **造船队列**。单机、房主和客户端均在每次遍历中去重，复用本次刷新的舰船统计。
+- **军事编队**。单机、房主和客户端均在并行任务结束后统一排序待更新区域。
+- **进房重建**。仅房主在其他玩家加入时复用战斗单位修正计算中的查表工作，减少本地状态重建开销。
+
+正式包保留运行摘要，不启用 M3A 的 ZIP 压缩与网络传输实验，不采集原始编队样本或实验计时数据。[架构说明](docs/ARCHITECTURE.md)列出原有特性位与三项优化的适用条件。
 
 | 类别 | 特性标识 | 优化内容 |
 |---|---|---|
@@ -180,9 +186,9 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。当前版
 |---|---|
 | `version.dll` | 转发 17 个系统版本查询导出。按游戏继承的激活标记或有效的一次性凭证加载优化模块 |
 | `V3Performance/Play.exe` | 校验游戏版本、标准包的 5 个 DLL 及存在时的插件入口，按启动模式请求 Steam、调用 Paradox 启动器或直启游戏 |
-| `V3Performance/V3Performance.dll` | 二次校验游戏版本、启用 27 项优化特性并协调采样调度 |
+| `V3Performance/V3Performance.dll` | 二次校验游戏版本、加载玩家配置并协调采样调度 |
 | `V3Performance/V3Scheduler.dll` | 动态匹配活跃线程与物理核心（Windows 首选处理器提示） |
-| `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验与 27 项核心引擎/渲染优化实现 |
+| `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验、原有特性位与按角色启用的三项优化 |
 | `V3Performance/V3Memory.dll` | 配置 mimalloc 按需提交及回收延迟 |
 
 </details>

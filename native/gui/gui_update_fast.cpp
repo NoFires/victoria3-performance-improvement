@@ -146,6 +146,11 @@ struct UpdateScopeGuard {
 void WINAPI on_update_ctx(unsigned char* gui_ctx) {
     const uintptr_t ret = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) -
                           reinterpret_cast<uintptr_t>(image);
+    if (tl_in_update_ctx) {
+        // A reentrant update must neither inherit the skip nor restore the outer widget stamp.
+        tl_skip_active = false;
+        tl_owner = {};
+    }
     if (ret != 0x239e88d || !gui_ctx || tl_in_update_ctx) {
         orig_update_ctx(gui_ctx);
         return;
@@ -166,7 +171,7 @@ void WINAPI on_update_ctx(unsigned char* gui_ctx) {
         ran = tl_ran_walks;
     }
 
-    if (tl_session != session_reset::generation() || tl_owner != live_logic(image) ||
+    if (!tl_owner.logic || tl_session != session_reset::generation() || tl_owner != live_logic(image) ||
         pre.single_player != (__atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0)) {
         tl_cache.invalidate();
         tl_warmup.reset();

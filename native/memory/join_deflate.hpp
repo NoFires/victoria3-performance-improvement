@@ -1,5 +1,4 @@
 #pragma once
-#ifdef V3_PROFILE
 
 #include <array>
 #include <atomic>
@@ -8,11 +7,15 @@
 #include "../scheduling/session_reset.hpp"
 
 namespace v3::join_deflate {
+inline constexpr session_reset::Signature rebuild_hook{0x1479af0, "\x48\x89\x5c\x24\x20\x48\x89\x4c\x24\x08\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\x6c"};
+inline constexpr session_reset::Signature rebuild_site{0xf9cd16, "\x48\x8d\x4d\xe0\xe8\x21\x2b\x71\x02\x90\xe8\xab\xcb\x4d\x00\x48\x8b\xc8\xe8\xc3\xcd\x4d\x00\x90"};
+
+#ifdef V3_PROFILE
 inline constexpr session_reset::Signature hooks[] = {
     {0x2de35e0, "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x18\x55\x57\x41\x56\x48\x8d\x6c\x24\xb9\x48\x81\xec\x00\x01"},
     {0x2de3870, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x48\x89\x7c\x24\x20\x55\x41\x54\x41\x55\x41\x56\x41\x57"},
     {0x3ba8dd0, "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x48\x89\x7c\x24\x18\x55\x41\x54\x41\x55\x41\x56\x41\x57"},
-    {0x1479af0, "\x48\x89\x5c\x24\x20\x48\x89\x4c\x24\x08\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\x6c"},
+    rebuild_hook,
     {0x2de9cb0, "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x18\x48\x89\x7c\x24\x20\x55\x41\x56\x41\x57\x48\x8d\x6c\x24"},
 };
 
@@ -27,9 +30,10 @@ inline constexpr session_reset::Signature fresh_sites[] = {
 constexpr bool zip_site(uintptr_t ret) noexcept { return ret == zip_call + 5; }
 
 inline constexpr session_reset::Signature h_sites[] = {
-    {0xf9cd16, "\x48\x8d\x4d\xe0\xe8\x21\x2b\x71\x02\x90\xe8\xab\xcb\x4d\x00\x48\x8b\xc8\xe8\xc3\xcd\x4d\x00\x90"},
+    rebuild_site,
     {0x2ddda8a, "\x48\x83\xc0\x04\x48\x3b\xca\x7c\xed\xeb\x0d\x83\xfb\xff\x74\x08\x48\x8b\xcf\xe8\x0e\xc2\x00\x00"},
 };
+#endif
 
 inline bool on_command_thread(uint64_t gen, uint32_t tid) noexcept {
     using namespace session_reset;
@@ -40,6 +44,7 @@ inline bool on_command_thread(uint64_t gen, uint32_t tid) noexcept {
            (event & 255u) == static_cast<unsigned char>(Reset::hotjoin);
 }
 
+#ifdef V3_PROFILE
 enum class Gate { role, scope, generation, args, accept };
 enum class Serial : uint8_t { empty, pending, complete, outside, spent };
 
@@ -148,9 +153,11 @@ struct Stats {
 };
 uint32_t deflate_size(const unsigned char* header, int32_t size, int32_t raw) noexcept;
 Stats stats() noexcept;
-bool combat_scope() noexcept;
-void combat_stats(unsigned long long* out) noexcept;
 void on_serial(void* out, bool post, bool valid) noexcept;
 bool prepare(unsigned char* image);
-} // namespace v3::join_deflate
+#else
+bool prepare_rebuild(unsigned char* image);
 #endif
+bool combat_scope() noexcept;
+void combat_stats(unsigned long long* out) noexcept;
+} // namespace v3::join_deflate

@@ -6,17 +6,15 @@
 namespace v3::session_reset {
 alignas(64) inline std::atomic<std::uint64_t> g_session_gen{1};
 
-// Diagnostic breadcrumbs only. Never use a reset cause to authorize a stale scope.
+// A hotjoin requires the current generation, its issuing thread and a single active command.
 enum class Reset : unsigned char {
     destroyed = 'D', initialized = 'I', resync = 'R', load = 'L', loaded = 'l',
     load_failed = 'F', hotjoin = 'H', joined = 'h', unwind = 'U'
 };
-#ifdef V3_PROFILE
 inline constexpr unsigned history_size = 8;
 inline constexpr std::uint64_t max_recorded_gen = 0xffffff;
 inline std::atomic<std::uint64_t> history[history_size]{};
 inline std::atomic<unsigned> active_hotjoins{};
-#endif
 
 inline std::uint64_t generation() noexcept {
     return g_session_gen.load(std::memory_order_acquire);

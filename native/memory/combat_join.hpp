@@ -1,5 +1,4 @@
 #pragma once
-#ifdef V3_PROFILE
 #include "combat_leaf.hpp"
 #include "../population/cnpm_fast.hpp"
 #include "../scheduling/session_reset.hpp"
@@ -222,4 +221,3 @@ Q* calculate(const Api& api, Ptr unit, Q* output, const Range& left, const Range
     return output;
 }
 } // namespace v3::combat_join
-#endif

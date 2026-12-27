@@ -45,6 +45,22 @@ void test_unlock_gate() {
     constexpr auto join = f::mp_join_fast | guard;
     const auto join_task = std::to_wstring(join);
     check(join, true, join_task.c_str(), L"64", mu::kUnlockJoinCombat);
+    constexpr auto combined = join | f::smart_pace | f::queue_eval_fast;
+    const auto both = std::to_wstring(combined);
+    check(combined, true, both.c_str(), L"96", 96, L"1");
+    for (auto role : {0,1,2,3,255}) {
+        bool mp = role == 1 || role == 2;
+        assert(mu::enabled_for_role(mu::kUnlockJoinCombat, role) == mp);
+        assert(mu::enabled_for_role(mu::kUnlockShipQueueBatch, role) == mp);
+    }
+    for (auto bit : {f::smart_pace, f::queue_eval_fast, guard, f::mp_join_fast})
+        check(combined ^ bit, true, std::to_wstring(combined ^ bit).c_str(), L"96", 0);
+    for (auto value : {L"65", L"97", L"127", L"128", L"+96", L"0x60"})
+        check(combined, true, both.c_str(), value, 0);
+    check(combined, false, both.c_str(), L"96", 0);
+    check(combined, true, task.c_str(), L"96", 0);
+    check(combined, true, both.c_str(), L"64", 64);
+    check(combined, true, both.c_str(), L"32", 32);
     check(join, false, join_task.c_str(), L"64", 0);
     check(join, true, task.c_str(), L"64", 0);
     for (auto bit : {f::mp_join_fast, guard})

@@ -105,7 +105,7 @@ After the first four game days, idle single-player Speed 5 normally renders ever
 
 **What about mods and multiplayer?**
 
-Tests include Industry & Wealth, Victorian Century and Cold War Project. Mods that change the executable may fail validation. Testing focuses on single-player. Core scheduling, render pacing and major simulation shortcuts fall back to original behavior in multiplayer. Ship queue deduplication and hot-join acceleration are experimental features available only in profiling builds. [Multiplayer tests](RESULTS.md#双机进房与首周推进) with the Victorian Century save still showed military formation desyncs.
+Tests include Industry & Wealth, Victorian Century and Cold War Project. Mods that change the executable may fail validation. We recommend the same `v0.4.3` package, game version and mod load order for the host and all clients. Existing single-player restrictions still apply. In an [earlier VC 1878 multiplayer test](RESULTS.md#双机进房与首周推进), sync check 264 found differences in seven categories including Pops, even though military formation records matched at that point. Desyncs remain possible.
 
 **Why is memory use similar?**
 
@@ -113,7 +113,13 @@ DX11 driver allocations, terrain and loading buffers still account for much of t
 
 ## Optimizations
 
-The [default configuration](native/scheduling/features.hpp) enables **27 features**. The [architecture guide](docs/en/ARCHITECTURE.md) lists each feature bit, module and test.
+There is one `v0.4.3` release package. Run `Play.exe` as usual. The [original mask](native/scheduling/features.hpp) still selects **27 features**. Three additional optimizations activate automatically according to your role.
+
+- **Ship queues.** Single-player games, hosts and clients deduplicate entries per traversal and reuse ship statistics within each refresh.
+- **Military formations.** Single-player games, hosts and clients sort pending regions after parallel tasks finish.
+- **Join state rebuild.** Only the host reuses lookup work for combat unit modifiers when rebuilding local state as a player joins.
+
+The release keeps summary counters. It excludes M3A ZIP and transfer experiments, raw formation samples and experimental timing probes. See the [architecture guide](docs/en/ARCHITECTURE.md) for activation conditions.
 
 | Area | What changes |
 |---|---|

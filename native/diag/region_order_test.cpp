@@ -9,15 +9,22 @@ using namespace v3::region_order;
 
 static unsigned char base[0x5c9d6dc],app[0x610],logic[0x160],state[0x4970],regions[32][32];
 static const void* list[64];
-static unsigned calls,creates;
-static bool abort_hook, swap_session, throwing, nested, replaced;
+static unsigned calls,creates,removes;
+static bool abort_hook, missing_original, swap_session, swap_role, throwing, nested, replaced;
 template<class T> static void put(unsigned char* p,unsigned off,T value) {
     std::memcpy(p+off,&value,sizeof value);
 }
-extern "C" MH_STATUS WINAPI MH_CreateHook(LPVOID addr,LPVOID,LPVOID*) {
+static uintptr_t WINAPI native(void* self,void* date);
+extern "C" MH_STATUS WINAPI MH_CreateHook(LPVOID addr,LPVOID,LPVOID* out) {
     assert(addr==base+rva);
     ++creates;
+    *out=missing_original ? nullptr : reinterpret_cast<LPVOID>(native);
     return abort_hook ? MH_ERROR_UNSUPPORTED_FUNCTION : MH_OK;
+}
+extern "C" MH_STATUS WINAPI MH_RemoveHook(LPVOID addr) {
+    assert(addr==base+rva);
+    ++removes;
+    return MH_OK;
 }
 
 static uintptr_t WINAPI native(void* self,void* date) {
@@ -25,6 +32,7 @@ static uintptr_t WINAPI native(void* self,void* date) {
     ++calls;
     if (throwing) throw std::runtime_error("native failure");
     if (swap_session) ++v3::session_reset::g_session_gen;
+    if (swap_role) base[0x5c9d578]=1;
     if (nested) {
         nested=false;
         dispatch(self,date,base+0x1478908);
@@ -51,11 +59,14 @@ static void pair() {
 }
 int main() {
     for(auto& site:sites) std::memcpy(base+site.rva,site.bytes,24);
+#ifdef V3_PROFILE
     SetEnvironmentVariableW(L"V3PERF_REGION_ORDER",nullptr);
     prepare(base,true);
     SetEnvironmentVariableW(L"V3PERF_REGION_ORDER",L"10");
     prepare(base,true);
     SetEnvironmentVariableW(L"V3PERF_REGION_ORDER",L"1");
+#endif
+    prepare(nullptr,true);
     prepare(base,false);
     for(auto& site:sites) for(int i=0;i<24;++i) {
         base[site.rva+i]^=1;
@@ -65,11 +76,14 @@ int main() {
     }
     abort_hook=true;
     prepare(base,true);
-    assert(creates==1 && !enabled);
+    assert(creates==1 && !enabled && !original && !image && !removes);
     abort_hook=false;
+    missing_original=true;
     prepare(base,true);
-    assert(creates==2 && enabled);
-    original=native;
+    assert(creates==2 && !enabled && !original && !image && removes==1);
+    missing_original=false;
+    prepare(base,true);
+    assert(creates==3 && enabled && original==native && image==base);
     auto& role=base[0x5c9d578];
     base[0x5c9d6db]=1;
     put(base,0x5c70d70,app);
@@ -123,8 +137,38 @@ int main() {
     assert(list[0]==regions[2]);
     dispatch(logic,logic+8,base+0x1478907);
     assert(list[0]==regions[2]);
-    for (auto r:{0,3}) {role=r;execute(false);assert(list[0]==regions[2]);}
+    for (auto r:{3,255}) {role=r;execute(false);assert(list[0]==regions[2]);}
+    role=0;
+#ifdef V3_PROFILE
+    execute(false);
+    assert(list[0]==regions[2]);
     role=2;
+#else
+    execute();
+    assert(list[0]==regions[0]);
+    pair();
+#endif
+    base[0x5c9d6db]=0;
+    execute(false);
+    base[0x5c9d6db]=1;
+    put(app,0x588,6ULL|(3ULL<<32));
+    execute(false);
+    put(app,0x588,4ULL|(6ULL<<32));
+    ++v3::session_reset::active_hotjoins;
+    execute(false);
+    --v3::session_reset::active_hotjoins;
+    const auto prior_role=role;
+    swap_role=true;
+    execute(false);
+    swap_role=false;
+    role=prior_role;
+    put(app,0x608,static_cast<unsigned char*>(nullptr));
+    execute(false);
+    put(app,0x608,logic);
+    put(logic,0x120,static_cast<unsigned char*>(nullptr));
+    execute(false);
+    put(logic,0x120,state);
+    assert(list[0]==regions[2]);
     put(app,0x5d8,GetCurrentThreadId()+1);
     execute(false);
     put(app,0x5d8,GetCurrentThreadId());
@@ -159,4 +203,10 @@ int main() {
     replaced=true;
     execute();
     assert(list[0]==regions[0]);
+    put(regions[2],0x10,-1);
+    execute();
+    assert(list[0]==regions[2]);
+    char buf[256]{};
+    assert(summary(buf,sizeof buf)>0 && std::strstr(buf,"enabled=1") && std::strstr(buf,"saved=0"));
+    assert(unowned==2 && rejected>=3 && batches>0 && moved>0);
 }

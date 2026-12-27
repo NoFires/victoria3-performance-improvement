@@ -109,14 +109,16 @@ def unlock_evidence(parts, meta, active):
     mask = meta.get('mp_unlock')
     if 'mp_unlock' not in meta and not any('[diag_mp_unlock]' in s for s in parts):
         return 'legacy'
-    if type(mask) is not int or mask not in (0, 32, 64):
+    if type(mask) is not int or mask not in (0, 32, 64, 96):
         return 'unknown'
     if not meta['mode']:
         return 0 if not mask and not parts and active == 'disabled' else 'unknown'
+    if mask == 96 and meta['mode'] != ((1 << 32) | (7 << 61)):
+        return 'unknown'
     need = (3 << 62) if mask == 64 else ((1 << 61) | (1 << 62))
     if active != 'active' or (mask and meta['mode'] & need != need):
         return 'unknown'
-    expected = f'[diag_mp_unlock] mask={mask:#x} ship_hook={int(mask == 32)}'
+    expected = f'[diag_mp_unlock] mask={mask:#x} ship_hook={int(mask in (32, 96))}'
     terminal = False
     for s in parts:
         lines = [line.strip() for line in s.splitlines() if line.startswith('[diag_mp_unlock]')]

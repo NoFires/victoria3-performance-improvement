@@ -2,7 +2,7 @@
 
 [简体中文](../ARCHITECTURE.md) | **English** · [Home](../../README.en.md)
 
-This guide covers the v0.4.3 startup sequence, all 27 default features, retired experiments, runtime diagnostics and offline tests. It targets Victoria 3 **1.15.3 on Steam for Windows x64**. See the [engine notes](ENGINE_RE_NOTES.md) for image checks and relative virtual addresses (RVAs), the [roadmap](ROADMAP_SPECS.md) for proposals, and the [contribution guide](../../CONTRIBUTING.en.md) for development requirements.
+This guide covers the v0.4.3 startup sequence, the original 27 feature bits and three role-based optimizations, retired experiments, runtime diagnostics and offline tests. It targets Victoria 3 **1.15.3 on Steam for Windows x64**. See the [engine notes](ENGINE_RE_NOTES.md) for image checks and relative virtual addresses (RVAs), the [roadmap](ROADMAP_SPECS.md) for proposals, and the [contribution guide](../../CONTRIBUTING.en.md) for development requirements.
 
 Keep public, redacted architecture notes, research findings and plans in `docs/`. Keep private test saves, raw logs, intermediate builds and local toolchain settings in the Git-ignored `.local/` directory.
 
@@ -16,7 +16,7 @@ The standard release adds six files under `<Victoria 3>\binaries\`. It leaves th
 └── V3Performance\
     ├── Play.exe                      # Launcher and preflight checks
     ├── V3Performance.dll             # Build checks, crash handlers, monitoring and logs
-    ├── V3TaskQueue.dll               # MinHook, 27 features and 12 Stage M1 diagnostic sites
+    ├── V3TaskQueue.dll               # MinHook, 27 feature bits, three automatic optimizations and M1 diagnostics
     ├── V3Scheduler.dll               # Windows ideal-processor hints
     └── V3Memory.dll                  # mimalloc settings, snapshots and experimental pool
 ```
@@ -74,9 +74,17 @@ Steam URI requests are asynchronous. `ok_steam_uri` only confirms Windows accept
 
 ## 2. Feature bits
 
-[features.hpp](../../native/scheduling/features.hpp) defines `v3::feature::player = 3816307413915568132ULL`. The project tested candidate features in isolation and checked the default combination for simulation consistency across five saves.
+[features.hpp](../../native/scheduling/features.hpp) defines `v3::feature::player = 3816307413915568132ULL`. In `v0.4.3`, Release installs three additional optimizations whenever `mode == feature::player`. This applies to normal `Play.exe` sessions and benchmarks with the same mask, independent of trace recording. The historical five-save results cover the configuration tested at the time.
 
-### 2.1 The 27 default features
+| Optimization | Single-player | Host | Client | Scope |
+|---|---|---|---|---|
+| Ship queue | Yes | Yes | Yes | Deduplicate full IDs per traversal and reuse ship statistics within one refresh. Keep native building refreshes and version updates. |
+| Join state rebuild | No | Yes | No | Reuse lookup work for combat unit modifiers only during the host's hot-join rebuild. |
+| Military formation region order | Yes | Yes | Yes | Sort pending regions by template index after native parallel tasks finish. Keep the same members. |
+
+Check `[diag_mp_unlock] mask=0x60 ship_hook=1` and `[diag_region_order] enabled=1` for installation. `[ship_queue_batch]` and `[diag_join_combat]` report actual usage. Release excludes M3A ZIP and transfer experiments, raw formation samples and experimental timing probes. We recommend using the same package on both ends. In an earlier VC 1878 test, sync check 264 reported differences in seven categories including Pops while military formation records matched. Region ordering cannot guarantee that the entire game stays in sync.
+
+### 2.1 The original 27 feature bits
 
 **SP only** indicates a single-player check, `[base + 0x5c9d578] == 0`. Source paths are relative to `native/`. TLS means thread-local storage.
 
@@ -121,7 +129,9 @@ Steam URI requests are asynchronous. `ok_steam_uri` only confirms Windows accept
 - `opt_probe` (37) conflicts with `timing`, `wall_profile`, `map_diorama_opt` and `military_gui_cache`. `wall_profile` (46) conflicts with `timing` and `opt_probe` and skips inner probes that overlap active optimizations.
 - `mp_join_fast` (63) requires `mp_resync_guard` (62) and conflicts with `timing`. It shares the sleep hook with `smart_pace` (32) but works without it. Without bit 32 the session command callback samples the multiplayer role, while frame and weekly task data remain unavailable.
 
-Both builds accept an explicit bit 62 for session resets. Release rejects bit 63. The default 27 features and single-player restrictions remain unchanged.
+Both builds accept an explicit bit 62 for session resets. Release also installs the reset hooks for the player mask, but only the explicit bit 62 mode switches to full migration table copies. Release rejects bit 63. Existing single-player restrictions on the original features still apply.
+
+`-TaskTiming` keeps explicit controls. With a trace and bit 62, select `V3PERF_MP_UNLOCK=32` plus bit 61 for ship queues or `V3PERF_MP_UNLOCK=64` plus bit 63 for the host rebuild. Use `96` for both only with `16140901068790824960`. In profiling builds, region sorting applies only to multiplayer and requires `V3PERF_REGION_ORDER=1` with bit 62. Raw formation traces require a separate output directory.
 
 Other switches outside the default mask include `batch` (0–1), `pool` (3), `growth` (4), `init_rows` (5), `memory_only` (6, standalone), `migration` (8), `quick_wait` (14, incompatible with `wait`) and `smart_lock_gate` (39, requires `smart_pace`).
 
@@ -170,18 +180,20 @@ Other switches outside the default mask include `batch` (0–1), `pool` (3), `gr
 
 ## 4. Offline test matrix
 
-[build.ps1](../../build.ps1) runs 29 C++ tests in a normal build or 36 with `-TaskTiming`. Run the 13 base Python tests, 32 multiplayer script tests and 11 formation comparison tests separately. The tests do not require a running game.
+[build.ps1](../../build.ps1) runs 32 C++ tests in a normal build or 36 with `-TaskTiming`. Run the 13 base Python tests, 37 multiplayer script tests and 11 formation comparison tests separately. The tests do not require a running game.
 
 | Area | Test targets | Count | Coverage |
 |---|---|---:|---|
 | Launcher and diagnostics | `build_id_test`, `mp_gui_diag_test`, `play_test` | 3 | PE parsing, counter formatting including all 43 extra slots, runtime snapshots, pause exclusion from first 14 and slowest 8 days, FNV deduplication, `\Users\<user>\` redaction, eight-thread concurrency, `.launch_armed` and clock skew, default Steam and `--direct`/`--launcher` argument parsing, `dowser` fallback and Smart App Control errors |
 | Scheduling, waiting and pacing | `scheduler_test`, `queue_test`, `pace_test`, `wait_test` | 4 | CPU set ordering, `feature::valid()` exclusions, `player` mask, 96-hour grace period, adaptive pacing and calibrated waits |
 | Map and UI | `diorama_opt_test`, `marker_diff_test`, `military_cache_test`, `gui_update_fast_test` | 4 | Same-frame restoration at close zoom, marker differences, 2,048-slot TLS cache invalidation, widget traversal skipping and `0x4bc` stamps |
-| AI and paths | `ai_fast_test`, `astar_fast_test`, `supply_astar_fast_test` | 3 | Bit-exact `isqrt` boundaries, A* open sets and fallback, both supply searches and `UpdateAI` caches |
+| AI and paths | `ai_fast_test`, `astar_fast_test`, `supply_astar_fast_test`, `ship_queue_batch_fast_test` | 4 | Ship queue deduplication and refresh scope, bit-exact `isqrt` boundaries, A* open sets and fallback, both supply searches and `UpdateAI` caches |
 | Population and migration | `pop_fast_test`, `pop_set_fast_test`, `cnpm_fast_test`, `growth_test`, `migration_test`, `migration_commit_test`, `population_test`, `pop_test` | 8 | Qualifications, O(1) shadow indexes for interest groups and movements, deterministic CNPM merging, migration lookups and commits, offline population model |
 | Economy and markets | `state_trades_fast_test`, `market_delta_fast_test`, `queue_eval_fast_test` | 3 | Trade cache generations, fixed-point overflow and clamping, Robin Hood key isolation across investors at `0x08c60a0` and `0x09649b0`, all `0x08f72b0` branches and the `QevDiagSnapshot` contract |
 | Memory and saves | `task_pool_test`, `save_capacity_test` | 2 | Concurrent task object pooling and save buffer reservation |
 | Session lifecycle | `session_reset_test` | 1 | Signature rejection, rollback, cross-thread invalidation and exception unwinding |
-| Profiling only | `predictions_test`, `join_deflate_test`, `mp_unlock_test`, `updateai_commit_probe_test`, `combat_join_test`, `formation_trace_test`, `region_order_test` | +7 | Predictions, compression, transfer limits, experiment selection, AI changes, combat modifiers and formation order |
+| Joining and formations | `combat_join_test`, `region_order_test` | 2 | Fixed-point combat modifiers, region membership and ordering |
+| Release only | `join_rebuild_test` | +1 | Host rebuild signature checks, rollback on partial installation and cleanup on exceptions |
+| Profiling only | `predictions_test`, `join_deflate_test`, `mp_unlock_test`, `updateai_commit_probe_test`, `formation_trace_test` | +5 | Predictions, compression, transfer limits, experiment selection, AI changes and formation sampling |
 | Python | `test_v3.py` (11), `native/test_extract_pops.py` (2) | 13 | Build checks, historical CSV formats spanning 32–92 columns, rotating logs, naval battle token normalization, Mod digests and population extraction |
-| Multiplayer scripts | `scripts/test_mp.py`, `scripts/test_formation_compare.py` | 43 | Startup options, activation evidence, shared intervals and missing data |
+| Multiplayer scripts | `scripts/test_mp.py`, `scripts/test_formation_compare.py` | 48 | Startup options, activation evidence, shared intervals and missing data |

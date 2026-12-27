@@ -192,6 +192,7 @@ bool prepare(unsigned char* base, bool enabled) {
 
 void stats(unsigned long long* out) {
     if (!out) return;
+    if (!image) { out[0] = out[1] = out[2] = out[3] = 0; return; }
     out[0] = g_fast_10434d0.load(std::memory_order_relaxed) + tl_pending_10434d0;
     out[1] = g_fallback_10434d0.load(std::memory_order_relaxed);
     out[2] = g_fast_c89450.load(std::memory_order_relaxed) + tl_pending_c89450;

@@ -43,6 +43,13 @@ static_assert(v3::feature::valid(v3::feature::military_gui_cache));
 static_assert(v3::feature::valid(v3::feature::astar_fast));
 static_assert(v3::feature::valid(v3::feature::pop_qual_fast));
 static_assert(v3::feature::player == 3816307413915568132ULL);
+static_assert(!v3::feature::player_paths(v3::feature::memory_only));
+static_assert(!v3::feature::player_paths(v3::feature::player ^ v3::feature::queue_eval_fast));
+#ifdef V3_PROFILE
+static_assert(!v3::feature::player_paths(v3::feature::player));
+#else
+static_assert(v3::feature::player_paths(v3::feature::player));
+#endif
 static_assert(v3::feature::valid(v3::feature::copy_slots | v3::feature::migration_direct_lookup));
 static_assert(!v3::feature::valid(v3::feature::migration_direct_lookup));
 static_assert(v3::feature::valid(v3::feature::state_trades_fast));

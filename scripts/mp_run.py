@@ -49,7 +49,7 @@ def parse(argv=None):
     p.add_argument('--mod', type=Path, action='append', default=[], help='Required mod directory, in load order')
     p.add_argument('--taskthreads', type=int, help='Native worker basis, omit for the game default')
     p.add_argument('--scheduler', action='store_true', help='Enable the experimental ideal-core hints')
-    p.add_argument('--mp-unlock', choices=('32', '64'), help='One experiment only, 32 ships or 64 host combat rebuild')
+    p.add_argument('--mp-unlock', choices=('32', '64', '96'), help='32 ships, 64 host combat rebuild, 96 both in VC mode')
     p.add_argument('--formation-trace', action='store_true', help='Record formation diagnostics in this run only')
     p.add_argument('--region-order', action='store_true', help='Test travel region ordering with --formation-trace')
     p.add_argument('--start', action='store_true', help='Actually launch and wait for natural exit (Windows, pywin32)')
@@ -81,6 +81,8 @@ def parse(argv=None):
         p.error('--mp-unlock 32 requires mode bits 61 and 62')
     if a.mp_unlock == 64 and a.mode & JOIN != JOIN:
         p.error('--mp-unlock 64 requires mode bits 62 and 63')
+    if a.mp_unlock == 96 and a.mode != (QUEUE_RESET | THREE):
+        p.error('--mp-unlock 96 requires exactly mode bits 32, 61, 62, 63')
     if a.taskthreads is not None and not 4 <= a.taskthreads <= 2147483647:
         p.error('explicit taskthreads must be at least 4')
     return a

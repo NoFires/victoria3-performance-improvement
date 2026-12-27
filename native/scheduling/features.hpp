@@ -74,6 +74,16 @@ constexpr uint64_t player = wait | copy_slots | modifiers | compact_save |
                             gui_update_skip | cnpm_fast | market_delta_fast |
                             supply_astar_fast | pop_set_fast | queue_eval_fast;
 
+// Profiling builds keep explicit opt-in for paired runs with the same task mask.
+constexpr bool player_paths(uint64_t mode) {
+#ifdef V3_PROFILE
+    (void)mode;
+    return false;
+#else
+    return mode == player;
+#endif
+}
+
 constexpr bool valid(uint64_t mode) {
     constexpr uint64_t needs_timer = render_budget | short_label | wake | observe_calls |
                                      trivial_action | observe_save | pulse_filter | fast_rate |

@@ -191,6 +191,8 @@ bool prepare(unsigned char* base, bool enable_cache) {
 
 void stats(unsigned long long* out) {
     if (!out) return;
+    // An inactive hook has no hits. Avoid first-use MinGW TLS allocation during DLL detach.
+    if (!image) { out[0] = out[1] = 0; return; }
     out[0] = g_hits_941960.load(std::memory_order_relaxed) + tl_cache_941960.pending;
     out[1] = g_hits_dd6260.load(std::memory_order_relaxed) + tl_cache_dd6260.pending;
 }

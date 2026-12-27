@@ -612,6 +612,7 @@ bool prepare(unsigned char* base, bool enabled) {
 
 void stats(unsigned long long* out) {
     if (!out) return;
+    if (!image) { out[0] = out[1] = out[2] = out[3] = out[4] = 0; return; }
     out[0] = g_dda628_o1_hits.load(std::memory_order_relaxed) + tl_pending_dda628;
     out[1] = g_owner_scans.load(std::memory_order_relaxed);
     out[2] = g_dda_memo_hits.load(std::memory_order_relaxed) + tl_pending_dda_memo;
@@ -620,6 +621,7 @@ void stats(unsigned long long* out) {
 }
 
 void diag_snapshot(QevDiagSnapshot& out) noexcept {
+    if (!image) { out = {}; return; }
     out.on_0918e00_calls = g_diag_0918_calls.load(std::memory_order_relaxed);
     out.on_0918e00_qpc_total = g_diag_0918_qpc_total.load(std::memory_order_relaxed);
     out.on_0918e00_qpc_max = g_diag_0918_qpc_max.load(std::memory_order_relaxed);

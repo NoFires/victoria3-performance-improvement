@@ -91,10 +91,12 @@ namespace v3::queue_eval_fast {
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
 }
-#ifdef V3_PROFILE
 #include "../ai/mp_unlock.hpp"
 #include "../memory/join_deflate.hpp"
 #include "../ai/ship_queue_batch_fast.hpp"
+#ifndef V3_PROFILE
+#include "../diag/region_order.hpp"
+#else
 #include "../ai/updateai_commit_probe.hpp"
 bool prepare_profile(unsigned char*, unsigned);
 bool prepare_search(unsigned char*, unsigned);
@@ -122,6 +124,7 @@ using Free = void (WINAPI*)(void*, void*);
 Alloc allocate_original;
 Free free_original;
 std::atomic<bool> pool_active{};
+std::atomic<unsigned> active_extensions{};
 
 void* WINAPI allocate_task(void* owner, size_t size, unsigned alignment) {
     if (pool_active.load(std::memory_order_acquire))
@@ -241,7 +244,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     if (mode & feature::quick_wait) wait_policy = v3::wait::quick(wait_policy);
     const char* failed_module = nullptr;
     MH_STATUS hook_st = MH_OK;
-    if (!v3::session_reset::prepare(image, (mode & feature::mp_resync_guard) != 0))
+    const bool player = feature::player_paths(mode);
+    if (!v3::session_reset::prepare(image, player || (mode & feature::mp_resync_guard) != 0))
         failed_module = "prepare_mp_resync_guard";
 #ifdef V3_PROFILE
     v3::mp_unlock::init(mode, record != FALSE);
@@ -288,9 +292,20 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     if (!failed_module && !v3::supply_astar_fast::prepare(image, (mode & feature::supply_astar_fast) != 0))
         failed_module = "prepare_supply_astar_fast";
 #ifdef V3_PROFILE
-    if (!failed_module && v3::mp_unlock::enabled(v3::mp_unlock::kUnlockShipQueueBatch) &&
+    const unsigned extensions = v3::mp_unlock::mask();
+#else
+    const unsigned extensions = player ? v3::mp_unlock::kUnlockShipQueueBatch | v3::mp_unlock::kUnlockJoinCombat : 0;
+    if (!failed_module && player && !v3::join_deflate::prepare_rebuild(image))
+        failed_module = "prepare_join_rebuild";
+    if (!failed_module && player) {
+        v3::region_order::prepare(image, true);
+        if (!v3::region_order::enabled.load()) failed_module = "prepare_region_order";
+    }
+#endif
+    if (!failed_module && (extensions & v3::mp_unlock::kUnlockShipQueueBatch) &&
         !v3::ship_queue_batch_fast::prepare(image, true))
         failed_module = "prepare_ship_queue_batch_fast";
+#ifdef V3_PROFILE
     if (!failed_module && v3::mp_unlock::probe_enabled() &&
         !v3::updateai_commit_probe::prepare(image, true))
         failed_module = "prepare_updateai_commit_probe";
@@ -330,6 +345,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         log_task_fail("mh_enable_failed", mode, static_cast<int>(enable_st), error, rollback, retry);
         return FALSE;
     }
+    active_extensions.store(extensions, std::memory_order_release);
     v3::migration::activate_lookup();
     if (mode & feature::pool) pool_active.store(true, std::memory_order_release);
     return TRUE;
@@ -383,13 +399,8 @@ extern "C" __declspec(dllexport) void WINAPI V3ExtraStats(unsigned long long* ou
 
 extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, size_t cap, BOOL reset_window) {
     if (!buf || !cap) return 0;
-    unsigned unlock = 0;
-    bool ship_hook = false;
-#ifdef V3_PROFILE
-    // The runtime publishes this summary only after MH_EnableHook succeeds.
-    unlock = v3::mp_unlock::mask();
-    ship_hook = v3::mp_unlock::enabled(v3::mp_unlock::kUnlockShipQueueBatch);
-#endif
+    const auto unlock = active_extensions.load(std::memory_order_acquire);
+    const bool ship_hook = (unlock & v3::mp_unlock::kUnlockShipQueueBatch) != 0;
     int wrote = std::snprintf(buf, cap, "[diag_mp_unlock] mask=0x%x ship_hook=%u\n",
                               unlock, static_cast<unsigned>(ship_hook));
     if (wrote < 0 || static_cast<size_t>(wrote) >= cap) {
@@ -397,8 +408,7 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
         return 0;
     }
     size_t n = static_cast<size_t>(wrote);
-#ifdef V3_PROFILE
-    if (v3::mp_unlock::enabled(v3::mp_unlock::kUnlockJoinCombat)) {
+    if (unlock & v3::mp_unlock::kUnlockJoinCombat) {
         unsigned long long counts[4]{};
         v3::join_deflate::combat_stats(counts);
         wrote = std::snprintf(buf + n, cap - n, "[diag_join_combat] main=%llu other=%llu fallback=%llu cold=%llu\n",
@@ -410,22 +420,31 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
         n += static_cast<size_t>(wrote);
     }
     if (ship_hook) {
-        unsigned long long sq_stats[3]{}, sq_time[2]{}, sq_pass[2]{};
+        unsigned long long sq_stats[3]{}, sq_pass[2]{};
         v3::ship_queue_batch_fast::stats(sq_stats);
-        v3::ship_queue_batch_fast::timing_stats(sq_time);
         v3::ship_queue_batch_fast::pass_stats(sq_pass);
+#ifdef V3_PROFILE
+        unsigned long long sq_time[2]{};
+        v3::ship_queue_batch_fast::timing_stats(sq_time);
         wrote = std::snprintf(
             buf + n, cap - n,
             "[ship_queue_batch] hits=%llu misses=%llu fallbacks=%llu d51800_ms=%.3f scalar_ms=%.3f queue_passes=%llu prefix_items=%llu\n",
             sq_stats[0], sq_stats[1], sq_stats[2],
             static_cast<double>(sq_time[0]) / 1000.0,
             static_cast<double>(sq_time[1]) / 1000.0, sq_pass[0], sq_pass[1]);
+#else
+        wrote = std::snprintf(buf + n, cap - n,
+            "[ship_queue_batch] hits=%llu misses=%llu fallbacks=%llu queue_passes=%llu prefix_items=%llu\n",
+            sq_stats[0], sq_stats[1], sq_stats[2], sq_pass[0], sq_pass[1]);
+#endif
         if (wrote < 0 || static_cast<size_t>(wrote) >= cap - n) {
             buf[n] = '\0';
             return n;
         }
         n += static_cast<size_t>(wrote);
     }
+#ifndef V3_PROFILE
+    if (unlock) n += v3::region_order::summary(buf + n, cap - n);
 #endif
     n += v3::mp_gui_diag::format_summary(buf + n, cap - n, reset_window != FALSE);
 #ifdef V3_PROFILE

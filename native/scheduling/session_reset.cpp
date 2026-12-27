@@ -25,16 +25,14 @@ LoadFn orig_load = nullptr;
 CommandFn orig_resync = nullptr;
 CommandFn orig_hotjoin = nullptr;
 
-void reset_all_caches([[maybe_unused]] Reset why) noexcept {
-    [[maybe_unused]] const auto gen = g_session_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
-#ifdef V3_PROFILE
+void reset_all_caches(Reset why) noexcept {
+    const auto gen = g_session_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
     if (gen <= max_recorded_gen) {
         // One atomic sample: generation (24), thread ID (32, never logged), reason (8).
         const auto event = (gen << 40) | (std::uint64_t{GetCurrentThreadId()} << 8) |
                            static_cast<unsigned char>(why);
         history[gen % history_size].store(event, std::memory_order_release);
     }
-#endif
     pop_set_fast::reset_session();
     supply_astar_fast::reset_session();
     state_trades_fast::reset_session();
@@ -94,13 +92,11 @@ void WINAPI on_resync(void* cmd) {
 }
 
 void WINAPI on_hotjoin(void* cmd) {
-#ifdef V3_PROFILE
     // Count the whole transition, including both cache resets and exceptional unwinding.
     struct Active {
         Active() { active_hotjoins.fetch_add(1, std::memory_order_acq_rel); }
         ~Active() { active_hotjoins.fetch_sub(1, std::memory_order_acq_rel); }
     } active;
-#endif
     Transition guard(Reset::hotjoin);
     orig_hotjoin(cmd);
     guard.end = Reset::joined;

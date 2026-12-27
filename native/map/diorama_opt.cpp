@@ -32,6 +32,7 @@ thread_local const unsigned char* cur_fow = nullptr;
 thread_local NavalSideCache naval_cache{};
 thread_local uint64_t tl_session = 1;
 thread_local UiLogic tl_owner{};
+thread_local const unsigned char* tl_map = nullptr;
 
 std::atomic<unsigned long long> naval_cam_skips{};
 std::atomic<unsigned long long> naval_fow_skips{};
@@ -93,13 +94,16 @@ bool live_frame() noexcept {
 
 void WINAPI on_map_update(unsigned char* map, void* view, float dt) {
     if (in_map_update || !map) {
+        // A nested map can retire the outer camera and FOW even without a session reset.
+        tl_owner = {};
         orig_map(map, view, dt);
         return;
     }
     const auto owner = map_owner();
-    if (session_reset::changed(tl_session) || tl_owner != owner) {
+    if (session_reset::changed(tl_session) || tl_owner != owner || tl_map != map) {
         naval_cache.clear();
         tl_owner = owner;
+        tl_map = map;
     }
     if (!owner.logic) return orig_map(map, view, dt);
     MapFrameGuard guard(map);

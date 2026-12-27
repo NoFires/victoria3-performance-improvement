@@ -45,13 +45,7 @@ if ($TaskTiming) {
     Build-Target native/ai/updateai_commit_probe_test.cpp @traceFlags -o .local/updateai_commit_probe_test.exe
     & .local\updateai_commit_probe_test.exe
     if ($LASTEXITCODE -ne 0) { throw "UpdateAI commit probe test failed" }
-    Build-Target native/memory/combat_join_test.cpp @traceFlags -o .local/combat_join_test.exe
-    & .local\combat_join_test.exe
-    if ($LASTEXITCODE -ne 0) { throw "Combat join test failed" }
     Build-Target native/diag/formation_trace_test.cpp @traceFlags -I "$mh\include" -o .local/formation_trace_test.exe
-    Build-Target native/diag/region_order_test.cpp @traceFlags -I "$mh\include" -o .local/region_order_test.exe
-    & .local\region_order_test.exe
-    if ($LASTEXITCODE -ne 0) { throw "Region order test failed" }
     $originalTrace = $env:V3PERF_FORMATION_TRACE
     try {
         $env:V3PERF_FORMATION_TRACE = (New-Item -ItemType Directory -Path ".local\formation-$([guid]::NewGuid().ToString('N'))").FullName
@@ -65,13 +59,22 @@ if ($TaskTiming) {
                      'native/profiling/calls.cpp', 'native/profiling/stages.cpp',
                      'native/profiling/ai.cpp', 'native/profiling/opt_probe.cpp',
                      'native/profiling/wall_profile.cpp',
-                     'native/ai/updateai_commit_probe.cpp', 'native/ai/ship_queue_batch_fast.cpp',
-                     'native/scheduling/join_transfer.cpp', 'native/memory/join_deflate.cpp', '-lcrypt32')
+                     'native/ai/updateai_commit_probe.cpp', 'native/scheduling/join_transfer.cpp', '-lcrypt32')
+} else {
+    Build-Target native/memory/join_rebuild_test.cpp -I "$mh\include" -o .local/join_rebuild_test.exe
+    & .local\join_rebuild_test.exe
+    if ($LASTEXITCODE -ne 0) { throw "Join rebuild test failed" }
 }
+Build-Target native/memory/combat_join_test.cpp @traceFlags -o .local/combat_join_test.exe
+& .local\combat_join_test.exe
+if ($LASTEXITCODE -ne 0) { throw "Combat join test failed" }
+Build-Target native/diag/region_order_test.cpp @traceFlags -I "$mh\include" -o .local/region_order_test.exe
+& .local\region_order_test.exe
+if ($LASTEXITCODE -ne 0) { throw "Region order test failed" }
 Build-Target native/scheduling/session_reset_test.cpp native/scheduling/session_reset.cpp @traceFlags -I "$mh\include" -o .local/session_reset_test.exe
 & .local\session_reset_test.exe
 if ($LASTEXITCODE -ne 0) { throw "Session reset test failed" }
-Build-Target -shared native/scheduling/tasks.cpp native/scheduling/session_reset.cpp native/scheduling/pace.cpp native/diag/mp_gui_diag.cpp native/map/diorama_opt.cpp native/map/marker_diff.cpp native/gui/military_cache.cpp native/gui/gui_update_fast.cpp native/population/parallel.cpp native/population/migration.cpp native/population/migration_commit.cpp native/population/cnpm_fast.cpp native/population/pop_fast.cpp native/population/pop_set_fast.cpp native/economy/state_trades_fast.cpp native/economy/market_delta_fast.cpp native/economy/queue_eval_fast.cpp native/memory/save_capacity.cpp native/ai/fast_paths.cpp native/ai/astar_fast.cpp native/ai/supply_astar_fast.cpp @traceFlags @traceSource -I "$mh\include" .local/memory.a .local/buffer.o .local/hook.o .local/trampoline.o .local/hde64.o -luser32 '-Wl,--out-implib,.local/tasks.a' -o "$out\V3TaskQueue.dll"
+Build-Target -shared native/scheduling/tasks.cpp native/scheduling/session_reset.cpp native/scheduling/pace.cpp native/diag/mp_gui_diag.cpp native/map/diorama_opt.cpp native/map/marker_diff.cpp native/gui/military_cache.cpp native/gui/gui_update_fast.cpp native/population/parallel.cpp native/population/migration.cpp native/population/migration_commit.cpp native/population/cnpm_fast.cpp native/population/pop_fast.cpp native/population/pop_set_fast.cpp native/economy/state_trades_fast.cpp native/economy/market_delta_fast.cpp native/economy/queue_eval_fast.cpp native/memory/save_capacity.cpp native/ai/fast_paths.cpp native/ai/astar_fast.cpp native/ai/supply_astar_fast.cpp native/ai/ship_queue_batch_fast.cpp native/memory/join_deflate.cpp @traceFlags @traceSource -I "$mh\include" .local/memory.a .local/buffer.o .local/hook.o .local/trampoline.o .local/hde64.o -luser32 '-Wl,--out-implib,.local/tasks.a' -o "$out\V3TaskQueue.dll"
 # Keep both notices in the launcher, including on an incremental rebuild.
 & "$toolchain\windres.exe" -I . -i native/licenses.rc -O coff -o .local/licenses.o
 if ($LASTEXITCODE -ne 0) { throw "License resource compilation failed" }

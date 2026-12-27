@@ -30,7 +30,7 @@ inline constexpr std::uint32_t kUnlockSupplyPartA = 1u << 2;  // bit 58 on_cbe06
 inline constexpr std::uint32_t kUnlockSupplyPartB = 1u << 3;  // bit 58 on_cc14c0 + EpochStatePassCache
 inline constexpr std::uint32_t kUnlockMarketDelta = 1u << 4;  // bit 55 market_delta_fast
 inline constexpr std::uint32_t kUnlockShipQueueBatch = 1u << 5; // bit 61 queue_eval_fast
-inline constexpr std::uint32_t kUnlockJoinCombat = 1u << 6; // standalone host rebuild, bits 62 and 63
+inline constexpr std::uint32_t kUnlockJoinCombat = 1u << 6; // host rebuild, bits 62 and 63
 inline constexpr std::uint32_t kUnlockValidMask =
     kUnlockDiplomacy | kUnlockAstar | kUnlockSupplyPartA |
     kUnlockSupplyPartB | kUnlockMarketDelta | kUnlockShipQueueBatch | kUnlockJoinCombat;
@@ -402,7 +402,12 @@ inline void init(std::uint64_t mode, bool has_trace) noexcept {
     if (mode & feature::supply_astar_fast) allowed |= kUnlockSupplyPartA | kUnlockSupplyPartB;
     if (mode & feature::market_delta_fast) allowed |= kUnlockMarketDelta;
     if (mode & feature::queue_eval_fast) allowed |= kUnlockShipQueueBatch;
-    if (raw == kUnlockJoinCombat && (mode & feature::mp_join_fast)) allowed |= kUnlockJoinCombat;
+    // The combined experiment is confined to the paired VC mode. No other mixed join bits.
+    constexpr auto paired = feature::smart_pace | feature::queue_eval_fast |
+                            feature::mp_resync_guard | feature::mp_join_fast;
+    if ((raw == kUnlockJoinCombat && (mode & feature::mp_join_fast)) ||
+        (raw == (kUnlockJoinCombat | kUnlockShipQueueBatch) && mode == paired))
+        allowed |= kUnlockJoinCombat;
     if ((raw & allowed) != raw) return;
     g_mp_unlock_mask.store(static_cast<std::uint32_t>(raw), std::memory_order_release);
 }

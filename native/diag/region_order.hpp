@@ -1,15 +1,34 @@
 #pragma once
+#include <windows.h>
+#include <MinHook.h>
+#include <cstdio>
+#include <cstring>
+#include "../scheduling/pace.hpp"
+#include "../scheduling/session_reset.hpp"
 #ifdef V3_PROFILE
 #include "formation_trace.hpp"
-#include "../scheduling/pace.hpp"
+#endif
 
 namespace v3::region_order {
-using formation_trace::read;
+template<class T> inline T read(const void* p, unsigned offset) noexcept {
+    T value;
+    std::memcpy(&value, static_cast<const unsigned char*>(p) + offset, sizeof(value));
+    return value;
+}
+
+constexpr bool valid_role(unsigned role) noexcept {
+#ifdef V3_PROFILE
+    return role == 1 || role == 2;
+#else
+    return role <= 2;
+#endif
+}
+
 using Advance = std::uintptr_t (WINAPI*)(void*, void*);
 inline Advance original{};
 inline const unsigned char* image{};
 inline constexpr unsigned rva = 0x14867b0;
-inline constexpr formation_trace::Signature sites[] = {
+inline constexpr session_reset::Signature sites[] = {
     {rva, "\x48\x8b\xc4\x48\x89\x50\x10\x55\x53\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\xa8\xe8\xfd"},
     {0x1478903, "\xe8\xa8\xde\x00\x00\x90\x88\x1d\xbe\x7f\x7c\x04\x48\x83\x3d\x01\x84\x7f\x04\x00\x74\x2f\x48\x8b"},
     {0x1486d68, "\xe8\x93\x93\xff\xff\xc5\xfb\x10\x74\x24\x48\x80\x7c\x24\x50\x00\x75\x2a\x48\x8d\x8d\x38\x02\x00"},
@@ -40,6 +59,7 @@ inline int insert_tail(const void** data, int n, int capacity) noexcept {
     return pos;
 }
 
+#ifdef V3_PROFILE
 // One immutable row per item in a completed batch. Original order is row order,
 // resulting order is replayed by inserting key at index. No pointers or names.
 struct Event {
@@ -82,9 +102,10 @@ inline void flush() noexcept {
     }
     flushing.clear(std::memory_order_release);
 }
+#endif
 
 inline const unsigned char* running_logic(unsigned role) noexcept {
-    if ((role != 1 && role != 2) || !__atomic_load_n(image + 0x5c9d6db, __ATOMIC_ACQUIRE) ||
+    if (!valid_role(role) || !__atomic_load_n(image + 0x5c9d6db, __ATOMIC_ACQUIRE) ||
         session_reset::active_hotjoins.load(std::memory_order_acquire)) return nullptr;
     const auto* app = read<const unsigned char*>(image, 0x5c70d70);
     if (!app || __atomic_load_n(reinterpret_cast<const int*>(image + 0x54658c8), __ATOMIC_ACQUIRE) != 2)
@@ -121,19 +142,25 @@ inline void finish(const unsigned char* logic, unsigned role, std::uint64_t gen)
     if (!data || n < 0 || n > limit || n > capacity) { ++rejected; return; }
 
     const void* sorted[limit];
+#ifdef V3_PROFILE
     unsigned char positions[limit];
+#endif
     std::memcpy(sorted, data, n*sizeof(*data));
     unsigned shifts = 0;
     for (int i = 0; i < n; ++i) {
         const int index = insert_tail(sorted, i+1, limit);
         if (index < 0) { ++rejected; return; }
+#ifdef V3_PROFILE
         positions[i] = static_cast<unsigned char>(index);
+#endif
         shifts += index != i;
     }
+#ifdef V3_PROFILE
     const auto hour = read<unsigned>(logic, 8);
     for (int i = 0; i < n; ++i)
         record({gen, hour, role, unsigned(i+1), positions[i],
                 read<int>(data[i], 0x10), read<unsigned>(data[i], 0x14)});
+#endif
     if (shifts) std::memcpy(data, sorted, n*sizeof(*data));
     ++batches;
     added += unsigned(n);
@@ -145,7 +172,7 @@ inline std::uintptr_t dispatch(void* self, void* date, const void* caller) {
     if (!enabled.load(std::memory_order_acquire) || !logic || date != logic+8 || caller != image+0x1478908)
         return original(self, date);
     const auto role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
-    if (role != 1 && role != 2) return original(self, date);
+    if (!valid_role(role)) return original(self, date);
     const auto start_busy = busy.load();
     const auto depth = entrants.fetch_add(1);
     struct Guard { ~Guard() { --entrants; } } guard;
@@ -167,15 +194,25 @@ inline std::uintptr_t WINAPI on_advance(void* self, void* date) {
 }
 
 inline void prepare(unsigned char* base, bool m2) noexcept {
+    if (!base || !m2) return;
+#ifdef V3_PROFILE
     wchar_t mode[2]{};
-    if (!base || !m2 || GetEnvironmentVariableW(L"V3PERF_REGION_ORDER", mode, 2) != 1 ||
+    if (GetEnvironmentVariableW(L"V3PERF_REGION_ORDER", mode, 2) != 1 ||
         mode[0] != L'1') return;
+#endif
     for (const auto& site : sites)
         if (std::memcmp(base + site.rva, site.bytes, 24)) { ++failed; return; }
-    if (MH_CreateHook(base+rva, reinterpret_cast<void*>(on_advance), reinterpret_cast<void**>(&original)) != MH_OK) {
+    void* trampoline{};
+    if (MH_CreateHook(base+rva, reinterpret_cast<void*>(on_advance), &trampoline) != MH_OK) {
         ++failed;
         return;
     }
+    if (!trampoline) {
+        MH_RemoveHook(base+rva);
+        ++failed;
+        return;
+    }
+    original = reinterpret_cast<Advance>(trampoline);
     image = base;
     enabled.store(1, std::memory_order_release);
 }
@@ -183,14 +220,18 @@ inline void prepare(unsigned char* base, bool m2) noexcept {
 inline std::size_t summary(char* buf, std::size_t cap) noexcept {
     if (!buf || !cap || (!enabled.load() && !failed.load())) return 0;
     const auto error = GetLastError();
+#ifdef V3_PROFILE
     flush();
+    const unsigned saved_count = saved.load();
+#else
+    constexpr unsigned saved_count = 0;
+#endif
     const int n = std::snprintf(buf, cap,
         "[diag_region_order] enabled=%u added=%u moved=%u rejected=%u unowned=%u saved=%u failed=%u "
         "ticks=%u batches=%u blocked=%u busy=%u\n",
-        enabled.load(), added.load(), moved.load(), rejected.load(), unowned.load(), saved.load(), failed.load(),
+        enabled.load(), added.load(), moved.load(), rejected.load(), unowned.load(), saved_count, failed.load(),
         ticks.load(), batches.load(), blocked.load(), busy.load());
     SetLastError(error);
     return n > 0 && static_cast<std::size_t>(n) < cap ? static_cast<std::size_t>(n) : 0;
 }
 } // namespace v3::region_order
-#endif

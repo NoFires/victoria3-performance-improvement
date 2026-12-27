@@ -49,9 +49,10 @@ T load(const unsigned char* p) noexcept {
 
 Session session() noexcept {
     const std::uint8_t role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
-    bool allowed = role == 0;
 #ifdef V3_PROFILE
-    allowed = allowed || mp_unlock::enabled_for_role(mp_unlock::kUnlockShipQueueBatch, role);
+    const bool allowed = role == 0 || mp_unlock::enabled_for_role(mp_unlock::kUnlockShipQueueBatch, role);
+#else
+    const bool allowed = player_role(role);
 #endif
     const auto* app = load<const unsigned char*>(image + 0x5c70d70);
     const auto* flags = app ? load<const unsigned char*>(app + 0x670) : nullptr;
@@ -266,13 +267,13 @@ void stats(unsigned long long* out) noexcept {
     out[2] = fallbacks.load(std::memory_order_relaxed);
 }
 
-#ifdef V3_PROFILE
 void pass_stats(unsigned long long* out) noexcept {
     if (!out) return;
     out[0] = fast_count.load(std::memory_order_relaxed);
     out[1] = prefix_count.load(std::memory_order_relaxed);
 }
 
+#ifdef V3_PROFILE
 void timing_stats(unsigned long long* out) noexcept {
     if (!out) return;
     out[0] = refresh_us.load(std::memory_order_relaxed);
