@@ -551,9 +551,10 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
         except psutil.NoSuchProcess:
             pass
         exit_code = game.wait()
-        meta['session_active'] = session_evidence(snapshot, game.pid)
         if exit_code != 0:
+            # Preserve the exit code even if the session log cannot be read.
             record_exit(folder, meta, history, exit_code)
+        meta['session_active'] = session_evidence(snapshot, game.pid)
         if meta['mods_sha256'] != mod_digest(content):
             (folder / 'mods-changed.txt').write_text('Content changed during measurement.')
             raise RuntimeError('测试期间 Mod 文件有变动')

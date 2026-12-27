@@ -35,6 +35,7 @@ def make_run(folder, tuned):
     for name in ('input_content.json', 'content_load.json'):
         (folder / name).write_text('{"enabledMods":[{"path":"mod/12345"}]}')
     (folder / 'logs/debug.log').write_text('gfx_dx11_master_context.cpp Selected adapter:\n'
+                                           '[virtualfilesystem_physfs.cpp:460]: Mounted Data: <install>/game\n'
                                            'Spawning 4 simulation worker threads\nDLC:\nExample DLC|dlc/one.dlc\nMod:\n'
                                            'Example mod|1.0\nQuit: Quit from inside game\n')
     ticks = ['0,Changing game speed to: 4']
@@ -155,6 +156,82 @@ class CustomComparisonTest(unittest.TestCase):
         log.write_text(log.read_text().replace('Example mod', 'Another mod'))
         with self.assertRaisesRegex(ValueError, 'Mod load differs'):
             compare.compare(self.base, self.tuned)
+
+    def test_missing_dlc_records_on_both_sides(self):
+        for folder in (self.base, self.tuned):
+            log = folder / 'logs/debug.log'
+            section = 'DLC:\nExample DLC|dlc/one.dlc\n'
+            text = log.read_text()
+            self.assertIn(section, text)
+            log.write_text(text.replace(section, ''))
+        with self.assertRaisesRegex(ValueError, 'DLC'):
+            compare.compare(self.base, self.tuned)
+
+    def test_explicit_empty_dlc_list_is_not_a_missing_section(self):
+        for folder in (self.base, self.tuned):
+            log = folder / 'logs/debug.log'
+            text = log.read_text().replace('Example DLC|dlc/one.dlc\n', '')
+            log.write_text(text.replace('DLC:\n', '[12:30:00][jominiapplication.cpp:698]: DLC:\n'))
+        result = compare.compare(self.base, self.tuned)
+        self.assertEqual(result['tuned']['dlc'], [])
+        self.assertEqual(result['tuned']['mounted_dlc'], [])
+
+    def test_truncated_duplicate_and_malformed_dlc_sections(self):
+        log = self.base / 'logs/debug.log'
+        original = log.read_text()
+        row = 'Example DLC|dlc/one.dlc\n'
+        section = 'DLC:\n' + row + 'Mod:\n'
+        self.assertIn(section, original)
+        for broken in ('DLC:\n' + row, 'DLC:\nDLC:\nMod:\n', section + section,
+                       'DLC:\n' + row * 2 + 'Mod:\n', 'DLC:\nExample|dlc/broken\nMod:\n',
+                       'DLC:\nExample|dlc/../one.dlc\nMod:\n', 'DLC:\n\nMod:\n',
+                       'Mod:\nDLC:\n', 'DLC:\n' + row + 'partial\nMod:\n'):
+            with self.subTest(broken=broken), self.assertRaisesRegex(ValueError, 'DLC'):
+                log.write_text(original.replace(section, broken))
+                compare.inspect_run(self.base)
+
+    def test_do_not_join_partial_dlc_sections_across_debug_files(self):
+        logs = self.base / 'logs'
+        log = logs / 'debug.log'
+        part, start, tail = log.read_text().partition('Mod:\n')
+        self.assertTrue(start)
+        log.write_text(part)
+        (logs / 'debug.1.log').write_text(start + tail)
+        with self.assertRaisesRegex(ValueError, 'DLC'):
+            compare.inspect_run(self.base)
+
+    def test_compare_real_mounts_separately_from_inventory(self):
+        record = '[virtualfilesystem_physfs.cpp:460]: Mounted Data: '
+        for folder in (self.base, self.tuned):
+            log = folder / 'logs/debug.log'
+            text = log.read_text().replace('dlc/one.dlc', 'dlc/pack/one.dlc')
+            log.write_text(text + 'Unrelated|dlc/ignored.dlc\n' + record + '<mod>/dlc/other\n'
+                           + 'noise|' + record + '<install>/game/dlc/pack\n')
+        log = self.base / 'logs/debug.log'
+        log.write_text(log.read_text() + record + '<install>/game/dlc/pack\n')
+        with self.assertRaisesRegex(ValueError, 'DLC'):
+            compare.compare(self.base, self.tuned)
+        log = self.tuned / 'logs/debug.log'
+        log.write_text(log.read_text() + '[08:00:00]' + record + '<install>\\GAME\\dlc\\Pack\\\n')
+        result = compare.compare(self.base, self.tuned)
+        self.assertEqual(result['tuned']['mounted_dlc'], ['pack'])
+        self.assertEqual(result['tuned']['dlc'], ['dlc/pack/one.dlc'])
+        log.write_text(log.read_text() + record + '<install>/game/dlc/pack\n')
+        with self.assertRaisesRegex(ValueError, 'DLC'):
+            compare.inspect_run(self.tuned)
+
+    def test_unverified_mount_logs(self):
+        log = self.base / 'logs/debug.log'
+        original = log.read_text()
+        record = '[virtualfilesystem_physfs.cpp:460]: Mounted Data: <install>/game'
+        self.assertIn(record, original)
+        for bad in ('', record + '\n' + record,
+                    record + '\n[dlc.cpp:51]: Could not find item in store backend.',
+                    record + '\n' + record + '/dlc/', record + '\n' + record.partition('<')[0],
+                    record + '\n' + record + '/dlc/unlisted'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'DLC'):
+                log.write_text(original.replace(record, bad))
+                compare.inspect_run(self.base)
 
     def test_dlc_is_not_a_mod(self):
         log = self.tuned / 'logs/debug.log'

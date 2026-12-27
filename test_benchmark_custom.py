@@ -16,7 +16,7 @@ import v3
 class CustomRun(unittest.TestCase):
     def test_settings_and_save_isolated(self):
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
+            root = Path(temp).resolve()
             dest = root / 'run'
             root = root / 'source'
             mod = root / 'mod/Example'
@@ -120,6 +120,43 @@ class CustomRun(unittest.TestCase):
                         benchmark.replay('base', save=source, user_dir=user, game_dir=exe)
                 self.assertTrue((local / 'custom-cache/shadercache').is_dir())
                 self.assertFalse((local / 'benchmark.lock').exists())
+
+    def test_failed_game_preserves_exit_and_rotation_before_session_lookup(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            folder = root / 'run'
+            (folder / 'logs').mkdir(parents=True)
+            fixture = root / 'cache'
+            fixture.mkdir()
+            exe = root / 'victoria3.exe'
+            exe.write_bytes(b'placeholder')
+            meta = dict(until='1902.7.2', visible=False, custom_save=True)
+
+            def fake_launch(path, *, test_args, **kwargs):
+                game = Mock(pid=7, args=[str(path), *test_args])
+                game.cmdline.return_value = game.args
+                game.wait.return_value = game.poll.return_value = 12
+                return game
+
+            def fake_collect(game, dest, history, *, timeout):
+                (dest / 'logs/error.1.log').write_text('before\n')
+                history.poll()
+                (dest / 'logs/error.log').write_text('failed\n')
+
+            with (patch('benchmark.launch', side_effect=fake_launch),
+                  patch('benchmark.collect', side_effect=fake_collect),
+                  patch('benchmark.session_evidence', side_effect=OSError('locked')),
+                  patch('builtins.print'), self.assertRaisesRegex(RuntimeError, '异常退出')):
+                benchmark.run_game(folder, exe, fixture, {}, meta, False, False, False)
+
+            evidence = json.loads((folder / 'run.json').read_text())
+            self.assertEqual(evidence['exit_code'], 12)
+            self.assertEqual(evidence['error_log_sha256'], [])
+            failed = compare.read_errors(folder, evidence['failed_error_log_sha256'])
+            self.assertEqual(failed, {'before': 1, 'failed': 1})
+            with self.assertRaisesRegex(ValueError, 'exit cleanly'):
+                compare.inspect_run(folder)
+            self.assertTrue((fixture / 'shadercache').is_dir())
 
     def test_intervals_and_conflicts(self):
         self.assertEqual(benchmark.custom_plan(dt.datetime(1907, 12, 30))[1:],

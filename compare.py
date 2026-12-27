@@ -282,6 +282,43 @@ def custom_window(folder, meta):
     return date.year, date.month, start, checkpoint, until
 
 
+def custom_dlc(debug):
+    """Keep the declared inventory separate from the VFS mounts in this run."""
+    # 1.15.3 prefixes the DLC heading with the application log source.
+    # Only a directly following Mod heading closes the list, even when empty.
+    headers = list(re.finditer(r'^(?:\[\d\d:\d\d:\d\d\]\[jominiapplication\.cpp:\d+\]: )?DLC:[ \t]*$',
+                               debug, re.M))
+    ends = list(re.finditer(r'^Mod:[ \t]*$', debug, re.M))
+    if len(headers) != 1 or len(ends) != 1 or headers[0].end() >= ends[0].start():
+        raise ValueError('Missing or ambiguous DLC section in debug log')
+    inventory = []
+    for line in debug[headers[0].end() + 1:ends[0].start()].splitlines():
+        name, _, path = line.partition('|')
+        path = path.replace('\\', '/')
+        if (not name.strip() or not re.fullmatch(r'dlc/(?:[^/|]+/)*[^/|]+\.dlc', path, re.I)
+                or any(part in ('.', '..') for part in path.split('/'))):
+            raise ValueError('Incomplete or invalid DLC entry in debug log')
+        inventory.append(path)
+    if len({path.casefold() for path in inventory}) != len(inventory):
+        raise ValueError('Duplicate DLC entry in debug log')
+
+    if re.search(r'\[dlc\.cpp:\d+\]: Could not find item in store backend\.', debug):
+        raise ValueError('DLC store lookup failed')
+    roots = re.findall(r'^(?:\[\d\d:\d\d:\d\d\])?\[virtualfilesystem_physfs\.cpp:\d+\]: Mounted Data:(.*)$',
+                       debug, re.M)
+    roots = [path.strip().replace('\\', '/').rstrip('/').casefold() for path in roots]
+    games = [path for path in roots if path.endswith('/game')]
+    if len(games) != 1 or '' in roots or games[0] + '/dlc' in roots:
+        raise ValueError('Missing or ambiguous game mount for DLC verification')
+    # Ignore similarly named folders in unrelated mod and user directories.
+    prefix = games[0] + '/dlc/'
+    mounted = [path[len(prefix):] for path in roots if path.startswith(prefix)]
+    declared = {path.casefold().split('/')[1] for path in inventory if path.count('/') >= 2}
+    if len(set(mounted)) != len(mounted) or not set(mounted) <= declared:
+        raise ValueError('Duplicate or undeclared DLC mount')
+    return inventory, sorted(mounted)
+
+
 def custom_mods(folder, debug):
     # Compare the archived playset to the one used in the run. Do not consult live
     # mod directories, which can change after collection and may not be available.
@@ -327,8 +364,11 @@ def inspect_run(folder, meta=None):
             digest(folder / 'save games/input.v3') != expected or
             f'-run_until={until}' not in meta['command']):
         raise ValueError('Unexpected game build or input')
-    debug = '\n'.join(p.read_text('utf8', errors='replace') for p in (folder / 'logs').glob('debug*.log'))
+    # Do not stitch a partial DLC section to a Mod heading from another file.
+    separator = '\n\n' if custom else '\n'
+    debug = separator.join(p.read_text('utf8', errors='replace') for p in (folder / 'logs').glob('debug*.log'))
     if custom:
+        inventory, mounted = custom_dlc(debug)
         mods = custom_mods(folder, debug)
     elif year == 1878:
         mods = re.findall(r'^(' + re.escape(VC1878_MOD_NAME) + r')\|(.+)$', debug, re.M)
@@ -349,7 +389,7 @@ def inspect_run(folder, meta=None):
     errors = read_errors(folder, meta.get('error_log_sha256'))
     stats = measure(folder, start, days=days)
     if custom:
-        stats['dlc'] = re.findall(r'^[^|\r\n]+\|([^\r\n]+\.dlc)$', debug, re.M)
+        stats.update(dlc=inventory, mounted_dlc=mounted)
     if 'gfx_vk_master_context.cpp' in debug and 'Selected device:' in debug:
         stats['renderer'] = 'Vulkan'
     elif 'gfx_dx11_master_context.cpp' in debug and 'Selected adapter:' in debug:
@@ -385,7 +425,7 @@ def compare(base, candidate):
         raise ValueError('Different or unverified graphics backends')
     if a['mods'] != b['mods'] or (base / 'content_load.json').read_bytes() != (candidate / 'content_load.json').read_bytes():
         raise ValueError('Mod load differs')
-    if a.get('dlc') != b.get('dlc'):
+    if a.get('dlc') != b.get('dlc') or a.get('mounted_dlc') != b.get('mounted_dlc'):
         raise ValueError('DLC load differs')
     if 'max_ideal_cores' in a or 'max_ideal_cores' not in b:
         raise ValueError('Expected baseline then tuned run')
