@@ -425,6 +425,9 @@ bool prepare(unsigned char* base, bool enabled) {
 unsigned long long schedule_skips() noexcept {
     return sorted_skips.load(std::memory_order_relaxed);
 }
+unsigned long long schedule_reuses() noexcept {
+    return order_reuses.load(std::memory_order_relaxed);
+}
 #endif
 
 void stats(unsigned long long* out) {

@@ -437,7 +437,8 @@ inline bool eval_c89450_fast(std::int64_t* out,
                              const unsigned char* maps,
                              const unsigned char* goods_mgr,
                              void* breakdown_out,
-                             const NativeC89450& native) noexcept {
+                             const NativeC89450& native,
+                             [[maybe_unused]] bool* skipped_unit_scale = nullptr) noexcept {
     if (!out || !good || !state_or_tc || !maps || !goods_mgr || !breakdown_out ||
         !native.calc_need_delta || !native.init_price_calc ||
         !native.apply_orders || !native.finalize_price) {
@@ -516,6 +517,15 @@ inline bool eval_c89450_fast(std::int64_t* out,
     std::int64_t tmp_price = 0;
     std::int64_t* const price_ptr = native.finalize_price(price_calc_buf, &tmp_price);
     const std::int64_t price_val = price_ptr ? *price_ptr : tmp_price;
+#ifdef V3_PROFILE
+    // Multiplication by fixed-point one is exact even in the split path: the remainder
+    // is zero or its product with 100000 is at most 99999 * 100000.
+    if (skipped_unit_scale) {
+        *skipped_unit_scale = true;
+        *out = price_val;
+        return true;
+    }
+#endif
     *out = fixed_mul_100k(price_val, kFixedScale);
     return true;
 }

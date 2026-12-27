@@ -338,6 +338,7 @@ void test_fixed_math() {
                 break;
         }
         assert(fixed_mul_100k(a, b) == asm_fixed_mul(a, b));
+        assert(asm_fixed_mul(a, kFixedScale) == a);
         assert(fixed_div_100k(a, b) == asm_fixed_div(a, b));
         const auto price = static_cast<std::int16_t>(b);
         assert(price_product(a, price) == asm_fixed_mul(a, (price > 0 ? price : 1) * 100000LL));
@@ -705,6 +706,24 @@ void test_c89450_fast() {
         reinterpret_cast<const void*>(&fake_c89450::dummy_vt0),
     };
 
+    for (std::int64_t price : std::array<std::int64_t, 9>{
+             std::numeric_limits<std::int64_t>::min(), -0xb504f334LL, -0xb504f333LL,
+             -1, 0, 1, 0xb504f333LL, 0xb504f334LL, std::numeric_limits<std::int64_t>::max()}) {
+        fake_c89450::reset();
+        fake_c89450::g_fin_price = price;
+        std::int64_t out = 0;
+        bool skipped = false;
+        assert(eval_c89450_fast(&out, goods[66].raw, state_block, maps_block,
+                                mgr.raw, &dummy_obj, native, &skipped));
+        assert(out == asm_fixed_mul(price, kFixedScale));
+        assert(fake_c89450::g_calls_need == 1 && fake_c89450::g_calls_fin == 1);
+#ifdef V3_PROFILE
+        assert(skipped);
+#else
+        assert(!skipped);
+#endif
+    }
+
     // 1. Normal fast path (with good alias pointing to non-canonical copy -> resolves canonical_good!)
     {
         fake_c89450::reset();
@@ -763,8 +782,10 @@ void test_c89450_fast() {
         FakeGood bad;
         bad.init(-1, 20);
         std::int64_t out = 555LL;
+        bool skipped = false;
         assert(eval_c89450_fast(&out, bad.raw, state_block, maps_block,
-                                mgr.raw, &dummy_obj, native));
+                                mgr.raw, &dummy_obj, native, &skipped));
+        assert(!skipped);
         assert(out == 0LL);
         assert(fake_c89450::g_calls_need == 0);
 

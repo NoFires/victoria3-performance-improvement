@@ -54,6 +54,7 @@ bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
 #ifdef V3_PROFILE
 unsigned long long schedule_skips() noexcept;
+unsigned long long schedule_reuses() noexcept;
 #endif
 }
 namespace v3::state_trades_fast {
@@ -87,6 +88,9 @@ std::size_t pool_summary(char*, std::size_t);
 namespace v3::market_delta_fast {
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
+#ifdef V3_PROFILE
+unsigned long long schedule_changes() noexcept;
+#endif
 }
 namespace v3::supply_astar_fast {
 bool ensure_updateai_scope(unsigned char*);
@@ -462,8 +466,10 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
         unsigned long long search[3]{};
         search_stats(search);
         wrote = std::snprintf(buf + n, cap - n,
-            "[diag_schedule] range_changes=%llu sorted_skips=%llu empty_retries=%llu\n",
-            v3::growth::schedule_changes(), v3::migration_commit::schedule_skips(), search[0]);
+            "[diag_schedule] range_changes=%llu sorted_skips=%llu empty_retries=%llu "
+            "order_reuses=%llu direct_prices=%llu\n",
+            v3::growth::schedule_changes(), v3::migration_commit::schedule_skips(), search[0],
+            v3::migration_commit::schedule_reuses(), v3::market_delta_fast::schedule_changes());
         if (wrote < 0 || static_cast<size_t>(wrote) >= cap - n) {
             buf[n] = '\0';
             return n;

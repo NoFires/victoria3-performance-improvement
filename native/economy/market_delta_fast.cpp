@@ -7,6 +7,7 @@
 #include <cstring>
 #include "market_delta_fast.hpp"
 #include "../ai/mp_unlock.hpp"
+#include "../scheduling/features.hpp"
 
 namespace v3::market_delta_fast {
 namespace {
@@ -53,7 +54,16 @@ alignas(64) std::atomic<unsigned long long> g_fallback_c89450{0};
 
 thread_local ScratchBuf tl_scratch{};
 thread_local std::uint64_t tl_pending_10434d0 = 0;
-thread_local std::uint64_t tl_pending_c89450 = 0;
+struct PriceHits {
+    std::uint64_t total = 0;
+#ifdef V3_PROFILE
+    std::uint64_t direct = 0;
+#endif
+};
+thread_local PriceHits tl_price_hits{};
+#ifdef V3_PROFILE
+alignas(64) std::atomic<unsigned long long> direct_prices{};
+#endif
 
 template <std::size_t N>
 bool matches(const unsigned char* base, std::size_t rva, const char (&bytes)[N]) noexcept {
@@ -102,6 +112,11 @@ std::int64_t* WINAPI on_c89450(std::int64_t* out,
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
         reinterpret_cast<std::uintptr_t>(image));
     std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+    bool* direct = nullptr;
+#ifdef V3_PROFILE
+    bool skipped = false;
+    if (!mp_flag && feature::combined_schedule()) direct = &skipped;
+#endif
     if (v3::mp_unlock::enabled_for_role(v3::mp_unlock::kUnlockMarketDelta, mp_flag)) {
         mp_flag = 0;
     }
@@ -110,8 +125,11 @@ std::int64_t* WINAPI on_c89450(std::int64_t* out,
         const unsigned char* const mgr = mgr_pp ? *mgr_pp : nullptr;
         void* const breakdown_out = __atomic_load_n(
             reinterpret_cast<void* const*>(image + kRvaDummyMapPtr), __ATOMIC_RELAXED);
-        if (eval_c89450_fast(out, good, state_or_tc, maps, mgr, breakdown_out, g_native_c89450)) {
-            record_hit(g_fast_c89450, tl_pending_c89450);
+        if (eval_c89450_fast(out, good, state_or_tc, maps, mgr, breakdown_out, g_native_c89450, direct)) {
+#ifdef V3_PROFILE
+            if (skipped) record_hit(direct_prices, tl_price_hits.direct);
+#endif
+            record_hit(g_fast_c89450, tl_price_hits.total);
             return out;
         }
         g_fallback_c89450.fetch_add(1, std::memory_order_relaxed);
@@ -195,8 +213,13 @@ void stats(unsigned long long* out) {
     if (!image) { out[0] = out[1] = out[2] = out[3] = 0; return; }
     out[0] = g_fast_10434d0.load(std::memory_order_relaxed) + tl_pending_10434d0;
     out[1] = g_fallback_10434d0.load(std::memory_order_relaxed);
-    out[2] = g_fast_c89450.load(std::memory_order_relaxed) + tl_pending_c89450;
+    out[2] = g_fast_c89450.load(std::memory_order_relaxed) + tl_price_hits.total;
     out[3] = g_fallback_c89450.load(std::memory_order_relaxed);
 }
 
+#ifdef V3_PROFILE
+unsigned long long schedule_changes() noexcept {
+    return direct_prices.load(std::memory_order_relaxed);
+}
+#endif
 } // namespace v3::market_delta_fast

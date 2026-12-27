@@ -53,11 +53,20 @@ std::atomic<unsigned long long> pops_fast{};
 #ifdef V3_PROFILE
 // 0: original pool, 1: grow only, 2: shared ranges, 3: steal within this batch.
 constexpr unsigned blocks_per_worker = 4;
+constexpr unsigned max_blocks = blocks_per_worker * max_workers;
+constexpr unsigned max_slices = 4;
+struct alignas(64) Cursor {
+    std::atomic<unsigned> next{};
+};
+struct alignas(64) Partial {
+    Accum6 sum{};
+};
 using feature::schedule_mode;
 std::atomic<bool> trace_pool{};
 struct PoolStats {
     std::atomic<unsigned long long> batches{}, rows{}, requested{}, assigned{}, blocks{},
-        helper_blocks{}, small_helper_blocks{}, stolen{}, skipped{}, wait_ticks{};
+        helper_blocks{}, small_helper_blocks{}, stolen{}, skipped{}, wait_ticks{},
+        weighted{}, split{}, assisted{}, caller_assisted{};
 } pool_stats;
 thread_local bool in_eval = false;
 struct EvalGuard {
@@ -167,11 +176,11 @@ struct WorkItem {
     TlsContext tls_snap{};
     unsigned workers = 0;
 #ifdef V3_PROFILE
-    unsigned queues = 0, admitted = 0;
+    unsigned queues = 0, admitted = 0, slices = 1;
     bool open = false;
     bool retry[max_workers]{};
-    std::atomic<unsigned> next[max_workers]{};
-    Accum6 partials[blocks_per_worker * max_workers]{};
+    Cursor queues_at[max_workers]{}, children[max_blocks]{};
+    Partial partials[max_blocks * max_slices]{};
 #else
     Accum6 partials[max_workers]{};
 #endif
@@ -224,10 +233,22 @@ public:
         job_.queues = mode == 3 ? w : mode == 2 ? 1u : 0u;
         job_.admitted = 0;
         job_.open = true;
+        job_.slices = 1;
         if (job_.queues) {
             blocks = blocks_per_worker * w;
             for (unsigned i = 0; i < job_.queues; ++i)
-                job_.next[i].store(i * blocks / job_.queues, std::memory_order_relaxed);
+                job_.queues_at[i].next.store(i * blocks / job_.queues, std::memory_order_relaxed);
+            if (mode == 3) {
+                // Other movements can add many support calls. Cap the estimate since
+                // a row with no self support will skip all of them.
+                const auto grain = min_chunk_pops / blocks_per_worker / (hc.other_count ? 2 : 1);
+                while (job_.slices < max_slices && n / blocks >= 2 * job_.slices * grain)
+                    job_.slices *= 2;
+                if (job_.slices > 1) {
+                    for (unsigned i = 0; i < blocks; ++i)
+                        job_.children[i].next.store(1, std::memory_order_relaxed);
+                }
+            }
         }
         const bool trace = trace_pool.load(std::memory_order_relaxed);
         LARGE_INTEGER start{}, end{};
@@ -269,6 +290,8 @@ public:
             pool_stats.requested.fetch_add(total_workers, std::memory_order_relaxed);
             pool_stats.assigned.fetch_add(w, std::memory_order_relaxed);
             pool_stats.blocks.fetch_add(blocks, std::memory_order_relaxed);
+            if (mode == 3 && hc.other_count) pool_stats.weighted.fetch_add(1, std::memory_order_relaxed);
+            if (job_.slices > 1) pool_stats.split.fetch_add(blocks, std::memory_order_relaxed);
             pool_stats.skipped.fetch_add(w - 1 - job_.admitted, std::memory_order_relaxed);
             pool_stats.wait_ticks.fetch_add(end.QuadPart - start.QuadPart, std::memory_order_relaxed);
         }
@@ -276,8 +299,10 @@ public:
             for (unsigned i = 1; i < w; ++i)
                 if (job_.retry[i]) exec_chunk(i, false);
         }
-#endif
+        for (unsigned i = 0; i < blocks * job_.slices; ++i) out.add(job_.partials[i].sum);
+#else
         for (unsigned i = 0; i < blocks; ++i) out.add(job_.partials[i]);
+#endif
         return out;
     }
 
@@ -308,24 +333,51 @@ private:
             const std::size_t end = begin + size + (block < rem);
             Accum6 acc{};
             for (std::size_t i = begin; i < end; ++i) eval_pop_hoisted(acc, pops[i], hc);
+#ifdef V3_PROFILE
+            job_.partials[block].sum = acc;
+#else
             job_.partials[block] = acc;
+#endif
         };
 #ifdef V3_PROFILE
-        unsigned done = 0, stolen = 0;
+        unsigned done = 0, stolen = 0, assisted = 0;
         const auto queues = job_.queues;
         const auto blocks = blocks_per_worker * w;
+        const auto slices = job_.slices;
+        // The owner has slice zero. Contenders may only take unstarted whole rows.
+        auto take_children = [&](unsigned block) {
+            auto& next = job_.children[block].next;
+            unsigned count = 0;
+            while (next.load(std::memory_order_relaxed) < slices) {
+                const auto slice = next.fetch_add(1, std::memory_order_relaxed);
+                if (slice >= slices) break;
+                compute(block * slices + slice, blocks * slices);
+                ++count;
+            }
+            return count;
+        };
         for (unsigned p = 0; p < queues; ++p) {
             const unsigned owner = (tid + p) % queues;
             const unsigned stop = (owner + 1) * blocks / queues;
             for (;;) {
-                const auto block = job_.next[owner].fetch_add(1, std::memory_order_relaxed);
+                const auto block = job_.queues_at[owner].next.fetch_add(1, std::memory_order_relaxed);
                 if (block >= stop) break;
-                compute(block, blocks);
+                compute(block * slices, blocks * slices);
+                if (slices > 1) take_children(block);
                 ++done;
                 if (p) ++stolen;
             }
         }
+        // All parents are claimed. Help finish their tails before leaving this TLS scope.
+        if (slices > 1) {
+            for (unsigned block = 0; block < blocks; ++block)
+                assisted += take_children(block);
+        }
         if (trace_pool.load(std::memory_order_relaxed)) {
+            if (assisted) {
+                pool_stats.assisted.fetch_add(assisted, std::memory_order_relaxed);
+                if (!bind_tls) pool_stats.caller_assisted.fetch_add(assisted, std::memory_order_relaxed);
+            }
             if (bind_tls) pool_stats.helper_blocks.fetch_add(queues ? done : 1, std::memory_order_relaxed);
             if (bind_tls && n < min_parallel_pops)
                 pool_stats.small_helper_blocks.fetch_add(done, std::memory_order_relaxed);
@@ -393,10 +445,12 @@ unsigned hw_thread_count() noexcept {
     return cached;
 }
 
-unsigned batch_workers(std::size_t rows, unsigned hw) noexcept {
+unsigned batch_workers(std::size_t rows, unsigned hw, [[maybe_unused]] std::size_t others) noexcept {
 #ifdef V3_PROFILE
-    if (hw > 1 && rows >= min_chunk_pops && rows < min_parallel_pops && feature::combined_schedule())
-        return 2;
+    if (hw > 1 && rows >= min_chunk_pops && feature::combined_schedule()) {
+        if (others) return choose_workers(rows * 2, hw);
+        if (rows < min_parallel_pops) return 2;
+    }
 #endif
     return choose_workers(rows, hw);
 }
@@ -597,7 +651,7 @@ std::int64_t* WINAPI on_cnpm_eval(unsigned char* mov_type, std::int64_t* out,
     hc.support_cap_mul = load_u<std::int64_t>(image + rva_support_cap_mul);
 
     Accum6 sum{};
-    const unsigned workers = batch_workers(eval_count, hw_thread_count());
+    const unsigned workers = batch_workers(eval_count, hw_thread_count(), hc.other_count);
     bool ran_parallel = false;
     if (workers > 1) {
         WorkerPool* wp = pool();
@@ -719,10 +773,12 @@ std::size_t pool_summary(char* buf, std::size_t cap) {
     QueryPerformanceFrequency(&hz);
     const auto n = std::snprintf(buf, cap,
         "[diag_cnpm_pool] mode=%u batches=%llu rows=%llu requested=%llu assigned=%llu blocks=%llu "
-        "helper_blocks=%llu small_helper_blocks=%llu stolen=%llu skipped=%llu wait_ms=%.3f\n",
+        "helper_blocks=%llu small_helper_blocks=%llu stolen=%llu skipped=%llu wait_ms=%.3f "
+        "weighted=%llu split=%llu assisted=%llu caller_assisted=%llu\n",
         schedule_mode.load(), s.batches.load(), s.rows.load(), s.requested.load(), s.assigned.load(),
         s.blocks.load(), s.helper_blocks.load(), s.small_helper_blocks.load(), s.stolen.load(), s.skipped.load(),
-        hz.QuadPart ? 1000.0 * s.wait_ticks.load() / hz.QuadPart : 0.0);
+        hz.QuadPart ? 1000.0 * s.wait_ticks.load() / hz.QuadPart : 0.0,
+        s.weighted.load(), s.split.load(), s.assisted.load(), s.caller_assisted.load());
     if (n >= 0 && static_cast<std::size_t>(n) < cap) return static_cast<std::size_t>(n);
     buf[0] = '\0';
     return 0;

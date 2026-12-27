@@ -52,10 +52,13 @@ using namespace v3::cnpm_fast;
 struct Pop {
     unsigned char data[0x54];
     std::atomic<bool> visited;
+    unsigned support_calls;
 };
 
 WorkerPool* active_pool;
 HANDLE offloaded;
+HANDLE stalled, rescued;
+bool stall_caller;
 unsigned generation;
 std::atomic<unsigned> participants;
 constexpr std::int64_t wealth[]{120000, 30000}, strength = 70000;
@@ -72,43 +75,82 @@ std::uint8_t WINAPI can_pol(void* p) {
             if (caller) assert(WaitForSingleObject(offloaded, 5000) == WAIT_OBJECT_0);
             else assert(SetEvent(offloaded));
         }
+        if (stalled) {
+            if (caller == stall_caller) {
+                assert(SetEvent(stalled));
+                assert(WaitForSingleObject(rescued, 5000) == WAIT_OBJECT_0);
+            } else assert(WaitForSingleObject(stalled, 5000) == WAIT_OBJECT_0);
+        }
+    }
+    if (stalled && load_u<std::int32_t>(static_cast<Pop*>(p)->data + 0x50) == (stall_caller ? 5 : 69)) {
+        assert(caller != stall_caller);
+        assert(SetEvent(rescued));
     }
     assert(!static_cast<Pop*>(p)->visited.exchange(true));
     return 1;
 }
 
-void check(unsigned mode, unsigned n, unsigned expected = 0) {
+void check(unsigned mode, unsigned n, unsigned expected = 0, bool heavy = false) {
     static Pop rows[513]{};
     static unsigned char type[0x41]{};
     void* pops[513];
     Accum6 ref{};
     for (unsigned i = 0; i < n; ++i) {
         pops[i] = &rows[i];
+        rows[i].support_calls = 0;
         store_u<const unsigned char*>(rows[i].data + 0x10, type);
         store_u<std::int32_t>(rows[i].data + 0x50, i + 1);
         accumulate_pop_exact(ref, true, i + 1, (wealth[0] + wealth[1]) * (i + 1),
-                             strength, 100000, 0, 100000);
+                             strength, 100000, heavy ? 200000 : 0, 100000);
     }
 
     HoistedEvalCtx hc{};
+    OtherMovSlot movements[2]{};
+    movements[0].id_190 = 1;
+    movements[1].id_190 = 2;
+    hc.others = movements;
+    hc.other_count = heavy ? 2 : 0;
     hc.support_cap_mul = 100000;
     TlsContext snap{};
     snap.prev_ctx = ++generation;
     store_u(test_tls_block() + tls_off_prev_ctx, snap.prev_ctx);
     participants = 0;
-    const unsigned requested = batch_workers(n, 8);
+    const unsigned requested = batch_workers(n, stalled ? 2 : 8, hc.other_count);
     assert(active_pool->try_acquire());
     assert(active_pool->ensure_started(requested));
     const auto got = active_pool->run(pops, n, hc, snap, requested);
     active_pool->release();
 
-    for (unsigned i = 0; i < n; ++i) assert(rows[i].visited.exchange(false));
+    for (unsigned i = 0; i < n; ++i) {
+        assert(rows[i].visited.exchange(false));
+        assert(rows[i].support_calls == 1 + hc.other_count);
+    }
     assert(got.d_pop == ref.d_pop && got.d_wealth == ref.d_wealth && got.d_pol == ref.d_pol);
     assert(got.n_pop == ref.n_pop && got.n_wealth == ref.n_wealth && got.n_pol == ref.n_pol);
     assert(participants > 0 && participants <= requested);
     if (expected) assert(participants == expected);
     else if (missing_tls) assert(participants == 1);
     else if (mode < 2) assert(participants == (mode == 0 ? 2u : requested));
+}
+
+void check_assistance() {
+    // Two queues, four blocks each, four slices of four rows per block.
+    // Stall one owner's first row until the other starts its second slice.
+    for (bool block_caller : {false, true}) {
+        stall_caller = block_caller;
+        stalled = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        rescued = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        assert(stalled && rescued);
+        const auto before = pool_stats.assisted.load();
+        const auto from_caller = pool_stats.caller_assisted.load();
+        const auto splits = pool_stats.split.load();
+        check(3, 128, 2, true);
+        assert(pool_stats.assisted.load() > before && pool_stats.split.load() == splits + 8);
+        assert((pool_stats.caller_assisted.load() > from_caller) == !block_caller);
+        CloseHandle(stalled);
+        CloseHandle(rescued);
+        stalled = rescued = nullptr;
+    }
 }
 
 void check_selection() {
@@ -139,7 +181,8 @@ int main() {
     };
     native_pop_wealth = [](void*) { return wealth; };
     native_pop_pol_str = [](void*) { return &strength; };
-    native_calc_support = [](void*, std::int64_t* out, void*, void*, std::int32_t, void**, void*, void*) {
+    native_calc_support = [](void*, std::int64_t* out, void* p, void*, std::int32_t id, void**, void*, void*) {
+        assert(static_cast<Pop*>(p)->support_calls++ == static_cast<unsigned>(id));
         *out = 100000;
         return out;
     };
@@ -147,9 +190,12 @@ int main() {
         SetEnvironmentVariableW(L"V3PERF_SCHEDULE", std::to_wstring(mode).c_str());
         init_schedule(v3::feature::player, true);
         assert(trace_pool.load() && schedule_mode.load() == mode);
-        assert(batch_workers(31, 8) == 1 && batch_workers(63, 1) == 1);
-        assert(batch_workers(32, 8) == (mode == 3 ? 2u : 1u));
-        assert(batch_workers(63, 8) == (mode == 3 ? 2u : 1u));
+        assert(batch_workers(31, 8, 9) == 1 && batch_workers(63, 1, 9) == 1);
+        assert(batch_workers(32, 8, 0) == (mode == 3 ? 2u : 1u));
+        assert(batch_workers(63, 8, 0) == (mode == 3 ? 2u : 1u));
+        assert(batch_workers(96, 8, 0) == 3);
+        assert(batch_workers(96, 8, 1) == (mode == 3 ? 6u : 3u));
+        assert(batch_workers(513, 16, 20) == 8);
         active_pool = new WorkerPool(); // Helpers live until process exit.
         if (mode == 1) {
             creations = 0;
@@ -177,17 +223,19 @@ int main() {
             assert(pool_stats.small_helper_blocks.load() > 0);
             CloseHandle(offloaded);
             offloaded = nullptr;
+            check_assistance();
         }
         for (unsigned i = 0; i < 64; ++i) {
             missing_tls = mode && i % 4 == 2;
-            check(mode, i % 2 ? 97u : 513u);
+            check(mode, i % 2 ? 97u : 513u, 0, (i & 4) != 0);
         }
         assert((pool_stats.stolen.load() > 0) == (mode == 3));
     }
     char buf[512]{};
     const auto written = pool_summary(buf, sizeof(buf));
     assert(written && written == std::strlen(buf));
-    assert(std::strstr(buf, "[diag_cnpm_pool] mode=3 batches=270 "));
+    assert(std::strstr(buf, "[diag_cnpm_pool] mode=3 batches=272 "));
+    assert(std::strstr(buf, "weighted=34 ") && std::strstr(buf, "caller_assisted="));
     assert(pool_summary(buf, 4) == 0 && !buf[0]);
-    std::puts("PASS CNPM worker growth, generation changes, TLS fallback and exact reduction");
+    std::puts("PASS CNPM worker growth, weighted nested ranges, two-way assistance, TLS and exact reduction");
 }

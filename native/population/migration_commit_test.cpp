@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <initializer_list>
 #include <limits>
 #include <thread>
 #include <unordered_map>
@@ -1043,22 +1042,25 @@ void run_differential_scenario(std::uint32_t salt, [[maybe_unused]] bool check_s
         assert(shares.empty() && total == 0);
 #ifdef V3_PROFILE
         if (check_skips) {
-            auto check = [&](std::initializer_list<const unsigned char*> input, bool skip) {
-                dst.count = static_cast<std::int32_t>(input.size());
-                std::copy(input.begin(), input.end(), rows);
+            auto check = [&](std::vector<const unsigned char*> input, bool skip,
+                             bool reuse = false, const MockState* source = nullptr) {
+                const auto n = static_cast<std::int32_t>(input.size());
+                NativeVec sample{input.data(), n, n, &w.alloc};
                 auto evaluate = [&](unsigned mode) {
                     v3::feature::schedule_mode.store(mode);
-                    assert(compute_ef070_into_vec(env, mc, cu1.raw, s1.raw, 500,
-                        reinterpret_cast<const unsigned char*>(&dst), accept_map.bytes, total, mc.dst_shares_scratch));
+                    assert(compute_ef070_into_vec(env, mc, cu1.raw, source ? source->raw : s1.raw, 500,
+                        reinterpret_cast<const unsigned char*>(&sample), accept_map.bytes, total, mc.dst_shares_scratch));
                 };
                 const auto start = sorted_skips.load();
+                const auto reused = order_reuses.load();
                 evaluate(0);
-                assert(sorted_skips.load() == start);
+                assert(sorted_skips.load() == start && order_reuses.load() == reused);
                 const auto expected = shares;
                 const auto expected_total = total;
                 const auto calls = w.mult_calls;
                 evaluate(3);
                 assert(sorted_skips.load() == start + skip && w.mult_calls == calls);
+                assert(order_reuses.load() == reused + reuse);
                 assert(total == expected_total && shares.size() == expected.size());
                 for (std::size_t i = 0; i < shares.size(); ++i) {
                     assert(shares[i].dst == expected[i].dst && shares[i].share == expected[i].share);
@@ -1071,7 +1073,31 @@ void run_differential_scenario(std::uint32_t salt, [[maybe_unused]] bool check_s
             check({s3.raw, s2.raw}, false);
             check({s4.raw, s2.raw, s5.raw, same_id.raw, s3.raw}, true);
             check({s3.raw, same_id.raw, s2.raw, s4.raw}, false);
+            // A stricter source removes s4. Equal-key rows must follow their new pointer order.
+            check({s3.raw, s2.raw, same_id.raw, s4.raw}, false, true, &s4);
+            check({s3.raw, s2.raw, same_id.raw, s4.raw}, false, true);
+            auto* score = mc.dst_score_cache.find((30ULL << 32) | 1u);
+            assert(score);
+            *score = -1;
+            check({s3.raw, s2.raw, same_id.raw, s4.raw}, false);
+            check({s2.raw, s3.raw, same_id.raw, s4.raw}, false);
+            mc.end_market();
+            mc.begin_market();
+            check({s2.raw, s3.raw, same_id.raw, s4.raw}, false, false, &s4);
+            check({s2.raw, s3.raw, same_id.raw, s4.raw}, false);
+            check({s2.raw, s3.raw, same_id.raw, s4.raw}, false, true);
+            mc.end_market();
+            mc.begin_market();
+            check({s2.raw, s3.raw, same_id.raw, s4.raw}, false);
             check({s2.raw, s3.raw, s4.raw}, false);
+            std::vector<const unsigned char*> large(DstOrder::capacity, s5.raw);
+            large.front() = s3.raw;
+            large.back() = s2.raw;
+            check(large, false);
+            check(large, false, true);
+            large.push_back(s2.raw);
+            check(large, false);
+            check(large, false);
         }
 #endif
         mc.end_market();

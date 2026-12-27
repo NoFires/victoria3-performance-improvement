@@ -8,6 +8,7 @@
 #include <limits>
 #include <vector>
 #ifdef V3_PROFILE
+#include <iterator>
 #include "../scheduling/features.hpp"
 #endif
 
@@ -15,6 +16,7 @@ namespace v3::migration_commit {
 
 #ifdef V3_PROFILE
 inline std::atomic<unsigned long long> sorted_skips{};
+inline std::atomic<unsigned long long> order_reuses{};
 #endif
 
 // Victoria 3 1.15.3 RVAs and layout constants (base 0x140000000).
@@ -203,7 +205,22 @@ struct SortedDst {
     const unsigned char* dst;
     std::int64_t score;
     std::uint32_t dst_id;
+#ifdef V3_PROFILE
+    std::uint32_t input_index = 0;
+#endif
 };
+
+#ifdef V3_PROFILE
+struct DstOrder {
+    static constexpr int capacity = 64;
+    std::uint64_t included{};
+    std::uint32_t culture{};
+    std::int32_t count{};
+    std::uint32_t ids[capacity]{};
+    std::int64_t scores[capacity]{};
+    std::uint8_t indices[capacity]{};
+};
+#endif
 
 struct InnerMapSlot {
     MapHeader hdr{};
@@ -552,6 +569,9 @@ struct MarketCache {
     GenFlatMap<std::uint32_t, std::uint8_t, 256> target_culture_set;
     std::vector<CultureTarget> culture_targets;
     std::vector<SortedDst> sorted_dsts;
+#ifdef V3_PROFILE
+    DstOrder dst_orders[8]{};
+#endif
     std::vector<DstShare> dst_shares_scratch;
     std::vector<MigRec32> sort_scratch;
 
@@ -563,6 +583,9 @@ struct MarketCache {
         country_inner_map.reset();
         discrim_cache.reset();
         dst_score_cache.reset();
+#ifdef V3_PROFILE
+        for (auto& order : dst_orders) order.included = 0;
+#endif
         state_90_cache.reset();
         homeland_cache.reset();
         pop_block_cache.reset();
@@ -776,6 +799,10 @@ inline bool compute_ef070_into_vec(const CommitEnv& env, MarketCache& mc,
     };
 #ifdef V3_PROFILE
     bool ordered = feature::combined_schedule();
+    DstOrder* order = ordered && mc.active && dst_count >= 2 && dst_count <= DstOrder::capacity
+        ? &mc.dst_orders[culture_id % std::size(mc.dst_orders)] : nullptr;
+    bool reuse = order && order->included && order->culture == culture_id && order->count == dst_count;
+    std::uint64_t included = 0;
 #endif
     // Precompute sort score ONCE per unique (dst_id, culture_id) across the entire market.
     mc.sorted_dsts.clear();
@@ -793,8 +820,15 @@ inline bool compute_ef070_into_vec(const CommitEnv& env, MarketCache& mc,
         }
         // Preserve score-cache insertions. Stable sorting a subsequence keeps every surviving tie.
         if (dst_attr <= src_attr) continue;
-        const SortedDst item{dst, score, dst_id};
+        SortedDst item{dst, score, dst_id};
 #ifdef V3_PROFILE
+        if (order) {
+            item.input_index = static_cast<std::uint32_t>(i);
+            const auto bit = 1ULL << i;
+            included |= bit;
+            if (reuse && (!(order->included & bit) || order->ids[i] != dst_id || order->scores[i] != score))
+                reuse = false;
+        }
         if (ordered && !mc.sorted_dsts.empty() && precedes(item, mc.sorted_dsts.back()))
             ordered = false;
 #endif
@@ -804,10 +838,34 @@ inline bool compute_ef070_into_vec(const CommitEnv& env, MarketCache& mc,
 #ifdef V3_PROFILE
     if (ordered) {
         if (mc.sorted_dsts.size() >= 2) sorted_skips.fetch_add(1, std::memory_order_relaxed);
+    } else if (reuse) {
+        // A subsequence of the previous stable order preserves ties. Always use current pointers.
+        mc.sorted_dsts.clear();
+        const auto n = std::popcount(order->included);
+        for (int rank = 0; rank < n; ++rank) {
+            const auto i = order->indices[rank];
+            if (included & (1ULL << i))
+                mc.sorted_dsts.push_back({dst_data[i], order->scores[i], order->ids[i], i});
+        }
+        order_reuses.fetch_add(1, std::memory_order_relaxed);
     } else
 #endif
     {
         std::stable_sort(mc.sorted_dsts.begin(), mc.sorted_dsts.end(), precedes);
+#ifdef V3_PROFILE
+        if (order) {
+            order->included = included;
+            order->culture = culture_id;
+            order->count = dst_count;
+            unsigned rank = 0;
+            for (const auto& row : mc.sorted_dsts) {
+                const auto i = row.input_index;
+                order->ids[i] = row.dst_id;
+                order->scores[i] = row.score;
+                order->indices[rank++] = static_cast<std::uint8_t>(i);
+            }
+        }
+#endif
     }
 
     bool have_src_meta = false;
