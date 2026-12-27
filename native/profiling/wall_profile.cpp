@@ -33,8 +33,10 @@ using Byte = unsigned char;
 using P = void*;
 
 constexpr size_t kBuckets = 2; // 0 = all, 1 = [win_start, win_end)
-constexpr size_t kMaxTasks = 256;
+// A single 1.15.3 replay registered 267 task keys across both windows.
+constexpr size_t kMaxTasks = 512;
 constexpr size_t kTaskMask = kMaxTasks - 1;
+static_assert(kMaxTasks != 0 && (kMaxTasks & kTaskMask) == 0);
 constexpr size_t kMaxGapBuckets = 32;
 constexpr size_t kGapMask = kMaxGapBuckets - 1;
 constexpr size_t kMaxCountries = 512;
