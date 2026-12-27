@@ -18,6 +18,8 @@ using CaptureBackTraceFn = USHORT (WINAPI*)(ULONG, ULONG, PVOID*, PULONG);
 
 namespace detail {
 
+// Full day and freeze tables plus 16 long PDX entries exceed 8 KiB.
+inline constexpr size_t kReportBytes = 16 * 1024;
 inline wchar_t g_log_path[MAX_PATH + 64]{};
 inline uint64_t g_mode = 0;
 inline ULONGLONG g_start_tick = 0;
@@ -32,6 +34,107 @@ inline std::atomic<bool> g_installed{false};
 inline std::atomic<bool> g_tasks_ready{false};
 inline std::atomic<bool> g_crash_logged{false};
 inline std::atomic<bool> g_exit_logged{false};
+
+#ifdef V3_PROFILE
+// A first-chance exception can be handled by the game. It must not consume g_crash_logged.
+namespace fault_note {
+struct Image { const wchar_t* name; char id; uintptr_t base{}; uint32_t size{}; };
+inline Image images[] = {
+    {nullptr, 'E'}, {L"V3TaskQueue.dll", 'T'}, {L"V3Performance.dll", 'P'},
+    {L"V3Scheduler.dll", 'S'}, {L"V3Memory.dll", 'M'}, {L"version.dll", 'V'}
+};
+inline HANDLE file = INVALID_HANDLE_VALUE;
+inline SRWLOCK gate = SRWLOCK_INIT;
+inline std::atomic<bool> enabled{false};
+inline std::atomic<DWORD> reporting[8]{};
+
+inline void open() noexcept {
+    wchar_t opt[2]{};
+    const DWORD trace = GetEnvironmentVariableW(L"V3PERF_TEST_TRACE", nullptr, 0);
+    if (!g_log_path[0] || trace <= 1 || trace > 32768 ||
+        GetEnvironmentVariableW(L"V3PERF_FAULT_NOTE", opt, 2) != 1 || opt[0] != L'1') return;
+    AcquireSRWLockExclusive(&gate);
+    for (auto& m : images) {
+        const auto* p = reinterpret_cast<const uint8_t*>(GetModuleHandleW(m.name));
+        m.base = reinterpret_cast<uintptr_t>(p);
+        m.size = p ? parse_pe_summary(p, 4096).image_size : 0;
+    }
+    file = CreateFileW(g_log_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                       FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    enabled.store(file != INVALID_HANDLE_VALUE, std::memory_order_release);
+    ReleaseSRWLockExclusive(&gate);
+}
+
+inline void close() noexcept {
+    enabled.store(false, std::memory_order_release);
+    AcquireSRWLockExclusive(&gate);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    file = INVALID_HANDLE_VALUE;
+    ReleaseSRWLockExclusive(&gate);
+}
+
+inline void write(const EXCEPTION_RECORD& rec, bool first) noexcept {
+    const uintptr_t ip = reinterpret_cast<uintptr_t>(rec.ExceptionAddress);
+    uint32_t rva = 0;
+    char id = 'X', op = '-';
+    for (const auto& m : images) {
+        if (ip - m.base < m.size) {
+            id = m.id;
+            rva = static_cast<uint32_t>(ip - m.base);
+            break;
+        }
+    }
+    if ((rec.ExceptionCode == EXCEPTION_ACCESS_VIOLATION ||
+         rec.ExceptionCode == EXCEPTION_IN_PAGE_ERROR) && rec.NumberParameters >= 2) {
+        const auto kind = rec.ExceptionInformation[0];
+        op = kind == 0 ? 'R' : kind == 1 ? 'W' : kind == 8 ? 'X' : '-';
+    }
+    char line[96];
+    char* p = line;
+    auto text = [&]<size_t N>(const char (&s)[N]) {
+        std::memcpy(p, s, N - 1);
+        p += N - 1;
+    };
+    auto hex = [&](uint32_t x) {
+        for (int i = 28; i >= 0; i -= 4) *p++ = "0123456789abcdef"[(x >> i) & 15];
+    };
+    text("[fault_note] stage=");
+    if (first) text("first_chance"); else text("unhandled");
+    text(" code=0x"); hex(rec.ExceptionCode);
+    text(" op="); *p++ = op;
+    text(" image="); *p++ = id;
+    text(" rva=0x"); hex(rva);
+    *p++ = '\n';
+    DWORD written = 0;
+    WriteFile(file, line, static_cast<DWORD>(p - line), &written, nullptr);
+}
+
+// Don't allocate TLS on a faulting thread or hold the file gate across native callbacks.
+struct Scope {
+    std::atomic<DWORD>* slot = nullptr;
+    bool enter(const EXCEPTION_RECORD& rec, bool first) noexcept {
+        if (!enabled.load(std::memory_order_acquire)) return true;
+        const DWORD tid = GetCurrentThreadId();
+        for (auto& owner : reporting)
+            if (owner.load(std::memory_order_relaxed) == tid) return false;
+        for (auto& owner : reporting) {
+            DWORD empty = 0;
+            if (owner.compare_exchange_strong(empty, tid, std::memory_order_relaxed)) {
+                slot = &owner;
+                break;
+            }
+        }
+        if (!slot) return true; // Saturated: preserve the original filter without new I/O.
+        if (TryAcquireSRWLockShared(&gate)) {
+            if (file != INVALID_HANDLE_VALUE) write(rec, first);
+            ReleaseSRWLockShared(&gate);
+        }
+        return true;
+    }
+    ~Scope() { if (slot) slot->store(0, std::memory_order_relaxed); }
+};
+} // namespace fault_note
+#endif
 
 inline bool write_raw(const char* data, size_t len) noexcept {
     if (!g_log_path[0] || !data || len == 0) return false;
@@ -130,7 +233,7 @@ inline void log_crash_report(const char* source, EXCEPTION_POINTERS* ep,
     resolve_addr_module(rec->ExceptionAddress, mod, rva);
 
     // Guarded by g_crash_logged exchange above; static avoids stack pressure on STACK_OVERFLOW.
-    static char buf[8192]{};
+    static char buf[kReportBytes]{};
     size_t pos = 0;
     pos = append_fmt(
         buf, sizeof(buf), pos,
@@ -188,8 +291,11 @@ inline void log_crash_report(const char* source, EXCEPTION_POINTERS* ep,
                              static_cast<unsigned long long>(frva));
         }
     }
-    pos = append_counter_snapshot(buf, sizeof(buf), pos);
-    pos = append_diag_summary(buf, sizeof(buf), pos, FALSE);
+    // Full diagnostics require additional stack frames on the faulting thread.
+    if (code != EXCEPTION_STACK_OVERFLOW) {
+        pos = append_counter_snapshot(buf, sizeof(buf), pos);
+        pos = append_diag_summary(buf, sizeof(buf), pos, FALSE);
+    }
     pos = append_fmt(buf, sizeof(buf), pos, "============================================\n\n");
     write_raw(buf, pos);
 }
@@ -198,6 +304,10 @@ inline LONG WINAPI veh_handler(EXCEPTION_POINTERS* ep) {
     if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
     const uint32_t code = static_cast<uint32_t>(ep->ExceptionRecord->ExceptionCode);
     if (!is_fatal_exception_code(code)) return EXCEPTION_CONTINUE_SEARCH;
+#ifdef V3_PROFILE
+    fault_note::Scope note;
+    if (!note.enter(*ep->ExceptionRecord, true)) return EXCEPTION_CONTINUE_SEARCH;
+#endif
     if (g_crash_logged.load(std::memory_order_acquire)) return EXCEPTION_CONTINUE_SEARCH;
 
     char mod[64]{};
@@ -230,9 +340,16 @@ inline LONG WINAPI veh_handler(EXCEPTION_POINTERS* ep) {
 
 inline LONG WINAPI uef_handler(EXCEPTION_POINTERS* ep) {
     if (ep && ep->ExceptionRecord) {
-        void* frames[16]{};
-        USHORT count = g_capture_bt ? g_capture_bt(1, 16, frames, nullptr) : 0;
-        log_crash_report("unhandled_exception", ep, frames, count);
+#ifdef V3_PROFILE
+        fault_note::Scope note;
+        if (!is_fatal_exception_code(ep->ExceptionRecord->ExceptionCode) ||
+            note.enter(*ep->ExceptionRecord, false))
+#endif
+        {
+            void* frames[16]{};
+            USHORT count = g_capture_bt ? g_capture_bt(1, 16, frames, nullptr) : 0;
+            log_crash_report("unhandled_exception", ep, frames, count);
+        }
     }
     if (g_prev_uef) return g_prev_uef(ep);
     return EXCEPTION_CONTINUE_SEARCH;
@@ -261,6 +378,9 @@ inline void install(const std::wstring& primary_dir, uint64_t mode,
         detail::g_capture_bt = reinterpret_cast<CaptureBackTraceFn>(
             reinterpret_cast<void*>(GetProcAddress(k32, "RtlCaptureStackBackTrace")));
     }
+#ifdef V3_PROFILE
+    detail::fault_note::open();
+#endif
     detail::g_veh_handle = AddVectoredExceptionHandler(0, detail::veh_handler);
     detail::g_prev_uef = SetUnhandledExceptionFilter(detail::uef_handler);
 }
@@ -272,6 +392,9 @@ inline void uninstall() noexcept {
         detail::g_veh_handle = nullptr;
     }
     SetUnhandledExceptionFilter(detail::g_prev_uef);
+#ifdef V3_PROFILE
+    detail::fault_note::close();
+#endif
     detail::g_prev_uef = nullptr;
     detail::g_diag_summary = nullptr;
     detail::g_tasks_ready.store(false, std::memory_order_release);
@@ -342,7 +465,7 @@ inline void log_diag_snapshot(const char* reason, BOOL reset_window = FALSE) noe
     SYSTEMTIME st{};
     GetSystemTime(&st);
     const ULONGLONG uptime_ms = detail::g_start_tick ? (GetTickCount64() - detail::g_start_tick) : 0ULL;
-    char buf[8192]{};
+    char buf[detail::kReportBytes]{};
     size_t pos = 0;
     pos = detail::append_fmt(
         buf, sizeof(buf), pos,
@@ -369,7 +492,7 @@ inline void log_session_exit() noexcept {
     SYSTEMTIME st{};
     GetSystemTime(&st);
     const ULONGLONG uptime_ms = detail::g_start_tick ? (GetTickCount64() - detail::g_start_tick) : 0ULL;
-    static char buf[8192]{};
+    static char buf[detail::kReportBytes]{};
     size_t pos = 0;
     pos = detail::append_fmt(
         buf, sizeof(buf), pos,

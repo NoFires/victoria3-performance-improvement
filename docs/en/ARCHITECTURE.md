@@ -116,6 +116,9 @@ Steam URI requests are asynchronous. `ok_steam_uri` only confirms Windows accept
 - `audit_lookup`, `direct_lookup` and the production `migration_direct_lookup` all require `copy_slots`. Select at most one. `observe_save` conflicts with `compact_save`.
 - Select at most one search mode (`observe_search`, `pause_search` or `adaptive_search`). None can run with `pricing_grain` or `market_grain`.
 - `opt_probe` (37) conflicts with `timing`, `wall_profile`, `map_diorama_opt` and `military_gui_cache`. `wall_profile` (46) conflicts with `timing` and `opt_probe` and skips inner probes that overlap active optimizations.
+- `mp_join_fast` (63) requires `mp_resync_guard` (62) and conflicts with `timing`. It shares the sleep hook with `smart_pace` (32) but works without it. Without bit 32 the session command callback samples the multiplayer role, while frame and weekly task data remain unavailable.
+
+Both builds accept an explicit bit 62 for session resets. Release rejects bit 63. The default 27 features and single-player restrictions remain unchanged.
 
 Other switches outside the default mask include `batch` (0–1), `pool` (3), `growth` (4), `init_rows` (5), `memory_only` (6, standalone), `migration` (8), `quick_wait` (14, incompatible with `wait`) and `smart_lock_gate` (39, requires `smart_pace`).
 
@@ -146,7 +149,7 @@ Other switches outside the default mask include `batch` (0–1), `pool` (3), `gr
 2. **Player snapshots.** `native/engine.cpp` runs these checks only with `!record && mode != memory_only`, avoiding additional snapshot writes during `V3PERF_TEST_TRACE` benchmarks.
    - Every second, `V3HasPendingDiagAlert()` checks for out-of-sync (OOS) events, `Out of sync! Invalid command`, Nakama or Steam disconnects and stalls of at least 1,500 ms. Pending events trigger a `diag_alert` snapshot. Stall alerts have a 15-second cooldown.
    - Every 60 seconds, activity detection fingerprints `task[0..18]`, `extra[0]`, `extra[2..21]` and `extra[24..42]`. It excludes `frames_rendered` and `gui_upd_skips/runs`, which can advance during pauses and menus. Only a changed fingerprint triggers `periodic_snapshot`.
-3. **Crashes and shutdown.** In `native/runtime_diag.hpp`, VEH/UEF use the atomic `g_crash_logged` guard and `static char buf[8192]` to avoid duplicate reports and limit stack use during `STACK_OVERFLOW`. `log_session_exit()` records final state at process exit.
+3. **Crashes and shutdown.** In `native/runtime_diag.hpp`, VEH/UEF use the atomic `g_crash_logged` guard and `static char buf[kReportBytes]` (16 KiB) to avoid duplicate reports and limit stack use during `STACK_OVERFLOW`. `log_session_exit()` records final state at process exit.
 
 **Counter format.** The runtime reads **62 slots** from `V3TaskStats[19]` and `V3ExtraStats[43]`. [format_runtime_counters](../../native/build_id_parse.hpp) emits **49 fields** from six task slots (`3, 4, 15, 17, 18, 0`) and all 43 extra slots, including `trade_*`, `mc_*`, `gui_upd_*`, `cnpm_*`, `mkt_*`, `sup_*`, `pop_*` and `qev_*`. The activity fingerprint uses a separate selection.
 
@@ -164,7 +167,7 @@ Other switches outside the default mask include `batch` (0–1), `pool` (3), `gr
 
 ## 4. Offline test matrix
 
-[build.ps1](../../build.ps1) compiles and runs 27 C++ tests in a normal build or 28 with `-TaskTiming`. The 13 Python tests run separately. Neither suite requires a running game or access to its installation directory.
+[build.ps1](../../build.ps1) runs 29 C++ tests in a normal build or 36 with `-TaskTiming`. Run the 13 base Python tests, 32 multiplayer script tests and 11 formation comparison tests separately. The tests do not require a running game.
 
 | Area | Test targets | Count | Coverage |
 |---|---|---:|---|
@@ -175,5 +178,7 @@ Other switches outside the default mask include `batch` (0–1), `pool` (3), `gr
 | Population and migration | `pop_fast_test`, `pop_set_fast_test`, `cnpm_fast_test`, `growth_test`, `migration_test`, `migration_commit_test`, `population_test`, `pop_test` | 8 | Qualifications, O(1) shadow indexes for interest groups and movements, deterministic CNPM merging, migration lookups and commits, offline population model |
 | Economy and markets | `state_trades_fast_test`, `market_delta_fast_test`, `queue_eval_fast_test` | 3 | Trade cache generations, fixed-point overflow and clamping, Robin Hood key isolation across investors at `0x08c60a0` and `0x09649b0`, all `0x08f72b0` branches and the `QevDiagSnapshot` contract |
 | Memory and saves | `task_pool_test`, `save_capacity_test` | 2 | Concurrent task object pooling and save buffer reservation |
-| Profiling only | `predictions_test` | +1 | Prediction model consistency under `-DV3_PROFILE` |
+| Session lifecycle | `session_reset_test` | 1 | Signature rejection, rollback, cross-thread invalidation and exception unwinding |
+| Profiling only | `predictions_test`, `join_deflate_test`, `mp_unlock_test`, `updateai_commit_probe_test`, `combat_join_test`, `formation_trace_test`, `region_order_test` | +7 | Predictions, compression, transfer limits, experiment selection, AI changes, combat modifiers and formation order |
 | Python | `test_v3.py` (11), `native/test_extract_pops.py` (2) | 13 | Build checks, historical CSV formats spanning 32–92 columns, rotating logs, naval battle token normalization, Mod digests and population extraction |
+| Multiplayer scripts | `scripts/test_mp.py`, `scripts/test_formation_compare.py` | 43 | Startup options, activation evidence, shared intervals and missing data |

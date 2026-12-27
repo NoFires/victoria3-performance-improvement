@@ -196,8 +196,8 @@ DWORD WINAPI StartPerformance(LPVOID param) {
       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (!module) {
     const DWORD err = GetLastError();
-    std::string details = "exe_path=" + v3::diag::wide_to_utf8(path_ptr) + "\n";
-    details += "dll_path=" + v3::diag::wide_to_utf8(dll.c_str()) + "\n";
+    std::string details = "exe_name=" + v3::diag::module_basename_utf8(path_ptr) + "\n";
+    details += "dll_name=" + v3::diag::module_basename_utf8(dll.c_str()) + "\n";
     v3::diag::append_error_log(perf_dir, "version_dll", "load_v3performance_failed", err, details);
     return 0;
   }
@@ -205,7 +205,7 @@ DWORD WINAPI StartPerformance(LPVOID param) {
   const auto run = reinterpret_cast<Run>(GetProcAddress(module, "V3Run"));
   if (!run) {
     const DWORD err = GetLastError();
-    std::string details = "dll_path=" + v3::diag::wide_to_utf8(dll.c_str()) + "\n";
+    std::string details = "dll_name=" + v3::diag::module_basename_utf8(dll.c_str()) + "\n";
     v3::diag::append_error_log(perf_dir, "version_dll", "missing_v3run_export", err, details);
     return 0;
   }

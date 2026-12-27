@@ -1,0 +1,138 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <MinHook.h>
+#include "session_reset.hpp"
+#include "pace.hpp"
+#ifdef V3_PROFILE
+#include "../memory/join_deflate.hpp"
+namespace jd = v3::join_deflate;
+#endif
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <barrier>
+#include <cassert>
+#include <cstring>
+#include <iterator>
+#include <thread>
+
+namespace sr = v3::session_reset;
+static unsigned resets[5]{};
+static std::uint64_t ticks{};
+static bool unwind{};
+namespace v3::pop_set_fast { void reset_session() noexcept { ++resets[0]; ticks += 7; } }
+namespace v3::supply_astar_fast { void reset_session() noexcept { ++resets[1]; } }
+namespace v3::state_trades_fast { void reset_session() noexcept { ++resets[2]; } }
+namespace v3::gui_cache { void reset_session() noexcept { ++resets[3]; } }
+namespace v3::pace { void reset_session() noexcept { ++resets[4]; } }
+
+namespace {
+using AccessFn = void (WINAPI*)();
+using CommandFn = void (WINAPI*)(void*);
+constexpr auto count = std::size(sr::hooks);
+unsigned char image[0x36af7a0 + 24]{};
+void* detours[count]{};
+std::size_t fail_at = count;
+unsigned created = 0;
+unsigned removed = 0;
+void WINAPI access_state() {}
+void WINAPI command(void* cmd) {
+    assert(cmd == image);
+    ticks += 300;
+    if (unwind) throw 1;
+}
+bool WINAPI load(void* mgr, const void* path, void* cb) {
+    assert(mgr == image && path == image + 1 && cb == image + 2);
+    const auto before = sr::generation();
+    reinterpret_cast<AccessFn>(detours[0])();
+    reinterpret_cast<AccessFn>(detours[1])();
+    assert(sr::generation() == before + 2);
+    return false;
+}
+} // namespace
+
+MH_STATUS WINAPI MH_CreateHook(void* target, void* detour, void** orig) {
+    const auto i = created;
+    assert(i < count && target == image + sr::hooks[i].rva && !detours[i]);
+    if (i == fail_at) return MH_ERROR_UNSUPPORTED_FUNCTION;
+    *orig = i < 2 ? reinterpret_cast<void*>(access_state)
+                  : i == 2 ? reinterpret_cast<void*>(load) : reinterpret_cast<void*>(command);
+    detours[created++] = detour;
+    return MH_OK;
+}
+
+MH_STATUS WINAPI MH_RemoveHook(void* target) {
+    assert(removed < created && target == image + sr::hooks[removed].rva);
+    detours[removed++] = nullptr;
+    return MH_OK;
+}
+
+int main() {
+    assert(sr::prepare(nullptr, false) && !sr::prepare(nullptr, true));
+    for (const auto& h : sr::hooks) std::memcpy(image + h.rva, h.bytes, 24);
+    for (const auto& h : sr::hooks) {
+        image[h.rva + 23] ^= 1;
+        assert(!sr::prepare(image, true) && !created);
+        image[h.rva + 23] ^= 1;
+    }
+    for (fail_at = 0; fail_at < count; ++fail_at) {
+        assert(!sr::prepare(image, true) && removed == fail_at && created == removed);
+        created = removed = 0;
+    }
+    assert(sr::prepare(image, true) && created == count && sr::generation() == 1);
+
+    std::barrier sync(5);
+    std::thread workers[4];
+    for (auto& worker : workers) worker = std::thread([&] {
+        thread_local std::uint64_t seen = 1;
+        v3::pace::WarmupTracker warmup;
+        assert(!sr::changed(seen));
+        assert(!warmup.update_and_ready(true, true, false, 100));
+        assert(warmup.update_and_ready(true, true, false, 196));
+        sync.arrive_and_wait();
+        sync.arrive_and_wait();
+        if (sr::changed(seen)) warmup.reset();
+        assert(!warmup.update_and_ready(true, true, false, 196));
+        assert(seen == 8 && !sr::changed(seen));
+    });
+    sync.arrive_and_wait();
+    assert(!reinterpret_cast<decltype(&load)>(detours[2])(image, image + 1, image + 2));
+    assert(sr::generation() == 5);
+    reinterpret_cast<CommandFn>(detours[3])(image);
+    reinterpret_cast<CommandFn>(detours[4])(image);
+    assert(sr::generation() == 8);
+#ifdef V3_PROFILE
+    constexpr unsigned char sequence[] = "LDIFRHh"; // Load failed after Destroy/Init, resync, hotjoin.
+    for (std::uint64_t gen = 2; gen <= 8; ++gen) {
+        const auto event = sr::history[gen % sr::history_size].load();
+        assert((event >> 40) == gen && (event & 255u) == sequence[gen - 2]);
+        assert(static_cast<std::uint32_t>(event >> 8) == GetCurrentThreadId());
+    }
+#endif
+    for (const auto n : resets) assert(n == 7);
+    sync.arrive_and_wait();
+    for (auto& worker : workers) worker.join();
+    const auto hotjoin = reinterpret_cast<CommandFn>(detours[4]);
+#ifdef V3_PROFILE
+    assert(!jd::hotjoin_clock && !jd::h_in.calls && !jd::h_cmd.calls && !jd::h_out.calls);
+    jd::hotjoin_clock = []() noexcept { return ticks; };
+    assert(!reinterpret_cast<decltype(&load)>(detours[2])(image, image + 1, image + 2));
+    assert(!jd::h_in.calls && !jd::h_cmd.calls && !jd::h_out.calls);
+    ticks = 100;
+    hotjoin(image);
+    const auto in = jd::h_in.snapshot(), cmd = jd::h_cmd.snapshot(), out = jd::h_out.snapshot();
+    assert(in.calls == 1 && in.begin == 100 && in.end == 107);
+    assert(cmd.calls == 1 && !cmd.failed && cmd.begin == 107 && cmd.end == 407);
+    assert(out.calls == 1 && out.begin == 407 && out.end == 414);
+#endif
+    const auto before = sr::generation();
+    unwind = true;
+    try { hotjoin(image); assert(false); } catch (int) {}
+    assert(sr::generation() == before + 2);
+    for (const auto n : resets) assert(n == before + 1);
+#ifdef V3_PROFILE
+    assert(jd::h_in.calls == 2 && jd::h_cmd.calls == 2 && jd::h_out.calls == 2);
+    assert(jd::h_cmd.failed == 1 && !sr::active_hotjoins.load());
+    assert((sr::history[sr::generation() % sr::history_size].load() & 255u) == 'U');
+#endif
+}

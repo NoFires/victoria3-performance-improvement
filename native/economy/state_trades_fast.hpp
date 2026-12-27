@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include "../scheduling/session_reset.hpp"
 
 namespace v3::state_trades_fast {
 
@@ -61,10 +62,14 @@ struct PairCache {
 struct ScopeState {
     std::atomic<std::uint32_t> active_depth{0};
     std::atomic<std::uint64_t> trade_epoch{1};
+    std::atomic<std::uint64_t> session{1};
 
     void enter() noexcept {
+        const auto entering_session = session_reset::generation();
         trade_epoch.fetch_add(1, std::memory_order_acq_rel);
-        active_depth.fetch_add(1, std::memory_order_acq_rel);
+        // A reset invalidates the whole batch until the last old guard exits.
+        if (active_depth.fetch_add(1, std::memory_order_acq_rel) == 0)
+            session.store(entering_session, std::memory_order_release);
     }
 
     void exit() noexcept {
@@ -73,7 +78,8 @@ struct ScopeState {
     }
 
     bool active() const noexcept {
-        return active_depth.load(std::memory_order_acquire) != 0;
+        return active_depth.load(std::memory_order_acquire) != 0 &&
+               session.load(std::memory_order_acquire) == session_reset::generation();
     }
 
     std::uint64_t epoch() const noexcept {

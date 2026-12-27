@@ -108,13 +108,15 @@ bool prepare(unsigned char* image, uint64_t mode) {
     const bool timed = (mode & feature::observe_calls) != 0;
     if ((mode & feature::construction_grain) && !timed) {
         const unsigned char counter_head[] = {0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x6c,
-            0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x48};
+            0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x48,
+            0x89,0x7c,0x24,0x20,0x41,0x56,0x48,0x81};
         const unsigned char constr_head[] = {0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74,
-            0x24,0x10,0x48,0x89,0x7c,0x24,0x18,0x4c};
+            0x24,0x10,0x48,0x89,0x7c,0x24,0x18,0x4c,
+            0x89,0x4c,0x24,0x20,0x55,0x48,0x8d,0xac};
         const auto hook_c = [image]<unsigned Index, unsigned CallerRva>(
-                                size_t fn, const unsigned char (&head)[16],
+                                size_t fn, const unsigned char (&head)[24],
                                 size_t site, const char (&call_bytes)[6]) {
-            return !std::memcmp(image + fn, head, 16) &&
+            return !std::memcmp(image + fn, head, sizeof(head)) &&
                    !std::memcmp(image + site, call_bytes, 5) &&
                    MH_CreateHook(image + fn,
                                  reinterpret_cast<void*>(ConstructionDispatch<Index, CallerRva>::run),
@@ -133,7 +135,7 @@ bool prepare(unsigned char* image, uint64_t mode) {
         if (std::memcmp(image + 0x14894aa, "\x4c\x89\x44\x24\x18", 5) ||
             std::memcmp(image + 0x148950b, "\x48\x8d\x45\x77\x48\x89\x45\x4f", 8) ||
             std::memcmp(image + 0x148956b, "\x48\x8d\x45\xc7\x48\x89\x44\x24\x20\x48\x8d\x55\xff\x48\x8d\x4d\xdf\xe8\x1f\x77\x02\0", 22) ||
-            std::memcmp(image + 0x14b0ca0, "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x48\x89\x7c\x24\x18\x4c", 16) ||
+            std::memcmp(image + 0x14b0ca0, "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x48\x89\x7c\x24\x18\x4c\x89\x4c\x24\x20\x55\x48\x8d\xac", 24) ||
             MH_CreateHook(image + 0x14b0ca0, reinterpret_cast<void*>(dispatch_prices<false>),
                           reinterpret_cast<void**>(&state_prices)) != MH_OK) return false;
     }
@@ -141,7 +143,7 @@ bool prepare(unsigned char* image, uint64_t mode) {
         if (std::memcmp(image + 0x14895ea, "\x4c\x89\x44\x24\x18", 5) ||
             std::memcmp(image + 0x148964b, "\x48\x8d\x45\x77\x48\x89\x45\x4f", 8) ||
             std::memcmp(image + 0x14896ab, "\x48\x8d\x45\xc7\x48\x89\x44\x24\x20\x48\x8d\x55\xff\x48\x8d\x4d\xdf\xe8\x3f\x78\x02\0", 22) ||
-            std::memcmp(image + 0x14b0f00, "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x48\x89\x7c\x24\x18\x4c", 16) ||
+            std::memcmp(image + 0x14b0f00, "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x48\x89\x7c\x24\x18\x4c\x89\x4c\x24\x20\x55\x48\x8d\xac", 24) ||
             MH_CreateHook(image + 0x14b0f00, reinterpret_cast<void*>(dispatch_prices<true>),
                           reinterpret_cast<void**>(&market_prices)) != MH_OK) return false;
     }
@@ -168,7 +170,7 @@ bool prepare(unsigned char* image, uint64_t mode) {
     }
     if (mode & feature::init_rows) {
         const unsigned char head[] = {0x48,0x8b,0xc1,0x85,0xd2,0x7e,0x76,0x48,0x83,0xc1,
-            0x58,0x45,0x33,0xc9,0x66,0x90,0xc5,0xf9,0xef,0xc0};
+            0x58,0x45,0x33,0xc9,0x66,0x90,0xc5,0xf9,0xef,0xc0,0xc5,0xfc,0x11,0x40};
         const unsigned char site[] = {0x48,0x03,0x4f,0x30,0xe8,0x42,0xb6,0x04,0x00};
         init_caller = image + 0xe6ccce;
         if (!__builtin_cpu_supports("avx2") || std::memcmp(image + 0xeb8310, head, sizeof(head)) ||

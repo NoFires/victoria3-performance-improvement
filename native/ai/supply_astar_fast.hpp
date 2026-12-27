@@ -211,6 +211,12 @@ public:
         }
     }
 
+    void reset_session() noexcept {
+        // The session can change before UpdateAI advances its epoch.
+        begin_epoch(0);
+        for (auto& slot : slots_) slot.epoch = 0;
+    }
+
     const Slot* lookup(std::uint64_t epoch, const SupplyRouteKey& key) const noexcept {
         if (epoch == 0 || epoch != cur_epoch_) return nullptr;
         std::uint32_t idx = static_cast<std::uint32_t>(key.hash()) & kMask;

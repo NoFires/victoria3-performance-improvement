@@ -36,24 +36,53 @@ if ($TaskTiming) {
     Build-Target native/profiling/predictions_test.cpp -o .local/predictions_test.exe
     & .local\predictions_test.exe
     if ($LASTEXITCODE -ne 0) { throw "Prediction test failed" }
+    Build-Target native/memory/join_deflate_test.cpp native/memory/join_deflate.cpp @traceFlags -I "$mh\include" -lcrypt32 -o .local/join_deflate_test.exe
+    & .local\join_deflate_test.exe
+    if ($LASTEXITCODE -ne 0) { throw "Join compression test failed" }
+    Build-Target native/ai/mp_unlock_test.cpp @traceFlags -o .local/mp_unlock_test.exe
+    & .local\mp_unlock_test.exe
+    if ($LASTEXITCODE -ne 0) { throw "MP unlock test failed" }
+    Build-Target native/ai/updateai_commit_probe_test.cpp @traceFlags -o .local/updateai_commit_probe_test.exe
+    & .local\updateai_commit_probe_test.exe
+    if ($LASTEXITCODE -ne 0) { throw "UpdateAI commit probe test failed" }
+    Build-Target native/memory/combat_join_test.cpp @traceFlags -o .local/combat_join_test.exe
+    & .local\combat_join_test.exe
+    if ($LASTEXITCODE -ne 0) { throw "Combat join test failed" }
+    Build-Target native/diag/formation_trace_test.cpp @traceFlags -I "$mh\include" -o .local/formation_trace_test.exe
+    Build-Target native/diag/region_order_test.cpp @traceFlags -I "$mh\include" -o .local/region_order_test.exe
+    & .local\region_order_test.exe
+    if ($LASTEXITCODE -ne 0) { throw "Region order test failed" }
+    $originalTrace = $env:V3PERF_FORMATION_TRACE
+    try {
+        $env:V3PERF_FORMATION_TRACE = (New-Item -ItemType Directory -Path ".local\formation-$([guid]::NewGuid().ToString('N'))").FullName
+        & .local\formation_trace_test.exe
+        if ($LASTEXITCODE -ne 0) { throw "Formation trace test failed" }
+    } finally {
+        $env:V3PERF_FORMATION_TRACE = $originalTrace
+    }
     $traceSource = @('native/profiling/tasks.cpp', 'native/profiling/handoffs.cpp',
                      'native/profiling/dispatch.cpp', 'native/profiling/search.cpp',
                      'native/profiling/calls.cpp', 'native/profiling/stages.cpp',
                      'native/profiling/ai.cpp', 'native/profiling/opt_probe.cpp',
-                     'native/profiling/wall_profile.cpp')
+                     'native/profiling/wall_profile.cpp',
+                     'native/ai/updateai_commit_probe.cpp', 'native/ai/ship_queue_batch_fast.cpp',
+                     'native/scheduling/join_transfer.cpp', 'native/memory/join_deflate.cpp', '-lcrypt32')
 }
-Build-Target -shared native/scheduling/tasks.cpp native/scheduling/pace.cpp native/diag/mp_gui_diag.cpp native/map/diorama_opt.cpp native/map/marker_diff.cpp native/gui/military_cache.cpp native/gui/gui_update_fast.cpp native/population/parallel.cpp native/population/migration.cpp native/population/migration_commit.cpp native/population/cnpm_fast.cpp native/population/pop_fast.cpp native/population/pop_set_fast.cpp native/economy/state_trades_fast.cpp native/economy/market_delta_fast.cpp native/economy/queue_eval_fast.cpp native/memory/save_capacity.cpp native/ai/fast_paths.cpp native/ai/astar_fast.cpp native/ai/supply_astar_fast.cpp @traceFlags @traceSource -I "$mh\include" .local/memory.a .local/buffer.o .local/hook.o .local/trampoline.o .local/hde64.o -luser32 '-Wl,--out-implib,.local/tasks.a' -o "$out\V3TaskQueue.dll"
+Build-Target native/scheduling/session_reset_test.cpp native/scheduling/session_reset.cpp @traceFlags -I "$mh\include" -o .local/session_reset_test.exe
+& .local\session_reset_test.exe
+if ($LASTEXITCODE -ne 0) { throw "Session reset test failed" }
+Build-Target -shared native/scheduling/tasks.cpp native/scheduling/session_reset.cpp native/scheduling/pace.cpp native/diag/mp_gui_diag.cpp native/map/diorama_opt.cpp native/map/marker_diff.cpp native/gui/military_cache.cpp native/gui/gui_update_fast.cpp native/population/parallel.cpp native/population/migration.cpp native/population/migration_commit.cpp native/population/cnpm_fast.cpp native/population/pop_fast.cpp native/population/pop_set_fast.cpp native/economy/state_trades_fast.cpp native/economy/market_delta_fast.cpp native/economy/queue_eval_fast.cpp native/memory/save_capacity.cpp native/ai/fast_paths.cpp native/ai/astar_fast.cpp native/ai/supply_astar_fast.cpp @traceFlags @traceSource -I "$mh\include" .local/memory.a .local/buffer.o .local/hook.o .local/trampoline.o .local/hde64.o -luser32 '-Wl,--out-implib,.local/tasks.a' -o "$out\V3TaskQueue.dll"
 Copy-Item -LiteralPath "$mh\LICENSE.txt" -Destination "$out\MinHook-LICENSE.txt"
 Build-Target -shared native/engine.cpp @traceFlags .local/scheduler.a .local/memory.a .local/tasks.a -lcrypt32 -o "$out\V3Performance.dll"
 Build-Target -mwindows -municode native/play.cpp -lcrypt32 -o "$out\Play.exe"
 Build-Target -shared native/bootstrap/version.cpp -Wno-cast-function-type -o dist/version.dll
 
 Build-Target native/build_id_test.cpp -lcrypt32 -o .local/build_id_test.exe
-Build-Target native/diag/mp_gui_diag_test.cpp -o .local/mp_gui_diag_test.exe
+Build-Target native/diag/mp_gui_diag_test.cpp @traceFlags -o .local/mp_gui_diag_test.exe
 Build-Target native/play_test.cpp -o .local/play_test.exe
 Build-Target native/scheduling/integration.cpp .local/scheduler.a -o .local/scheduler_test.exe
 Build-Target native/scheduling/queue_test.cpp @traceFlags -o .local/queue_test.exe
-Build-Target native/scheduling/pace_test.cpp -o .local/pace_test.exe
+Build-Target native/scheduling/pace_test.cpp @traceFlags -o .local/pace_test.exe
 Build-Target native/map/diorama_opt_test.cpp -o .local/diorama_opt_test.exe
 Build-Target native/map/marker_diff_test.cpp -o .local/marker_diff_test.exe
 Build-Target native/gui/military_cache_test.cpp -o .local/military_cache_test.exe
@@ -61,6 +90,7 @@ Build-Target native/gui/gui_update_fast_test.cpp -o .local/gui_update_fast_test.
 Build-Target native/ai/fast_paths_test.cpp -o .local/ai_fast_test.exe
 Build-Target native/ai/astar_fast_test.cpp -o .local/astar_fast_test.exe
 Build-Target native/ai/supply_astar_fast_test.cpp -o .local/supply_astar_fast_test.exe
+Build-Target native/ai/ship_queue_batch_fast_test.cpp -o .local/ship_queue_batch_fast_test.exe
 Build-Target native/population/pop_fast_test.cpp -o .local/pop_fast_test.exe
 Build-Target native/population/pop_set_fast_test.cpp -o .local/pop_set_fast_test.exe
 Build-Target native/population/cnpm_fast_test.cpp -o .local/cnpm_fast_test.exe
@@ -70,16 +100,16 @@ Build-Target native/memory/save_capacity_test.cpp -o .local/save_capacity_test.e
 Build-Target native/population/growth_test.cpp -o .local/growth_test.exe
 Build-Target native/population/migration_test.cpp -o .local/migration_test.exe
 Build-Target native/population/migration_commit_test.cpp -o .local/migration_commit_test.exe
-Build-Target native/economy/state_trades_fast_test.cpp -o .local/state_trades_fast_test.exe
-Build-Target native/economy/market_delta_fast_test.cpp -o .local/market_delta_fast_test.exe
-Build-Target native/economy/queue_eval_fast_test.cpp -o .local/queue_eval_fast_test.exe
+Build-Target native/economy/state_trades_fast_test.cpp @traceFlags -o .local/state_trades_fast_test.exe
+Build-Target native/economy/market_delta_fast_test.cpp @traceFlags -o .local/market_delta_fast_test.exe
+Build-Target native/economy/queue_eval_fast_test.cpp @traceFlags -o .local/queue_eval_fast_test.exe
 $env:Path = "$(Resolve-Path $out);$env:Path"
 
 # The population model is an offline correctness test, deliberately excluded from dist.
 Build-Target -shared native/population/module.cpp '-Wl,--out-implib,.local/population.a' -o .local/population.dll
 Build-Target native/population/test.cpp .local/population.a -o .local/population_test.exe
 Build-Target native/pop_test.cpp -o .local/pop_test.exe
-foreach ($test in @('.local\build_id_test.exe', '.local\mp_gui_diag_test.exe', '.local\play_test.exe', '.local\queue_test.exe', '.local\pace_test.exe', '.local\diorama_opt_test.exe', '.local\marker_diff_test.exe', '.local\military_cache_test.exe', '.local\gui_update_fast_test.exe', '.local\ai_fast_test.exe', '.local\astar_fast_test.exe', '.local\supply_astar_fast_test.exe', '.local\pop_fast_test.exe', '.local\pop_set_fast_test.exe', '.local\cnpm_fast_test.exe', '.local\wait_test.exe', '.local\task_pool_test.exe',
+foreach ($test in @('.local\build_id_test.exe', '.local\mp_gui_diag_test.exe', '.local\play_test.exe', '.local\queue_test.exe', '.local\pace_test.exe', '.local\diorama_opt_test.exe', '.local\marker_diff_test.exe', '.local\military_cache_test.exe', '.local\gui_update_fast_test.exe', '.local\ai_fast_test.exe', '.local\astar_fast_test.exe', '.local\supply_astar_fast_test.exe', '.local\ship_queue_batch_fast_test.exe', '.local\pop_fast_test.exe', '.local\pop_set_fast_test.exe', '.local\cnpm_fast_test.exe', '.local\wait_test.exe', '.local\task_pool_test.exe',
                     '.local\save_capacity_test.exe', '.local\growth_test.exe', '.local\migration_test.exe', '.local\migration_commit_test.exe', '.local\state_trades_fast_test.exe', '.local\market_delta_fast_test.exe', '.local\queue_eval_fast_test.exe', '.local\scheduler_test.exe',
                     '.local\population_test.exe', '.local\pop_test.exe')) {
     & $test

@@ -8,6 +8,8 @@
 #include <cstring>
 #include "queue.hpp"
 #include "features.hpp"
+#include "session_reset.hpp"
+#include "join_transfer.hpp"
 #include "../diag_log.hpp"
 #include "../diag/mp_gui_diag.hpp"
 #include "../wait/policy.hpp"
@@ -90,6 +92,10 @@ bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
 }
 #ifdef V3_PROFILE
+#include "../ai/mp_unlock.hpp"
+#include "../memory/join_deflate.hpp"
+#include "../ai/ship_queue_batch_fast.hpp"
+#include "../ai/updateai_commit_probe.hpp"
 bool prepare_profile(unsigned char*, unsigned);
 bool prepare_search(unsigned char*, unsigned);
 void search_stats(unsigned long long*);
@@ -132,7 +138,7 @@ bool prepare_pool(unsigned char* image) {
         0x74,0x24,0x18,0x48,0x89,0x7c,0x24,0x20,0x41,0x56,0x48,0x83,0xec,0x30,0x45,0x8b,0xf0,
         0x48,0x8b,0xf2,0x48,0x8b,0xf9};
     const unsigned char release[] = {0x48,0x85,0xd2,0x0f,0x84,0xc4,0,0,0,0x48,0x89,0x5c,
-        0x24,0x10,0x57,0x48,0x83,0xec,0x20,0x48,0x8b,0xf9};
+        0x24,0x10,0x57,0x48,0x83,0xec,0x20,0x48,0x8b,0xf9,0x48,0x89};
     auto methods = reinterpret_cast<void**>(image + 0x4b30798);
     if (methods[0] != image + 0x3e22c40 || methods[1] != image + 0x3e22d80 ||
         std::memcmp(methods[0], alloc, sizeof(alloc)) ||
@@ -173,12 +179,18 @@ void WINAPI notify_batch(unsigned char* queue, int requested) {
     }
     signals.fetch_add(sent, std::memory_order_relaxed);
 }
-void log_task_fail(const char* reason, uint64_t mode, int mh_status = 0) {
+void log_task_fail(const char* reason, uint64_t mode, int mh_status = 0, DWORD error = GetLastError(),
+                   MH_STATUS rollback = MH_OK, MH_STATUS retry = MH_OK) {
     char details[256]{};
-    std::snprintf(details, sizeof(details), "mode=%llu\nmh_status=%d\n",
-                  static_cast<unsigned long long>(mode), mh_status);
+    char extra[96]{};
+    if (rollback != MH_OK) {
+        std::snprintf(extra, sizeof(extra), "rollback_status=%d\nrollback_retry_status=%d\n",
+                      static_cast<int>(rollback), static_cast<int>(retry));
+    }
+    std::snprintf(details, sizeof(details), "mode=%llu\nmh_status=%d\n%s",
+                  static_cast<unsigned long long>(mode), mh_status, extra);
     v3::diag::append_error_log(v3::diag::default_log_dir_from_exe(),
-                               "v3start_tasks", reason, GetLastError(), details);
+                               "v3start_tasks", reason, error, details);
 }
 } // namespace
 
@@ -203,7 +215,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         0x5f,0x00,0x85,0xc0,0x75,0x4d,0x81,0x7b,0x4c,0xff,0xff,0xff,0x7f};
     const unsigned char wait_prologue[] = {
         0x40,0x53,0x48,0x83,0xec,0x20,0x48,0x8b,0x59,0x18,0x48,0x85,
-        0xdb,0x74,0x73,0x8b,0x43,0x60,0x83,0xf8,0x02,0x74,0x6b};
+        0xdb,0x74,0x73,0x8b,0x43,0x60,0x83,0xf8,0x02,0x74,0x6b,0x33};
     auto entry = image + 0x3e1f510;
     auto wait_entry = image + 0x237d440;
     const unsigned low_mode = static_cast<unsigned>(mode);
@@ -229,7 +241,10 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     if (mode & feature::quick_wait) wait_policy = v3::wait::quick(wait_policy);
     const char* failed_module = nullptr;
     MH_STATUS hook_st = MH_OK;
+    if (!v3::session_reset::prepare(image, (mode & feature::mp_resync_guard) != 0))
+        failed_module = "prepare_mp_resync_guard";
 #ifdef V3_PROFILE
+    v3::mp_unlock::init(mode, record != FALSE);
     if (!failed_module && !prepare_search(image, low_mode)) failed_module = "prepare_search";
     if (!failed_module && (mode & feature::timing) && !prepare_profile(image, low_mode)) failed_module = "prepare_profile";
     if (!failed_module && (mode & feature::opt_probe) && !prepare_opt_probe(image, mode)) failed_module = "prepare_opt_probe";
@@ -263,11 +278,23 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_cnpm_fast";
     if (!failed_module && !v3::market_delta_fast::prepare(image, (mode & feature::market_delta_fast) != 0))
         failed_module = "prepare_market_delta_fast";
-    if (!failed_module && (mode & feature::supply_astar_fast) &&
+    if (!failed_module && ((mode & feature::supply_astar_fast)
+#ifdef V3_PROFILE
+                           || v3::mp_unlock::probe_enabled()
+#endif
+                           ) &&
         !v3::supply_astar_fast::ensure_updateai_scope(image))
         failed_module = "ensure_updateai_scope";
     if (!failed_module && !v3::supply_astar_fast::prepare(image, (mode & feature::supply_astar_fast) != 0))
         failed_module = "prepare_supply_astar_fast";
+#ifdef V3_PROFILE
+    if (!failed_module && v3::mp_unlock::enabled(v3::mp_unlock::kUnlockShipQueueBatch) &&
+        !v3::ship_queue_batch_fast::prepare(image, true))
+        failed_module = "prepare_ship_queue_batch_fast";
+    if (!failed_module && v3::mp_unlock::probe_enabled() &&
+        !v3::updateai_commit_probe::prepare(image, true))
+        failed_module = "prepare_updateai_commit_probe";
+#endif
     if (!failed_module && !v3::pop_set_fast::prepare(image, (mode & feature::pop_set_fast) != 0))
         failed_module = "prepare_pop_set_fast";
     if (!failed_module && !v3::queue_eval_fast::prepare(image, (mode & feature::queue_eval_fast) != 0))
@@ -285,14 +312,22 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         MH_Uninitialize();
         return FALSE;
     }
-    // Stage M1 read-only diagnostic hooks: graceful per-hook degrade, never fails V3StartTasks.
-    v3::mp_gui_diag::prepare(image, mode);
+    // M1 probes are optional unless an experiment depends on their observer slots.
+    [[maybe_unused]] const auto mask = v3::mp_gui_diag::prepare(image, mode);
+#ifdef V3_PROFILE
+    if ((mode & feature::mp_join_fast) && !v3::join_transfer::prepare(image, mask)) {
+        log_task_fail("prepare_mp_join_fast", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+#endif
     const MH_STATUS enable_st = MH_EnableHook(MH_ALL_HOOKS);
     if (enable_st != MH_OK) {
-        log_task_fail("mh_enable_failed", mode, static_cast<int>(enable_st));
-        // A partially enabled wrapper may still be calling its trampoline.
-        // Restore the entries but keep trampoline storage until process exit.
-        MH_DisableHook(MH_ALL_HOOKS);
+        const DWORD error = GetLastError();
+        // Retry only entries still enabled. An in-flight wrapper can still need its trampoline.
+        const auto rollback = MH_DisableHook(MH_ALL_HOOKS);
+        const auto retry = rollback == MH_OK ? MH_OK : MH_DisableHook(MH_ALL_HOOKS);
+        log_task_fail("mh_enable_failed", mode, static_cast<int>(enable_st), error, rollback, retry);
         return FALSE;
     }
     v3::migration::activate_lookup();
@@ -347,7 +382,69 @@ extern "C" __declspec(dllexport) void WINAPI V3ExtraStats(unsigned long long* ou
 }
 
 extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, size_t cap, BOOL reset_window) {
-    return v3::mp_gui_diag::format_summary(buf, cap, reset_window != FALSE);
+    if (!buf || !cap) return 0;
+    unsigned unlock = 0;
+    bool ship_hook = false;
+#ifdef V3_PROFILE
+    // The runtime publishes this summary only after MH_EnableHook succeeds.
+    unlock = v3::mp_unlock::mask();
+    ship_hook = v3::mp_unlock::enabled(v3::mp_unlock::kUnlockShipQueueBatch);
+#endif
+    int wrote = std::snprintf(buf, cap, "[diag_mp_unlock] mask=0x%x ship_hook=%u\n",
+                              unlock, static_cast<unsigned>(ship_hook));
+    if (wrote < 0 || static_cast<size_t>(wrote) >= cap) {
+        buf[0] = '\0';
+        return 0;
+    }
+    size_t n = static_cast<size_t>(wrote);
+#ifdef V3_PROFILE
+    if (v3::mp_unlock::enabled(v3::mp_unlock::kUnlockJoinCombat)) {
+        unsigned long long counts[4]{};
+        v3::join_deflate::combat_stats(counts);
+        wrote = std::snprintf(buf + n, cap - n, "[diag_join_combat] main=%llu other=%llu fallback=%llu cold=%llu\n",
+                              counts[0], counts[1], counts[2], counts[3]);
+        if (wrote < 0 || static_cast<size_t>(wrote) >= cap - n) {
+            buf[n] = '\0';
+            return n;
+        }
+        n += static_cast<size_t>(wrote);
+    }
+    if (ship_hook) {
+        unsigned long long sq_stats[3]{}, sq_time[2]{}, sq_pass[2]{};
+        v3::ship_queue_batch_fast::stats(sq_stats);
+        v3::ship_queue_batch_fast::timing_stats(sq_time);
+        v3::ship_queue_batch_fast::pass_stats(sq_pass);
+        wrote = std::snprintf(
+            buf + n, cap - n,
+            "[ship_queue_batch] hits=%llu misses=%llu fallbacks=%llu d51800_ms=%.3f scalar_ms=%.3f queue_passes=%llu prefix_items=%llu\n",
+            sq_stats[0], sq_stats[1], sq_stats[2],
+            static_cast<double>(sq_time[0]) / 1000.0,
+            static_cast<double>(sq_time[1]) / 1000.0, sq_pass[0], sq_pass[1]);
+        if (wrote < 0 || static_cast<size_t>(wrote) >= cap - n) {
+            buf[n] = '\0';
+            return n;
+        }
+        n += static_cast<size_t>(wrote);
+    }
+#endif
+    n += v3::mp_gui_diag::format_summary(buf + n, cap - n, reset_window != FALSE);
+#ifdef V3_PROFILE
+    if (buf && n < cap && v3::mp_unlock::has_activity()) {
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        n += v3::mp_unlock::format_summary(buf + n, cap - n);
+    }
+    if (buf && n < cap && v3::updateai_commit_probe::has_activity()) {
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        n += v3::updateai_commit_probe::format_summary(buf + n, cap - n);
+    }
+#endif
+    return n;
 }
 
 extern "C" __declspec(dllexport) BOOL WINAPI V3HasPendingDiagAlert() {

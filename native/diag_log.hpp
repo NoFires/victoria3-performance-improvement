@@ -18,6 +18,15 @@ inline std::string wide_to_utf8(const wchar_t* text) {
     return out;
 }
 
+inline std::string module_basename_utf8(const wchar_t* path) {
+    if (!path) return {};
+    const wchar_t* leaf = path;
+    for (; *path; ++path) {
+        if (*path == L'\\' || *path == L'/') leaf = path + 1;
+    }
+    return wide_to_utf8(leaf);
+}
+
 inline std::wstring dir_of(const std::wstring& path) {
     const size_t slash = path.find_last_of(L"\\/");
     return slash == std::wstring::npos ? std::wstring{} : path.substr(0, slash);

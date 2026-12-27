@@ -1,5 +1,6 @@
 #include "queue.hpp"
 #include "features.hpp"
+#include "join_transfer.hpp"
 
 static_assert(v3::feature::valid(v3::feature::player));
 static_assert(v3::feature::valid(v3::feature::wait | v3::feature::migration));
@@ -63,8 +64,13 @@ static_assert(!v3::feature::valid(1ULL << 51));
 static_assert(!v3::feature::valid(1ULL << 56));
 static_assert(!v3::feature::valid(1ULL << 57));
 static_assert(!v3::feature::valid(1ULL << 59));
-static_assert(!v3::feature::valid(1ULL << 62));
 #ifdef V3_PROFILE
+static_assert(v3::feature::valid(v3::feature::player | v3::feature::mp_resync_guard));
+static_assert(v3::feature::valid(v3::feature::player | v3::feature::mp_resync_guard | v3::feature::mp_join_fast));
+static_assert(!v3::feature::valid(v3::feature::player | v3::feature::mp_join_fast));
+static_assert(v3::feature::valid(v3::feature::mp_resync_guard | v3::feature::mp_join_fast));
+static_assert(!v3::feature::valid(v3::feature::mp_resync_guard | v3::feature::mp_join_fast | v3::feature::timing));
+static_assert(!v3::feature::valid(v3::feature::memory_only | v3::feature::mp_resync_guard));
 static_assert(v3::feature::valid(v3::feature::wall_profile));
 static_assert(v3::feature::valid(v3::feature::player | v3::feature::wall_profile));
 static_assert(v3::feature::valid(v3::feature::player | v3::feature::wall_profile | v3::feature::queue_eval_fast));
@@ -107,6 +113,9 @@ static_assert(v3::feature::valid(v3::feature::pulse_filter | v3::feature::fast_r
                                  v3::feature::observe_calls | v3::feature::timing));
 static_assert(v3::feature::valid(v3::feature::wake | v3::feature::timing));
 #else
+static_assert(v3::feature::valid(v3::feature::mp_resync_guard));
+static_assert(!v3::feature::valid(v3::feature::player | v3::feature::mp_resync_guard | v3::feature::mp_join_fast));
+static_assert(v3::feature::valid(v3::feature::player | v3::feature::mp_resync_guard));
 static_assert(!v3::feature::valid(v3::feature::wall_profile));
 static_assert(!v3::feature::valid(v3::feature::player | v3::feature::wall_profile));
 static_assert(!v3::feature::valid(v3::feature::player | v3::feature::opt_probe));
@@ -119,6 +128,18 @@ static_assert(!v3::feature::valid(v3::feature::timing));
 #include <vector>
 
 int main() {
+    using namespace v3::join_transfer;
+    Config cfg{1024000, 1, 1, 1};
+    assert(!tune(cfg, 2, 2) && cfg.chunk == 1024000);
+    cfg.fast = 0;
+    assert(!tune(cfg, 4, 2) && !tune(cfg, 2, 0));
+    assert(tune(cfg, 2, 2) && cfg.chunk == 0x78000 && cfg.simultaneous == 1);
+    assert(!tune(cfg, 2, 2));
+    cfg = {16000, 2, 0, 1};
+    assert(tune(cfg, 2, 1) && cfg.chunk == 16000 && cfg.simultaneous == 3 && !tune(cfg, 2, 1));
+    cfg.chunk = -1;
+    assert(!tune(cfg, 2, 2));
+    assert(!due(-1) && !due(0.0079) && due(0.008) && due(1.0 / 12) && !due(0.1));
     for (int n : {1, 2, 3, 6, 12, 33, 64, 96, 128}) {
         std::vector<v3::WaitSlot> slots(n);
         v3::Batch batch{slots.data(), n};

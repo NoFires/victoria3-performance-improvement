@@ -1,0 +1,362 @@
+"""Compare a host and a client userdir offline. Observations do not certify OOS safety."""
+import argparse
+import csv
+from datetime import datetime, timedelta
+import json
+from pathlib import Path
+import re
+
+COUNTERS = {13: 'waits', 34: 'frames', 39: 'yield_skips', 49: 'trade_treaty_hits', 50: 'trade_cap_hits'}
+COUNTERS.update(enumerate(('mc_states', 'mc_fallbacks', 'mc_moves', 'mc_ef070', 'gui_upd_skips', 'gui_upd_runs',
+                           'cnpm_calls', 'cnpm_pops', 'market_hits', 'market_fb', 'market_alt_hits', 'market_alt_fb',
+                           'supply_hits', 'supply_fb', 'supply_sr_hits', 'supply_sr_misses',
+                           'pop_ig_hits', 'pop_ig_fb', 'pop_mov_hits', 'pop_mov_fb',
+                           'queue_o1_hits', 'queue_owner_scans', 'queue_memo', 'queue_1867_hits', 'queue_flips'), 51))
+
+
+def read(p):
+    return p.read_text('utf-8-sig', errors='replace') if p.is_file() else ''
+
+
+def fields(s):
+    return dict(re.findall(r'(?:^|\s)(\w+)=([-+.\w/,=]+)', s))
+
+
+def number(s, default=None):
+    return int(s) if str(s).isdecimal() else default
+
+
+def stamp(s):
+    if re.fullmatch(r'\d{1,4}(?:\.\d{1,2}){2,3}', s or ''):
+        try:
+            d = datetime(*map(int, s.split('.')))
+            return None if (d.month, d.day) == (2, 29) else d
+        except ValueError:
+            pass
+    return None
+
+
+def next_tick(d):
+    # Same 365-day simulation calendar as benchmark.measure. Wall clocks keep real UTC.
+    d += timedelta(hours=6)
+    return d + timedelta(days=1) if (d.month, d.day) == (2, 29) else d
+
+
+def game_hour(d):
+    # Use a non-leap reference year. 1878.10.7.6 is logical hour 60257982.
+    days = (d.year + 5000) * 365 + (d.replace(year=1) - datetime.min).days
+    return days * 24 + d.hour
+
+
+def timeline(folder, meta, role, info):
+    raw = read(folder / 'logs/dedicated_server.log')
+    info['native_dump_finished'] = bool(re.search('Finished Writing OOS', raw, re.I))
+    info['native_oos'] = bool(re.search(r'OOS Detected|Out of sync|不同步', raw, re.I)) or info['native_dump_finished']
+    info['oos'] = True if info['native_oos'] else None
+    info['disconnect'] = bool(re.search('Removing Human|disconnected|已断开', raw, re.I))
+    if role == 'host':
+        before = raw.partition('Processing Tick:')[0]
+        if (re.findall(r'Number of required players: (\d+)', before) != ['2'] or
+                re.findall(r'Start delay \(s\): (\d+)', before) != [str(meta.get('delay', 120))] or
+                not re.search('Hosting Game.*(?:已加入游戏|joined the game).*Starting auto run', before, re.I | re.S)):
+            info['issues'].append('unverified_host_start')
+    samples = folder / 'tick_samples.csv'
+    legacy = not samples.exists()
+    rows = csv.DictReader(read(folder / 'measure/events.csv' if legacy else samples).splitlines())
+    samples = [r for r in rows if not legacy or r.get('kind') == 'tick']
+    times, ticks, stop, paused = {}, [], False, False
+    for line in raw.splitlines():
+        if re.search('OOS Detected|Out of sync|不同步|Removing Human|disconnected|已断开', line, re.I):
+            stop = True
+        if m := re.search(r'Paused: (true|false)', line):
+            paused = m[1] == 'true'
+        if not stop and 'Processing Tick:' in line:
+            d = stamp(line.partition('Processing Tick:')[2].strip())
+            if paused:
+                info['issues'].append('tick_while_paused')
+            if d is None or d.hour % 6 or (ticks and d != next_tick(ticks[-1])):
+                info['issues'].append('noncontiguous_ticks')
+                break
+            ticks.append(d)
+    if not ticks:
+        info['issues'].append('missing_ticks')
+    elif 'noncontiguous_ticks' not in info['issues'] and (
+            len(samples) == len(ticks) or stop and len(samples) > len(ticks)):
+        # Legacy CSVs used either fixed game hours or Gregorian offsets. Never mix them within one run.
+        fixed = gregorian = True
+        try:
+            for i, (d, row) in enumerate(zip(ticks, samples)):
+                if legacy:
+                    delta = int(row['value']) - int(samples[0]['value'])
+                    fixed &= delta == 6 * i
+                    gregorian &= delta == (d - ticks[0]) // timedelta(hours=1)
+                    if not (fixed or gregorian):
+                        raise ValueError('inconsistent legacy tick offset')
+                elif stamp(row['date']) != d:
+                    raise ValueError('tick date mismatch')
+                times[d] = tuple(int(row[k]) for k in ('perf_ns', 'boot_ms', 'utc_ns'))
+        except (KeyError, TypeError, ValueError):
+            times.clear()
+    if times and any(times[b][0] < times[a][0] for a, b in zip(ticks, ticks[1:])):
+        times.clear()
+    if not times:
+        info['issues'].append('missing_tick_times')
+    info['ticks'] = len(ticks)
+    return ticks if times else [], times
+
+
+def unlock_evidence(parts, meta, active):
+    mask = meta.get('mp_unlock')
+    if 'mp_unlock' not in meta and not any('[diag_mp_unlock]' in s for s in parts):
+        return 'legacy'
+    if type(mask) is not int or mask not in (0, 32, 64):
+        return 'unknown'
+    if not meta['mode']:
+        return 0 if not mask and not parts and active == 'disabled' else 'unknown'
+    need = (3 << 62) if mask == 64 else ((1 << 61) | (1 << 62))
+    if active != 'active' or (mask and meta['mode'] & need != need):
+        return 'unknown'
+    expected = f'[diag_mp_unlock] mask={mask:#x} ship_hook={int(mask == 32)}'
+    terminal = False
+    for s in parts:
+        lines = [line.strip() for line in s.splitlines() if line.startswith('[diag_mp_unlock]')]
+        if lines and lines != [expected]:
+            return 'unknown'
+        # Earlier in-flight snapshots may predate the field. Require final evidence for new runs.
+        if 'reason=session_exit\n' in s:
+            terminal = bool(lines)
+    return mask if terminal else 'unknown'
+
+
+def diagnostics(parts, meta, role, info):
+    issues = info['issues']
+    if not meta['mode']:
+        if parts:
+            issues.append('unexpected_activation')
+        return []
+    if sum('reason=session_active\n' in s for s in parts) != 1:
+        issues.append('missing_or_reused_session')
+    if not parts or 'reason=session_exit\n' not in parts[-1]:
+        issues.append('no_session_exit')
+    role_samples, slow, slow_counts = [], {}, {}
+    expected = '2' if role == 'host' else '1'
+    for s in parts:
+        if 'reason=session_exit\n' not in s and 'reason=mp_snapshot\n' not in s:
+            continue
+        lines = s.splitlines()
+        diag = {line.split()[0]: fields(line) for line in lines if line.startswith('[diag_')}
+        runtime = diag.get('[diag_runtime]', {})
+        mp = diag.get('[diag_mp]', {})
+        if runtime.get('active_mode') != str(meta['mode']) or runtime.get('hooks_mask') != '0xfff':
+            issues.append('bad_runtime')
+        if 'reason=session_exit\n' in s and runtime.get('max_mp') != expected:
+            issues.append('wrong_role')
+        errors = diag.get('[diag_error]', {})
+        if (mp.get('snapshot_ok') != '1' or errors.get('oos_detail_lost') != '0'
+                or not re.match('[01]/', mp.get('oos', ''))
+                or any(number(mp.get(k)) is None for k in ('mis', 'inv_cmd_oos', 'discon'))):
+            issues.append('missing_oos_details')
+        if meta['mode'] & (1 << 63):
+            join = diag.get('[diag_join]', {})
+            if not number(join.get('gen')) or any(join.get(k) != '0' for k in ('oversized', 'bad_gen')):
+                issues.append('join_fault')
+            info['join'] = join
+        info['error'] = errors
+        if mp.get('oos', '').startswith('1/') or any(number(mp.get(k)) for k in ('mis', 'inv_cmd_oos')):
+            info['oos'] = True
+        if number(mp.get('discon')):
+            info['disconnect'] = True
+        if runtime.get('mp_role') == expected:
+            if t := re.search(r'(?m)^timestamp_utc=([\dT:-]+)Z$', s):
+                role_samples.append(datetime.fromisoformat(t[1] + '+00:00').timestamp())
+        elif role_samples and 'reason=session_exit\n' not in s:
+            issues.append('role_changed')
+            role_samples.clear()
+        if role == 'client':
+            sync = diag.get('[diag_sync]', {})
+            checks, equal = (number(sync.get(k)) for k in ('checks', 'equal'))
+            info['sync'] = {k: number(sync.get(k)) for k in (
+                'checks', 'equal', 'skipped', 'lost', 'first_tick', 'last_tick', 'first_hour', 'last_hour')}
+            if checks is not None and equal is not None and checks != equal:
+                info['oos'] = True
+                info.setdefault('first_diff', {k: number(sync.get('first_diff_' + k)) for k in ('tick', 'hour')})
+            if sync.get('skipped') != '0' or sync.get('lost') != '0':
+                issues.append('missing_sync_samples')
+        if '[diag_slow]' in diag:
+            slow_counts = diag['[diag_slow]']
+        for line in lines:
+            if line.startswith('tasks_slow='):
+                row = fields(line)
+                if seq := number(row.get('tasks_slow')):
+                    slow[seq] = row
+        if '[diag_freeze_peak]' in diag:
+            info['freeze_peak'] = diag['[diag_freeze_peak]']
+        if role == 'host':
+            info['tasks'] = [fields(l) for l in lines if l.startswith('tasks_phase=')]
+    info['slow'] = [slow[k] for k in sorted(slow)]
+    count = number(slow_counts.get('count'))
+    lost = number(slow_counts.get('lost'))
+    info['slow_summary'] = dict(count=count, lost=lost, missing=count - len(slow) if count is not None else None)
+    if slow:
+        info['slow_summary']['peak_seq'] = max(slow, key=lambda k: float(slow[k].get('wall_ms', 0)))
+    if count is not None and (lost != 0 or count != len(slow) or any(
+            r.get('lost') != '0' or not number(r.get('n')) or r.get('role') != expected for r in slow.values())):
+        issues.append('incomplete_slow_tasks')
+    if role == 'client':
+        sync = info.get('sync', {})
+        if not sync.get('checks') or sync['checks'] != sync.get('equal'):
+            issues.append('no_clean_client_checks')
+    if len(role_samples) < 2:
+        issues.append('insufficient_role_snapshots')
+    return role_samples
+
+
+def activation(folder, meta, info, times, rows):
+    issues = info['issues']
+    if meta['mode']:
+        invalid = {'missing_or_reused_session', 'bad_runtime', 'no_session_exit', 'wrong_role'}
+        return 'active' if rows and not invalid.intersection(issues) else 'unknown'
+    valid = []
+    for line in read(folder / 'events.jsonl').splitlines():
+        event = json.loads(line)
+        if event.get('kind') != 'proxy_observation':
+            continue
+        v = event.get('value') or {}
+        if any(v.get(k) for k in ('core', 'token', 'trace')):
+            issues.append('unexpected_activation')
+        if v.get('proxy') is True and v.get('exe') is True and all(v.get(k) is False for k in ('core', 'token', 'trace')):
+            valid.append(event['utc_ns'])
+    info['proxy_samples'] = len(valid)
+    if 'unexpected_activation' in issues or 'unexpected_engine_trace' in issues:
+        return 'unexpected'
+    if times and len(valid) >= 2:
+        first, last = times[min(times)][2], times[max(times)][2]
+        if (valid[0] <= first and any(first <= t <= last for t in valid) and valid[-1] >= last - 15 * 10**9
+                and all(0 < b - a <= 15 * 10**9 for a, b in zip(valid, valid[1:]) if first <= b and a <= last)):
+            return 'disabled'
+    issues.append('missing_proxy_evidence')
+    return 'unknown'
+
+
+def engine(folder, meta, info):
+    rows = list(csv.reader(read(folder / 'engine.csv').splitlines()))
+    if not meta['mode']:
+        if rows:
+            info['issues'].append('unexpected_engine_trace')
+        return []
+    if not rows or any(len(r) != 75 or r[0] != str(meta['pid']) or r[4:9] != ['1', '0', '10', '100', str(meta['mode'])]
+                       or any(not c.isdecimal() for c in r[3:] + r[1:2]) for r in rows):
+        info['issues'].append('missing_or_invalid_trace')
+        return []
+    info['max_cores'] = max(int(r[3]) for r in rows)
+    info['pause_caps'] = sorted({int(r[13]) for r in rows})
+    if bool(info['max_cores']) != bool(meta.get('test_scheduler')):
+        info['issues'].append('scheduler_mismatch')
+    if any(not 0 < int(b[1]) - int(a[1]) <= 2000 for a, b in zip(rows, rows[1:])):
+        info['issues'].append('engine_sample_gap')
+    return rows
+
+
+def endpoint(folder, role):
+    meta = json.loads(read(folder / 'pid.json'))
+    if meta.get('proxy_only') and meta.get('active') == 0 and meta.get('mode') is None:
+        meta['mode'] = 0
+    info = dict(issues=[], mode=meta['mode'], exit_code=meta.get('exit_code'), workers=meta.get('workers'))
+    if meta.get('role', role) != role or not meta.get('pid'):
+        info['issues'].append('wrong_endpoint')
+    if meta.get('exit_code') != 0:
+        info['issues'].append('no_clean_exit')
+    modules = meta.get('modules') or {}
+    if len(modules) != 5 or not all(re.fullmatch(r'[a-f0-9]{64}', v) for v in modules.values()):
+        info['issues'].append('missing_module_hashes')
+    if not info['workers']:
+        evidence = read(folder / 'workers.json')
+        if evidence and (workers := json.loads(evidence)).get('pid') == meta['pid']:
+            info['workers'] = workers.get('observed')
+    if not info['workers']:
+        info['issues'].append('missing_workers')
+    elif meta.get('cpus'):
+        cpus = max(4, meta['cpus'])
+        basis = min(cpus, meta.get('taskthreads') or cpus - 1)
+        normal = min(64, cpus, max(4, (4 * basis + 4) // 5))
+        below = min(64, cpus, max(4, 2 * basis // 5))
+        if info['workers'] != dict(normal=normal, below_normal=below):
+            info['issues'].append('worker_mismatch')
+    ticks, times = timeline(folder, meta, role, info)
+    raw = read(folder / 'diagnostics.log')
+    parts = [s for s in raw.split('===== V3Performance ') if f"\npid={meta['pid']}\n" in s]
+    samples = diagnostics(parts, meta, role, info)
+    rows = engine(folder, meta, info)
+    info['activation'] = activation(folder, meta, info, times, rows)
+    info['mp_unlock'] = unlock_evidence(parts, meta, info['activation'])
+    if info['mp_unlock'] == 'unknown':
+        info['issues'].append('unverified_mp_unlock')
+    return meta, info, ticks, times, samples, rows
+
+
+def compare(host, client):
+    sides = [endpoint(Path(host), 'host'), endpoint(Path(client), 'client')]
+    a, b = [s[0] for s in sides]
+    warnings = []
+    if a.get('mp_unlock') != b.get('mp_unlock') or sides[0][1]['mp_unlock'] != sides[1][1]['mp_unlock']:
+        warnings.append('unverified_mp_unlock')
+    for key in ('mode', 'test_scheduler', 'taskthreads', 'mod_hashes', 'modules'):
+        if key not in a or key not in b or a[key] != b[key]:
+            warnings.append('unverified_' + key)
+    reports = [s[1] for s in sides]
+    raw = sorted(set(sides[0][2]).intersection(sides[1][2]))
+    common = raw
+    if any(r['oos'] for r in reports):
+        # Native OOS notices may lag the first failed client check by many ticks.
+        hour = reports[1].get('first_diff', {}).get('hour')
+        if hour is None:
+            warnings.append('missing_first_diff_hour')
+            common = []
+        else:
+            common = [d for d in raw if game_hour(d) < hour]
+    if len(common) < 2 or any(y != next_tick(x) for x, y in zip(common, common[1:])):
+        common = []
+        warnings.append('no_continuous_common_window')
+    for meta, info, ticks, times, samples, rows in sides:
+        if common and times:
+            start, end = times[common[0]], times[common[-1]]
+            info['seconds'] = (end[0] - start[0]) / 1e9
+            if info['seconds'] <= 0:
+                info['issues'].append('coalesced_boundaries')
+            intervals = [(times[b][0] - times[a][0], a.isoformat()) for a, b in zip(common, common[1:])]
+            info['longest_ticks'] = [dict(start=t, seconds=n / 1e9) for n, t in sorted(intervals, reverse=True)[:4]]
+            if rows and len(samples) >= 2:
+                # UTC snapshot timestamps are truncated to seconds. Keep only fully interior samples.
+                lo = max(start[1], start[1] + (samples[0] + 1) * 1000 - start[2] / 1e6)
+                hi = min(end[1], end[1] + samples[-1] * 1000 - end[2] / 1e6)
+                window = [r for r in rows if lo <= int(r[1]) <= hi]
+                if len(window) < 2:
+                    info['issues'].append('missing_counter_window')
+                else:
+                    first, last = window[0], window[-1]
+                    info['counter_ms'] = int(last[1]) - int(first[1])
+                    delta = {k: int(last[i - 1]) - int(first[i - 1]) for i, k in COUNTERS.items()}
+                    if min(delta.values()) < 0:
+                        info['issues'].append('counter_reset')
+                    else:
+                        info['before_window'] = {k: int(first[i - 1]) for i, k in COUNTERS.items()}
+                        info['mp_delta'] = delta
+        info['issues'] = sorted(set(info['issues']))
+    status = 'observed'
+    if warnings or any(r['issues'] or r['disconnect'] for r in reports):
+        status = 'incomplete'
+    if any(r['oos'] for r in reports):
+        status = 'oos'
+    return dict(status=status, issues=warnings, host=reports[0], client=reports[1],
+                raw_common=[raw[0].isoformat(), raw[-1].isoformat()] if raw else [],
+                raw_intervals=max(0, len(raw) - 1),
+                common=[common[0].isoformat(), common[-1].isoformat()] if common else [],
+                intervals=max(0, len(common) - 1))
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('host', type=Path)
+    p.add_argument('client', type=Path)
+    args = p.parse_args()
+    print(json.dumps(compare(args.host, args.client), indent=2))

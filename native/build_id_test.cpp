@@ -3,6 +3,7 @@
 #include "build_id.hpp"
 #include "diag_log.hpp"
 #include "runtime_diag.hpp"
+#include "diag/mp_gui_diag.hpp"
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -88,7 +89,25 @@ size_t WINAPI mock_diag_summary(char* buf, size_t cap, BOOL reset_window) {
                                 "diag_section=mp_gui_diag\nday0_dur_ms=142\nreset_window=%d\n",
                                 reset_window ? 1 : 0);
     if (n <= 0) return 0;
-    return static_cast<size_t>(n) >= cap ? (cap - 1) : static_cast<size_t>(n);
+    const size_t used = static_cast<size_t>(n);
+    if (used >= cap) return cap - 1;
+
+    // Fill the daily and freeze tables plus all 16 maximum-length PDX rows.
+    v3::mp_gui_diag::DiagState st{};
+    st.init(1000, 1000, 12345);
+    for (int i = 0; i <= 14; ++i)
+        st.on_graphics_sample(1000 + i * 10000, 1000, true, true, 2, 2,
+                              60257832 + 24 * i, false, false, true, 8000, 0);
+    for (int i = 0; i < 16; ++i) {
+        auto& row = st.logs[i];
+        row.used = true;
+        row.level = 3;
+        row.line = 1000 + i;
+        row.hit_count = 1;
+        std::memset(row.file, 'f', sizeof(row.file) - 1);
+        std::memset(row.msg, 'm', sizeof(row.msg) - 1);
+    }
+    return used + st.format_summary(buf + used, cap - used, reset_window, 160000, 1000, {});
 }
 } // namespace
 #endif
@@ -210,6 +229,11 @@ int main() {
 #ifdef _WIN32
     // 5. Windows BuildCheck, log rotation, and runtime diagnostics lifecycle
     {
+        assert(module_basename_utf8(L"X:\\Users\\Test Alias\\bin\\victoria3.exe") == "victoria3.exe");
+        assert(module_basename_utf8(L"//host/share/bin/V3Performance.dll") == "V3Performance.dll");
+        assert(module_basename_utf8(L"version.dll") == "version.dll");
+        assert(module_basename_utf8(nullptr).empty());
+
         const BuildCheck missing = check_build(L"Z:\\nonexistent_v3perf_dir\\victoria3.exe");
         assert(!missing.ok);
         assert(std::strcmp(missing.reason, "exe_not_found") == 0);
@@ -277,6 +301,19 @@ int main() {
         runtime::uninstall();
         SetEnvironmentVariableW(L"V3PERF_ACTIVATE_VIA", nullptr);
 
+        for (auto code : {EXCEPTION_STACK_OVERFLOW, EXCEPTION_ACCESS_VIOLATION}) {
+            runtime::install(dir.wstring(), 12345ULL, &mock_task_stats, &mock_extra_stats, &mock_diag_summary);
+            runtime::mark_tasks_ready();
+            EXCEPTION_RECORD rec{};
+            rec.ExceptionCode = code;
+            EXCEPTION_POINTERS ep{&rec, nullptr};
+            const auto calls = g_mock_diag_calls;
+            void* frames[16]{};
+            runtime::detail::log_crash_report("unit_test", &ep, frames, 16);
+            assert(g_mock_diag_calls == calls + (code != EXCEPTION_STACK_OVERFLOW));
+            runtime::uninstall();
+        }
+
         std::ifstream ifs(dir / L"v3perf_error.log");
         std::stringstream ss;
         ss << ifs.rdbuf();
@@ -291,6 +328,14 @@ int main() {
         assert(text.find("diag_section=mp_gui_diag") != std::string::npos);
         assert(text.find("reset_window=1") != std::string::npos);
         assert(text.find("reason=session_exit") != std::string::npos);
+        const std::string tail = std::string(v3::mp_gui_diag::kLogMsgMax - 1, 'm') + "\n===";
+        size_t pos = 0;
+        for (int i = 0; i < 4; ++i) { // periodic, alert, exit and non-stack-overflow crash
+            pos = text.find(tail, pos);
+            assert(pos != std::string::npos);
+            pos += tail.size();
+        }
+        assert(text.find("exception_code=0xc00000fd (STACK_OVERFLOW)") != std::string::npos);
         assert(text.find("direct_lookups=99999") != std::string::npos);
         assert(text.find("gui_upd_skips=301 gui_upd_runs=302") != std::string::npos);
         assert(text.find("qev_o1_hits=801 qev_owner_scans=802 qev_dda_memo=803 qev_1867_hits=804 qev_valid_flips=805") != std::string::npos);

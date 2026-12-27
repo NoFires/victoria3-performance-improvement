@@ -1,0 +1,339 @@
+"""Prepare or explicitly start one 1.15.3 multiplayer endpoint. Never stop a game."""
+import argparse
+import ctypes
+from ctypes import wintypes
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import v3
+from benchmark import mod_digest
+
+RESET = 1 << 62
+JOIN = 3 << 62
+PACE = 1 << 32
+QUEUE_RESET = (1 << 61) | RESET
+THREE = PACE | JOIN
+FULL = v3.TASK_MODE | THREE
+QUICK = (FULL ^ 4) | (1 << 14)
+MODES = (0, RESET, RESET | PACE, JOIN, THREE, THREE | (1 << 60), QUEUE_RESET, QUEUE_RESET | PACE,
+         QUEUE_RESET | THREE, v3.TASK_MODE | RESET, FULL, QUICK)
+DLLS = ('V3Performance.dll', 'V3Memory.dll', 'V3Scheduler.dll', 'V3TaskQueue.dll')
+WORKERS = re.compile(rb'(?m)^\[\d\d:\d\d:\d\d\]\[[\w.]+:\d+\]: Spawning (\d+) (normal|below normal) worker threads\r?$')
+
+
+def parse(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    p.add_argument('role', choices=('host', 'client'))
+    p.add_argument('--mode', type=int, required=True, choices=MODES,
+                   help='0 disables performance modules. Other values require TaskTiming.')
+    p.add_argument('--exe', type=Path, default=v3.EXE)
+    origin = p.add_mutually_exclusive_group()
+    origin.add_argument('--save', type=Path, help='Host input .v3, copied into a new userdir')
+    origin.add_argument('--new-game', action='store_true', help='Host a new game without loading a save')
+    room = p.add_mutually_exclusive_group()
+    room.add_argument('--room', help='Public room name. Automatic joining requires an exact ASCII name without spaces.')
+    room.add_argument('--manual-client', action='store_true', help='Allow a visible client for manual joining')
+    p.add_argument('--delay', type=int, help='Host auto-start delay in seconds (default 120)')
+    p.add_argument('--mod', type=Path, action='append', default=[], help='Required mod directory, in load order')
+    p.add_argument('--taskthreads', type=int, help='Native worker basis, omit for the game default')
+    p.add_argument('--scheduler', action='store_true', help='Enable the experimental ideal-core hints')
+    p.add_argument('--mp-unlock', choices=('32', '64'), help='One experiment only, 32 ships or 64 host combat rebuild')
+    p.add_argument('--formation-trace', action='store_true', help='Record formation diagnostics in this run only')
+    p.add_argument('--region-order', action='store_true', help='Test travel region ordering with --formation-trace')
+    p.add_argument('--start', action='store_true', help='Actually launch and wait for natural exit (Windows, pywin32)')
+    a, extra = p.parse_known_args(argv)
+    if extra:
+        p.error('unsupported arguments')  # Omit values of unknown options.
+    if a.role == 'host':
+        if not (a.new_game or a.save and a.save.suffix.lower() == '.v3') or not a.room or a.manual_client:
+            p.error('host requires --room and either --save FILE.v3 or --new-game, never --manual-client')
+        if not re.fullmatch(r'[\w .-]+', a.room) or not a.room.strip() or a.room.startswith('-'):
+            p.error('unsupported room name')
+        if a.delay is None:
+            a.delay = 120
+        if not 0 <= a.delay <= 2147483647:
+            p.error('invalid delay')
+    elif a.save or a.new_game or a.delay is not None or (a.start and not (a.manual_client or a.room)):
+        p.error('client takes no host settings. Starting it requires --room or --manual-client')
+    elif a.room is not None and (not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', a.room)
+                                 or not re.search('[A-Za-z]', a.room)):
+        p.error('client requires an exact public room name containing an ASCII letter and no spaces')
+    if a.scheduler and not a.mode:
+        p.error('mode 0 disables the scheduler')
+    if a.formation_trace and not a.mode & RESET:
+        p.error('--formation-trace requires mode bit 62')
+    if a.region_order and not a.formation_trace:
+        p.error('--region-order requires --formation-trace on both endpoints')
+    a.mp_unlock = int(a.mp_unlock or 0)
+    if a.mp_unlock == 32 and a.mode & QUEUE_RESET != QUEUE_RESET:
+        p.error('--mp-unlock 32 requires mode bits 61 and 62')
+    if a.mp_unlock == 64 and a.mode & JOIN != JOIN:
+        p.error('--mp-unlock 64 requires mode bits 62 and 63')
+    if a.taskthreads is not None and not 4 <= a.taskthreads <= 2147483647:
+        p.error('explicit taskthreads must be at least 4')
+    return a
+
+
+def command(a, run):
+    args = [str(a.exe), '-userdir=' + run.as_posix()]
+    if a.role == 'host':
+        if a.save:
+            args.append('-loadsave=input')
+        args += ['-host_server=' + a.room, '-auto_run_num_players=2',
+                 f'-auto_run_start_delay_sec={a.delay}']
+    elif a.room:
+        args.append('-join_server=' + a.room)
+    args += ['-no_crash_reporter', '-nofilewatcher', '-noaudio']
+    if a.taskthreads is not None:
+        args.append(f'-taskthreads={a.taskthreads}')
+    return args
+
+
+def formation_dir(run):
+    trace = run / 'formation'
+    if (run.parent != v3.LOCAL / 'mp' or not run.is_absolute() or '.local' not in run.parts
+            or (os.name == 'nt' and not re.fullmatch('[a-zA-Z]:', run.drive))
+            or len(str(trace).encode('utf-16-le')) > 2 * (260 - 32) or trace.resolve() != trace):
+        raise ValueError('Invalid formation trace directory')
+    return trace
+
+
+def child_env(a, run):
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('V3PERF_', 'MIMALLOC_'))}
+    env.update(TMP=str(run), TEMP=str(run), V3PERF_ACTIVE='0')
+    if a.mode:
+        env.update(v3.ALLOCATOR, V3PERF_ACTIVE='1', V3PERF_TASK_TEST=str(a.mode),
+                   V3PERF_TEST_TRACE=str(run / 'engine.csv'))
+        if a.scheduler:
+            env['V3PERF_TEST_SCHEDULER'] = '1'
+        if a.formation_trace:
+            env['V3PERF_FORMATION_TRACE'] = str(formation_dir(run))
+            if a.region_order:
+                env['V3PERF_REGION_ORDER'] = '1'
+        if a.mp_unlock:
+            env['V3PERF_MP_UNLOCK'] = str(a.mp_unlock)
+    return env
+
+
+def save_json(path, data):
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf8')
+    tmp.replace(path)
+
+
+def prepare(a, run):
+    mods = [p.resolve(strict=True) for p in a.mod]
+    install = a.exe.parent.parent
+    if len(set(mods)) != len(mods) or any(p.is_relative_to(install) or install.is_relative_to(p)
+                                          or not p.is_dir() for p in mods):
+        raise ValueError('Use distinct explicit mod directories outside the installation')
+    content = dict(enabledMods=[dict(path=str(p)) for p in mods], enabledUGC=[], disabledDLC=[])
+    trace = formation_dir(run) if a.formation_trace else None
+    run.mkdir(parents=True, exist_ok=False)
+    if trace:
+        trace.mkdir()
+    save_json(run / 'content_load.json', content)
+    save_json(run / 'pdx_settings.json', {'game': {'autosave': 'never', 'save_on_exit': False},
+                                         'Graphics': {'display_mode': 'windowed'}})
+    meta = dict(role=a.role, mode=a.mode, test_scheduler=int(a.scheduler), taskthreads=a.taskthreads, cpus=os.cpu_count(),
+                formation_trace=a.formation_trace, region_order=int(a.region_order),
+                new_game=a.new_game, mp_unlock=a.mp_unlock,
+                delay=a.delay, mod_hashes=[mod_digest(dict(enabledMods=[m])) for m in content['enabledMods']])
+    if a.save:
+        target = run / 'save games/input.v3'
+        target.parent.mkdir()
+        shutil.copyfile(a.save, target)
+        meta['save_sha256'] = v3.digest(target)
+    return meta
+
+
+def region_order_evidence(raw, meta):
+    # Record native counters, never infer activation or movement from the request.
+    parts = [s for s in raw.split('===== V3Performance ') if f"\npid={meta['pid']}\n" in s]
+    if (not parts or 'reason=session_exit\n' not in parts[-1] or
+            any(sum(f'reason={reason}\n' in s for s in parts) != 1 for reason in ('session_active', 'session_exit'))):
+        return 'unknown'
+    lines = parts[-1].splitlines()
+    role = 2 if meta['role'] == 'host' else 1
+    runtime = rf"\[diag_runtime\] hooks_mask=0xfff active_mode={meta['mode']} mp_role=[0{role}] max_mp={role}\b"
+    for tag in ('[diag_runtime]', '[diag_formation]', '[diag_region_order]'):
+        if sum(line.startswith(tag) for line in lines) != 1:
+            return 'unknown'
+    if not any(re.match(runtime, line) for line in lines):
+        return 'unknown'
+    if not any(line.startswith('[diag_formation] enabled=1 ') for line in lines):
+        return 'unknown'
+    order = next(line for line in lines if line.startswith('[diag_region_order]'))
+    keys = ('enabled', 'added', 'moved', 'rejected', 'unowned', 'saved', 'failed')
+    pattern = r'\[diag_region_order\] ' + ' '.join(k + r'=([0-9]{1,10})' for k in keys)
+    if not (match := re.fullmatch(pattern, order)):
+        return 'unknown'
+    return dict(zip(keys, map(int, match.groups())))
+
+
+def worker_counts(logs):
+    found = {}
+    for path in logs.glob('debug*.log'):
+        if re.fullmatch(r'debug(?:\.\d+)?\.log', path.name):
+            with path.open('rb') as f:
+                for n, label in WORKERS.findall(f.read(65536)):
+                    if found.setdefault(label.decode().replace(' ', '_'), int(n)) != int(n):
+                        return None
+    return found if len(found) == 2 else None
+
+
+# Read-only Restart Manager resource checks restricted to this installation of the mod.
+class UniqueProcess(ctypes.Structure):
+    _fields_ = [('pid', wintypes.DWORD), ('started', wintypes.FILETIME)]
+
+
+class ProcessInfo(ctypes.Structure):
+    _fields_ = [('process', UniqueProcess), ('name', wintypes.WCHAR * 256), ('service', wintypes.WCHAR * 64),
+                ('type', ctypes.c_int), ('state', wintypes.ULONG), ('session', wintypes.DWORD), ('restartable', wintypes.BOOL)]
+
+
+def in_use(paths, pid):
+    rm = ctypes.WinDLL('rstrtmgr.dll')
+    session = wintypes.DWORD()
+    key = ctypes.create_unicode_buffer(33)
+    files = (wintypes.LPCWSTR * len(paths))(*(str(p) for p in paths))
+
+    def require(code):
+        if code:
+            raise ctypes.WinError(code)
+
+    require(rm.RmStartSession(ctypes.byref(session), 0, key))
+    try:
+        require(rm.RmRegisterResources(session, len(files), files, 0, None, 0, None))
+        needed, used, reboot = wintypes.UINT(), wintypes.UINT(32), wintypes.DWORD()
+        items = (ProcessInfo * used.value)()
+        require(rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(used), items, ctypes.byref(reboot)))
+        return any(x.process.pid == pid for x in items[:used.value])
+    finally:
+        rm.RmEndSession(session)
+
+
+def start(a, run):
+    import pywintypes
+    import win32con
+    import win32event
+    import win32process
+    import win32service
+
+    a.exe = a.exe.resolve(strict=True)
+    v3.check_game(a.exe)
+    mod = a.exe.parent / 'V3Performance'
+    if (mod / '.launch_armed').exists():
+        raise ValueError('Unconsumed launch token, no test started')
+    paths = [a.exe.parent / 'version.dll', *(mod / name for name in DLLS)]
+    if not all(p.is_file() for p in paths):
+        raise ValueError('Expected a complete five-DLL installation, including proxy-only runs')
+    if a.mode and b'mp_snapshot' not in paths[1].read_bytes():
+        raise ValueError('A matching TaskTiming installation with MP snapshots is required')
+    if a.region_order:
+        task = (mod / 'V3TaskQueue.dll').read_bytes()
+        if b'[diag_region_order] enabled=' not in task or b'[diag_formation] enabled=' not in task:
+            raise ValueError('TaskTiming with region ordering and formation diagnostics required')
+    meta = prepare(a, run)
+    meta['active'] = int(bool(a.mode))
+    meta['modules'] = {p.name: v3.digest(p) for p in paths if p.is_file()}
+    logs = (mod / 'v3perf_error.prev.log', mod / 'v3perf_error.log')
+    offsets = {p.stat().st_ino: p.stat().st_size for p in logs if p.is_file()}
+    desktop = None
+    info = win32process.STARTUPINFO()
+    if a.role == 'host':
+        name = 'V3Perf_' + secrets.token_hex(12)
+        rights = (win32con.DESKTOP_CREATEMENU | win32con.DESKTOP_CREATEWINDOW | win32con.DESKTOP_ENUMERATE |
+                  win32con.DESKTOP_READOBJECTS | win32con.DESKTOP_WRITEOBJECTS)
+        desktop = win32service.CreateDesktop(name, 0, rights, None)
+        info.lpDesktop = name
+        info.dwFlags, info.wShowWindow = subprocess.STARTF_USESHOWWINDOW, subprocess.SW_HIDE
+    v3.check_game(a.exe)
+    if (mod / '.launch_armed').exists():
+        raise ValueError('Launch token appeared during preparation')
+    process, thread, pid, _ = win32process.CreateProcess(
+        str(a.exe), subprocess.list2cmdline(command(a, run)), None, None, False,
+        subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS | 0x400,
+        child_env(a, run), str(a.exe.parent), info)
+    thread.Close()
+    meta['pid'] = pid
+    save_json(run / 'pid.json', meta)
+    print(json.dumps(dict(run=run.name, pid=pid, role=a.role, mode=a.mode, mp_unlock=a.mp_unlock,
+                          region_order=meta['region_order'])), flush=True)
+    try:
+        clock = ctypes.WinDLL('kernel32').GetTickCount64
+        clock.restype = ctypes.c_ulonglong
+        pos = 0
+        log = run / 'logs/dedicated_server.log'
+        audit = 0
+        with (run / 'tick_samples.csv').open('x', encoding='ascii') as out:
+            out.write('date,boot_ms,perf_ns,utc_ns\n')
+            while True:
+                ended = win32event.WaitForSingleObject(process, 100) == win32event.WAIT_OBJECT_0
+                if not a.mode and not ended and time.monotonic() >= audit:
+                    audit = time.monotonic() + 10
+                    try:
+                        sample = dict(proxy=in_use(paths[:1], pid), core=in_use(paths[1:], pid),
+                                      token=(mod / '.launch_armed').exists(), trace=(run / 'engine.csv').exists(),
+                                      exe=Path(win32process.GetModuleFileNameEx(process, 0)) == a.exe)
+                    except (OSError, pywintypes.error):
+                        sample = None
+                    with (run / 'events.jsonl').open('a', encoding='utf8') as events:
+                        events.write(json.dumps(dict(utc_ns=time.time_ns(), kind='proxy_observation', value=sample)) + '\n')
+                if log.is_file():
+                    with log.open('rb') as f:
+                        f.seek(pos)
+                        boot, now, utc = clock(), time.perf_counter_ns(), time.time_ns()
+                        for line in f:
+                            if not line.endswith(b'\n'):
+                                break
+                            pos += len(line)
+                            if tick := re.search(rb'Processing Tick: (\d+(?:\.\d+){2,3})\b', line):
+                                out.write(f'{tick[1].decode()},{boot},{now},{utc}\n')
+                    out.flush()
+                if 'workers' not in meta and (counts := worker_counts(run / 'logs')):
+                    meta['workers'] = counts
+                    save_json(run / 'pid.json', meta)
+                if ended:
+                    break
+        meta['exit_code'] = win32process.GetExitCodeProcess(process)
+        save_json(run / 'pid.json', meta)
+        with (run / 'diagnostics.log').open('xb') as out:
+            for p in logs:
+                if p.is_file():
+                    with p.open('rb') as f:
+                        f.seek(offsets.get(os.fstat(f.fileno()).st_ino, 0))
+                        shutil.copyfileobj(f, out)
+        if a.region_order:
+            raw = (run / 'diagnostics.log').read_text('utf-8-sig', errors='replace')
+            meta['region_order_observed'] = region_order_evidence(raw, meta)
+            save_json(run / 'pid.json', meta)
+    finally:
+        process.Close()
+        if desktop:
+            desktop.CloseDesktop()
+
+
+def main():
+    a = parse()
+    if not a.start:
+        print(json.dumps(dict(preview=True, role=a.role, mode=a.mode, new_game=a.new_game, mods=len(a.mod), delay=a.delay,
+                              taskthreads=a.taskthreads, scheduler=a.scheduler, mp_unlock=a.mp_unlock,
+                              formation_trace=a.formation_trace, region_order=a.region_order)))
+        return
+    base = v3.LOCAL / 'mp'
+    if base.resolve() != base:
+        raise ValueError('Refusing a redirected run directory')
+    start(a, base / f'{a.role}_{time.time_ns()}')
+
+
+if __name__ == '__main__':
+    main()

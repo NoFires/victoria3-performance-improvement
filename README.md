@@ -77,7 +77,7 @@ Victoria 3\binaries\
 - **跳过启动器**。`Play.exe --direct` 或 `Play.exe --quick` 直接启动 `victoria3.exe`，沿用已有 Mod 配置。游戏参数跟在后面，例如 `Play.exe --direct -continuelastsave`。
 - **带参数启动**。当前源码构建中，未指定模式的参数会传给 `launcher\dowser.exe`，也可用 `--launcher` 或 `--dowser` 显式选择它。固定 Steam 链接不传参。若 `--steam` 后还有参数，弹窗可选择保留参数直启游戏或取消。
 - **启动自检**：`Play.exe` 启动前会检查全部 5 个所需 DLL（含 Windows 11 智能应用控制识别）。
-- **临时停用**：不运行 `Play.exe`，直接从 Steam 库启动游戏。若刚用 `Play.exe` 打开启动器却未进入游戏，请先关闭启动器，等一次性启动凭证过期后再从 Steam 启动（凭证自生成起有效 15 分钟）。
+- **临时停用**：退出游戏和启动器，确认 Steam 启动项未调用 `Play.exe`、游戏未继承 `V3PERF_ACTIVE=1`，且距最后一次运行 `Play.exe` 已超过 15 分钟（待一次性凭证过期）再从 Steam 库直接启动。按本次启动时间检查日志是否新增 `session_active`，仅看到 `launcher_platform=steam` 无法判断是否停用。
 - **彻底卸载**：关闭游戏后删除 `binaries\version.dll` 与 `binaries\V3Performance\` 即可（源码构建用户可执行 `./deploy.ps1 -Uninstall`）。
 
 **确认补丁生效**：进入游戏后打开 `V3Performance\v3perf_error.log`，按 `timestamp_utc` 找到本次启动。出现 `stage=runtime` 和 `reason=session_active` 表示补丁运行时已激活。

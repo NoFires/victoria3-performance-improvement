@@ -118,6 +118,23 @@ const void* WINAPI copy_table(void* dst, const void* src) {
     }
     return result;
 }
+
+// A reset can occur between the final copy and its lookup. Keep a real table
+// in that case and let the engine search it without a pending TLS binding.
+constexpr uint64_t lookup_flags(uint64_t mode) noexcept {
+    if (mode & feature::mp_resync_guard) return 0;
+#ifdef V3_PROFILE
+    return mode & (feature::migration_direct_lookup | feature::audit_lookup | feature::direct_lookup);
+#else
+    return mode & feature::migration_direct_lookup;
+#endif
+}
+static_assert(lookup_flags(feature::player) == feature::migration_direct_lookup);
+static_assert(!lookup_flags(feature::player | feature::mp_resync_guard));
+#ifdef V3_PROFILE
+static_assert(!lookup_flags(feature::copy_slots | feature::direct_lookup | feature::mp_resync_guard));
+static_assert(lookup_flags(feature::copy_slots | feature::audit_lookup) == feature::audit_lookup);
+#endif
 } // namespace
 
 bool prepare(unsigned char* image, uint64_t mode, bool record) {
@@ -150,26 +167,17 @@ bool prepare(unsigned char* image, uint64_t mode, bool record) {
             std::memcmp(image + reserve_rva, head, sizeof(head))) return false;
         reserve = reinterpret_cast<Reserve>(image + reserve_rva);
     }
-    const bool prod_direct = (mode & feature::migration_direct_lookup) != 0;
-#ifdef V3_PROFILE
-    const bool diag_lookup = (mode & (feature::audit_lookup | feature::direct_lookup)) != 0;
-#else
-    constexpr bool diag_lookup = false;
-#endif
-    if (prod_direct || diag_lookup) {
+    if (const auto flags = lookup_flags(mode)) {
+        const bool diag_lookup = (flags & (feature::audit_lookup | feature::direct_lookup)) != 0;
         if ((diag_lookup && !record) ||
-            std::memcmp(image + 0x996ad0, "\x48\x89\x5c\x24\x08\x48\x89\x7c\x24\x10\x48\x8b\x59\x08\x4c\x8b\xd9", 17) ||
+            std::memcmp(image + 0x996ad0, "\x48\x89\x5c\x24\x08\x48\x89\x7c\x24\x10\x48\x8b\x59\x08\x4c\x8b\xd9\x48\x63\x79\x14\x4c\x8b\xd2", 24) ||
             std::memcmp(image + 0x996b6c, "\x49\x89\x02\x49\x8b\xc2\xc3", 7) ||
             std::memcmp(image + 0x14ee5d6, "\x4d\x8b\xc5\x48\x8d\x55\xe8\x48\x8d\x4d\xc0\xe8\xea\x84\x4a\xff", 16) ||
             std::memcmp(image + 0x14eead4, "\x4c\x8b\x44\x24\x68\x48\x8d\x55\xf8\x48\x8d\x4d\xc0\xe8\xea\x7f\x4a\xff", 18) ||
             std::memcmp(image + 0x9ac870, "\x48\x8d\x05\xd1\xfb\x2f\x05", 7) ||
             MH_CreateHook(image + 0x996ad0, reinterpret_cast<void*>(find_once),
                           reinterpret_cast<void**>(&find)) != MH_OK) return false;
-#ifdef V3_PROFILE
-        direct = prod_direct || (mode & feature::direct_lookup);
-#else
-        direct = prod_direct;
-#endif
+        direct = (flags & (feature::migration_direct_lookup | feature::direct_lookup)) != 0;
     }
     const auto copy = record ? copy_table<true> : copy_table<false>;
     return MH_CreateHook(image + copy_rva, reinterpret_cast<void*>(copy),

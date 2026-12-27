@@ -73,7 +73,7 @@ Victoria 3\binaries\
 | Launch through Steam | The current source build uses Steam when you run `Play.exe` without arguments. Release `v0.4.2` opens the Paradox launcher directly by default. Use `Play.exe --steam` on either build to write a one-time 15-minute token and request launch via `steam://rungameid/529340`. |
 | Skip the launcher | `Play.exe --direct` and `Play.exe --quick` start `victoria3.exe` with the existing mod configuration. Append game arguments as in `Play.exe --direct -continuelastsave`. |
 | Pass arguments | In the current source build, arguments without a mode flag go to `launcher\dowser.exe`. Use `--launcher` or `--dowser` to select it explicitly. The fixed Steam link takes no arguments. With `--steam` and extra arguments, choose direct launch with those arguments or cancel. |
-| Temporarily disable | Launch from your Steam library without running `Play.exe`. If you opened the launcher through the patch but never started the game, close it and let the one-use token expire. It lasts 15 minutes from creation. |
+| Temporarily disable | Close the game and launcher. Check that Steam launch options omit `Play.exe` and the game does not inherit `V3PERF_ACTIVE=1`. Wait more than 15 minutes after the last `Play.exe` run for any pending token to expire. Launch from the Steam library and check for a new `session_active` record. The `launcher_platform=steam` field alone cannot confirm deactivation. |
 | Uninstall | Exit the game and remove only the patch’s `version.dll` and `V3Performance` folder. For source deployments, see [uninstall instructions](CONTRIBUTING.en.md#build-and-deploy). |
 
 ## Troubleshooting
