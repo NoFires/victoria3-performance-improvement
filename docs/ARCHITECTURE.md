@@ -25,9 +25,9 @@
     └── V3Memory.dll                  # mimalloc 环境/选项只读回读与实验对象池
 ```
 
-许可原文由 `native/licenses.rc` 直接读取仓库中的 `LICENSE` 和 `third_party/minhook/LICENSE.txt`，作为资源嵌入 `Play.exe`。在仓库根目录构建，确保 `windres.exe` 能定位两份原文。运行 `Play.exe --licenses` 可在游戏校验前查看。打包时检查两份原文是否完整，旧版七文件基准仍可在 `compare.py` 中读取。
+许可原文由 `native/licenses.rc` 直接读取仓库中的 `LICENSE` 和 `third_party/minhook/LICENSE.txt`，作为资源嵌入 `Play.exe`。在仓库根目录构建，确保 `windres.exe` 能定位两份原文。运行 `Play.exe --licenses` 可在游戏校验前查看。打包时检查两份原文是否完整，旧版七文件基准仍可在 `scripts/compare.py` 中读取。
 
-**可选插件入口**。源码构建的 `dist-plugin/` 也有 6 个文件。它用 `plugins\V3PerformanceLoader.dll` 替代本项目的 `version.dll`，共用 `V3Performance\` 中的 5 个文件。仅当已有可信的第三方 `version.dll` 和兼容宿主，能在游戏启动早期加载插件并保留至进程退出时，才按[贡献指南](../CONTRIBUTING.md)部署插件。不要同时安装两个入口。插件不转发系统 API，沿用相同的激活条件。在本次 `session_active` 记录中核对 `bootstrap=plugin_entry`。
+**可选插件入口**。源码构建的 `dist-plugin/` 也有 6 个文件。它用 `plugins\V3PerformanceLoader.dll` 替代本项目的 `version.dll`，共用 `V3Performance\` 中的 5 个文件。仅当已有可信的第三方 `version.dll` 和兼容宿主，能在游戏启动早期加载插件并保留至进程退出时，才按[贡献指南](CONTRIBUTING.md)部署插件。不要同时安装两个入口。插件不转发系统 API，沿用相同的激活条件。在本次 `session_active` 记录中核对 `bootstrap=plugin_entry`。
 
 ### 1.1 标准包加载时序
 
@@ -212,5 +212,5 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 | 进房与编队 | `combat_join_test`, `region_order_test` | 2 | 战斗单位修正的定点计算、区域成员与排序 |
 | 房主重建（仅 Release） | `join_rebuild_test` | +1 | 房主重建的签名校验、部分失败回滚与异常清理 |
 | 探针与热加入（仅 `-TaskTiming`） | `predictions_test`, `join_deflate_test`, `mp_unlock_test`, `updateai_commit_probe_test`, `formation_trace_test` | +5 | 解锁条件、提交边界与失效样本、预测统计、压缩作用域、传输配置和军编采样。评分去重由 `queue_eval_fast_test` 覆盖 |
-| Python 离线单测 | `test_v3.py` (27) + `native/test_extract_pops.py` (2) | 29 | 版本校验、CSV 32–92 列向后兼容、轮转日志归档与摘要校验、退出码、海战令牌归一化比较、Mod 摘要校验、人口提取校验 |
-| 联机脚本 | `scripts/test_mp.py`, `scripts/test_formation_compare.py` | 48 | 实验配置与双端证据一致性、编队缓存与并行数据库采样覆盖、区域成员和次序、启动参数、激活证据、共同窗口、慢命令去重、365 日制和旧采样时钟校验 |
+| Python 离线单测 | `tests/test_v3.py` (27) + `tests/test_extract_pops.py` (2) | 29 | 版本校验、CSV 32–92 列向后兼容、轮转日志归档与摘要校验、退出码、海战令牌归一化比较、Mod 摘要校验、人口提取校验 |
+| 联机脚本 | `tests/test_mp.py`, `tests/test_formation_compare.py` | 48 | 实验配置与双端证据一致性、编队缓存与并行数据库采样覆盖、区域成员和次序、启动参数、激活证据、共同窗口、慢命令去重、365 日制和旧采样时钟校验 |

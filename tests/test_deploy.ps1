@@ -1,6 +1,7 @@
 # Offline deployment tests. All game files and release artifacts are inert fixtures.
 $ErrorActionPreference = 'Stop'
-$localRoot = [IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot '.local')).FullName
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$localRoot = [IO.Directory]::CreateDirectory((Join-Path $repoRoot '.local')).FullName
 $root = Join-Path $localRoot ('deploy-test-' + [guid]::NewGuid().ToString('N'))
 $game = Join-Path $root 'Victoria 3'
 $bin = Join-Path $game 'binaries'
@@ -33,7 +34,7 @@ function Assert-OtherFiles {
 try {
     Write-Fixture $exe 'supported fixture'
     # Substitute only the expected digest in the isolated copy, keeping the real hash check.
-    $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'deploy.ps1'))
+    $source = [IO.File]::ReadAllText((Join-Path $repoRoot 'deploy.ps1'))
     $expected = 'E7FE351A1428A6FC402C3C3369E682671A3483C76CEBC1969DF50C84E8056A25'
     Write-Fixture $deploy ($source.Replace($expected, (Get-FileHash -LiteralPath $exe).Hash))
     $modules = 'Play.exe','V3Performance.dll','V3Memory.dll','V3TaskQueue.dll','V3Scheduler.dll'

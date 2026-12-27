@@ -9,7 +9,7 @@ import time
 import unittest
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / '.local'
 CORE = Path('V3Performance')
 PLUGIN = Path('plugins/V3PerformanceLoader.dll')

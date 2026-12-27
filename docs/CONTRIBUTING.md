@@ -1,6 +1,6 @@
 # 贡献指南（Contributing to V3 Performance）
 
-**简体中文** | [English](CONTRIBUTING.en.md)
+**简体中文** | [English](en/CONTRIBUTING.md)
 
 欢迎提交代码、测试结果、引擎分析或文档改进。以下三项要求适用于所有优化方案。
 
@@ -13,7 +13,7 @@
 ### 工程技术规范
 
 - 优化仅在运行时生效，不改写游戏原文件或玩家存档。
-- 合入默认配置前，按标准流程完成 120 个游戏日的对比测试。[compare.py](compare.py) 输出的 `same_simulation` 必须为 `true`，`added_errors` 和 `removed_errors` 均须为空对象（`{}`）。
+- 合入默认配置前，按标准流程完成 120 个游戏日的对比测试。[scripts/compare.py](../scripts/compare.py) 输出的 `same_simulation` 必须为 `true`，`added_errors` 和 `removed_errors` 均须为空对象（`{}`）。
 - 未经真实双端联机零 OOS 验证的模拟快路径，必须检查多人联机标志 `[base + 0x5c9d578] == 0`，进入联机时自动无损回退原版。
 - 启用 MinHook 挂钩前必须校验入口或调用点的机器码签名（推荐 24 字节），禁止猜测偏移。核心挂钩准备失败时回滚整批优化。可选的 `mp_gui_diag` 诊断挂钩逐项校验，失败时跳过对应项。
 - **保护隐私与本机环境信息**：源码、测试、注释、文档与日志模板中一律不得出现个人用户名、个人绝对盘符路径、本机工具安装目录、原始 SteamID 或可识别个人的本地归档路径；示例路径统一使用 `<Victoria 3>\binaries\`、`<path-to-python>`、`%TEMP%` 等通用占位符。
@@ -32,6 +32,8 @@
 
 ### 常用命令
 
+在仓库根目录运行以下命令。`python -B -m unittest` 自动发现 `tests/test_*.py`，单独复测联机脚本可用 `python -B -m unittest tests.test_mp`。部署测试使用临时文件。入口测试 `tests/bootstrap.py` 依赖构建产物，每次构建后单独运行。
+
 **升级或卸载**时先关闭游戏，保留与已安装文件完全匹配的旧版 `dist`。指定同一游戏目录运行 `./deploy.ps1 -GameDir $gameDir -Uninstall`，其中 `$gameDir` 为实际的 `binaries` 路径。脚本校验哈希后将文件移到本地备份目录。若旧目录仍有日志，请先备份并检查剩余内容。安装程序不会覆盖已有的 `version.dll` 或 `V3Performance` 目录。
 
 **初装或升级后重装**时按以下顺序执行。两次构建共用 `dist`，所以先验证诊断版，最后生成正式版。任一步失败时先排查原因，不要部署。
@@ -39,9 +41,12 @@
 ```powershell
 $gameDir = '<Victoria 3>\binaries'  # 替换为实际路径
 python -m pip install psutil
+python -B -m unittest
+./tests/test_deploy.ps1
 ./build.ps1 -TaskTiming
+python -B -m unittest tests.bootstrap
 ./build.ps1
-python -B -m unittest test_v3 native.test_extract_pops
+python -B -m unittest tests.bootstrap
 # 仅需离线验证时到此为止
 ./deploy.ps1 -GameDir $gameDir
 ```
@@ -55,15 +60,13 @@ python -B -m unittest test_v3 native.test_extract_pops
 
 两个输出目录各有六个文件，入口不同，`V3Performance\` 内的五个文件相同。用 `V3Performance\Play.exe --licenses` 查看内嵌的项目和 MinHook 许可。增量构建会清理两个输出目录中的旧版 `MinHook-LICENSE.txt`。卸载旧版时，若旧构建与安装目录中都有该文件，脚本会在移动任何文件前一并校验它。若只有安装目录中有该文件，脚本会保留它。
 
-按上方步骤构建，跳过默认部署命令。保留同一次构建的两个输出目录。先运行离线检查，再在游戏关闭时执行插件部署。
+按上方步骤完成离线检查，跳过默认部署命令。保留同一次构建的两个输出目录，在游戏关闭时执行插件部署。
 
 ```powershell
-python -B -m unittest test_bootstrap
-./test_deploy.ps1
 ./deploy.ps1 -GameDir $gameDir -Plugin
 ```
 
-仍使用 `V3Performance\Play.exe` 启动。按[排错指南](docs/TROUBLESHOOTING.md)核对本次运行记录。不要同时安装本项目的两个入口。升级或切换前，关闭游戏，在重新构建前用匹配的旧构建执行 `./deploy.ps1 -GameDir $gameDir -Plugin -Uninstall`。脚本逐一校验后只移走项目文件，保留第三方 `version.dll`、其他插件及日志。若有残留日志，请先备份并移出 `V3Performance` 目录再部署。
+仍使用 `V3Performance\Play.exe` 启动。按[排错指南](TROUBLESHOOTING.md)核对本次运行记录。不要同时安装本项目的两个入口。升级或切换前，关闭游戏，在重新构建前用匹配的旧构建执行 `./deploy.ps1 -GameDir $gameDir -Plugin -Uninstall`。脚本逐一校验后只移走项目文件，保留第三方 `version.dll`、其他插件及日志。若有残留日志，请先备份并移出 `V3Performance` 目录再部署。
 
 ---
 
@@ -73,48 +76,52 @@ python -B -m unittest test_bootstrap
    - 面向 Steam Windows x64 `1.15.3`（`victoria3.exe` `100,431,480` 字节，SHA-256 `e7fe351a1428a6fc402c3c3369e682671a3483c76cebc1969df50c84e8056a25`，基址 `0x140000000`）。
    - 逐指令核实目标函数的完整 Win64 ABI（尤其第 5/6+ 个栈参数、XMM 参数/返回值、结构偏移与锁顺序），并确认不会与现有 27 项生产模块、`native/diag/mp_gui_diag.cpp` 或 `native/profiling/wall_profile.cpp` 产生 MinHook 双重挂钩冲突。
 2. **注册特性位与互斥校验**
-   - 在 [native/scheduling/features.hpp](native/scheduling/features.hpp) 中分配独立特性位（切勿复用已退役位号 `47, 48, 51, 56, 57, 59`），并在 `v3::feature::valid(uint64_t mode)` 中显式声明依赖与互斥约束。
-   - 在 [native/scheduling/queue_test.cpp](native/scheduling/queue_test.cpp) 补充 `static_assert`，确保 Release 与 `-DV3_PROFILE` 两种构建下均通过编译校验。
+   - 在 [native/scheduling/features.hpp](../native/scheduling/features.hpp) 中分配独立特性位（切勿复用已退役位号 `47, 48, 51, 56, 57, 59`），并在 `v3::feature::valid(uint64_t mode)` 中显式声明依赖与互斥约束。
+   - 在 [native/scheduling/queue_test.cpp](../native/scheduling/queue_test.cpp) 补充 `static_assert`，确保 Release 与 `-DV3_PROFILE` 两种构建下均通过编译校验。
 3. **零堆分配热路径实现与离线单测**
    - 将纯逻辑/索引/状态机抽离到无 Win32 依赖的头文件，热路径禁止堆分配且所有异常/越界/重入情况均回退原函数。
-   - 编写独立的 `native/<subsystem>/<feature>_test.cpp`，覆盖边界条件、回退路径、联机标志旁路与多线程并发安全，并将其接入 [build.ps1](build.ps1) 的自动编译与运行列表。
+   - 编写独立的 `native/<subsystem>/<feature>_test.cpp`，覆盖边界条件、回退路径、联机标志旁路与多线程并发安全，并将其接入 [build.ps1](../build.ps1) 的自动编译与运行列表。
    - 默认构建使用 `-std=c++20 -O3 -Wall -Wextra`。提交前应消除警告，脚本未启用 `-Werror`。
 4. **标准化 120 天实机 A/B 与确定性核验**
-   - 先按[基准测试指南](docs/BENCHMARKING.md#单项优化实验)隔离新特性，在 `engine.csv` 核对实际模式。常规启动和公开基准命令会清理实验变量，不能直接用于单项验证。
+   - 先按[基准测试指南](BENCHMARKING.md#单项优化实验)隔离新特性，在 `engine.csv` 核对实际模式。常规启动和公开基准命令会清理实验变量，不能直接用于单项验证。
    - 固定输入，跳过首月预热，连续测量 120 个游戏日。比较原版、当前默认组合及候选组合的耗时、CPU 周期、模拟结果哈希和错误差异。
    - 无明确净收益或引入确定性差异的实验方案一律不晋升至 `feature::player`。
 5. **晋升默认配置与同步更新**
-   - 确认性能提升稳定且通过模拟一致性和报错检查后，将新位加入 `feature::player`，同步更新 [v3.py](v3.py)（`TASK_MODE`）、[native/scheduling/queue_test.cpp](native/scheduling/queue_test.cpp)、[compare.py](compare.py) / [test_v3.py](test_v3.py)（保持历史 CSV 列数向后兼容），并补充 [README.md](README.md)、[RESULTS.md](RESULTS.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+   - 确认性能提升稳定且通过模拟一致性和报错检查后，将新位加入 `feature::player`，同步更新 [scripts/v3.py](../scripts/v3.py)（`TASK_MODE`）、[native/scheduling/queue_test.cpp](../native/scheduling/queue_test.cpp)、[scripts/compare.py](../scripts/compare.py) / [tests/test_v3.py](../tests/test_v3.py)（保持历史 CSV 列数向后兼容），并补充 [README.md](../README.md)、[docs/RESULTS.md](RESULTS.md) 与 [docs/CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
 ## 四、核心技术文档与目录约定
 
-### 目录职责约定（`docs/` vs `.local/`）
+### 目录职责
 
-- **`docs/`（入库维护）**：统一沉淀与更新项目公开知识，包括模块架构、逆向 RVA / 偏移 / ABI / 锁顺序记录、已否决路线与避坑清单，以及后续阶段路线图与 Gate-1 技术契约；**所有内容必须严格脱敏，禁止包含任何本机路径或个人隐私**。
-- **[`docs/save/`](docs/save/README.md)**：可公开分享的开发测试存档通过 Git LFS 按需下载。
+- **根目录**保留 [中文首页](../README.md)、[英文首页](../README.en.md)、[构建脚本](../build.ps1) 和 [部署脚本](../deploy.ps1)。
+- **[native/](../native/)** 存放原生模块和同目录的 C++ 单测。
+- **[scripts/](../scripts/)** 存放 Python 入口和辅助模块，包括[基准测试](../scripts/benchmark.py)、[对比](../scripts/compare.py)与[人口提取](../scripts/extract_pops.py)。
+- **[tests/](../tests/)** 存放 Python 单测、构建后的入口测试和 [PowerShell 部署测试](../tests/test_deploy.ps1)。
+- **[docs/](./)** 存放中文指南、[更新日志](CHANGELOG.md)、[实测记录](RESULTS.md)及技术说明。[docs/en/](en/) 使用相同文件名。公开内容必须脱敏。
+- **[`docs/save/`](save/README.md)**：可公开分享的开发测试存档通过 Git LFS 按需下载。
 - **`.local/`（本地忽略）**：仅用于存放本地测试存档、实机压测原始日志、临时构建中间产物与本机工具链配置（已由 `.gitignore` 忽略，永不提交入库）。
 
 ### 文档索引
 
-- [基准测试与复现](docs/BENCHMARKING.md) · [故障排查](docs/TROUBLESHOOTING.md)
-- 中文为默认语言。根目录文档对应 `*.en.md`，`docs/` 对应 `docs/en/`。可复用经验只写一次，补到相应中文文档。英文指南按需更新受影响的操作步骤，无须逐条翻译实验笔记。历史数据统一保存于 [RESULTS.md](RESULTS.md)，英文页概述结论并链接到原表。
+- [基准测试与复现](BENCHMARKING.md) · [故障排查](TROUBLESHOOTING.md)
+- 中文为默认语言。可复用经验只写一次，补到相应中文文档。英文指南按需更新受影响的操作步骤，无须逐条翻译实验笔记。历史数据统一保存于 [docs/RESULTS.md](RESULTS.md)，英文页概述结论并链接到原表。
 
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**：模块加载链、27 项生产特性位清单、已淘汰实验复盘、诊断系统设计与测试矩阵。
-- **[docs/ENGINE_RE_NOTES.md](docs/ENGINE_RE_NOTES.md)**：Victoria 3 `1.15.3` 已验证 RVA / 偏移 / ABI / 锁顺序、踩坑记录与基准测试方法。
-- **[docs/ROADMAP_SPECS.md](docs/ROADMAP_SPECS.md)**：后续优化与联机方案及评审状态（`W8-INV-SCORE`、联机 `M2` / `M3A` / `M3B` 与交互式 GUI 压力测试）。
-- **[RESULTS.md](RESULTS.md)**：统一 5 × 120 天实测基准、[百年稳定性与已知差异](RESULTS.md#百年稳定性测试与已知差异)与历史单点隔离数据。
+- **[docs/ARCHITECTURE.md](ARCHITECTURE.md)**：模块加载链、27 项生产特性位清单、已淘汰实验复盘、诊断系统设计与测试矩阵。
+- **[docs/ENGINE_RE_NOTES.md](ENGINE_RE_NOTES.md)**：Victoria 3 `1.15.3` 已验证 RVA / 偏移 / ABI / 锁顺序、踩坑记录与基准测试方法。
+- **[docs/ROADMAP_SPECS.md](ROADMAP_SPECS.md)**：后续优化与联机方案及评审状态（`W8-INV-SCORE`、联机 `M2` / `M3A` / `M3B` 与交互式 GUI 压力测试）。
+- **[docs/RESULTS.md](RESULTS.md)**：统一 5 × 120 天实测基准、[百年稳定性与已知差异](RESULTS.md#百年稳定性测试与已知差异)与历史单点隔离数据。
 
 ---
 
-发布时在 `CHANGELOG.md` 增加与 `kPatchVersion` 和标签一致的版本段（例如 `## [v0.4.2] - 2026-12-26`）。发布流程从该段生成说明，英文更新摘要可按需整理。
+发布时在 `docs/CHANGELOG.md` 增加与 `kPatchVersion` 和标签一致的版本段（例如 `## [v0.4.2] - 2026-12-26`）。发布流程从该段生成说明，英文更新摘要可按需整理。
 
-两版首页共用 `RESULTS.md` 的五组实测表。在第一列按 `**年份 · 中文名称** / English name（Mod 名称，测试窗口…）` 填写场景。更新数据后运行 `python scripts/check_docs.py --sync` 并检查差异。文档检查使用 Python 3.11+，在项目根目录运行以下命令。
+两版首页共用 `docs/RESULTS.md` 的五组实测表。在第一列按 `**年份 · 中文名称** / English name（Mod 名称，测试窗口…）` 填写场景。更新数据后运行 `python -B scripts/check_docs.py --sync` 并检查差异。文档检查使用 Python 3.11+，在项目根目录运行以下命令。
 
 ```powershell
 python -m pip install -r scripts/docs-requirements.txt
-python scripts/check_docs.py
+python -B scripts/check_docs.py
 ```
 
 ## 五、提交前检查与许可协议
@@ -124,9 +131,9 @@ python scripts/check_docs.py
 - **玩法与模拟**：说明优化涉及哪些计算，附上模拟一致性验证结果。
 - **存档**：涉及存档读写时，保持游戏版本和 Mod 配置不变。启用补丁载入旧档并另存，停用后读取新档并继续游玩。模拟结果或存档状态哈希一致不能替代这项验证。
 - **画面**：涉及渲染时，对比同一场景的远景、近景和镜头移动效果，说明可见差异。检查地图、战场和界面信息是否清晰，以及五速无操作后恢复操作或暂停时刷新是否正常。
-- **代码**：按 [CI 工作流](.github/workflows/release.yml) 的模块清单运行 Python 回归和 `./test_deploy.ps1`。改动原生代码时分别运行 `./build.ps1 -TaskTiming` 和 `./build.ps1`，每次构建后立即运行 `python -B -m unittest test_bootstrap`。
+- **代码**按 [CI 工作流](../.github/workflows/release.yml) 和[常用命令](#常用命令)运行自动发现的 Python 单测及部署测试。改动原生代码时验证诊断版和正式版，每次构建后立即运行 `python -B -m unittest tests.bootstrap`。
 - **所有提交**：更新相关文档或测试，排除 `.local/`、`dist/`、构建产物、临时存档和个人路径。
 
-PR 始终检查文档和版本信息。只改 Markdown 时到此结束。其余改动仅涉及 Python 时加跑脚本和部署测试。修改 `test_bootstrap.py`、原生源码、工作流或其他文件时，还会并行验证 Win64 标准版与诊断版。改名时同时检查新旧路径。同一 PR 推送新提交会取消旧检查。PR 不打包，只有 `v*` 版本标签可触发发布。
+PR 始终检查文档和版本信息。只改 Markdown 时到此结束。其余改动仅涉及 Python 时加跑脚本和部署测试。修改 `tests/bootstrap.py`、原生源码、工作流或其他文件时，还会并行验证 Win64 标准版与诊断版。改名时同时检查新旧路径。同一 PR 推送新提交会取消旧检查。PR 不打包，只有 `v*` 版本标签可触发发布。
 
-本项目源码采用 **MIT + No Capture License（MITNC-1.1，`LicenseRef-MITNC-1.1`）**，详见 [LICENSE](LICENSE)。提交贡献即表示同意您的代码按该项目许可条款发布；`third_party/minhook` 维持原有 BSD-2-Clause 许可不变。
+本项目源码采用 **MIT + No Capture License（MITNC-1.1，`LicenseRef-MITNC-1.1`）**，详见 [LICENSE](../LICENSE)。提交贡献即表示同意您的代码按该项目许可条款发布；`third_party/minhook` 维持原有 BSD-2-Clause 许可不变。

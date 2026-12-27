@@ -50,7 +50,7 @@ def check_links():
 
 
 def metrics():
-    block = read("RESULTS.md").split("## 百年稳定性测试", 1)[0]
+    block = read("docs/RESULTS.md").split("## 百年稳定性测试", 1)[0]
     rows = []
     for row in block.splitlines():
         if not row.startswith("| **"):

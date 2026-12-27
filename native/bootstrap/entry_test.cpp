@@ -1,4 +1,4 @@
-// Offline host for test_bootstrap.py. It loads only the built entry points.
+// Offline host for tests/bootstrap.py. It loads only the built entry points.
 // The real core must reject this small test executable before starting any tasks.
 #include <windows.h>
 #include <cstdio>

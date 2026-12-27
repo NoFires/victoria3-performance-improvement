@@ -2,7 +2,7 @@ import io
 import struct
 import unittest
 
-from native.extract_pops import extract
+from extract_pops import extract
 
 
 class PopTest(unittest.TestCase):

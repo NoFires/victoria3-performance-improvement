@@ -10,7 +10,7 @@
 [![Build](https://img.shields.io/github/actions/workflow/status/NoFires/victoria3-performance-improvement/release.yml?branch=main&label=Win64%20CI)](https://github.com/NoFires/victoria3-performance-improvement/actions/workflows/release.yml)
 [![License](https://img.shields.io/badge/License-MITNC--1.1-orange)](LICENSE)
 
-[Benchmarks](#benchmarks) · [Installation](#installation) · [Troubleshooting](#troubleshooting) · [Optimizations](#optimizations) · [Changelog](CHANGELOG.en.md) · [Development](#development)
+[Benchmarks](#benchmarks) · [Installation](#installation) · [Troubleshooting](#troubleshooting) · [Optimizations](#optimizations) · [Changelog](docs/en/CHANGELOG.md) · [Development](#development)
 
 </div>
 
@@ -36,7 +36,7 @@ Values show **base → patched**. The lightweight save is a Great Britain campai
 
 <!-- benchmarks:end -->
 
-All five simulation checks matched. The 1894 and 2009 saves also matched after normalizing save metadata. See [results and long-run limitations](RESULTS.en.md) and [how to reproduce the tests](docs/en/BENCHMARKING.md).
+All five simulation checks matched. The 1894 and 2009 saves also matched after normalizing save metadata. See [results and long-run limitations](docs/en/RESULTS.md) and [how to reproduce the tests](docs/en/BENCHMARKING.md).
 
 ## Design principles
 
@@ -65,7 +65,7 @@ Victoria 3\binaries\
     └── V3Memory.dll
 ```
 
-**Optional plugin.** If you already have a trusted host that loads `plugins\V3PerformanceLoader.dll` early and keeps it loaded until the game exits, see [plugin deployment from source](CONTRIBUTING.en.md). Install only one entry and keep the third-party `version.dll` in place.
+**Optional plugin.** If you already have a trusted host that loads `plugins\V3PerformanceLoader.dll` early and keeps it loaded until the game exits, see [plugin deployment from source](docs/en/CONTRIBUTING.md). Install only one entry and keep the third-party `version.dll` in place.
 
 **Confirm activation.** Find the current session by `timestamp_utc` in `V3Performance\v3perf_error.log`. Look for `stage=runtime` and `reason=session_active` in the same entry. For the optional plugin, also check for `bootstrap=plugin_entry` in that entry.
 
@@ -75,7 +75,7 @@ Victoria 3\binaries\
 | Skip the launcher | `Play.exe --direct` and `Play.exe --quick` start `victoria3.exe` with the existing mod configuration. Append game arguments as in `Play.exe --direct -continuelastsave`. |
 | Pass arguments | Arguments without a mode flag go to `launcher\dowser.exe`. Use `--launcher` or `--dowser` to select it explicitly. The fixed Steam link takes no arguments. With `--steam` and extra arguments, choose direct launch with those arguments or cancel. |
 | Temporarily disable | Close the game and launcher. Check that Steam launch options omit `Play.exe` and the game does not inherit `V3PERF_ACTIVE=1`. Wait more than 15 minutes after the last `Play.exe` run for any pending token to expire. Launch from the Steam library and check for a new `session_active` record. The `launcher_platform=steam` field alone cannot confirm deactivation. |
-| Uninstall | Exit the game and back up any logs you need. For the standard package, remove only the patch’s `version.dll` and `V3Performance` folder. For the optional plugin, follow the [source deployment instructions](CONTRIBUTING.en.md) and use `./deploy.ps1 -Plugin -Uninstall` with the matching build. Leave the third-party `version.dll` in place. |
+| Uninstall | Exit the game and back up any logs you need. For the standard package, remove only the patch’s `version.dll` and `V3Performance` folder. For the optional plugin, follow the [source deployment instructions](docs/en/CONTRIBUTING.md) and use `./deploy.ps1 -Plugin -Uninstall` with the matching build. Leave the third-party `version.dll` in place. |
 
 ## Troubleshooting
 
@@ -105,7 +105,7 @@ After the first four game days, idle single-player Speed 5 normally renders ever
 
 **What about mods and multiplayer?**
 
-Tests include Industry & Wealth, Victorian Century and Cold War Project. Mods that change the executable may fail validation. We recommend the same `v0.4.3` package, game version and mod load order for the host and all clients. Existing single-player restrictions still apply. In an [earlier VC 1878 multiplayer test](RESULTS.md#双机进房与首周推进), sync check 264 found differences in seven categories including Pops, even though military formation records matched at that point. Desyncs remain possible.
+Tests include Industry & Wealth, Victorian Century and Cold War Project. Mods that change the executable may fail validation. We recommend the same `v0.4.3` package, game version and mod load order for the host and all clients. Existing single-player restrictions still apply. In an [earlier VC 1878 multiplayer test](docs/RESULTS.md#双机进房与首周推进), sync check 264 found differences in seven categories including Pops, even though military formation records matched at that point. Desyncs remain possible.
 
 **Why is memory use similar?**
 
@@ -136,17 +136,26 @@ The release keeps summary counters. It excludes M3A ZIP and transfer experiments
 
 English guides cover the main workflows. The Chinese references hold the full experiment history and ongoing engineering notes. Use the language link at the top of each guide to switch.
 
-[Contributing](CONTRIBUTING.en.md) · [Architecture](docs/en/ARCHITECTURE.md) · [Engine notes and RVAs](docs/en/ENGINE_RE_NOTES.md) · [Roadmap](docs/en/ROADMAP_SPECS.md) · [Benchmarking](docs/en/BENCHMARKING.md)
+[Contributing](docs/en/CONTRIBUTING.md) · [Architecture](docs/en/ARCHITECTURE.md) · [Engine notes and RVAs](docs/en/ENGINE_RE_NOTES.md) · [Roadmap](docs/en/ROADMAP_SPECS.md) · [Benchmarking](docs/en/BENCHMARKING.md)
+
+### Project layout
+
+- [native/](native/) contains engine optimizations and C++ tests. Run [build.ps1](build.ps1) and [deploy.ps1](deploy.ps1) from the repository root.
+- [scripts/](scripts/) contains benchmark, comparison and diagnostic tools. [tests/](tests/) holds Python tests and the PowerShell deployment test.
+- [docs/](docs/) contains Chinese guides and experiment reports, with English guides in [docs/en/](docs/en/). Keep private saves, raw logs and local settings in the Git-ignored `.local/` directory.
+
+### Build and test
 
 Use Windows x64, MSYS2 UCRT64 with GCC 13+, PowerShell and Python 3.11+. For a fresh production build and offline tests, run these commands from the repository root.
 
 ```powershell
 python -m pip install psutil
 ./build.ps1
-python -B -m unittest test_v3 native.test_extract_pops
+python -B -m unittest
+python -B -m unittest tests.bootstrap
 ```
 
-Both profiling and production builds write to `dist`. Read the [upgrade instructions](CONTRIBUTING.en.md#build-and-deploy) before rebuilding an installed copy. [Benchmark saves](docs/save/README.md) use Git LFS and are optional for developers. The offline population kernel is experimental and excluded from runtime performance results.
+Both profiling and production builds write to `dist`. Read the [upgrade instructions](docs/en/CONTRIBUTING.md#build-and-deploy) before rebuilding an installed copy. [Benchmark saves](docs/save/README.md) use Git LFS and are optional for developers. The offline population kernel is experimental and excluded from runtime performance results.
 
 Scheduling and allocation work draws on [TrueMultiThreadingStellaris](https://github.com/tom63001/TrueMultiThreadingStellaris). Runtime hooks use [MinHook 1.3.4](https://github.com/TsudaKageyu/minhook/tree/v1.3.4).
 

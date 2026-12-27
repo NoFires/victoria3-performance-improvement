@@ -12,7 +12,7 @@
 
 正常启动也会写入日志。若本次没有运行记录，先检查是否直接从 Steam 库启动，再按下表查看同一时段的 `reason`。若没有生成日志，记下弹窗原文和启动方式即可。
 
-使用[源码构建的插件入口](../CONTRIBUTING.md)时，还应在同一条 `session_active` 记录中看到 `bootstrap=plugin_entry`。只有 `stage=plugin_entry` 的错误记录时，按 `reason` 排查凭证或核心模块。若只有启动器记录，请检查宿主是否在游戏进程启动早期加载并持续保留 `plugins\V3PerformanceLoader.dll`。不要用标准包覆盖现有第三方 `version.dll`。
+使用[源码构建的插件入口](CONTRIBUTING.md)时，还应在同一条 `session_active` 记录中看到 `bootstrap=plugin_entry`。只有 `stage=plugin_entry` 的错误记录时，按 `reason` 排查凭证或核心模块。若只有启动器记录，请检查宿主是否在游戏进程启动早期加载并持续保留 `plugins\V3PerformanceLoader.dll`。不要用标准包覆盖现有第三方 `version.dll`。
 
 ## 核对下载与安装
 

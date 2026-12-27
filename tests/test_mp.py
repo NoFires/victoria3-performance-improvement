@@ -9,11 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-if __package__:
-    from . import mp_run as run, mp_compare as report
-else:
-    import mp_run as run
-    import mp_compare as report
+import mp_run as run
+import mp_compare as report
 
 
 class MPTests(unittest.TestCase):

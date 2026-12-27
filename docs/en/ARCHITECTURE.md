@@ -2,7 +2,7 @@
 
 [简体中文](../ARCHITECTURE.md) | **English** · [Home](../../README.en.md)
 
-This guide covers the v0.4.3 startup sequence, the original 27 feature bits and three role-based optimizations, retired experiments, runtime diagnostics and offline tests. It targets Victoria 3 **1.15.3 on Steam for Windows x64**. See the [engine notes](ENGINE_RE_NOTES.md) for image checks and relative virtual addresses (RVAs), the [roadmap](ROADMAP_SPECS.md) for proposals, and the [contribution guide](../../CONTRIBUTING.en.md) for development requirements.
+This guide covers the v0.4.3 startup sequence, the original 27 feature bits and three role-based optimizations, retired experiments, runtime diagnostics and offline tests. It targets Victoria 3 **1.15.3 on Steam for Windows x64**. See the [engine notes](ENGINE_RE_NOTES.md) for image checks and relative virtual addresses (RVAs), the [roadmap](ROADMAP_SPECS.md) for proposals, and the [contribution guide](CONTRIBUTING.md) for development requirements.
 
 Keep public, redacted architecture notes, research findings and plans in `docs/`. Keep private test saves, raw logs, intermediate builds and local toolchain settings in the Git-ignored `.local/` directory.
 
@@ -23,7 +23,7 @@ The standard release adds six files under `<Victoria 3>\binaries\`. It leaves th
 
 The build embeds both license texts from the repository in `Play.exe` via `native/licenses.rc`. Run `Play.exe --licenses` to view them before game validation. Packaging verifies both resources. Historical seven-file benchmark records remain readable.
 
-**Optional plugin entry.** The source build also produces six files in `dist-plugin/`. This layout replaces the project's `version.dll` with `plugins\V3PerformanceLoader.dll` and keeps the same five files in `V3Performance\`. Use the [plugin deployment instructions](../../CONTRIBUTING.en.md) only with an existing trusted third-party `version.dll` and a compatible host that loads the plugin early and keeps it loaded until the game exits. Install only one entry. The plugin uses the same activation checks and has no system API forwarders. Verify `bootstrap=plugin_entry` in this session's `session_active` record.
+**Optional plugin entry.** The source build also produces six files in `dist-plugin/`. This layout replaces the project's `version.dll` with `plugins\V3PerformanceLoader.dll` and keeps the same five files in `V3Performance\`. Use the [plugin deployment instructions](CONTRIBUTING.md) only with an existing trusted third-party `version.dll` and a compatible host that loads the plugin early and keeps it loaded until the game exits. Install only one entry. The plugin uses the same activation checks and has no system API forwarders. Verify `bootstrap=plugin_entry` in this session's `session_active` record.
 
 ### 1.1 Standard launch sequence
 
@@ -195,5 +195,5 @@ Other switches outside the default mask include `batch` (0–1), `pool` (3), `gr
 | Joining and formations | `combat_join_test`, `region_order_test` | 2 | Fixed-point combat modifiers, region membership and ordering |
 | Release only | `join_rebuild_test` | +1 | Host rebuild signature checks, rollback on partial installation and cleanup on exceptions |
 | Profiling only | `predictions_test`, `join_deflate_test`, `mp_unlock_test`, `updateai_commit_probe_test`, `formation_trace_test` | +5 | Predictions, compression, transfer limits, experiment selection, AI changes and formation sampling |
-| Python | `test_v3.py` (27), `native/test_extract_pops.py` (2) | 29 | Build checks, historical CSV formats spanning 32–92 columns, rotated log archives, digest checks, exit status, naval battle token normalization, Mod digests and population extraction |
-| Multiplayer scripts | `scripts/test_mp.py`, `scripts/test_formation_compare.py` | 48 | Startup options, activation evidence, shared intervals and missing data |
+| Python | `tests/test_v3.py` (27), `tests/test_extract_pops.py` (2) | 29 | Build checks, historical CSV formats spanning 32–92 columns, rotated log archives, digest checks, exit status, naval battle token normalization, Mod digests and population extraction |
+| Multiplayer scripts | `tests/test_mp.py`, `tests/test_formation_compare.py` | 48 | Startup options, activation evidence, shared intervals and missing data |

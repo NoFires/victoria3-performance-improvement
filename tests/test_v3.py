@@ -14,6 +14,11 @@ import v3
 
 
 class LauncherTest(unittest.TestCase):
+    def test_workspace_stays_at_repository_root(self):
+        root = Path(__file__).resolve().parents[1]
+        self.assertEqual(v3.ROOT, root)
+        self.assertEqual(v3.LOCAL, root / '.local')
+
     @patch('v3.psutil.Popen')
     @patch('v3.digest', return_value='wrong')
     def test_unknown_build(self, _, start):

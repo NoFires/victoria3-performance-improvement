@@ -6,12 +6,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-if __package__:
-    from . import pop_delta, pop_sync
-    from .pop_delta import apply, delta, pops
-else:
-    import pop_delta, pop_sync
-    from pop_delta import apply, delta, pops
+import pop_delta
+import pop_sync
+from pop_delta import apply, delta, pops
 
 
 def dump(rows, queue=b""):

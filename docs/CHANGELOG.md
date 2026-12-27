@@ -1,6 +1,6 @@
 # Changelog
 
-**简体中文** | [English](CHANGELOG.en.md)
+**简体中文** | [English](en/CHANGELOG.md)
 
 本页按版本记录变更。英文页提供历次发布摘要。
 
@@ -8,7 +8,7 @@
 
 ## [v0.4.3] - 2026-12-27
 
-适用于 Steam Windows x64 的《维多利亚 3》1.15.3。本次更新沿用 v0.4.3 版本号。之前下载过 v0.4.3 的玩家请重新下载，退出游戏后再替换文件。如果已有其他工具提供的 `version.dll`，请勿直接覆盖，参阅[安装指南](README.md#安装与使用)。
+适用于 Steam Windows x64 的《维多利亚 3》1.15.3。本次更新沿用 v0.4.3 版本号。之前下载过 v0.4.3 的玩家请重新下载，退出游戏后再替换文件。如果已有其他工具提供的 `version.dll`，请勿直接覆盖，参阅[安装指南](../README.md#安装与使用)。
 
 - 双击 `Play.exe` 默认通过 Steam 启动。请在 15 分钟内完成启动器操作。`--launcher` 可直接打开 Paradox 启动器，`--direct` 可直启游戏。
 - 修正并行人口计算在线程创建失败时的任务分配。五速等待、渲染和界面回调返回时重新检查对局状态，减少换局和退出时使用旧状态的风险。
@@ -33,7 +33,7 @@
   - 彻底解除 `Play.exe` 对 `V3Memory.dll` 的静态导入依赖（PE 导入表仅含 Windows 系统 DLL 与 UCRT）。
   - 新增 **5-DLL 启动前预检**（`binaries\version.dll` 与 `V3Performance\{V3Memory,V3Scheduler,V3TaskQueue,V3Performance}.dll` 存在性、非零体积、x64 PE32+ 头、SHA-256 及 `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)` 镜像校验），针对 **Windows 11「智能应用控制（Smart App Control）」拦截（`0xc0e90002` / Win32 `4551`/`577`）**提供专属中英文弹窗指引。
   - 修复 `dowser.exe` 启动后静默退出的问题：等待退出码并在退出码为 `0` 时探测 `bootstrapper-v2.exe` / `Paradox Launcher.exe` / `victoria3.exe` 存活；若启动器异常退出或未拉起，自动弹出中英文对话框提供「一键跳过启动器直接启动游戏（保留当前已启用 Mod 与全部性能优化）」回退选项。
-- **外部贡献者文档中心**：新增 [CONTRIBUTING.md](CONTRIBUTING.md) 以及 `docs/` 下的架构说明（[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)）、引擎逆向参考（[docs/ENGINE_RE_NOTES.md](docs/ENGINE_RE_NOTES.md)）与后续路线图蓝图（[docs/ROADMAP_SPECS.md](docs/ROADMAP_SPECS.md)）。
+- **外部贡献者文档中心**：新增 [docs/CONTRIBUTING.md](CONTRIBUTING.md) 以及 `docs/` 下的架构说明（[docs/ARCHITECTURE.md](ARCHITECTURE.md)）、引擎逆向参考（[docs/ENGINE_RE_NOTES.md](ENGINE_RE_NOTES.md)）与后续路线图蓝图（[docs/ROADMAP_SPECS.md](ROADMAP_SPECS.md)）。
 
 ### Changed
 - **许可证升级至 `MITNC-1.1`（`MIT + No Capture License`）**：将项目主许可由 `MITNC-1.0` 升级至最新的行为约束型 `MITNC-1.1`（`LicenseRef-MITNC-1.1`）；`third_party/minhook` 维持原有 BSD-2-Clause 许可。
@@ -44,14 +44,14 @@
 - **后期每周建造队列卡顿优化（`queue_eval_fast`，默认启用共 27 项优化）**：为建筑建造队列与投资池评估引入 O(1) 队列计数索引、跨国投资分桶缓存与无提示评估快路径，显著消除中后期及大型 Mod 档每周建造队列刷新导致的卡顿（*Cold War Project* 2009 实测 31 天总耗时从 `62.62 s` 降至 `25.66 s` / **2.44×**，周峰值卡顿从 `21.04 s` 降至 `3.69 s` / **5.70×**；*Victorian Century* 1878 实测进一步提升至 `55.64 s` / **1.08 天/秒**），100% 保持原版模拟与存档完全一致。
 
 ### Changed
-- **`Play.exe` 默认打开原版 Steam / Paradox 启动器**：双击 `Play.exe` 现在默认拉起原版启动器，方便玩家直接调整 Mod 播放集与存档，启动游戏后自动启用补丁。未进入游戏时，启动凭证可能保留 15 分钟，详见[停用说明](README.md#安装与使用)。
+- **`Play.exe` 默认打开原版 Steam / Paradox 启动器**：双击 `Play.exe` 现在默认拉起原版启动器，方便玩家直接调整 Mod 播放集与存档，启动游戏后自动启用补丁。未进入游戏时，启动凭证可能保留 15 分钟，详见[停用说明](../README.md#安装与使用)。
 - **新增命令行启动选项**：支持 `Play.exe --direct` / `--quick`（跳过启动器直接启动游戏并透传后续参数）与 `Play.exe --steam`（通过 Steam 协议拉起）。
 
 ## [v0.4.0] - 2026-12-26
 
 ### Added
 - 新增 8 项默认优化，涵盖地区贸易、经济迁移、五速节奏、界面刷新、政治运动评估、市场商品计算、补给寻路和人口集合操作。默认启用的优化共 26 项。详见 [实测结果](RESULTS.md)。
-- **游戏运行期崩溃与状态诊断日志**（[native/runtime_diag.hpp](native/runtime_diag.hpp)、[native/engine.cpp](native/engine.cpp)）：
+- **游戏运行期崩溃与状态诊断日志**（[native/runtime_diag.hpp](../native/runtime_diag.hpp)、[native/engine.cpp](../native/engine.cpp)）：
   - 全栈缓冲、零堆分配崩溃落盘：通过仅观察己方 5 个模块/调用栈的致命硬件异常 VEH + 链式 `SetUnhandledExceptionFilter`（绝不吞掉原版崩溃流程），发生闪退时自动在 `v3perf_error.log` 记录异常码、读写/执行违规地址、`module+RVA`、关键寄存器、16 帧调用栈以及崩溃瞬间的优化计数快照。
   - 启动生效快照与去重异常告警：挂钩成功后记录一次 `session_active`（`mode`、物理核数、`mimalloc_opts`、`launcher-settings.json` 版本），运行期首次检测到 `mimalloc` 选项异常、物理核调度持续归零或 `astar_fast` 回退时单次记录告警，热路径零 I/O。
   - 退出汇总与日志轮转：进程退出时记录核心优化命中汇总（`frames_paced`/`direct_lookups`/`astar_hits`/`qual_hits`/`gui_hits` 等）；`v3perf_error.log` 超过 256 KiB 时启动自动轮转至 `v3perf_error.prev.log`。

@@ -2,7 +2,7 @@
 
 [简体中文](../ROADMAP_SPECS.md) | **English** · [Home](../../README.en.md)
 
-These proposals target `victoria3.exe` 1.15.3 (`e7fe351a...`). Review status appears with each proposal. Stage M3B still needs a separate protocol review. All work must meet the three core requirements, engineering standards and submission checks in the [contribution guide](../../CONTRIBUTING.en.md). See the [architecture](ARCHITECTURE.md) for shipped features and the [engine notes](ENGINE_RE_NOTES.md) for build-specific details.
+These proposals target `victoria3.exe` 1.15.3 (`e7fe351a...`). Review status appears with each proposal. Stage M3B still needs a separate protocol review. All work must meet the three core requirements, engineering standards and submission checks in the [contribution guide](CONTRIBUTING.md). See the [architecture](ARCHITECTURE.md) for shipped features and the [engine notes](ENGINE_RE_NOTES.md) for build-specific details.
 
 ## 1. Weekly stalls, phase 2 — `W8-INV-SCORE`
 

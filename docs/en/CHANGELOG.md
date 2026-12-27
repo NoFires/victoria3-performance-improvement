@@ -1,8 +1,8 @@
 # Release highlights
 
-[简体中文](CHANGELOG.md) | **English** · [Home](README.en.md)
+[简体中文](../CHANGELOG.md) | **English** · [Home](../../README.en.md)
 
-The [release log](CHANGELOG.md) holds the full history. These highlights cover changes through v0.4.3.
+The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.4.3.
 
 ## v0.4.3 · 2026-12-27
 
@@ -12,11 +12,11 @@ This update fixes population task assignment when a worker cannot start, recheck
 
 ## v0.4.2 · 2026-12-26
 
-The launcher now checks all five DLLs before startup, reports blocked or invalid files and offers direct launch if the Paradox launcher fails. Runtime logs include activation, slow frames, weekly updates, GUI errors, multiplayer desync and disconnect diagnostics. The main license changed to [MIT + No Capture 1.1](LICENSE). MinHook keeps its original license.
+The launcher now checks all five DLLs before startup, reports blocked or invalid files and offers direct launch if the Paradox launcher fails. Runtime logs include activation, slow frames, weekly updates, GUI errors, multiplayer desync and disconnect diagnostics. The main license changed to [MIT + No Capture 1.1](../../LICENSE). MinHook keeps its original license.
 
 ## v0.4.1 · 2026-12-26
 
-Construction and investment queue lookups now reuse indexed counts. The default launcher supports playset selection, direct launch and Steam launch. See [measured results](RESULTS.en.md).
+Construction and investment queue lookups now reuse indexed counts. The default launcher supports playset selection, direct launch and Steam launch. See [measured results](RESULTS.md).
 
 ## v0.4.0 · 2026-12-26
 

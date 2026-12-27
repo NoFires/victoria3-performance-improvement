@@ -2,35 +2,35 @@
 
 **简体中文** | [English](en/BENCHMARKING.md)
 
-[测试结果](../RESULTS.md) · [构建与部署](../CONTRIBUTING.md) · [返回首页](../README.md)
+[测试结果](RESULTS.md) · [构建与部署](CONTRIBUTING.md) · [返回首页](../README.md)
 
 ## 用自己的存档跑一组对照
 
-自选存档无需历史场景的 `warm/` 目录。先按[贡献指南](../CONTRIBUTING.md)构建并部署标准版，保留与安装文件匹配的 `dist/`。关闭游戏并保持 Steam 运行。使用与存档匹配的 Mod 播放集启动过一次游戏后，确认游戏用户目录中有 `pdx_settings.json` 和 `content_load.json`。在仓库根目录运行以下命令，替换尖括号内的占位符。
+自选存档无需历史场景的 `warm/` 目录。先按[贡献指南](CONTRIBUTING.md)构建并部署标准版，保留与安装文件匹配的 `dist/`。关闭游戏并保持 Steam 运行。使用与存档匹配的 Mod 播放集启动过一次游戏后，确认游戏用户目录中有 `pdx_settings.json` 和 `content_load.json`。在仓库根目录运行以下命令，替换尖括号内的占位符。
 
 ```powershell
 $game = '<Victoria 3>'
 $save = '<path-to-save.v3>'
-python -B benchmark.py base  --game-dir "$game" --save "$save"
-python -B benchmark.py tuned --game-dir "$game" --save "$save"
-python -B compare.py ".local/<base_run>" ".local/<tuned_run>"
+python -B scripts/benchmark.py base  --game-dir "$game" --save "$save"
+python -B scripts/benchmark.py tuned --game-dir "$game" --save "$save"
+python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 ```
 
 - `--game-dir` 接受游戏根目录、`binaries` 或 `victoria3.exe`。脚本默认读取 Windows 文档目录下的游戏设置。可在两组命令中指定同一 `--user-dir "<Victoria 3 user directory>"` 或加上 `--visible` 显示窗口。运行中不要操作游戏。自选存档不能与固定场景参数混用。
-- 安装补丁后，两组都会对照 `dist/` 逐个校验文件的 SHA-256。新版将许可声明嵌入 `Play.exe`，共校验六个文件。旧版另有 `V3Performance/MinHook-LICENSE.txt`，安装目录与 `dist/` 中的这份文件也必须匹配。`compare.py` 可读取这两种历史记录。若原版组也安装了补丁，两轮的文件清单和哈希必须一致。
+- 安装补丁后，两组都会对照 `dist/` 逐个校验文件的 SHA-256。新版将许可声明嵌入 `Play.exe`，共校验六个文件。旧版另有 `V3Performance/MinHook-LICENSE.txt`，安装目录与 `dist/` 中的这份文件也必须匹配。`scripts/compare.py` 可读取这两种历史记录。若原版组也安装了补丁，两轮的文件清单和哈希必须一致。
 - `--save` 支持含有效日期的 `SAV0100` 文本存档和 `SAV0103` 二进制存档。脚本在独立目录内复制存档、设置和播放集，直接读取已安装的 Mod。工作区与输入目录应分开。两组按顺序运行，复用独立着色器缓存。准备输入及启动前会检查安装文件和 `.launch_armed`，发现待用凭证就中止并保留凭证。工作区锁不约束 `Play.exe`，测试期间请勿同时启动游戏。自选档两组都须保留 `run.json` 的 `error_log_sha256` 清单及对应日志。
 - 从存档日期的下月 1 日起计时 120 个游戏日，每年 365 天。测量结束后继续运行至下一个半年自动存档日的次日，以便校验状态。比如 1843 年 1 月档从 2 月 1 日计到 6 月 1 日，比较 7 月 1 日的存档。
 - 自选档分别核对 DLC 清单与实际挂载。每轮调试日志中应有且仅有一段由 `DLC:` 开始、到 `Mod:` 结束的清单。两行紧邻表示明确的空清单。缺失、重复、截断或混入非法行都会使比较失败。`dlc` 列出清单中的描述文件，`mounted_dlc` 只记录游戏目录下由 `Mounted Data` 确认的 DLC 子目录。缺少游戏挂载证据、出现商店查询错误或两轮挂载不同，均不能据此报告提速。
 - 排查清单与挂载不一致时，先看同一轮的 `debug*.log`。1.15.3 的单机回放中，18 个描述文件可以只对应 2 个实际挂载。关闭所有 Mod 也不能替代这一步。更换启动环境后应重新核对各轮，不要修改存档或放宽模拟校验。
 - 比较时使用两轮打印的目录，核对输入哈希、Mod、DLC、工作线程、渲染后端、窗口和引擎记录。自选档不会套用同年份历史档的海战令牌特例。个别优化可能没有触发，零命中不能证明其有效。原始存档、设置副本、绝对 Mod 路径和日志只留在本机 `.local/`，分享结果前请脱敏。
 
-离线验证可运行 `python -B -m unittest test_benchmark_save test_benchmark_install test_benchmark_custom test_compare_custom`。这些测试使用合成数据，不启动游戏。
+离线验证可运行 `python -B -m unittest tests.test_benchmark_save tests.test_benchmark_install tests.test_benchmark_custom tests.test_compare_custom`。这些测试使用合成数据，不启动游戏。
 
 ## 场景与输入
 
 首页展示的是 **v0.4.1 在 DX11 下的五组 120 天实测**。[开发测试存档](save/README.md)通过 Git LFS 按需下载。仓库不提供游戏、Mod 副本或原始运行目录。只克隆仓库可以跑离线单测，无法直接重跑全部历史场景。
 
-下表列出 [benchmark.py](../benchmark.py) 当前支持的参数。每个参数都要分别用于 `base` 和 `tuned`。指定年份不能代替匹配的输入文件。
+下表列出 [scripts/benchmark.py](../scripts/benchmark.py) 当前支持的参数。每个参数都要分别用于 `base` 和 `tuned`。指定年份不能代替匹配的输入文件。
 
 | 首页场景 | 参数 | 当前测量窗口 | 额外输入或限制 |
 |---|---|---|---|
@@ -44,14 +44,14 @@ python -B compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 ## 运行一组对照
 
-1. 使用 Windows x64、Steam 游戏 1.15.3、Python 3.11+ 和 `psutil`。若游戏不在 [v3.py](../v3.py) 的默认路径，两组均加上 `--game-dir "<Victoria 3>"`。
+1. 使用 Windows x64、Steam 游戏 1.15.3、Python 3.11+ 和 `psutil`。若游戏不在 [scripts/v3.py](../scripts/v3.py) 的默认路径，两组均加上 `--game-dir "<Victoria 3>"`。
 2. 准备匹配的输入，按贡献指南部署正式版并保留相同的 `dist`。关闭游戏，确保没有未消费的启动凭证。脚本会移动并复用着色器缓存，依次运行各组，不要并发测试。
 3. 以 1894 档为例，在仓库根目录执行以下命令。记录每轮打印的运行目录，比较时将占位符换成对应路径。
 
 ```powershell
-python -B benchmark.py base --year 1894 --navy-copy
-python -B benchmark.py tuned --year 1894 --navy-copy
-python -B compare.py ".local/<base_run>" ".local/<tuned_run>"
+python -B scripts/benchmark.py base --year 1894 --navy-copy
+python -B scripts/benchmark.py tuned --year 1894 --navy-copy
+python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 ```
 
 一次 A/B 只能说明本轮差异。做 ABBA 时，再按 `tuned → base` 跑一对，两次比较均把原版目录放在前面。保留每轮结果、测试顺序和汇总方法。比较前固定硬件、渲染后端、Mod 内容及顺序、自动保存周期和工作线程数。预热首月，从次月 1 日起统计实际窗口。记录用时、天/秒、CPU 周期和周结算峰值，加速比为原版耗时除以优化版耗时。
@@ -62,7 +62,7 @@ python -B compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 ## 单项优化实验
 
-普通命令运行默认组合。`benchmark.py` 启动时清除外部 `V3PERF_*`，`Play.exe` 也会清除实验设置。只在终端设置 `V3PERF_TASK_TEST` 无法完成单项实验。
+普通命令运行默认组合。`scripts/benchmark.py` 启动时清除外部 `V3PERF_*`，`Play.exe` 也会清除实验设置。只在终端设置 `V3PERF_TASK_TEST` 无法完成单项实验。
 
 当前公开命令行没有单独选择实验特性的参数。开发测试入口须在启动游戏进程时同时传入 `V3PERF_TEST_TRACE` 和 `V3PERF_TASK_TEST`，并从 `engine.csv` 核对实际模式与预期掩码。未确认模式时，不把默认组合的收益归给单项优化。
 
@@ -120,7 +120,7 @@ python -B scripts/mp_compare.py <房主本轮目录> <客户端本轮目录>
 
 VC 1878 的 10 月 8 日 12 至 18 时落在单机预热月，应从原始时点另算。分别报告双方该时段、同一段完整周结算和对齐窗口的墙钟。若首次同步差异早于目标时段，后续计时只供排查。保留原始存档，检查规范化状态、战争提示令牌外的差异及错误多重集，不忽略版本计数。显式 AI 提交探针会按目标拆分，不能与造船优化混测。
 
-原件保存在各端 `.local/mp/`。[比较器](../scripts/mp_compare.py)按游戏每年 365 天、2 月固定 28 天的规则对齐两端连续六小时时点，使用各端单调时钟计算经过时间。旧采集表的小时偏移可能按公历计算，跨闰年时要对整段核对同一种偏移规则。`raw_common` 与 `raw_intervals` 保留双方原生日志截至离开或失步报告时的共同窗口。若已失步，`common` 与 `intervals` 只取客户端首次比较分歧的逻辑小时之前的时点。即使只见转储完成标记，仍在该行截断原始区间。若缺 `first_diff_hour` 或累计快照的首差时点冲突，保留原始区间，停止计算有效速度和计数增量。`client.first_diff.categories` 仅采用同一快照中与首差刻对齐的首份完整 `oos_diff`，重复快照分类相互矛盾时不输出。`before_window` 是共同窗口与角色快照覆盖区交集内的首个计数，包含读档和此前活动。`mp_delta` 只计算该交集内的实际增量。`status=observed` 只代表有可比观测，`incomplete` 代表证据不完整，`oos` 代表至少一端观察到失步。`oos=null`、`activation=unknown`、缺日期或缺客户端校验均不能作为零失步验收依据。可用 `python -B -m unittest scripts.test_mp` 离线复核解析与启动参数。
+原件保存在各端 `.local/mp/`。[比较器](../scripts/mp_compare.py)按游戏每年 365 天、2 月固定 28 天的规则对齐两端连续六小时时点，使用各端单调时钟计算经过时间。旧采集表的小时偏移可能按公历计算，跨闰年时要对整段核对同一种偏移规则。`raw_common` 与 `raw_intervals` 保留双方原生日志截至离开或失步报告时的共同窗口。若已失步，`common` 与 `intervals` 只取客户端首次比较分歧的逻辑小时之前的时点。即使只见转储完成标记，仍在该行截断原始区间。若缺 `first_diff_hour` 或累计快照的首差时点冲突，保留原始区间，停止计算有效速度和计数增量。`client.first_diff.categories` 仅采用同一快照中与首差刻对齐的首份完整 `oos_diff`，重复快照分类相互矛盾时不输出。`before_window` 是共同窗口与角色快照覆盖区交集内的首个计数，包含读档和此前活动。`mp_delta` 只计算该交集内的实际增量。`status=observed` 只代表有可比观测，`incomplete` 代表证据不完整，`oos` 代表至少一端观察到失步。`oos=null`、`activation=unknown`、缺日期或缺客户端校验均不能作为零失步验收依据。可用 `python -B -m unittest tests.test_mp` 离线复核解析与启动参数。
 
 **双方推进速度。** 若人口校验比原生失步报告更早，给 `scripts/mp_compare.py` 追加 `--before-hour 60259056`（替换为实测首差小时），只收窄共同区间，保留原始区间和失步状态。分别看两端 `pace.days_per_second`、每周 `week_00_06_s` 和跨月 `month_18_06_s`。周段按游戏小时对 168 取余为 48 起算，跨月从月末 18 时到次月 06 时。二者可能重叠。`coalesced` 统计同次采集的零间隔，不能解释为零计算耗时。两机分别使用本机时钟，时长差包含追帧和等待，不能当作网络延迟。
 
@@ -137,13 +137,13 @@ VC 1878 的 10 月 8 日 12 至 18 时落在单机预热月，应从原始时点
 **零性能补丁对照**。两端各用新进程和新用户目录，在游戏子进程中清除继承的 `V3PERF_*` 与 `MIMALLOC_*`，仅设 `V3PERF_ACTIVE=0`。记录 EXE、代理和本项目四个性能 DLL 的实际加载状态。代理可在，四个性能 DLL 必须均未加载。核对无新追踪文件、无本次激活记录。用原生日志检查双方共同到达的日期、OOS 分类、转储、非预期断连和错误。中途断线的样本只保留已完成的测项。禁用时缺少校验统计，不能用空日志证明每次比较均相等。VC 组保留 VC，另开无内容 Mod 的 1836 新局单独验证。
 
 1. 两端使用已获授权的正式安装，各设独立 `-userdir`，无需复制游戏。保持游戏版本和 DLC 一致，不改日常账号或播放集。无内容 Mod 时，测试目录 `content_load.json` 的 `enabledMods` 与 `enabledUGC` 均为空数组。VC 1878 只启用存档必需的同版 Victorian Century。
-2. 用脚本直接启动游戏，仅给游戏子进程传入 `V3PERF_ACTIVE=1`、`V3PERF_TASK_TEST=<本组掩码>`、`V3PERF_TEST_TRACE=<本机本轮新建的 engine.csv 路径>` 和 [v3.py](../v3.py) 的三项设置 `MIMALLOC_EAGER_COMMIT=0`、`MIMALLOC_DECOMMIT_DELAY=10`、`MIMALLOC_SEGMENT_DECOMMIT_DELAY=100`。按 PID 逐行核对 CSV 第 9 列十进制无符号 64 位掩码。显式测试模式下，第 4 列默认全为 0。
+2. 用脚本直接启动游戏，仅给游戏子进程传入 `V3PERF_ACTIVE=1`、`V3PERF_TASK_TEST=<本组掩码>`、`V3PERF_TEST_TRACE=<本机本轮新建的 engine.csv 路径>` 和 [scripts/v3.py](../scripts/v3.py) 的三项设置 `MIMALLOC_EAGER_COMMIT=0`、`MIMALLOC_DECOMMIT_DELAY=10`、`MIMALLOC_SEGMENT_DECOMMIT_DELAY=100`。按 PID 逐行核对 CSV 第 9 列十进制无符号 64 位掩码。显式测试模式下，第 4 列默认全为 0。
    - 仅在 Release 或 `-TaskTiming` 已开启追踪且显式掩码含 bit 62 时，可给本次游戏子进程额外传入 `V3PERF_TEST_SCHEDULER=1`，复用生产调度器的理想处理器提示。仅接受单字符 `1`。第 4 列记录每次采样成功分配提示的线程数，首行建立基线时为 0 属正常。核对目标窗口内后续采样至少一次大于 0，全零则调度效果未验证。非零只能证明分配过提示，提速仍需同掩码配对测量。恢复默认测试时移除此变量，重新启动游戏并核对第 4 列全为 0。
 3. 记录进房、首个同步点、共同推进到的游戏日期和计划退出时间。两端正常退出后分别核对退出码 0 和各自 PID 的 `session_exit`，确认 `active_mode` 匹配、`hooks_mask=0xfff`、房主 `max_mp=2`、客户端 `max_mp=1`。`[diag_mp]` 的 `sync` 仅记录校验差异发生时的 tick，锁竞争还可能使 OOS 详情缺失。须对照双端游戏日志核查 OOS、无效命令和断线时间，区分计划退出与中途掉线，不能仅凭 `oos=0` 判定通过。
 4. bit 62 实验要求两端 `[diag_mp]` 均有 `oos=0`、`snapshot_ok=1`、`mis=0` 和 `inv_cmd_oos=0`。核对客户端 `[diag_sync]` 时，至少确认校验钩子已安装（`(hooks_mask & 0x4) != 0`）且采样时角色为 1。要求 `checks=equal>0`、`skipped=lost=0`。有效比较出现差异即失败。缺钩、缺段、未命中、跳过、丢样或 `unavailable=1` 均记为未验证。房主不要求命中此钩子。
 5. **跨局和重加入**。客户端 `[diag_sync]` 的 `checks` 按进程累计有效比较次数，取同一 PID 相邻快照的增量。`first_tick/first_hour/first_s`、`last_tick/last_hour/last_s` 分别记录首末有效比较的同步刻、回调时的逻辑小时和进程相对秒数。`first_diff_*` 只定位进程首次观测到的差异。小时无法稳定读取时记 `unknown`，不得用图形帧时间代替，也不能按同步刻反推日期。出现跳过或丢样时，首个观测差异可能晚于实际分叉。无法区分重入前后样本或确认覆盖的时段记为未验证。可保留房主对局，用全新客户端进程单独热加入，推进并正常退出后复核。
 
-**逐时点计数**。双方诊断构建同时启用 `--formation-trace --region-order`，在区域更新任务汇合后采样，空批次也采。核对 `[diag_tick_counts]` 的 `recorded=saved`、`dropped=failed=0`，上限 4,096 条。将双方同轮的 `formation` 目录交给 `python scripts/formation_compare.py <host> <client>`。`tick_counts` 按双方选定的会话代、同一逻辑小时和原生 tick 对齐，报告首个计数差及客机减房主的差额。核对首末覆盖范围，分片缺失或内部跳点不能算连续样本。此时推进命令尚未返回，不要与终态存档直接相减。
+**逐时点计数**。双方诊断构建同时启用 `--formation-trace --region-order`，在区域更新任务汇合后采样，空批次也采。核对 `[diag_tick_counts]` 的 `recorded=saved`、`dropped=failed=0`，上限 4,096 条。将双方同轮的 `formation` 目录交给 `python -B scripts/formation_compare.py <host> <client>`。`tick_counts` 按双方选定的会话代、同一逻辑小时和原生 tick 对齐，报告首个计数差及客机减房主的差额。核对首末覆盖范围，分片缺失或内部跳点不能算连续样本。此时推进命令尚未返回，不要与终态存档直接相减。
 
 **失步后的只读检查。** 仅房主可在含 bit 62 的双机诊断命令上加 `--check-resync`。本次进程设置 `V3PERF_CHECK_RESYNC=1`。旧的 `--auto-resync` 已停用，不自动发起原生全量传输。查看 `[diag_auto_resync]`，`ready` 表示已安装，`unavailable` 表示未安装，`blocked` 表示检查条件不成立，`blocked_state_links` 表示存在无法核验的州引用，`blocked_no_delta` 表示没有可验证的对象差量。检查只做一次，保持原生暂停，均不能视为恢复。
 
@@ -155,7 +155,7 @@ VC 1878 的 10 月 8 日 12 至 18 时落在单机预热月，应从原始时点
 
 **缩小两帧之间的范围。** 仅在诊断版双端同时使用 `--formation-trace --region-order --pop-witness 60258984,60259344,159`。前两项是两个起始逻辑小时，后接一个物理块号或三个严格递增的块号，例如 `--pop-witness 60258984,60259344,16,81,109`。每段含首末时点，每 6 小时每块一行，共 13 个时点，同小时按块号升序记录。起点须是 6 的正倍数，第二段须晚于第一段末尾，结束小时不超过 2147483647，块号从 0 起且小于 4096。默认关闭。该参数沿用现有区域排序实验，基准和候选都要固定这项设置。
 
-先用 `mp_compare.py` 核对双方配置及末次 `[diag_pop_witness]` 的 `recorded=saved`，单块为 26，三块为 78，其余计数为零。再把各自的 `formation` 目录传给 `formation_compare.py`，核实 `tick_counts.pop_witness` 存在，块号和两段起止时间与配置一致。两端同时丢失全部文件时，旧格式与缺测无法仅靠目录区分。三块结果在 `blocks` 中逐块列出。每段的 `first_observed` 分列计数、槽位身份、按槽序的存活人口属性、忽略顺序并保留重复次数的属性。段首已有差异时 `previous_equal_hour` 为空，不能跨两段之间的空白推断首差。两端摘要相同也不能排除未采字段、摘要碰撞和采样间隔内的变化。
+先用 `scripts/mp_compare.py` 核对双方配置及末次 `[diag_pop_witness]` 的 `recorded=saved`，单块为 26，三块为 78，其余计数为零。再把各自的 `formation` 目录传给 `scripts/formation_compare.py`，核实 `tick_counts.pop_witness` 存在，块号和两段起止时间与配置一致。两端同时丢失全部文件时，旧格式与缺测无法仅靠目录区分。三块结果在 `blocks` 中逐块列出。每段的 `first_observed` 分列计数、槽位身份、按槽序的存活人口属性、忽略顺序并保留重复次数的属性。段首已有差异时 `previous_equal_hour` 为空，不能跨两段之间的空白推断首差。两端摘要相同也不能排除未采字段、摘要碰撞和采样间隔内的变化。
 
 若任一端在第二段前失步，可用 `python -B scripts/formation_compare.py <host> <client> --first-window`。三块模式两端须各有 39 或 78 行。只对齐首段 39 行和截至段末的人口、军编帧，`first_window_only=true`，不能计为两段通过。命令及随机数计数仍比较双方全部重叠时点。`pops.before_counter_difference` 与 `tick_counts.pop_witness.before_counter_difference` 分别说明人口帧、三块观测是否早于首次观测到的计数差异。时点缺失或不在共同计数区间时不能推断先后。首差按逻辑小时对齐，不能用客户端报告序号代替帧号或行号。
 
@@ -169,7 +169,7 @@ VC 1878 的 10 月 8 日 12 至 18 时落在单机预热月，应从原始时点
 
 **选择性传输回放。** 对已确认同一局同一时点的 LF 转储，运行 `python -B scripts/pop_sync.py <客机转储> <房主转储>`。这会在本机创建一对私有套接字，两端各自只读取本侧输入，按同一传输标识比对格式、日期、种子、死亡队列和记录数。人口库摘要相等即停，否则将不同的区间最多八等分，只继续比较不等的子区间。待比较的区间和已定位记录合计超过 4096 项即拒绝。比对区间基于本次文本的记录次序，与游戏的物理块号无关。
 
-只有两端选中行的完整 ID、排列和人数以外的字段逐项一致且都存活，房主才发送每条 4 字节的小端劳动力人数。客机用自身记录重建，在内存里核对完整人口库摘要后确认。相同输入和修复成功两条路径都要求双方半关闭发送后读到流结尾，末帧重复也会拒绝。程序只输出变更数 `changed`、人数值字节 `value_bytes` 和双向应用层总字节 `wire_bytes`，后者含帧头和摘要。用 `python -B -m unittest scripts.test_pop_delta` 复测错序、短帧、重复、超界和错误人数。失败时保留原输入，不发全档。传输标识只区分本次回放，不能证明原始转储同局。此工具不接入游戏网络，不处理其他分类或关联缓存，不能据此恢复七类同时失步的对局。
+只有两端选中行的完整 ID、排列和人数以外的字段逐项一致且都存活，房主才发送每条 4 字节的小端劳动力人数。客机用自身记录重建，在内存里核对完整人口库摘要后确认。相同输入和修复成功两条路径都要求双方半关闭发送后读到流结尾，末帧重复也会拒绝。程序只输出变更数 `changed`、人数值字节 `value_bytes` 和双向应用层总字节 `wire_bytes`，后者含帧头和摘要。用 `python -B -m unittest tests.test_pop_delta` 复测错序、短帧、重复、超界和错误人数。失败时保留原输入，不发全档。传输标识只区分本次回放，不能证明原始转储同局。此工具不接入游戏网络，不处理其他分类或关联缓存，不能据此恢复七类同时失步的对局。
 
 **重同步判定**。原生暂停、转储完成和重新同步是三个不同阶段。用两端首次差异的游戏时间定位，另记转储完成日期。校验开始跳过后，即使日期仍在推进，也不算恢复。房主的 `dump=0` 是客户端差异记录计数，房主转储以原生完成日志和实际文件为准。确认两端仍在同一局，由房主使用原生重新同步操作。仅收到回复或会话换代不能判定成功。应核实传输、客机重新加载、同一时点的新比较相等、无新增跳过与丢样，历史首差保留。
 
@@ -217,34 +217,34 @@ VC 1878 的 10 月 8 日 12 至 18 时落在单机预热月，应从原始时点
 
 遇到候选组合和默认组合耗时相近时，先判断实验参数有没有到达引擎，再讨论优化是否有效。按下面的顺序检查，适用于使用当前启动链的实验。
 
-1. 在 [benchmark.py](../benchmark.py) 检查命令行解析后的环境清理，再看 [v3.py](../v3.py) 给子进程传入了什么。通过 [Play.exe](../native/play.cpp) 进入游戏时还会清理测试变量。
+1. 在 [scripts/benchmark.py](../scripts/benchmark.py) 检查命令行解析后的环境清理，再看 [scripts/v3.py](../scripts/v3.py) 给子进程传入了什么。通过 [Play.exe](../native/play.cpp) 进入游戏时还会清理测试变量。
 2. 在 [engine.cpp](../native/engine.cpp) 搜索 `V3PERF_TEST_TRACE`。仅开启记录时引擎才读取 `V3PERF_TASK_TEST`，否则使用 `feature::player`。
-3. 对照 [features.hpp](../native/scheduling/features.hpp) 检查 `engine.csv` 第 9 列（[compare.py](../compare.py) 中的 `r[8]`），确认有效组合只改变了目标位及其必要依赖。没有记录或模式不符的轮次不参与归因。
+3. 对照 [features.hpp](../native/scheduling/features.hpp) 检查 `engine.csv` 第 9 列（[scripts/compare.py](../scripts/compare.py) 中的 `r[8]`），确认有效组合只改变了目标位及其必要依赖。没有记录或模式不符的轮次不参与归因。
 
 ## 保留完整错误日志
 
 游戏只保留 `error.log` 和最近的 `error.1.log` 至 `error.5.log`。长局只比较退出时剩下的文件，可能漏掉早期报错。两组轮转次数不同时，还可能把同一条报错误判为新增或减少。
 
-- 运行期间，[benchmark.py](../benchmark.py) 按轮转顺序把已关闭的分段复制到本轮的 `error-history/`。退出后，`run.json` 中的 `error_log_sha256` 依次记录每一段和最终 `error.log` 的摘要。移动本地结果时保留整个目录，勿提交原始日志。
-- [compare.py](../compare.py) 要求明确的整数退出码 0。它核对分段和摘要，同一段在归档和游戏日志中各有一份时只统计一次。不同段即使内容完全相同也分别计数。非零退出码的日志仅供诊断，即使已有自动存档也不能纳入对照。
+- 运行期间，[scripts/benchmark.py](../scripts/benchmark.py) 按轮转顺序把已关闭的分段复制到本轮的 `error-history/`。退出后，`run.json` 中的 `error_log_sha256` 依次记录每一段和最终 `error.log` 的摘要。移动本地结果时保留整个目录，勿提交原始日志。
+- [scripts/compare.py](../scripts/compare.py) 要求明确的整数退出码 0。它核对分段和摘要，同一段在归档和游戏日志中各有一份时只统计一次。不同段即使内容完全相同也分别计数。非零退出码的日志仅供诊断，即使已有自动存档也不能纳入对照。
 - 如果在两次采样间轮转过快、归档有缺口或文件与摘要不符，重跑该组。没有摘要清单的旧结果必须保留 `error.log`，且没有归档目录、备份编号连续并少于五份。不要删除归档或清单来绕过检查。
 
 错误差异覆盖整个运行过程，包括预热和计时结束后等待自动存档的阶段。定位报错时，可结合 `ticks.csv` 核对出现的游戏日期。即使差异出现在计时窗口外，也要保留完整的比较结果。
 
 ## 结果判读
 
-- **模拟结果**。查看 [compare.py](../compare.py) 的 `same_simulation`，并确认 `added_errors` 和 `removed_errors` 均为 `{}`。错误增减为空表示两组没有差异，原有报错仍可能存在。
+- **模拟结果**。查看 [scripts/compare.py](../scripts/compare.py) 的 `same_simulation`，并确认 `added_errors` 和 `removed_errors` 均为 `{}`。错误增减为空表示两组没有差异，原有报错仍可能存在。
 - **存档状态**。`same_save_state` 比较归一化后的状态，忽略可变文件头与本地时间等元数据。模拟结果比较还会按场景处理已验证的提示令牌。两者都不能证明文件逐字节相同。
-- **存档兼容性与画面**。按[提交前检查](../CONTRIBUTING.md#五提交前检查与许可协议)另做双向读档和同场景画面对比。
-- **长期稳定性**。单独记录崩溃、分叉和缺少对照的场景。[百年测试](../RESULTS.md#百年稳定性测试与已知差异)与 120 天基准的结论不能互相替代。
+- **存档兼容性与画面**。按[提交前检查](CONTRIBUTING.md#五提交前检查与许可协议)另做双向读档和同场景画面对比。
+- **长期稳定性**。单独记录崩溃、分叉和缺少对照的场景。[百年测试](RESULTS.md#百年稳定性测试与已知差异)与 120 天基准的结论不能互相替代。
 
 ## 只读测量五速
 
-[tick_timer.py](../tick_timer.py) 可以给正在进行的单局计时，也能回查已保存的日志。它不会启动、暂停或关闭游戏。以下命令任选一条。
+[scripts/tick_timer.py](../scripts/tick_timer.py) 可以给正在进行的单局计时，也能回查已保存的日志。它不会启动、暂停或关闭游戏。以下命令任选一条。
 
 ```powershell
-python -B tick_timer.py --live
-python -B tick_timer.py --history "<logs>\dedicated_server.1.log" "<logs>\dedicated_server.log" --start 1894-02-01 --days 120
+python -B scripts/tick_timer.py --live
+python -B scripts/tick_timer.py --history "<logs>\dedicated_server.1.log" "<logs>\dedicated_server.log" --start 1894-02-01 --days 120
 ```
 
 - 实时模式要求只有一个运行中的游戏进程，并且 `dedicated_server.log` 持续记录 Tick。默认查找 Windows 文档目录下的游戏日志，可用 `--log` 指定文件。若没有五速记录，先切到四速再切回五速。计时从新观察到的首个五速 Tick 的下个月 1 日开始，120 个游戏日共有 481 个时间点。暂停、变速或中断会重置窗口，10 分钟超时仅停止计时器。

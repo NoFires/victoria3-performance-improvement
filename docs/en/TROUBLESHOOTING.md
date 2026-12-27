@@ -12,7 +12,7 @@ For Victoria 3 1.15.3 on Steam (Windows x64). In `v0.4.3`, opening `Play.exe` wi
 
 Successful launches also produce log entries. If the current session is missing, check whether you started the game directly from the Steam library, then look up nearby `reason` values below. If no log was created, record the exact dialog text and how you launched the game.
 
-For the [optional plugin built from source](../../CONTRIBUTING.en.md), also look for `bootstrap=plugin_entry` in the same `session_active` record. If you only see an error with `stage=plugin_entry`, use its `reason` to check the launch token or core module. For launcher records alone, verify that your host loads `plugins\V3PerformanceLoader.dll` early in the game process and keeps it loaded. Leave the existing third-party `version.dll` in place.
+For the [optional plugin built from source](CONTRIBUTING.md), also look for `bootstrap=plugin_entry` in the same `session_active` record. If you only see an error with `stage=plugin_entry`, use its `reason` to check the launch token or core module. For launcher records alone, verify that your host loads `plugins\V3PerformanceLoader.dll` early in the game process and keeps it loaded. Leave the existing third-party `version.dll` in place.
 
 ## Verify the download and installation
 

@@ -12,7 +12,7 @@
 [![Game](https://img.shields.io/badge/Victoria%203-1.15.3%20Steam%20Win64-informational)](#安装与使用)
 [![License](https://img.shields.io/badge/License-MITNC--1.1-orange)](LICENSE)
 
-[实测成绩](#实测性能提升) · [安装与使用](#安装与使用) · [报错排查与日志反馈](#报错排查与日志反馈) · [优化一览](#核心优化一览) · [更新日志](CHANGELOG.md) · [开发者指南](#开发者指南) · [贡献指南](CONTRIBUTING.md)
+[实测成绩](#实测性能提升) · [安装与使用](#安装与使用) · [报错排查与日志反馈](#报错排查与日志反馈) · [优化一览](#核心优化一览) · [更新日志](docs/CHANGELOG.md) · [开发者指南](#开发者指南) · [贡献指南](docs/CONTRIBUTING.md)
 
 </div>
 
@@ -49,7 +49,7 @@
 
 <!-- benchmarks:end -->
 
-五组模拟结果均一致，1894 和 2009 两组的存档状态在归一化后也一致。[完整数据与长期测试](RESULTS.md) · [测试方法与复现条件](docs/BENCHMARKING.md)
+五组模拟结果均一致，1894 和 2009 两组的存档状态在归一化后也一致。[完整数据与长期测试](docs/RESULTS.md) · [测试方法与复现条件](docs/BENCHMARKING.md)
 
 ## 优化原则
 
@@ -78,7 +78,7 @@ Victoria 3\binaries\
 ```
 
 > [!IMPORTANT]
-> 不要多套一层目录，也不要覆盖第三方 `version.dll`。如果已有可信的插件宿主，能在启动早期加载 `plugins\V3PerformanceLoader.dll` 并保留至游戏退出，可以改用[源码构建的可选插件入口](CONTRIBUTING.md)。两个入口只能安装一个。
+> 不要多套一层目录，也不要覆盖第三方 `version.dll`。如果已有可信的插件宿主，能在启动早期加载 `plugins\V3PerformanceLoader.dll` 并保留至游戏退出，可以改用[源码构建的可选插件入口](docs/CONTRIBUTING.md)。两个入口只能安装一个。
 
 **日常使用与卸载**
 - **正常启动**。保持 Steam 运行。`v0.4.3` 双击 `Play.exe` 默认通过 `steam://rungameid/529340` 请求启动，与 `Play.exe --steam` 相同。若出现 Paradox 启动器，请选择播放集，在一次性凭证的 15 分钟有效期内进入游戏。
@@ -86,7 +86,7 @@ Victoria 3\binaries\
 - **带参数启动**。未指定模式的参数会传给 `launcher\dowser.exe`，也可用 `--launcher` 或 `--dowser` 显式选择它。固定 Steam 链接不传参。若 `--steam` 后还有参数，弹窗可选择保留参数直启游戏或取消。
 - **启动自检**。标准包会预检 5 个 DLL。若存在 `plugins\V3PerformanceLoader.dll`，也会检查该文件。
 - **临时停用**：退出游戏和启动器，确认 Steam 启动项未调用 `Play.exe`、游戏未继承 `V3PERF_ACTIVE=1`，且距最后一次运行 `Play.exe` 已超过 15 分钟（待一次性凭证过期）再从 Steam 库直接启动。按本次启动时间检查日志是否新增 `session_active`，仅看到 `launcher_platform=steam` 无法判断是否停用。
-- **卸载**。关闭游戏，先备份所需日志。标准包只移除本项目的 `binaries\version.dll` 与 `binaries\V3Performance\`。插件版请按[贡献指南](CONTRIBUTING.md)使用匹配构建执行 `./deploy.ps1 -Plugin -Uninstall`，保留第三方 `version.dll`。
+- **卸载**。关闭游戏，先备份所需日志。标准包只移除本项目的 `binaries\version.dll` 与 `binaries\V3Performance\`。插件版请按[贡献指南](docs/CONTRIBUTING.md)使用匹配构建执行 `./deploy.ps1 -Plugin -Uninstall`，保留第三方 `version.dll`。
 
 **确认补丁生效**：进入游戏后打开 `V3Performance\v3perf_error.log`，按 `timestamp_utc` 找到本次启动。出现 `stage=runtime` 和 `reason=session_active` 表示补丁运行时已激活。插件版还应在同一条记录中看到 `bootstrap=plugin_entry`。
 
@@ -141,7 +141,7 @@ Victoria 3\binaries\
 <summary><b>兼容大型 Mod 与多人联机吗？</b></summary>
 
 - **常规 Mod**：已测试 *工业与财富 v3.0 DEV*、*Victorian Century* 和 *Cold War Project v0.3.1*。改写游戏 EXE 的 Mod 可能无法通过版本校验。
-- **多人联机**。建议房主和所有客户端安装同一份 `v0.4.3` 正式包，并保持游戏版本与 Mod 顺序一致。原有单机专用优化仍会回退。旧版 [VC 1878 双机实测](RESULTS.md#双机进房与首周推进)在第 264 次校验时出现人口等 7 类差异，当时军事编队记录相同。联机仍有不同步风险。
+- **多人联机**。建议房主和所有客户端安装同一份 `v0.4.3` 正式包，并保持游戏版本与 Mod 顺序一致。原有单机专用优化仍会回退。旧版 [VC 1878 双机实测](docs/RESULTS.md#双机进房与首周推进)在第 264 次校验时出现人口等 7 类差异，当时军事编队记录相同。联机仍有不同步风险。
 
 </details>
 
@@ -210,24 +210,29 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。当前版
 |---|---|
 | [排错指南](docs/TROUBLESHOOTING.md) | 启动、激活、卡顿、闪退和联机问题 |
 | [基准测试指南](docs/BENCHMARKING.md) | 各场景的输入要求、可复现范围与校验方法 |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | 贡献指南、三项核心要求、环境搭建、测试命令与新增优化的标准流程 |
+| [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) | 贡献指南、三项核心要求、环境搭建、测试命令与新增优化的标准流程 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 模块加载链、27 项生产特性位表、已淘汰实验复盘、诊断系统与离线测试矩阵 |
 | [docs/ENGINE_RE_NOTES.md](docs/ENGINE_RE_NOTES.md) | Victoria 3 `1.15.3` 关键 RVA / 结构偏移 / ABI / 锁顺序、已排除陷阱与基准口径 |
 | [docs/ROADMAP_SPECS.md](docs/ROADMAP_SPECS.md) | 后续优化与联机方案（`W8-INV-SCORE`、`M2`、`M3A`、`M3B`）及各自的评审状态 |
-| [RESULTS.md](RESULTS.md) | 五组 120 天实测、[百年稳定性与已知差异](RESULTS.md#百年稳定性测试与已知差异)、历史记录 |
+| [docs/RESULTS.md](docs/RESULTS.md) | 五组 120 天实测、[百年稳定性与已知差异](docs/RESULTS.md#百年稳定性测试与已知差异)、历史记录 |
 
-> **目录约定**：`docs/` 统一用于沉淀与更新脱敏后的项目公开知识；`.local/` 仅保存本地测试存档、压测原始日志与本机配置（已由 `.gitignore` 忽略，永不入库）。
+### 项目目录
+
+- [native/](native/) 存放引擎优化源码和 C++ 单测。构建与部署使用根目录的 [build.ps1](build.ps1) 和 [deploy.ps1](deploy.ps1)。
+- [scripts/](scripts/) 存放基准、对比和诊断工具，[tests/](tests/) 存放 Python 单测和 PowerShell 部署测试。
+- [docs/](docs/) 存放中文指南与实验记录，[docs/en/](docs/en/) 提供英文版。私人存档、原始日志和本机配置只放在 Git 忽略的 `.local/`。
 
 <details>
 <summary><b>展开源码构建、测试复现与 Victoria 3 1.15.3 RVA 清单</b></summary>
 
 ### 源码构建与部署
 
-Windows x64、MSYS2 UCRT64（`g++` 13+，C++20）、PowerShell、Python 3.11+。以下为**初装**示例。升级前请先按[贡献指南](CONTRIBUTING.md#常用命令)使用匹配旧版的 `dist` 卸载，再重新构建。
+Windows x64、MSYS2 UCRT64（`g++` 13+，C++20）、PowerShell、Python 3.11+。以下为**初装**示例。升级前请先按[贡献指南](docs/CONTRIBUTING.md#常用命令)使用匹配旧版的 `dist` 卸载，再重新构建。
 
 ```powershell
 # 仅开发诊断时先运行 ./build.ps1 -TaskTiming，正式版必须最后构建
 ./build.ps1
+python -B -m unittest tests.bootstrap
 # 关闭游戏后部署，替换为实际目录
 ./deploy.ps1 -GameDir '<Victoria 3>\binaries'
 ```
@@ -236,7 +241,7 @@ Windows x64、MSYS2 UCRT64（`g++` 13+，C++20）、PowerShell、Python 3.11+。
 
 ```powershell
 python -m pip install psutil
-python -B -m unittest test_v3 native.test_extract_pops
+python -B -m unittest
 ```
 
 离线单测无需游戏存档。实机基准需要[指定存档](docs/save/README.md)和配套 Mod。公开脚本的 1878 档测量窗口为 60 天，尚无 2009 档入口。见[复现条件与 1894 档命令](docs/BENCHMARKING.md)。

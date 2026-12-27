@@ -115,8 +115,8 @@ Long weekly updates, main-thread UI traversals at `0x38cfe00`, and host-side hot
 
 ### 4.1 Five 120-day scenarios
 
-The [English results overview](../../RESULTS.en.md) and [original measurement tables](../../RESULTS.md#v041-五组实测) cover DX11 elapsed time, game days per second, peak weekly update time, CPU cycles, and simulation checks. The [benchmarking guide](BENCHMARKING.md) lists required inputs, measurement windows, and limitations of the public scripts.
+The [English results overview](RESULTS.md) and [original measurement tables](../RESULTS.md#v041-五组实测) cover DX11 elapsed time, game days per second, peak weekly update time, CPU cycles, and simulation checks. The [benchmarking guide](BENCHMARKING.md) lists required inputs, measurement windows, and limitations of the public scripts.
 
 ### 4.2 Century-long campaigns
 
-The [long-term results](../../RESULTS.en.md#long-run-stability-and-known-differences) record full 1836–1936 baseline-vs-v0.4.1 comparisons for both unmodded `1.15.3` (`1.557×`, `-24.2%` CPU cycles) and *Victorian Century* (`1.764×`, `-145.7 min`, `-32.6%` CPU cycles), all completing with zero crashes (`exit=0`), alongside late-century divergence in both campaigns (`same_sim=FALSE` at year 100). Matching short-term hashes cannot establish long-term simulation equivalence.
+The [long-term results](RESULTS.md#long-run-stability-and-known-differences) record full 1836–1936 baseline-vs-v0.4.1 comparisons for both unmodded `1.15.3` (`1.557×`, `-24.2%` CPU cycles) and *Victorian Century* (`1.764×`, `-145.7 min`, `-32.6%` CPU cycles), all completing with zero crashes (`exit=0`), alongside late-century divergence in both campaigns (`same_sim=FALSE` at year 100). Matching short-term hashes cannot establish long-term simulation equivalence.

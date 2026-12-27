@@ -2,10 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-if __package__:
-    from . import formation_compare as fc
-else:
-    import formation_compare as fc
+import formation_compare as fc
 
 
 def frame(role, hour, seq=1, generation=1, endpoint=123, field=0x65b3):
