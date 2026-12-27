@@ -9,6 +9,7 @@
 #include <cwchar>
 #include "features.hpp"
 #include "pace.hpp"
+#include "../ai/command_ids.hpp"
 #include "../diag/mp_gui_diag.hpp"
 
 #ifdef V3_PROFILE
@@ -183,7 +184,12 @@ void WINAPI on_command(void* cmd, unsigned id, int nested) {
         }
     }
     cmd_epoch.fetch_add(1, std::memory_order_release);
-    orig_command(cmd, id, nested);
+    if (v3::ai::command_ids::active) {
+        v3::ai::command_ids::CommandScope scope(id, nested, mp_role);
+        orig_command(cmd, id, nested);
+    } else {
+        orig_command(cmd, id, nested);
+    }
     cmd_epoch.fetch_add(1, std::memory_order_release);
     if (has_serial_before && image) {
         const auto* app = load<const unsigned char*>(image + 0x5c70d70);

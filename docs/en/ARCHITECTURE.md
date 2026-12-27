@@ -108,6 +108,8 @@ flowchart TD
 
 Other switches outside the default mask include `batch` (0–1), `pool` (3), `growth` (4), `init_rows` (5), `memory_only` (6, standalone), `migration` (8), `quick_wait` (14, incompatible with `wait`) and `smart_lock_gate` (39, requires `smart_pace`).
 
+Bit 63 (`command_id_index`) is a single-player benchmark experiment. It requires the command scope from `smart_pace`. Only the traced `player | command_id_index` mask enables the index. It retains live CPU scheduling for a direct comparison with the default. Normal play installs no index hook.
+
 ### 2.3 Retired experiments and negative results
 
 | Bit or experiment | Intended optimization | Outcome |
@@ -153,16 +155,16 @@ Other switches outside the default mask include `batch` (0–1), `pool` (3), `gr
 
 ## 4. Offline test matrix
 
-[build.ps1](../../build.ps1) compiles and runs 27 C++ tests in a normal build or 28 with `-TaskTiming`. The 13 Python tests run separately. Neither suite requires a running game or access to its installation directory.
+[build.ps1](../../build.ps1) compiles and runs 28 C++ tests in a normal build or 29 with `-TaskTiming`. The 16 Python tests run separately. Neither suite requires a running game or access to its installation directory.
 
 | Area | Test targets | Count | Coverage |
 |---|---|---:|---|
 | Launcher and diagnostics | `build_id_test`, `mp_gui_diag_test`, `play_test` | 3 | PE parsing, counter formatting including all 43 extra slots, v0.4.2 snapshots, pause exclusion from first 14 and slowest 8 days, FNV deduplication, `\Users\<user>\` redaction, eight-thread concurrency, `.launch_armed` and clock skew, `dowser` fallback and Smart App Control errors |
 | Scheduling, waiting and pacing | `scheduler_test`, `queue_test`, `pace_test`, `wait_test` | 4 | CPU set ordering, `feature::valid()` exclusions, `player` mask, 96-hour grace period, adaptive pacing and calibrated waits |
 | Map and UI | `diorama_opt_test`, `marker_diff_test`, `military_cache_test`, `gui_update_fast_test` | 4 | Same-frame restoration at close zoom, marker differences, 2,048-slot TLS cache invalidation, widget traversal skipping and `0x4bc` stamps |
-| AI and paths | `ai_fast_test`, `astar_fast_test`, `supply_astar_fast_test` | 3 | Bit-exact `isqrt` boundaries, A* open sets and fallback, both supply searches and `UpdateAI` caches |
+| AI and paths | `ai_fast_test`, `astar_fast_test`, `supply_astar_fast_test`, `first_seen_test` | 4 | Ordered ID lookup, collisions, epoch wrap, reentrancy, bit-exact `isqrt` boundaries, A* open sets and fallback, both supply searches and `UpdateAI` caches |
 | Population and migration | `pop_fast_test`, `pop_set_fast_test`, `cnpm_fast_test`, `growth_test`, `migration_test`, `migration_commit_test`, `population_test`, `pop_test` | 8 | Qualifications, O(1) shadow indexes for interest groups and movements, deterministic CNPM merging, migration lookups and commits, offline population model |
 | Economy and markets | `state_trades_fast_test`, `market_delta_fast_test`, `queue_eval_fast_test` | 3 | Trade cache generations, fixed-point overflow and clamping, Robin Hood key isolation across investors at `0x08c60a0` and `0x09649b0`, all `0x08f72b0` branches and the `QevDiagSnapshot` contract |
 | Memory and saves | `task_pool_test`, `save_capacity_test` | 2 | Concurrent task object pooling and save buffer reservation |
 | Profiling only | `predictions_test` | +1 | Prediction model consistency under `-DV3_PROFILE` |
-| Python | `test_v3.py` (11), `native/test_extract_pops.py` (2) | 13 | Build checks, historical CSV formats spanning 32–92 columns, rotating logs, naval battle token normalization, Mod digests and population extraction |
+| Python | `test_v3.py` (14), `native/test_extract_pops.py` (2) | 16 | Build checks, historical CSV formats spanning 32–92 columns, rotating logs, ordered command output checks, naval battle token normalization, Mod digests and population extraction |

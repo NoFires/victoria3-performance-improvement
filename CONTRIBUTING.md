@@ -80,7 +80,7 @@ python -B -m unittest test_bootstrap
    - 编写独立的 `native/<subsystem>/<feature>_test.cpp`，覆盖边界条件、回退路径、联机标志旁路与多线程并发安全，并将其接入 [build.ps1](build.ps1) 的自动编译与运行列表。
    - 默认构建使用 `-std=c++20 -O3 -Wall -Wextra`。提交前应消除警告，脚本未启用 `-Werror`。
 4. **标准化 120 天实机 A/B 与确定性核验**
-   - 先按[基准测试指南](docs/BENCHMARKING.md#单项优化实验)隔离新特性，在 `engine.csv` 核对实际模式。常规启动和公开基准命令会清理实验变量，不能直接用于单项验证。
+   - 先按[基准测试指南](docs/BENCHMARKING.md#单项优化实验)隔离新特性，在 `engine.csv` 核对实际模式。常规启动和基准命令会清理外部实验变量。单项验证须显式传入对应的基准参数，例如 `tuned --command-id-index`。
    - 固定输入，跳过首月预热，连续测量 120 个游戏日。比较原版、当前默认组合及候选组合的耗时、CPU 周期、模拟结果哈希和错误差异。
    - 无明确净收益或引入确定性差异的实验方案一律不晋升至 `feature::player`。
 5. **晋升默认配置与同步更新**

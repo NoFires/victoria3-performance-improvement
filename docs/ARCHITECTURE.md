@@ -105,6 +105,7 @@ flowchart TD
   - `opt_probe`（bit 37，与 `timing`、`wall_profile`、`map_diorama_opt`、`military_gui_cache` 互斥）。
   - `wall_profile`（bit 46，与 `timing`、`opt_probe` 互斥；启用时跳过与已启用优化位冲突的内层探针）。
 - **未进默认组合的保留开关**：`batch`（bits 0–1）、`pool`（bit 3）、`growth`（bit 4）、`init_rows`（bit 5）、`memory_only`（bit 6，独占模式）、`migration`（bit 8）、`quick_wait`（bit 14，与 `wait` 互斥）、`smart_lock_gate`（bit 39，依赖 `smart_pace`，见下节淘汰说明）。
+- **单机基准实验**。位 63 `command_id_index` 依赖 `smart_pace` 的命令作用域。仅允许在记录基准的 `player | command_id_index` 组合上启用，正式构建也可显式测试。默认不安装该挂钩，也不分配索引表。启用时只在准备阶段分配一次约 512 KiB 的工作区。列表长度超出 128 至 32,768、输出非空、联机、重入或工作区忙时走原版。仅 `player | command_id_index` 这个显式组合保留玩家版的实时 CPU 调度，其他显式掩码仍隔离调度。复测步骤见[单项优化实验](BENCHMARKING.md#单项优化实验)。
 
 ### 2.3 已淘汰/清理的实验位与历史死路（请勿重复踩坑）
 
@@ -154,16 +155,16 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 
 ## 4. 离线单元测试矩阵
 
-每次 `./build.ps1` 构建自动编译并运行全部 C++ 单元测试（Release **27 项**，`-TaskTiming` **28 项**）；Python 侧另有 **13 项** 离线单测（无需启动游戏或访问游戏目录）。
+每次 `./build.ps1` 构建自动编译并运行全部 C++ 单元测试（Release **28 项**，`-TaskTiming` **29 项**）；Python 侧另有 **16 项** 离线单测（无需启动游戏或访问游戏目录）。
 
 | 类别 | 测试目标（`build.ps1` / `unittest`） | 数量 | 覆盖重点 |
 |---|---|---:|---|
 | 启动器与诊断 | `build_id_test`, `mp_gui_diag_test`, `play_test` | 3 | PE 解析、运行计数格式化、`v0.4.2` 日志快照、14 天/Top-8 排除暂停时间、FNV 日志去重与 `\Users\<user>\` 脱敏、8 线程并发、`.launch_armed` 令牌/时钟偏移、`dowser` 回退决策、Smart App Control 错误码 |
 | 调度、等待与节流 | `scheduler_test`, `queue_test`, `pace_test`, `wait_test` | 4 | CPU-Set 排序、`feature::valid()` 互斥与 `player` 位掩码、96h 开局宽限期与自适应节流、校准等待策略 |
 | 地图与 GUI | `diorama_opt_test`, `marker_diff_test`, `military_cache_test`, `gui_update_fast_test` | 4 | 近景 0 帧恢复、标记差量、2048 槽 TLS 军事缓存失效、UI 控件树跳帧与 `0x4bc` 邮戳保护 |
-| AI 与寻路 | `ai_fast_test`, `astar_fast_test`, `supply_astar_fast_test` | 3 | 定点 `isqrt` 逐位边界、A* 开放集与回退、补给双生 A* 与 `UpdateAI` 作用域缓存 |
+| AI 与寻路 | `ai_fast_test`, `astar_fast_test`, `supply_astar_fast_test`, `first_seen_test` | 4 | 命令去重有序差分、冲突、代数回绕及重入回退，定点 `isqrt` 逐位边界、A* 开放集与回退、补给双生 A* 与 `UpdateAI` 作用域缓存 |
 | 人口与迁移 | `pop_fast_test`, `pop_set_fast_test`, `cnpm_fast_test`, `growth_test`, `migration_test`, `migration_commit_test`, `population_test`, `pop_test` | 8 | 人口资质、IG/运动 `O(1)` 尾交换影子表、CNPM 归并确定性、迁移查找与提交缓存、离线人口模型核验 |
 | 经济与市场 | `state_trades_fast_test`, `market_delta_fast_test`, `queue_eval_fast_test` | 3 | 贸易按代失效 TLS 缓存、市场定点数溢出与裁剪、`0x08c60a0`/`0x09649b0` Robin-Hood 多投资方键隔离、`0x08f72b0` 全分支与 `QevDiagSnapshot` 契约 |
 | 内存与存档 | `task_pool_test`, `save_capacity_test` | 2 | 任务对象池并发安全、存档缓冲预留策略 |
 | 探针（仅 `-TaskTiming`） | `predictions_test` | +1 | `-DV3_PROFILE` 预测统计模型一致性 |
-| Python 离线单测 | `test_v3.py` (11) + `native/test_extract_pops.py` (2) | 13 | 版本校验、CSV 32–92 列向后兼容、轮转日志解析、海战令牌归一化比较、Mod 摘要校验、人口提取校验 |
+| Python 离线单测 | `test_v3.py` (14) + `native/test_extract_pops.py` (2) | 16 | 版本校验、CSV 32–92 列向后兼容、轮转日志解析、命令有序输出审计、海战令牌归一化比较、Mod 摘要校验、人口提取校验 |

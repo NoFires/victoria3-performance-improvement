@@ -8,6 +8,7 @@
 #include <cstring>
 #include "queue.hpp"
 #include "features.hpp"
+#include "../ai/command_ids.hpp"
 #include "../diag_log.hpp"
 #include "../diag/mp_gui_diag.hpp"
 #include "../wait/policy.hpp"
@@ -245,6 +246,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     if (!failed_module && (mode & feature::pool) && !prepare_pool(image)) failed_module = "prepare_pool";
     if (!failed_module && !v3::growth::prepare(image, mode)) failed_module = "prepare_growth";
     if (!failed_module && !v3::pace::prepare(image, mode)) failed_module = "prepare_pace";
+    if (!failed_module && !v3::ai::command_ids::prepare(image, mode, record))
+        failed_module = "prepare_command_ids";
     if (!failed_module && !v3::map_opt::prepare(image, mode)) failed_module = "prepare_map_opt";
     if (!failed_module && !v3::marker_diff::prepare(image, mode)) failed_module = "prepare_marker_diff";
     if (!failed_module && !v3::gui_cache::prepare(image, mode)) failed_module = "prepare_gui_cache";

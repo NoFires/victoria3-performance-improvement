@@ -40,7 +40,11 @@ Keep the hardware, graphics backend, mod contents and load order, autosave inter
 
 The standard commands run the default feature set. At startup, `benchmark.py` clears inherited `V3PERF_*` variables. `Play.exe` also clears experimental settings. Setting `V3PERF_TASK_TEST` in the shell alone has no effect.
 
-The public CLI has no option to select a single experimental feature. A development harness must pass both `V3PERF_TEST_TRACE` and `V3PERF_TASK_TEST` to the game process at launch. Check the recorded mode in column 9 of `engine.csv` (`r[8]` in [compare.py](../../compare.py)) against the intended bitmask before attributing any gain to a single optimization.
+For the single-player `0x604D` index, run the same fixture with `base`, `tuned` and `tuned --command-id-index`. Compare each tuned run with the baseline as usual. To isolate bit 63, run `python -B compare.py "<default-tuned>" "<indexed-tuned>" --command-id-index` using the same build. Both runs retain live CPU scheduling.
+
+The default trace keeps 75 columns. The experiment records mode `13039679450770343940` in column 9 and appends cumulative indexed calls, fallbacks, IDs actually queried and duplicates encountered. Check changes across the measured interval. Hits confined to warm-up support a separate stall measurement only. The public 1878 fixture measures 60 days. Default promotion still requires a 120-day comparison.
+
+For an independent output check, add `--command-id-audit` to **both** tuned runs above and use the same comparison command. The reference calls the original function. Both sides fingerprint completed output pairs in order. The additional six fields record calls, input and output counts, two fingerprints and rejected observations. Missing hits, rejected observations, unstable final samples or different fingerprints fail the check. The diagnostic omits speedup. Matching fingerprints do not replace simulation and error checks.
 
 ## Interpret the results
 

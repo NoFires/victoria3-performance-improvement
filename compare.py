@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 
 from benchmark import IW1920_MOD_NAME, VC1878_MOD_NAME, fixture_save, measure, state_digest, window, window_days
-from v3 import EXE_HASH, digest
+from v3 import ALLOCATOR, COMMAND_ID_MODE, EXE_HASH, TASK_MODE, digest
 
 
 def conditions(meta):
@@ -17,14 +17,68 @@ def conditions(meta):
     return [arg for arg in args if not arg.startswith('-userdir=')], meta.get('settings_sha256')
 
 
+def _command_fields(values):
+    if not all(re.fullmatch('[0-9]{1,20}', v) for v in values):
+        raise ValueError('Invalid command ID field')
+    fields = tuple(map(int, values))
+    if any(v >= 1 << 64 for v in fields):
+        raise ValueError('Invalid command ID field')
+    return fields
+
+
+def command_id_counters(records):
+    # The four counters are sampled independently, so compare each only to itself.
+    previous = (0, 0, 0, 0)
+    for row in records:
+        counters = _command_fields(row[75:79])
+        if any(old > new for old, new in zip(previous, counters, strict=True)):
+            raise ValueError('Invalid command ID counters')
+        previous = counters
+    fast, fallback, items, duplicates = previous
+    return dict(command_id_fast_calls=fast, command_id_fallback_calls=fallback,
+                command_id_indexed_items=items, command_id_duplicates=duplicates)
+
+
+def command_id_audit(records, counters):
+    if len(records) < 2:
+        raise ValueError('Command ID audit requires two final samples')
+    # Hash values are order-sensitive and can decrease. Only counts are monotonic.
+    previous = None
+    for row in records:
+        current = _command_fields(row[-6:])
+        if current[5] or current[2] > current[1] or (previous and any(current[i] < previous[i] for i in range(3))):
+            raise ValueError('Rejected or inconsistent command ID audit')
+        stable = current == previous
+        previous = current
+    calls, inputs, outputs, shape_hash, output_hash, rejected = current
+    if not stable or not (calls and inputs and outputs):
+        raise ValueError('Missing or unsettled command ID audit')
+    if 'command_id_fast_calls' in counters:
+        fast = counters['command_id_fast_calls']
+        if (not fast or fast + counters['command_id_fallback_calls'] != calls or
+                not 0 < counters['command_id_indexed_items'] <= outputs):
+            raise ValueError('Command ID audit does not cover the indexed path')
+    return dict(calls=calls, inputs=inputs, outputs=outputs, shape_hash=shape_hash,
+                output_hash=output_hash, rejected=rejected)
+
+
 def engine_proof(meta, records):
     mode = meta.get('task_mode', 0)
     if not records or int(records[0][0]) != meta['pid']:
         raise ValueError('Missing engine evidence or PID mismatch')
     retired_bits = ((1 << 47) | (1 << 48) | (1 << 51) | (1 << 56) |
                     (1 << 57) | (1 << 59))
-    if not mode:
+    audit = meta.get('command_id_audit', False)
+    if type(audit) is not bool or (audit and mode not in (TASK_MODE, COMMAND_ID_MODE)):
+        raise ValueError('Unexpected command ID audit mode')
+    if audit:
+        valid_sizes = (85,) if mode == COMMAND_ID_MODE else (81,)
+    elif not mode:
         valid_sizes = (8,)
+    elif mode >> 63:
+        if mode != COMMAND_ID_MODE:
+            raise ValueError('Unexpected command ID experiment mode')
+        valid_sizes = (79,)
     elif mode >> 61:
         valid_sizes = (92,) if (mode & retired_bits) else (75, 92)
     elif mode >> 60:
@@ -69,6 +123,12 @@ def engine_proof(meta, records):
             raise ValueError('Incomplete or inconsistent installed module hashes')
         if any(int(r[8]) != mode for r in records):
             raise ValueError('Unexpected scheduler mode')
+        if mode == COMMAND_ID_MODE:
+            out.update(command_id_counters(records))
+        if audit:
+            out['command_id_audit'] = command_id_audit(records, out)
+        if audit or mode == COMMAND_ID_MODE:
+            last = last[:75]  # Apply all checks for the existing compact layout.
         out.update(task_mode=mode, waits=int(last[12]), pause_cap=int(last[13]),
                    migration_skipped=int(last[20]), copied_tables=int(last[21]))
         if mode & (4 | 16384) and (out['waits'] <= 0 or out['pause_cap'] not in (32, 64, 128, 256, 512)):
@@ -279,16 +339,24 @@ def inspect_run(folder):
     stats['simulation_sha256'] = stats['state_sha256']
     if (year in (1902, 1908) and month == 1) or (year == 1878 and month == 10) or (year == 1920 and month == 7):
         stats['simulation_sha256'] = state_digest(folder / 'save games/autosave.v3', checkpoint, war_check=True)
+    if meta.get('command_id_audit') and not meta['allocator']:
+        raise ValueError('Command ID audit requires a tuned run')
     if meta['allocator']:
         records = [row.split(',') for row in (folder / 'engine.csv').read_text().splitlines()]
         stats.update(engine_proof(meta, records))
     return stats, errors
 
 
-def compare(base, candidate):
-    conditions_a, conditions_b = (conditions(json.loads((d / 'run.json').read_text()))
-                                  for d in (base, candidate))
-    if conditions_a != conditions_b:
+def compare(base, candidate, *, command_id_index=False):
+    left, right = (json.loads((d / 'run.json').read_text()) for d in (base, candidate))
+    if command_id_index or right.get('task_mode') == COMMAND_ID_MODE:
+        if any(type(m.get('exit_code')) is not int or m['exit_code'] != 0 for m in (left, right)):
+            raise ValueError('Both runs must have a verified clean exit')
+    audit = left.get('command_id_audit', False)
+    if (type(audit) is not bool or audit is not right.get('command_id_audit', False)
+            or (audit and not command_id_index)):
+        raise ValueError('Command ID audit requires a default/index audit pair')
+    if conditions(left) != conditions(right):
         raise ValueError('Different benchmark commands or settings')
     a, before = inspect_run(base)
     b, after = inspect_run(candidate)
@@ -296,26 +364,47 @@ def compare(base, candidate):
         raise ValueError('Different or unverified graphics backends')
     if a['mods'] != b['mods'] or (base / 'content_load.json').read_bytes() != (candidate / 'content_load.json').read_bytes():
         raise ValueError('Mod load differs')
-    if 'max_ideal_cores' in a or 'max_ideal_cores' not in b:
+    if command_id_index:
+        # task_mode comes from engine_proof after verifying every CSV row.
+        if (a.get('task_mode'), b.get('task_mode')) != (TASK_MODE, COMMAND_ID_MODE):
+            raise ValueError('Expected default tuned run then command ID experiment')
+        if min(a['max_ideal_cores'], b['max_ideal_cores']) <= 0:
+            raise ValueError('Expected an active scheduler in both runs')
+        if left['allocator'] != ALLOCATOR or right['allocator'] != ALLOCATOR:
+            raise ValueError('Expected the standard allocator options in both runs')
+        if left['files_verified'] != right['files_verified'] or left['save_sha256'] != right['save_sha256']:
+            raise ValueError('Different installed modules or input save')
+    elif 'max_ideal_cores' in a or 'max_ideal_cores' not in b:
         raise ValueError('Expected baseline then tuned run')
     if a['mods_sha256'] != b['mods_sha256']:
         raise ValueError('Different mod contents')
     if a['workers'] != b['workers']:
         raise ValueError('Different worker counts')
-    return dict(baseline=a, tuned=b, same_save_state=a['state_sha256'] == b['state_sha256'],
-                same_simulation=a['simulation_sha256'] == b['simulation_sha256'],
-                speedup=round(a['seconds']/b['seconds'], 4),
-                private_pct=round(100*(b['private_mib']/a['private_mib']-1), 2),
-                working_set_pct=round(100*(b['working_set_mib']/a['working_set_mib']-1), 2),
-                added_errors=after-before, removed_errors=before-after)
+    result = dict(baseline=a, tuned=b, same_save_state=a['state_sha256'] == b['state_sha256'],
+                  same_simulation=a['simulation_sha256'] == b['simulation_sha256'],
+                  added_errors=after-before, removed_errors=before-after)
+    if audit:
+        result.update(diagnostic_only=True, same_command_id_audit=a['command_id_audit'] == b['command_id_audit'])
+    else:
+        result.update(speedup=round(a['seconds']/b['seconds'], 4),
+                      private_pct=round(100*(b['private_mib']/a['private_mib']-1), 2),
+                      working_set_pct=round(100*(b['working_set_mib']/a['working_set_mib']-1), 2))
+    return result
 
 
-if __name__ == '__main__':
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('base', type=Path)
     parser.add_argument('tuned', type=Path)
-    args = parser.parse_args()
-    result = compare(args.base, args.tuned)
+    parser.add_argument('--command-id-index', action='store_true', help='依次比较默认 tuned 与 0x604D 去重实验')
+    args = parser.parse_args(argv)
+    result = compare(args.base, args.tuned, command_id_index=args.command_id_index)
     print(json.dumps(result, indent=2))
-    if not result['same_simulation'] or result['added_errors'] or result['removed_errors']:
-        raise SystemExit(1)
+    if (not result['same_simulation'] or result['added_errors'] or result['removed_errors']
+            or result.get('same_command_id_audit') is False):
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
