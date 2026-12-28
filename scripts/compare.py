@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 
+import scope_chains
 from benchmark import (DAYS, IW1920_MOD_NAME, VC1878_MOD_NAME, custom_plan, fixture_save,
                        measure, state_digest, window, window_days)
 from benchmark_errors import read_errors
@@ -409,10 +410,11 @@ def inspect_run(folder, meta=None):
     if meta['allocator']:
         records = [row.split(',') for row in (folder / 'engine.csv').read_text().splitlines()]
         stats.update(engine_proof(meta, records))
+    stats.update(scope_chains.evidence(folder, meta))
     return stats, errors
 
 
-def compare(base, candidate):
+def compare(base, candidate, *, scope_pair=False):
     left, right = (json.loads((d / 'run.json').read_text()) for d in (base, candidate))
     if conditions(left) != conditions(right):
         raise ValueError('Different benchmark commands, settings, inputs or windows')
@@ -428,7 +430,13 @@ def compare(base, candidate):
         raise ValueError('Mod load differs')
     if a.get('dlc') != b.get('dlc') or a.get('mounted_dlc') != b.get('mounted_dlc'):
         raise ValueError('DLC load differs')
-    if 'max_ideal_cores' in a or 'max_ideal_cores' not in b:
+    if scope_pair:
+        # Both runs must use the same build with the experiment off in the control.
+        if (not installed or not left.get('custom_save') or not right.get('custom_save') or
+                'max_ideal_cores' not in a or 'max_ideal_cores' not in b or
+                'scope_type' in a or 'scope_type' not in b):
+            raise ValueError('Expected tuned control then a scope experiment on the same build')
+    elif 'max_ideal_cores' in a or 'max_ideal_cores' not in b:
         raise ValueError('Expected baseline then tuned run')
     if a['mods_sha256'] != b['mods_sha256']:
         raise ValueError('Different mod contents')
@@ -436,21 +444,27 @@ def compare(base, candidate):
         raise ValueError('Missing worker count in custom run')
     if a['workers'] != b['workers']:
         raise ValueError('Different worker counts')
-    return dict(baseline=a, tuned=b, same_save_state=a['state_sha256'] == b['state_sha256'],
-                same_simulation=a['simulation_sha256'] == b['simulation_sha256'],
-                speedup=round(a['seconds']/b['seconds'], 4),
+    result = dict(baseline=a, tuned=b, same_save_state=a['state_sha256'] == b['state_sha256'],
+                  same_simulation=a['simulation_sha256'] == b['simulation_sha256'],
+                  added_errors=after-before, removed_errors=before-after)
+    if scope_pair:
+        result['scope_pair'] = True
+    if b.get('scope_type', {}).get('mode') == 'check':
+        return dict(result, diagnostic_only=True)
+    return dict(result, speedup=round(a['seconds']/b['seconds'], 4),
                 private_pct=round(100*(b['private_mib']/a['private_mib']-1), 2),
-                working_set_pct=round(100*(b['working_set_mib']/a['working_set_mib']-1), 2),
-                added_errors=after-before, removed_errors=before-after)
+                working_set_pct=round(100*(b['working_set_mib']/a['working_set_mib']-1), 2))
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('base', type=Path)
     parser.add_argument('tuned', type=Path)
+    parser.add_argument('--scope-pair', action='store_true',
+                        help='比较同一实验构建的普通 tuned 与 --scope-test check 或 fast')
     args = parser.parse_args()
     try:
-        result = compare(args.base, args.tuned)
+        result = compare(args.base, args.tuned, scope_pair=args.scope_pair)
     except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
         parser.exit(1, f'Cannot compare benchmark runs: {exc}\n')
     print(json.dumps(result, indent=2))

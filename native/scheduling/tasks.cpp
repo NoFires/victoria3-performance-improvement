@@ -13,6 +13,9 @@
 #include "../diag_log.hpp"
 #include "../diag/mp_gui_diag.hpp"
 #include "../wait/policy.hpp"
+#ifdef V3_SCOPE_CHAINS
+#include "../scripting/scope_type.hpp"
+#endif
 #ifdef V3_PROFILE
 #include "../economy/employment_runtime.hpp"
 #include "../profiling/schedule_trace.hpp"
@@ -290,6 +293,10 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
 #endif
     if (!v3::session_reset::prepare(image, reset_sessions))
         failed_module = "prepare_mp_resync_guard";
+#ifdef V3_SCOPE_CHAINS
+    if (!failed_module && !v3::scope_type::prepare(image, mode, record != FALSE))
+        failed_module = "prepare_scope_type";
+#endif
 #ifdef V3_PROFILE
     v3::mp_unlock::init(mode, record != FALSE);
     if (!failed_module && !v3::employment_runtime::prepare(image, mode, record != FALSE))

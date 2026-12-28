@@ -1,0 +1,14 @@
+build,run,mode,pair,seconds,process_cycles,same_save_state,same_simulation,errors,added_vs_base,removed_vs_base,added_vs_off,removed_vs_off,reuse_observed,groups,children,reusable,fallback,empty,typed,mismatch,overflow
+initial,1,check,,77.429,1128974785004,true,true,24795,2,2,,,,83997006,108541300,16090030,166894,36161350,72213056,0,0
+initial,2,off,1,71.232,1063146202466,true,true,24794,1,2,,,,,,,,,,,
+initial,3,fast,1,72.285,1060454557162,true,true,24794,1,2,0,0,true,,,,,,,,
+initial,4,fast,2,70.401,1042146480350,true,true,24795,2,2,2,2,true,,,,,,,,
+initial,5,off,2,70.667,1051645473762,true,true,24795,2,2,,,,,,,,,,,
+revised,1,check,,75.114,1123776242241,true,true,24794,1,2,,,,83994128,108537565,16088979,166894,36159768,72210903,0,0
+revised,2,fast,1,70.734,1053638094632,true,true,24794,1,2,1,2,true,,,,,,,,
+revised,3,off,1,72.158,1077936123293,true,true,24795,2,2,,,,,,,,,,,
+revised,4,off,2,71.118,1064726289461,true,true,24795,1,1,,,,,,,,,,,
+revised,5,fast,2,70.764,1051935243543,true,true,24795,2,2,2,2,true,,,,,,,,
+port,1,check,,74.651,1102675315361,true,true,24796,3,2,,,,83997838,108542124,16090744,166894,36163066,72212164,0,0
+port,2,off,1,71.693,1062966082051,true,true,24794,1,2,,,,,,,,,,,
+port,3,fast,1,69.834,1038712243166,true,true,24794,1,2,1,1,true,,,,,,,,

@@ -1,5 +1,8 @@
-param([switch]$TaskTiming, [string]$Toolchain = $env:V3_TOOLCHAIN)
+param([switch]$TaskTiming, [string]$Toolchain = $env:V3_TOOLCHAIN, [switch]$ScopeChains)
 $ErrorActionPreference = 'Stop'
+if ($TaskTiming -and $ScopeChains) {
+    throw 'ScopeChains and TaskTiming both instrument the execution tick. Choose one.'
+}
 Set-Location -LiteralPath $PSScriptRoot
 if (-not $Toolchain -and (Test-Path -LiteralPath '.local\toolchain.txt')) {
     $Toolchain = (Get-Content -LiteralPath '.local\toolchain.txt' | Where-Object { $_.Trim() } | Select-Object -First 1)
@@ -31,6 +34,13 @@ foreach ($source in 'buffer', 'hook', 'trampoline', 'hde\hde64') {
 }
 $traceFlags = @()
 $traceSource = @()
+if ($ScopeChains) {
+    $traceFlags = @('-DV3_SCOPE_CHAINS')
+    $traceSource = @('native/scripting/scope_type.cpp', '-lcrypt32')
+    Build-Target native/scripting/scope_type_test.cpp @traceFlags -o .local/scope_type_test.exe
+    & .local\scope_type_test.exe
+    if ($LASTEXITCODE -ne 0) { throw "Scope chain test failed" }
+}
 if ($TaskTiming) {
     $traceFlags = @('-DV3_PROFILE')
     Build-Target native/profiling/predictions_test.cpp -o .local/predictions_test.exe

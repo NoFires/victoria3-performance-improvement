@@ -61,7 +61,13 @@ Keep the hardware, graphics backend, mod contents and load order, autosave inter
 
 The standard commands run the default feature set. At startup, `scripts/benchmark.py` clears inherited `V3PERF_*` variables. `Play.exe` also clears experimental settings. Setting `V3PERF_TASK_TEST` in the shell alone has no effect.
 
-The public CLI has no option to select a single experimental feature. A development harness must pass both `V3PERF_TEST_TRACE` and `V3PERF_TASK_TEST` to the game process at launch. Check the recorded mode in column 9 of `engine.csv` (`r[8]` in [scripts/compare.py](../../scripts/compare.py)) against the intended bitmask before attributing any gain to a single optimization.
+The public CLI does not accept arbitrary feature masks. To test a mask, a development harness must pass both `V3PERF_TEST_TRACE` and `V3PERF_TASK_TEST` to the game process at launch. Check the recorded mode in column 9 of `engine.csv` (`r[8]` in [scripts/compare.py](../../scripts/compare.py)) against the intended bitmask before attributing any gain to a single optimization.
+
+### Optional scope-chain replay
+
+Use a separate checkout and an isolated game copy. Run `./build.ps1 -ScopeChains` and `python -B -m unittest tests.bootstrap`, then deploy the standard entry to that copy. The experiment is absent from default and `-TaskTiming` builds. It is disabled during ordinary play.
+
+Follow the [local save procedure](#benchmark-a-local-save) using the same build throughout. Add `--scope-test check` to the `tuned --save` command for a diagnostic pass through the original functions. Run plain `tuned` for the control, then add `--scope-test fast` for a timed run. Both experimental modes require evidence of reuse in the 120-day window. Compare against `base` as usual and run `python -B scripts/compare.py --scope-pair ".local/<off>" ".local/<fast>"` for the incremental change. Repeat in alternating order and check simulation and error differences. See the [measurements and limitations](../RESULTS.md#嵌套逻辑组首项的作用域复用实验).
 
 ## Preserve the complete error history
 

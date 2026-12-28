@@ -11,6 +11,9 @@
 #ifdef V3_PROFILE
 extern "C" __declspec(dllimport) void WINAPI V3FlushProfile(const wchar_t*);
 #endif
+#ifdef V3_SCOPE_CHAINS
+extern "C" __declspec(dllimport) void WINAPI V3FlushScopeType(const wchar_t*);
+#endif
 
 extern "C" __declspec(dllimport) unsigned WINAPI V3ScheduleSample();
 extern "C" __declspec(dllimport) BOOL WINAPI V3MemorySnapshot(int*);
@@ -111,6 +114,9 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
 #ifdef V3_PROFILE
     const auto profile = std::wstring(trace) + L".timings";
 #endif
+#ifdef V3_SCOPE_CHAINS
+    const auto scope_path = std::wstring(trace) + L".timings.scope_type";
+#endif
     bool logged_session = false;
     bool logged_mem_warn = false;
     bool logged_zero_cores = false;
@@ -204,6 +210,9 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
             }
         }
         if (record) {
+#ifdef V3_SCOPE_CHAINS
+            V3FlushScopeType(scope_path.c_str());
+#endif
 #ifdef V3_PROFILE
             if ((mode & v3::feature::mp_resync_guard) && sample_tick % 60u == 0u)
                 v3::diag::runtime::log_diag_snapshot("mp_snapshot", FALSE);

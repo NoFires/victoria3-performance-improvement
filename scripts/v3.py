@@ -7,6 +7,8 @@ import subprocess
 
 import psutil
 
+import scope_chains
+
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / '.local'
 EXE = Path(r'C:\Program Files (x86)\Steam\steamapps\common\Victoria 3\binaries\victoria3.exe')
@@ -38,13 +40,23 @@ def check_game(exe):
         raise RuntimeError('已有 V3 进程，未启动或修改任何游戏。')
 
 
-def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False):
+def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, scope_test=None, scope_window=None):
+    if scope_test is not None or scope_window is not None:
+        if scope_test not in scope_chains.MODES or not (tuned and test_args and trace):
+            raise ValueError('作用域实验仅支持带追踪的优化组回放')
+        if (not isinstance(scope_window, tuple) or len(scope_window) != 2 or
+                not all(type(h) is int and 0 < h < 1 << 31 and h % 24 == 0 for h in scope_window) or
+                scope_window[1] - scope_window[0] != 120 * 24):
+            raise ValueError('作用域实验需要完整的 120 日窗口')
     check_game(exe)
     cmd = [str(exe), *test_args]
     env = os.environ.copy()
     if test_args:
         # Keep benchmark-only changes local to the child process.
         env = {k: v for k, v in env.items() if not k.startswith(('MIMALLOC_', 'V3PERF_'))}
+    else:
+        env.pop('V3PERF_SCOPE_TEST', None)
+        env.pop('V3PERF_SCOPE_WINDOW', None)
     if tuned:
         env['V3PERF_ACTIVE'] = '1'
         env.update(ALLOCATOR)
@@ -62,6 +74,9 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False):
         env['TMP'] = env['TEMP'] = str(LOCAL)
         if tuned and trace:
             env['V3PERF_TEST_TRACE'] = str(trace)
+            if scope_test:
+                env['V3PERF_SCOPE_TEST'] = scope_test
+                env['V3PERF_SCOPE_WINDOW'] = ','.join(map(str, scope_window))
         if not visible:
             info.dwFlags = subprocess.STARTF_USESHOWWINDOW
             info.wShowWindow = 0

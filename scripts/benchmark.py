@@ -17,6 +17,7 @@ import time
 
 import psutil
 
+import scope_chains
 from benchmark_errors import ErrorHistory
 from benchmark_install import resolve_exe, verify_install
 from benchmark_save import custom_window, read_date
@@ -393,7 +394,9 @@ def prepare_custom(save, user_dir, folder):
 
 
 def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year=None,
-           game_dir=None, save=None, user_dir=None, visible=False):
+           game_dir=None, save=None, user_dir=None, visible=False, scope_test=None):
+    if scope_test is not None and (scope_test not in scope_chains.MODES or profile != 'tuned' or save is None):
+        raise ValueError('--scope-test 仅适用于 tuned --save')
     preparing = profile == 'seed1914'
     tuned = profile not in ('base', 'seed1914')
     if save is not None and (navy_copy or late or war is not None or year is not None or preparing):
@@ -412,6 +415,8 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
     folder = LOCAL / (profile + dt.datetime.now().strftime('_%Y%m%d_%H%M%S_%f'))
     if save is not None:
         meta, content = prepare_custom(save, user_dir, folder)
+        if scope_test:
+            meta['scope_test'] = scope_test
         fixture = LOCAL / 'custom-cache'
         fixture.mkdir(exist_ok=True)
     else:
@@ -522,7 +527,8 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
         if meta['files_verified'] != verify_install(exe, tuned=tuned):
             raise RuntimeError('准备期间安装文件有变动')
         game = launch(exe, tuned=tuned, test_args=args, trace=folder / 'engine.csv',
-                      visible=meta['visible'])
+                      visible=meta['visible'], scope_test=meta.get('scope_test'),
+                      scope_window=scope_chains.window(meta) if meta.get('scope_test') else None)
         meta.update(pid=game.pid, exit_code=None, error_log_sha256=[])
         print(folder, game.pid, flush=True)
         command = game.cmdline()
@@ -562,6 +568,7 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             raise RuntimeError('测试期间安装文件有变动')
         if tuned and not (folder / 'engine.csv').is_file():
             raise RuntimeError('游戏没有生成原生调度记录')
+        scope_chains.evidence(folder, meta, capture=True)
         # Only seal a successful run once all post-run checks have passed.
         record_exit(folder, meta, history, exit_code)
     except BaseException as error:
@@ -591,6 +598,8 @@ def run_and_measure(options):
         days = window_days(meta['year'], meta['month'])
     stats = measure(directory, start, days=days)
     stats['state_sha256'] = state_digest(directory / 'save games/autosave.v3', checkpoint)
+    if meta.get('scope_test'):
+        stats.update(scope_chains.evidence(directory, meta), diagnostic_only=meta['scope_test'] == 'check')
     (directory / 'results.json').write_text(json.dumps(stats, indent=2))
     print(stats)
 
@@ -601,6 +610,8 @@ if __name__ == '__main__':
     parser.add_argument('--navy-copy', action='store_true')
     parser.add_argument('--game-dir', type=Path, help='游戏根目录、binaries 目录或 victoria3.exe')
     parser.add_argument('--visible', action='store_true', help='显示自动基准游戏窗口，两组须使用相同选项')
+    parser.add_argument('--scope-test', choices=scope_chains.MODES,
+                        help='仅限 -ScopeChains 构建的 tuned --save，check 只校验，fast 启用复用')
     parser.add_argument('--user-dir', type=Path, help='提供设置与 Mod 列表的只读来源，默认使用文档中的 Victoria 3')
     fixture = parser.add_mutually_exclusive_group()
     fixture.add_argument('--save', type=Path, help='自选 .v3 存档，只操作隔离副本')
