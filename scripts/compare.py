@@ -340,9 +340,20 @@ def custom_mods(folder, debug):
     return mods
 
 
-def inspect_run(folder, meta=None):
+def inspect_run(folder, meta=None, *, weekly=False):
     if meta is None:
         meta = json.loads((folder / 'run.json').read_text())
+    if weekly:
+        # Only the weekly report opts into these archives. Keep all ordinary
+        # run checks below, including the custom-save DLC and input evidence.
+        conditions(meta)
+        if (meta.get('week_timing') is not True or meta.get('session_active') is not True
+                or not isinstance(meta.get('error_log_sha256'), list)):
+            raise ValueError('Incomplete weekly timing evidence')
+    elif (any(key in meta for key in ('week_timing', 'investment_timing', 'week_files'))
+          or (folder / 'week-clock.txt').exists() or (folder / 'weekly.json').exists()
+          or any(folder.glob('engine.csv.weekly*'))):
+        raise ValueError('Weekly timing is diagnostic only. Repeat without --week-timing to compare speed.')
     custom = meta.get('custom_save') is True
     if type(meta.get('exit_code')) is not int or meta['exit_code'] != 0:
         raise ValueError('Game did not exit cleanly')
@@ -401,6 +412,8 @@ def inspect_run(folder, meta=None):
                  state_sha256=state_digest(folder / 'save games/autosave.v3', checkpoint),
                  missing_functions=sum(n for line, n in errors.items() if 'Could not find data system function' in line),
                  assertions=sum(n for line, n in errors.items() if 'Assertion failed:' in line))
+    if weekly and (not stats.get('renderer') or (custom and not stats['workers'])):
+        raise ValueError('Missing renderer or worker evidence for weekly timing')
     stats['simulation_sha256'] = stats['state_sha256']
     if custom:
         stats.update({key: meta[key] for key in ('profile', 'start', 'end', 'days', 'checkpoint', 'save_sha256')})
