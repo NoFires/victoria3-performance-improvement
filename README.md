@@ -68,15 +68,15 @@
 
 ### 选哪一种
 
-**发布页只提供标准版。** 普通插件版和链式兼容版需单独构建。每次只装一种，表中路径均从 `binaries` 开始。
+**发布页只提供一份标准 ZIP，已内置链式转发。** 普通插件版需从源码构建。每次只装一种，表中路径均从 `binaries` 开始。
 
 | 你的情况 | 选择 | `version.dll` 怎么处理 |
 |---|---|---|
 | 首次安装，目录里没有 `version.dll` | [标准版](#标准版) · 发布页下载 | 放入本项目的 `version.dll` |
+| 已有可信的 `version.dll`，没有可用的插件加载工具，且原组件允许改名和稍后加载 | [标准版（内置链式转发）](#链式转发) · 同一份发布包 | 将原件改名为 `version_orig.dll`（或在 `V3Performance\chain_dll.txt` 写自定义单行 `.dll` 文件名），再放入本项目文件 |
 | 已有可信的 `version.dll`，并且现有工具支持在游戏启动时加载指定插件 | [普通插件版](#普通插件版) · 从源码构建 | 原名和位置不变 |
-| 已有可信的 `version.dll`，没有可用的插件加载工具，且原组件允许改名和稍后加载 | [链式兼容版](#链式兼容版) · 单机实验 | 安装器将原件保留为 `version_orig.dll`，卸载时恢复原名 |
 
-仅凭文件名无法判断组件支持哪种方式。若它必须保留原名且无法加载普通插件，请维持现状。不要靠手动改名或覆盖 DLL 来试。
+仅凭文件名无法判断组件支持哪种方式。若它必须保留原名且无法加载普通插件，请维持现状。
 
 ### 标准版
 
@@ -96,25 +96,28 @@ Victoria 3\binaries\
     └── V3Memory.dll
 ```
 
+### 链式转发
+
+若 `binaries` 中已有可信且允许改名和延迟初始化的第三方 `version.dll`，**无需下载第二个包或额外安装器**。先关闭游戏并在游戏目录外备份原件与配置：
+
+1. 将第三方 `version.dll` 改名为 **`version_orig.dll`**（留在 `binaries\` 根目录）。
+   - 如需使用其他名称（例如 `custom_third.dll`），则改为在 `binaries\V3Performance\chain_dll.txt` 中写入该单行 `.dll` 文件名（UTF-8，支持空行与 `#` 注释，不得包含路径分隔符或 `..`，也不能与本项目文件或 `steam_api64.dll` 同名）。
+2. 按上文[标准版](#标准版)将 `version.dll` 和整个 `V3Performance` 复制到 `binaries\`。源码部署也可直接使用 `./deploy.ps1 -GameDir $gameDir -ChainName version_orig.dll`（或自定义文件名）。
+3. 本项目代理在原版直启或游戏版本更新当天仍会继续转发该第三方 DLL；`V3Performance.dll` 仍严格校验 `1.15.3` 版本，不会强行加载不兼容的优化模块。
+
 ### 普通插件版
 
 确认已有工具能在 `victoria3.exe` 启动早期加载 `plugins\V3PerformanceLoader.dll`，并保持加载到游戏退出。按[插件版说明](docs/CONTRIBUTING.md#已有第三方-versiondll-时使用插件入口)从源码构建，使用 `-Plugin` 部署，再按该工具的说明启用插件。保留同次构建的 `dist` 和 `dist-plugin` 供卸载。标准 ZIP 不含此插件。
-
-### 链式兼容版
-
-先在游戏目录外备份原件和配置。如果已有链式 ZIP，直接在游戏目录外完整解压。自行打包请看[构建指南](docs/CONTRIBUTING.md#链式兼容实验)。双击 `Install.cmd`，粘贴游戏目录，核对显示的原件路径和哈希，确认信任后输入 `YES`。看到 `Installed` 后保留整个包供卸载。
-
-无需额外的插件加载工具。遇到 `dxgi.dll` 等冲突时安装器会停止。**不要直接删除这些文件**，它们可能正供其他插件使用。请看[安装、冲突处理与恢复](README-CHAIN.md)。
 
 ### 启动与验证
 
 保持 Steam 运行，双击 **`binaries\V3Performance\Play.exe`**。若出现 Paradox 启动器，选择播放集并在 15 分钟内进入游戏。
 
-打开 `V3Performance\v3perf_error.log`，按 `timestamp_utc` 找到这次启动。三种方式都应在同一条记录中看到 **`stage=runtime` 和 `reason=session_active`**。普通插件版还要在该记录中看到 `bootstrap=plugin_entry`。链式版另查相同 `pid` 的 `stage=version_chain`、`reason=chain_ready` 记录，并在游戏内确认原组件的功能。
+打开 `V3Performance\v3perf_error.log`，按 `timestamp_utc` 找到这次启动。所有方式都应在同一条记录中看到 **`stage=runtime` 和 `reason=session_active`**。普通插件版还要在该记录中看到 `bootstrap=plugin_entry`。启用链式转发时，另查相同 `pid` 的 `stage=version_chain` 记录（正常为 `reason=chain_ready` 或零导出组件的 `reason=chain_loaded_no_overrides`），并在游戏内确认原组件的功能。
 
 - **启动参数**　v0.4.3 默认通过 Steam 启动，等同 `Play.exe --steam`。`--launcher` 或 `--dowser` 打开 Paradox 启动器，未指定模式的参数也传给它。Steam 链接不接受参数，`--steam` 后还有参数时可选择保留参数直启或取消。
 - **跳过启动器**　`Play.exe --direct` 或 `--quick` 沿用已有 Mod 配置，例如 `Play.exe --direct -continuelastsave`。读档前请核对播放集和 DLC。
-- **临时停用优化**　退出游戏和启动器，确认 Steam 启动项未调用 `Play.exe`，游戏没有继承 `V3PERF_ACTIVE=1`。距上次运行 `Play.exe` 超过 15 分钟后从 Steam 库启动。检查本次日志没有新增 `session_active`，单看 `launcher_platform=steam` 无法判断。链式版仍会尝试加载已确认的原组件。
+- **临时停用优化**　退出游戏和启动器，确认 Steam 启动项未调用 `Play.exe`，游戏没有继承 `V3PERF_ACTIVE=1`。距上次运行 `Play.exe` 超过 15 分钟后从 Steam 库启动。检查本次日志没有新增 `session_active`，单看 `launcher_platform=steam` 无法判断。若存在 `version_orig.dll` 或 `V3Performance\chain_dll.txt`，代理仍会加载并转发原组件。
 
 ### 升级与卸载
 
@@ -122,9 +125,8 @@ Victoria 3\binaries\
 
 | 目前安装的版本 | 如何移除 |
 |---|---|
-| 标准版 | 对照原包，只移走上图中本项目的 6 个文件。用源码脚本部署的，按[贡献指南](docs/CONTRIBUTING.md#常用命令)用匹配构建卸载。 |
+| 标准版 | 对照原包，只移走上图中本项目的 6 个文件。若使用链式转发，同时移走自己创建的 `chain_dll.txt`（如有），再把 `version_orig.dll`（或自定义文件名）改回 `version.dll`。用源码脚本部署的，按[贡献指南](docs/CONTRIBUTING.md#常用命令)用匹配构建卸载（脚本会自动还原原组件）。 |
 | 普通插件版 | 在原构建目录按[插件版说明](docs/CONTRIBUTING.md#已有第三方-versiondll-时使用插件入口)用 `-Plugin -Uninstall` 卸载。保留第三方 `version.dll` 和其他插件。 |
-| 链式兼容版 | 用安装时的 Windows 账户双击原包的 `Uninstall.cmd`，指定原目录。确认 `version_orig.dll` 已恢复为 `version.dll`。更新第三方组件前也要先卸载。 |
 
 卸载后若 `V3Performance` 里只剩日志，请将日志移到别处保存，再移走空目录，再部署标准版或普通插件版。还有不认识的文件时，请先查明来源。
 
@@ -138,7 +140,7 @@ Victoria 3\binaries\
 | `dll_corrupt_or_blocked` | 检查 `version.dll` 和 `V3Performance\` 下的 4 个核心 DLL 是否缺失、为空或被隔离。核对日志中的文件名、大小和 SHA-256。按原安装方式修复，勿混用不同入口的文件。 |
 | `exe_not_found` | 检查解压时是否多套了一层目录。`Play.exe` 的上级目录应包含 `victoria3.exe`。 |
 | `version_dll_missing`（旧版） | 先确认安装方式。仅标准版从匹配的标准包补回缺失的 `version.dll`。其他版本请查原安装包和备份。 |
-| `receipt_invalid` 或 `partner_*`（链式版） | 对照[链式版指南](README-CHAIN.md#安装和启动)检查账户和原件。不要手动替换 DLL。 |
+| `chain_config_invalid` 或 `partner_*`（链式转发） | 检查 `V3Performance\chain_dll.txt` 格式（单行安全 `.dll` 文件名、UTF-8、无路径或保留名）及对应文件是否存在、可加载；转发失败不会阻断 `V3Performance` 启动。 |
 | `armed_token_invalid_or_expired` | `Play.exe` 写入的限时启动授权令牌（有效期 15 分钟）已过期或损坏，重新双击 `Play.exe` 启动即可。 |
 | `size_mismatch` / `sha256_mismatch` | 本机 `victoria3.exe` 与 Steam 正版 `1.15.3` 不一致（如其他小版本、测试分支、非 Steam 版或已改写 EXE）。 |
 | `open_failed` / `hash_failed` | 检查 `victoria3.exe` 的读取权限和文件占用情况，关闭占用程序后重试。 |

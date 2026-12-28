@@ -55,13 +55,13 @@ For **Victoria 3 1.15.3 on Steam, Windows x64**. Close the game and Paradox laun
 
 ### Choose one installation
 
-**The Releases page only provides the standard package.** The plugin and chain package are separate builds. Use one entry at a time. All paths below start in `binaries`.
+**The Releases page provides a single standard ZIP with built-in chain forwarding.** The plugin build is built from source. Use one entry at a time. All paths below start in `binaries`.
 
 | What you have | Choose | What happens to `version.dll` |
 |---|---|---|
 | A first installation with no `version.dll` | [Standard package](#standard-package) from Releases | Adds the project's `version.dll` |
+| A trusted `version.dll` that can be renamed and loaded later, with no suitable plugin host | [Standard package (built-in chain forwarding)](#chain-forwarding) from the same release ZIP | Rename the original to `version_orig.dll` (or write a custom single-line `.dll` filename in `V3Performance\chain_dll.txt`) before copying |
 | A trusted `version.dll` and a tool that supports loading a specific plugin at game startup | [Plugin](#plugin) built from source | Keeps the original name and location |
-| A trusted `version.dll` that can be renamed and loaded later, with no suitable plugin host | [Chain package](#chain-package) for experimental single-player use | Keeps the original as `version_orig.dll` and restores its name on uninstall |
 
 The filename alone tells you nothing about plugin support. Check the component's documentation. If it needs its original name and you have no compatible host, leave your setup intact.
 
@@ -83,25 +83,28 @@ Victoria 3\binaries\
     └── V3Memory.dll
 ```
 
+### Chain forwarding
+
+If `binaries` already holds a trusted third-party `version.dll` that tolerates renaming and delayed initialization, **no second archive or installer is needed**. Close the game and back up the original file and settings outside the game folder:
+
+1. Rename the third-party `version.dll` to **`version_orig.dll`** inside `binaries\`.
+   - To use another filename (such as `custom_third.dll`), write that single `.dll` filename into `binaries\V3Performance\chain_dll.txt` (UTF-8, blank lines and `#` comments allowed, no path separators or `..`, and not matching any project DLL or `steam_api64.dll`).
+2. Copy `version.dll` and the entire `V3Performance` folder from the [standard package](#standard-package) into `binaries\`. Source deployments can also run `./deploy.ps1 -GameDir $gameDir -ChainName version_orig.dll` (or a custom filename).
+3. Forwarding still runs on direct Steam launches and on game-update days; `V3Performance.dll` still verifies `1.15.3` strictly and refuses to activate incompatible optimizations.
+
 ### Plugin
 
 Check that your host can load `plugins\V3PerformanceLoader.dll` early in `victoria3.exe` and keep it loaded until exit. Follow the [plugin deployment guide](docs/en/CONTRIBUTING.md#optional-plugin-entry-for-an-existing-third-party-versiondll), deploy with `-Plugin`, then enable the plugin according to your host's instructions. Keep both `dist` and `dist-plugin` from that build for removal. The standard ZIP does not include the plugin.
-
-### Chain package
-
-Back up the original file and its settings outside the game folder. Get the [separately built experimental package](docs/en/CONTRIBUTING.md#experimental-chain-entry) and extract it outside the game folder. Open `Install.cmd`, paste the game path and check the displayed filename and hash. Type `YES` only if you trust the existing component. Keep the whole package after you see `Installed`.
-
-This option requires no separate plugin host. If the installer reports a conflict such as `dxgi.dll`, leave the file in place. Other plugins may depend on it. See the [chain installation and recovery guide](README-CHAIN.md#english).
 
 ### Launch and verification
 
 Keep Steam open and run **`binaries\V3Performance\Play.exe`**. If the Paradox launcher appears, choose your playset and start the game within 15 minutes.
 
-Find this launch by `timestamp_utc` in `V3Performance\v3perf_error.log`. All three options require **`stage=runtime` and `reason=session_active` in one record**. For the plugin, check that record for `bootstrap=plugin_entry`. For the chain package, find a second record with the same `pid`, `stage=version_chain` and `reason=chain_ready`. Check the original component's behavior in the game as well.
+Find this launch by `timestamp_utc` in `V3Performance\v3perf_error.log`. Every mode requires **`stage=runtime` and `reason=session_active` in one record**. For the plugin, check that record for `bootstrap=plugin_entry`. When chain forwarding is configured, find a second record with the same `pid` and `stage=version_chain` (`reason=chain_ready`, or `reason=chain_loaded_no_overrides` if the partner exports none of the 17 APIs). Check the original component's behavior in the game as well.
 
 - **Launch options.** In v0.4.3, opening `Play.exe` launches through Steam by default, like `Play.exe --steam`. Use `--launcher` or `--dowser` to open the Paradox launcher. Arguments without a mode also go there. The Steam link accepts no arguments. With extra arguments after `--steam`, choose direct launch with those arguments or cancel.
 - **Skip the launcher.** `Play.exe --direct` or `--quick` uses your existing mod configuration. For example, run `Play.exe --direct -continuelastsave`. Check the active playset and DLC before loading a save.
-- **Temporarily disable optimizations.** Close the game and launcher. Ensure Steam launch options omit `Play.exe` and the game does not inherit `V3PERF_ACTIVE=1`. Wait more than 15 minutes after the last `Play.exe` run, launch from the Steam library and check for the absence of a new `session_active` record. The `launcher_platform=steam` field alone is inconclusive. The chain entry will still try to load the approved component.
+- **Temporarily disable optimizations.** Close the game and launcher. Ensure Steam launch options omit `Play.exe` and the game does not inherit `V3PERF_ACTIVE=1`. Wait more than 15 minutes after the last `Play.exe` run, launch from the Steam library and check for the absence of a new `session_active` record. The `launcher_platform=steam` field alone is inconclusive. If `version_orig.dll` or `V3Performance\chain_dll.txt` is present, the proxy still loads and forwards the partner DLL.
 
 ### Upgrading and uninstalling
 
@@ -109,9 +112,8 @@ Close the game and launcher and back up any logs you need. **Remove the old inst
 
 | Installed version | Removal |
 |---|---|
-| Standard | Match the original archive and remove only the six project files shown above. For scripted deployments use the [matching build](docs/en/CONTRIBUTING.md). |
+| Standard | Match the original archive and remove only the six project files shown above. If chaining, remove `chain_dll.txt` (if created) and rename `version_orig.dll` (or your custom filename) back to `version.dll`. For scripted deployments use the [matching build](docs/en/CONTRIBUTING.md), which restores the partner DLL automatically. |
 | Plugin | Follow the [plugin instructions](docs/en/CONTRIBUTING.md#optional-plugin-entry-for-an-existing-third-party-versiondll) with `-Plugin -Uninstall` from the original build. Keep the third-party `version.dll` and other plugins. |
-| Chain | Open `Uninstall.cmd` from the original package under the installing Windows account. Select the same folder and verify that `version_orig.dll` has regained the name `version.dll`. Do this before updating the third-party component too. |
 
 If only logs remain in `V3Performance`, move them elsewhere and move the empty folder out before installing the standard package or plugin. Investigate any unfamiliar files first.
 
@@ -125,7 +127,7 @@ Open `V3Performance\v3perf_error.log` or, if the game folder is unwritable, `%TE
 | Size or hash mismatch | Confirm the Steam build is 1.15.3. |
 | DLL missing or blocked, including `0xc0e90002` | Verify the archive and check Windows Security’s protection history. |
 | No game or launcher after a Steam request | `ok_steam_uri` only confirms Windows accepted the request. Check that the game is not already starting before trying `Play.exe --direct`. Use `Play.exe --launcher` to start the Paradox launcher directly. |
-| `receipt_invalid` or `partner_*` in a chain installation | Check the installing account and original file using the [chain guide](README-CHAIN.md#english). Leave both DLLs in place. |
+| `chain_config_invalid` or `partner_*` when chaining | Check `V3Performance\chain_dll.txt` (UTF-8, single safe `.dll` filename, no paths or reserved names) and verify the target DLL exists and loads. Chain failures do not block `V3Performance`. |
 | Hook failure | Check for competing overlays or other injected modules. |
 
 See the [full troubleshooting guide](docs/en/TROUBLESHOOTING.md). To [report a problem](https://github.com/NoFires/victoria3-performance-improvement/issues/new?template=bug_report.md), include the time, steps to reproduce and a redacted log excerpt. Mention if no log was created.

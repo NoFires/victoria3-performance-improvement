@@ -1,4 +1,4 @@
-"""Win64 chain tests. Only the dedicated test binaries run in these directories."""
+"""Win64 chain tests against the real unified dist/version.dll."""
 
 import os
 from pathlib import Path
@@ -11,21 +11,15 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / '.local/chain-test'
+ENTRY = ROOT / 'dist/version.dll'
 
 
 @unittest.skipUnless(os.name == 'nt', 'Win64 chain')
 class ChainTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        # Use the same current-user receipt format as the installer. Fixtures
-        # never replace or execute any file in a real game directory.
-        work = cls.enterClassContext(tempfile.TemporaryDirectory(dir=ROOT / '.local'))
-        cls.records = Path(work)
-        subprocess.run(['pwsh.exe', '-NoProfile', '-File', ROOT / 'tests/chain_receipts.ps1',
-                        work], cwd=ROOT, timeout=30, check=True)
-
     def run_case(self, reason='chain_ready', *, request=None, host='victoria3.exe',
-                 changed_host=False, age=None, component='one', stamp=None):
+                 changed_host=False, age=None, component='one',
+                 partner_name='version_orig.dll', place_partner=True,
+                 config_bytes=None):
         with tempfile.TemporaryDirectory(dir=ROOT / '.local', prefix='chain test ') as tmp:
             path = Path(tmp)
             exe = path / host
@@ -33,24 +27,26 @@ class ChainTest(unittest.TestCase):
             if changed_host:
                 with exe.open('ab') as stream:
                     stream.write(b'changed')
-            shutil.copyfile(BUILD / 'version.dll', path / 'version.dll')
-            partner = path / 'version_orig.dll'
-            if reason != 'partner_missing':
-                fixture = 'partner2.dll' if component == 'two' else 'partner.dll'
-                shutil.copyfile(BUILD / fixture, partner)
-                if reason == 'partner_hash_mismatch':
-                    # Keep the fixture loadable to distinguish rejection from PE errors.
-                    with partner.open('ab') as stream:
-                        stream.write(b'changed')
+            shutil.copyfile(ENTRY, path / 'version.dll')
+
+            if place_partner:
+                fixtures = {
+                    'one': 'partner.dll',
+                    'two': 'partner2.dll',
+                    'none': 'partner_no_exports.dll',
+                }
+                shutil.copyfile(BUILD / fixtures[component], path / partner_name)
+
             core = path / 'V3Performance'
             shutil.copytree(ROOT / 'dist/V3Performance', core)
-            if stamp != 'missing':
-                receipt = self.records / (stamp or component)
-                shutil.copyfile(receipt, core / '.chain-install')
+            if config_bytes is not None:
+                (core / 'chain_dll.txt').write_bytes(config_bytes)
+
             log = core / 'v3perf_error.log'
             self.assertFalse(log.exists())
             env = {k: v for k, v in os.environ.items() if not k.startswith('V3PERF_')}
             env.pop('V3_CHAIN_TEST_REFUSE', None)
+            env.pop('V3_CHAIN_NO_EXPORTS_RAN', None)
             if reason == 'partner_load_failed':
                 env['V3_CHAIN_TEST_REFUSE'] = '1'
             if request is not None:
@@ -63,7 +59,9 @@ class ChainTest(unittest.TestCase):
             mode = 'active' if active else 'idle'
             if age is not None and age > 900:
                 mode = 'expired'
-            result = subprocess.run([exe, reason, mode, component], cwd=path, env=env, timeout=15)
+
+            result = subprocess.run([exe, reason, mode, component, partner_name],
+                                    cwd=path, env=env, timeout=15)
             text = log.read_text(encoding='utf-8') if log.exists() else ''
             self.assertEqual(result.returncode, 0, text)
             self.assertNotIn('session_active', text)
@@ -71,46 +69,78 @@ class ChainTest(unittest.TestCase):
                 self.assertEqual(token.exists(), request == '0')
                 if age > 900:
                     self.assertIn('reason=armed_token_invalid_or_expired', text)
-            if reason != 'reject':
-                self.assertEqual(text.count(f'stage=version_chain\nreason={reason}\n'), 1, text)
-                count = 2 if reason == 'chain_ready' else 0
-                self.assertIn(f'partner_exports={count}\nsystem_fallbacks={17-count}\n', text)
+
+            if reason == 'none':
+                self.assertNotIn('stage=version_chain', text)
+                if not active and age is None:
+                    self.assertFalse(log.exists(), text)
+            elif reason == 'reject':
+                self.assertNotIn('stage=version_chain', text)
+                self.assertFalse(log.exists(), text)
             else:
-                self.assertNotIn('reason=chain_ready', text)
+                self.assertEqual(text.count(f'stage=version_chain\nreason={reason}\n'), 1, text)
+                if reason in ('chain_ready', 'chain_loaded_no_overrides'):
+                    count = 2 if reason == 'chain_ready' else 0
+                    self.assertIn(f'partner_exports={count}\nsystem_fallbacks={17 - count}\n', text)
+                if reason == 'partner_missing':
+                    self.assertIn(f'partner_name={partner_name}\n', text)
+
             self.assertEqual(text.count('stage=v3run'), int(active), text)
             if active:
                 self.assertIn('reason=size_mismatch', text)
+
+    def test_no_partner_and_no_config_zero_log(self):
+        self.run_case('none', place_partner=False)
+        self.run_case('none', place_partner=False, request='0')
+        self.run_case('none', place_partner=False, request='1')
 
     def test_partner_independent_of_optimization(self):
         for request in (None, '0', '1'):
             with self.subTest(request=request):
                 self.run_case(request=request)
 
-    def test_system_fallback(self):
-        self.run_case('partner_missing')
-        self.run_case('partner_hash_mismatch')
-
-    def test_same_build_accepts_two_distinct_approved_components(self):
-        self.run_case(component='one')
-        self.run_case(component='two')
-        self.run_case('partner_hash_mismatch', component='two', stamp='one')
-
-    def test_bad_or_absent_confirmation(self):
-        for stamp in ('missing', 'damaged', 'malformed'):
-            with self.subTest(stamp=stamp):
-                self.run_case('receipt_invalid', stamp=stamp)
-        self.run_case('entry_hash_mismatch', stamp='old-entry')
-
     def test_armed_token(self):
         self.run_case(age=1)
         self.run_case(age=1, request='0')
         self.run_case(age=950)
 
+    def test_custom_chain_config_and_comment_fallback(self):
+        cfg = b'\xef\xbb\xbf# comment line\r\n  \t \n  custom_partner.dll  \r\n# ignored\n'
+        self.run_case(component='two', partner_name='custom_partner.dll', config_bytes=cfg)
+        self.run_case('none', place_partner=False,
+                      config_bytes=b'\xef\xbb\xbf\n# only comments\r\n   \t  \n')
+        self.run_case(config_bytes=b'# fallback to default version_orig.dll\n')
+
+    def test_invalid_chain_config_does_not_block_optimization(self):
+        bad_configs = [
+            b'../a.dll\n',
+            b'sub\\a.dll\n',
+            b'version.dll\n',
+            b'V3Performance.dll\n',
+            b'steam_api64.dll\n',
+            b'foo.txt\n',
+            b'\xff\xfeinvalid.dll\n',
+        ]
+        for raw in bad_configs:
+            with self.subTest(raw=raw):
+                self.run_case('chain_config_invalid', request='1',
+                              place_partner=False, config_bytes=raw)
+
+    def test_missing_explicit_partner_does_not_block_optimization(self):
+        self.run_case('partner_missing', request='1', partner_name='missing_partner.dll',
+                      place_partner=False, config_bytes=b'missing_partner.dll\n')
+
+    def test_zero_export_partner_loads_and_runs_dllmain(self):
+        self.run_case('chain_loaded_no_overrides', component='none',
+                      partner_name='no_exports.dll', config_bytes=b'no_exports.dll\n')
+
     def test_partner_failure_does_not_disable_optimization(self):
-        self.run_case('partner_missing', request='1')
-        self.run_case('partner_hash_mismatch', request='1')
         self.run_case('partner_load_failed', request='1')
 
-    def test_host_identity(self):
+    def test_host_identity_and_changed_hash(self):
         self.run_case('reject', request='1', host='unrelated.exe')
-        self.run_case('reject', request='1', changed_host=True)
+        self.run_case('chain_ready', request='1', changed_host=True)
+
+
+if __name__ == '__main__':
+    unittest.main()

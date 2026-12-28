@@ -107,6 +107,12 @@ Build-Target native/build_id_test.cpp -lcrypt32 -o .local/build_id_test.exe
 Build-Target native/diag/mp_gui_diag_test.cpp @traceFlags -o .local/mp_gui_diag_test.exe
 # Local fixture host for tests/bootstrap.py. Never shipped.
 Build-Target native/bootstrap/entry_test.cpp -o .local/bootstrap_test.exe
+# Local chain-forwarding fixtures for tests/chain.py. Never shipped.
+New-Item -ItemType Directory -Force -Path '.local/chain-test' | Out-Null
+Build-Target native/bootstrap/chain_host_test.cpp -o .local/chain-test/host.exe
+Build-Target -shared -Wno-cast-function-type native/bootstrap/chain_fixture.cpp -o .local/chain-test/partner.dll
+Build-Target -shared -Wno-cast-function-type -DV3_PARTNER_ID=2 native/bootstrap/chain_fixture.cpp -o .local/chain-test/partner2.dll
+Build-Target -shared -Wno-cast-function-type -DV3_NO_VERSION_EXPORTS native/bootstrap/chain_fixture.cpp -o .local/chain-test/partner_no_exports.dll
 Build-Target native/play_test.cpp -o .local/play_test.exe
 Build-Target native/scheduling/integration.cpp .local/scheduler.a -o .local/scheduler_test.exe
 Build-Target native/scheduling/queue_test.cpp @traceFlags -o .local/queue_test.exe

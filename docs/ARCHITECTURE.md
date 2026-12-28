@@ -29,13 +29,12 @@
 
 **可选插件入口**。源码构建的 `dist-plugin/` 也有 6 个文件。它用 `plugins\V3PerformanceLoader.dll` 替代本项目的 `version.dll`，共用 `V3Performance\` 中的 5 个文件。仅当已有可信的第三方 `version.dll` 和兼容宿主，能在游戏启动早期加载插件并保留至进程退出时，才按[贡献指南](CONTRIBUTING.md)部署插件。不要同时安装两个入口。插件不转发系统 API，沿用相同的激活条件。在本次 `session_active` 记录中核对 `bootstrap=plugin_entry`。
 
-**本地链式兼容入口（实验）**。适用条件见[使用说明](../README-CHAIN.md)。它在标准入口上单独编译，不扫描插件目录。普通插件版需要第三方主动发起加载。此入口反向委托版本查询，两种方向需独立验证。默认标准版、普通插件版和公开发布包不启用链式委托。
+**内置链式转发（标准 `version.dll`）**。标准包与单 ZIP 内置反向委托，无需第二个发布包或 DPAPI 安装器。普通插件版需要第三方主动发起加载，两种方向需独立验证，且一次只装一种入口。
 
-- [系统导入表](../native/bootstrap/chain_system.S)通过 `\\?\GLOBALROOT\SystemRoot\System32\version.dll` 静态绑定系统版本库的 17 个接口，无需写入构建机的系统盘符。安装前核对该路径与本机系统目录中文件的 SHA-256，失败时不移动文件。静态依赖就绪后最早的查询也有系统实现。
-- [安装器](../install_chain.ps1)只接受指定游戏目录已有、玩家确认信任且至少导出一个受支持接口的 x64 `version.dll`。安装时通过[当前用户的 DPAPI](../chain_binding.ps1)保护本地记录，内容包括清单、原件和入口的 SHA-256。运行时核对记录、入口和原件，卸载时再核对清单和全部程序文件。更新原件前用同一账户和匹配的包卸载。记录用于检测文件变动，无法保证初始来源可信或抵御同一账户下的恶意程序。
-- [入口](../native/bootstrap/version.cpp)固定自身后只安排一次后台初始化，无等待。文件读取、校验、载入原组件和启动核心不在本项目的 `DllMain` 中执行。第三方自身的 `DllMain` 仍由 Windows 调用，必须遵守[加载器的限制](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain)。需要在后台任务开始前接管版本查询的组件不适合该入口。
-- [接口选择](../native/bootstrap/version_chain.hpp)只在程序和原件身份通过校验后启用。原件按固定文件名读取，持有拒绝写入和删除的句柄，校验内容及加载后的文件身份。接口表构造完成后一次发布。初始化期间和未提供的单个接口走系统实现。线程内重入也走系统实现，避免回到同一个代理。第三方主动报告的失败和错误码原样保留，不能据此再次调用系统接口。
-- 只在本次同一 PID 同时出现 `version_chain/chain_ready` 和 `runtime/session_active` 时确认两层均已启动。导出数不代表实际调用次数。组件自身行为、读档与退出须单独检查。没有有效启动凭证时仍应验证原组件，且性能模块保持关闭。主程序身份不匹配时只使用系统接口。
+- [入口](../native/bootstrap/version.cpp)与[分发表](../native/bootstrap/version_chain.hpp)通过 `INIT_ONCE` 在工作线程中调用 `GetSystemDirectoryW` + `\version.dll` 预解析系统原生全部 17 个导出至 `system_procs[17]`（先于加载第三方 DLL 执行，免硬编码 `.idata`、兼容 Wine/Proton 并避免在 Loader Lock 内触发 `LoadLibraryW`）。线程内重入和未提供的接口直接回退系统实现，第三方主动返回的失败和 `GetLastError()` 原样保留。
+- 目标文件名解析：优先读取 `V3Performance\chain_dll.txt`（普通文件、`<= 4096 B`、UTF-8、可选 BOM、跳过空行与 `#` 注释，校验首条单层安全 `.dll` 文件名，禁止路径分隔符、`..`、控制字符、本项目 DLL 及 `steam_api64.dll`）；缺省或全为空/注释时默认 `version_orig.dll`。配置非法记 `chain_config_invalid`，显式指定的目标缺失记 `partner_missing`，默认 `version_orig.dll` 不存在时静默返回且零日志；均不阻断 `StartPerformance`。
+- `DllMain` 仅在宿主 basename 为 `victoria3.exe`（忽略大小写）时检查激活标记/凭证与链式候选（`version_orig.dll` 或 `chain_dll.txt`）。两者皆无时直接 `return TRUE`（零工作线程、零日志）。存在链式候选时，即使原版直启、`V3PERF_ACTIVE=0` 或游戏更新导致哈希变化，代理仍会加载并转发第三方 DLL；`V3Performance.dll` 内部仍严格校验 `1.15.3` 大小与 SHA-256。
+- 第三方 `DllMain` 仍由 Windows 在加载时执行，须遵守[加载器限制](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain)。同一 PID 中确认 `stage=version_chain`（`reason=chain_ready` 或零导出组件的 `reason=chain_loaded_no_overrides`）及 `stage=runtime`/`reason=session_active` 即可验证两层均已启动。
 
 ### 1.1 标准包加载时序
 

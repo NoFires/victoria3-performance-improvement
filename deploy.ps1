@@ -1,9 +1,13 @@
 param(
     [switch]$Uninstall,
     [string]$GameDir = $env:V3_GAME_DIR,
-    [switch]$Plugin
+    [switch]$Plugin,
+    [string]$ChainName
 )
 $ErrorActionPreference = 'Stop'
+if ($Plugin -and $ChainName) {
+    throw 'Cannot combine -Plugin with -ChainName.'
+}
 if (-not $GameDir) {
     $GameDir = 'C:\Program Files (x86)\Steam\steamapps\common\Victoria 3\binaries'
 }
@@ -21,21 +25,41 @@ $loader = 'plugins\V3PerformanceLoader.dll'
 $plugins = Join-Path $bin 'plugins'
 $version = Join-Path $bin 'version.dll'
 $core = Join-Path $bin 'V3Performance'
-if ((Test-Path -LiteralPath (Join-Path $bin 'version_orig.dll')) -or
-    (Test-Path -LiteralPath (Join-Path $core '.chain-install'))) {
-    throw 'Existing version chain. Use its matching uninstaller before changing entries.'
+$chainConfigRel = 'V3Performance\chain_dll.txt'
+$chainConfigPath = Join-Path $bin $chainConfigRel
+$reservedChainNames = @(
+    'version.dll',
+    'V3Performance.dll',
+    'V3Scheduler.dll',
+    'V3TaskQueue.dll',
+    'V3Memory.dll',
+    'V3PerformanceLoader.dll',
+    'steam_api64.dll'
+)
+
+function Test-SafeChainName([string]$Name) {
+    if ([string]::IsNullOrEmpty($Name) -or $Name.Trim() -ne $Name -or $Name.Length -gt 128) {
+        throw "Invalid -ChainName '$Name': expected a single .dll filename (1-128 chars)."
+    }
+    if ($Name -eq '.' -or $Name -eq '..' -or $Name.Contains('..') -or
+        $Name.IndexOfAny([char[]]@('\', '/', ':', '*', '?', '"', '<', '>', '|')) -ge 0) {
+        throw "Invalid -ChainName '$Name': path separators, wildcards, and '..' are not allowed."
+    }
+    foreach ($ch in $Name.ToCharArray()) {
+        if ([int]$ch -lt 0x20) {
+            throw "Invalid -ChainName '$Name': control characters are not allowed."
+        }
+    }
+    if ($Name.Length -le 4 -or -not $Name.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Invalid -ChainName '$Name': filename must end with .dll and have a non-empty stem."
+    }
+    foreach ($reserved in $reservedChainNames) {
+        if ($Name.Equals($reserved, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Invalid -ChainName '$Name': reserved filename."
+        }
+    }
+    return $Name
 }
-if (Get-Process -Name victoria3 -ErrorAction SilentlyContinue) { throw 'Victoria 3 is still running.' }
-if ($Plugin) {
-    $release = Join-Path $PSScriptRoot 'dist-plugin'
-    $bootstrap = $loader
-} elseif (Test-Path -LiteralPath (Join-Path $bin $loader)) {
-    throw 'Plugin loader already present. Use -Plugin -Uninstall before switching modes.'
-}
-$entry = Join-Path $bin $bootstrap
-$files = @($bootstrap, 'V3Performance\V3Performance.dll', 'V3Performance\V3Memory.dll',
-           'V3Performance\V3TaskQueue.dll',
-           'V3Performance\V3Scheduler.dll', 'V3Performance\Play.exe')
 
 function Get-DeploymentHash([string]$Path) {
     $item = Get-Item -LiteralPath $Path -Force
@@ -44,6 +68,61 @@ function Get-DeploymentHash([string]$Path) {
     }
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
 }
+
+function Assert-RegularFile([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected a regular file: $Path"
+    }
+    return $item
+}
+
+function Read-ChainConfig([string]$Path) {
+    $item = Assert-RegularFile $Path
+    if ($item.Length -gt 4096) {
+        throw "Invalid chain_dll.txt: file exceeds 4096 bytes ($Path)."
+    }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ($bytes -contains 0) {
+        throw "Invalid chain_dll.txt: NUL byte is not allowed ($Path)."
+    }
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    try {
+        $text = $utf8.GetString($bytes)
+    } catch {
+        throw "Invalid chain_dll.txt: file is not valid UTF-8 ($Path)."
+    }
+    if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) {
+        $text = $text.Substring(1)
+    }
+    foreach ($line in ($text -split "`r?`n")) {
+        $trimmed = $line.Trim()
+        if (-not $trimmed -or $trimmed.StartsWith('#')) { continue }
+        return (Test-SafeChainName $trimmed)
+    }
+    return $null
+}
+
+if ($ChainName) {
+    $ChainName = Test-SafeChainName $ChainName
+}
+if (Test-Path -LiteralPath (Join-Path $core '.chain-install')) {
+    throw 'Existing legacy chain receipt (.chain-install). Use its matching uninstaller before changing entries.'
+}
+if (Get-Process -Name victoria3 -ErrorAction SilentlyContinue) { throw 'Victoria 3 is still running.' }
+if ($Plugin) {
+    $release = Join-Path $PSScriptRoot 'dist-plugin'
+    $bootstrap = $loader
+    if (Test-Path -LiteralPath $chainConfigPath) {
+        throw 'Existing chain_dll.txt found. Uninstall standard chain mode before switching to -Plugin.'
+    }
+} elseif (Test-Path -LiteralPath (Join-Path $bin $loader)) {
+    throw 'Plugin loader already present. Use -Plugin -Uninstall before switching modes.'
+}
+$entry = Join-Path $bin $bootstrap
+$files = @($bootstrap, 'V3Performance\V3Performance.dll', 'V3Performance\V3Memory.dll',
+           'V3Performance\V3TaskQueue.dll',
+           'V3Performance\V3Scheduler.dll', 'V3Performance\Play.exe')
 
 if ($Plugin -and (Test-Path -LiteralPath $plugins)) {
     $dir = Get-Item -LiteralPath $plugins -Force
@@ -65,14 +144,45 @@ if ($Uninstall) {
             throw "Different installed build, leaving files untouched: $live"
         }
     }
+    $restoreName = $null
+    $moveChainConfig = $false
+    if (-not $Plugin) {
+        $hasChainConfig = Test-Path -LiteralPath $chainConfigPath
+        $cfgName = if ($hasChainConfig) { Read-ChainConfig $chainConfigPath } else { $null }
+        if ($ChainName) {
+            if ($cfgName -and -not $cfgName.Equals($ChainName, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "chain_dll.txt ($cfgName) does not match -ChainName ($ChainName). Leaving files untouched."
+            }
+            $restoreName = $ChainName
+        } elseif ($cfgName) {
+            $restoreName = $cfgName
+        } elseif (Test-Path -LiteralPath (Join-Path $bin 'version_orig.dll')) {
+            $restoreName = 'version_orig.dll'
+        }
+        if ($restoreName) {
+            $partnerPath = Join-Path $bin $restoreName
+            if (-not (Test-Path -LiteralPath $partnerPath)) {
+                throw "Chain target missing, leaving files untouched: $partnerPath"
+            }
+            $null = Assert-RegularFile $partnerPath
+        }
+        if ($hasChainConfig) {
+            $moveChainConfig = $true
+        }
+    }
     $backup = Join-Path $PSScriptRoot ('.local\removed-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fffffff'))
     New-Item -ItemType Directory -Path (Join-Path $backup 'V3Performance') | Out-Null
     if ($Plugin) { New-Item -ItemType Directory -Path (Join-Path $backup 'plugins') | Out-Null }
+    $toMove = @($files)
+    if ($moveChainConfig) { $toMove += $chainConfigRel }
     $moved = @()
     try {
-        foreach ($file in $files) {
+        foreach ($file in $toMove) {
             Move-Item -LiteralPath (Join-Path $bin $file) -Destination (Join-Path $backup $file)
             $moved = @($file) + $moved
+        }
+        if ($restoreName) {
+            [IO.File]::Move((Join-Path $bin $restoreName), $version)
         }
     } catch {
         foreach ($file in $moved) {
@@ -81,7 +191,11 @@ if ($Uninstall) {
         throw
     }
     if (-not (Get-ChildItem -Force -LiteralPath $core)) { Remove-Item -LiteralPath $core }
-    Write-Output "Removed V3Performance to $backup"
+    if ($restoreName) {
+        Write-Output "Removed V3Performance to $backup and restored $restoreName to version.dll"
+    } else {
+        Write-Output "Removed V3Performance to $backup"
+    }
     return
 }
 if ((Get-FileHash -LiteralPath (Join-Path $bin 'victoria3.exe')).Hash -ne
@@ -97,20 +211,46 @@ if ($Plugin) {
     }
     Write-Output 'The existing host must load plugins\V3PerformanceLoader.dll. Verify bootstrap=plugin_entry in this session.'
 }
-if ((Test-Path -LiteralPath $entry) -or (Test-Path -LiteralPath $core)) {
-    throw 'Existing bootstrap or module folder found. Nothing overwritten.'
-}
 $hashes = @{}
 foreach ($file in $files) {
     $hashes[$file] = Get-DeploymentHash (Join-Path $release $file)
 }
-# Keep the loader out of the plugin search path until every file is verified.
+$partnerDest = $null
+if ($ChainName) {
+    if (Test-Path -LiteralPath $core) {
+        throw 'Existing bootstrap or module folder found. Nothing overwritten.'
+    }
+    if (!(Test-Path -LiteralPath $version)) {
+        throw 'Chain mode requires an existing third-party version.dll.'
+    }
+    $existingHash = Get-DeploymentHash $version
+    if ($existingHash -eq $hashes[$bootstrap]) {
+        throw 'Existing version.dll already matches this build. Nothing overwritten.'
+    }
+    $partnerDest = Join-Path $bin $ChainName
+    if (Test-Path -LiteralPath $partnerDest) {
+        throw "Chain target already exists: $partnerDest"
+    }
+} elseif ((Test-Path -LiteralPath $entry) -or (Test-Path -LiteralPath $core)) {
+    throw 'Existing bootstrap or module folder found. Nothing overwritten.'
+}
+# Keep the entry out of the load path until every file is verified.
 $copied = @()
+$renamedPartner = $false
+$wroteChainConfig = $false
 $pending = Join-Path $core 'entry.tmp'
 New-Item -ItemType Directory -Path $core | Out-Null
 try {
     if ($Plugin -and !(Test-Path -LiteralPath $plugins)) {
         New-Item -ItemType Directory -Path $plugins | Out-Null
+    }
+    if ($ChainName) {
+        [IO.File]::Move($version, $partnerDest)
+        $renamedPartner = $true
+        if (-not $ChainName.Equals('version_orig.dll', [StringComparison]::OrdinalIgnoreCase)) {
+            [IO.File]::WriteAllText($chainConfigPath, "$ChainName`n", [Text.UTF8Encoding]::new($false))
+            $wroteChainConfig = $true
+        }
     }
     foreach ($file in $files) {
         $dest = if ($file -eq $bootstrap) { $pending } else { Join-Path $bin $file }
@@ -120,8 +260,22 @@ try {
     }
     [IO.File]::Move($pending, $entry)
 } catch {
-    foreach ($dest in $copied) { Remove-Item -LiteralPath $dest -Force }
-    if (!(Get-ChildItem -Force -LiteralPath $core)) { Remove-Item -LiteralPath $core }
+    foreach ($dest in $copied) {
+        if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force }
+    }
+    if ($wroteChainConfig -and (Test-Path -LiteralPath $chainConfigPath)) {
+        Remove-Item -LiteralPath $chainConfigPath -Force
+    }
+    if ($renamedPartner -and (Test-Path -LiteralPath $partnerDest) -and -not (Test-Path -LiteralPath $version)) {
+        [IO.File]::Move($partnerDest, $version)
+    }
+    if ((Test-Path -LiteralPath $core) -and -not (Get-ChildItem -Force -LiteralPath $core)) {
+        Remove-Item -LiteralPath $core
+    }
     throw
 }
-Write-Output "Installed and verified $entry and $core"
+if ($ChainName) {
+    Write-Output "Installed and verified $entry (chained to $ChainName) and $core"
+} else {
+    Write-Output "Installed and verified $entry and $core"
+}

@@ -1,4 +1,4 @@
-// Only the standard build provides version.dll exports.
+// Standard version.dll (with built-in optional chaining) and plugin adapter entry.
 #include <windows.h>
 #include <winver.h>
 #include <cstdint>
@@ -6,7 +6,7 @@
 #include <string>
 #include "../diag_log.hpp"
 #include "../play_launch.hpp"
-#ifdef V3_CHAIN_ENTRY
+#ifndef V3_PLUGIN_ENTRY
 #include "version_chain.hpp"
 #endif
 
@@ -21,30 +21,10 @@ constexpr const char* kStage = "plugin_entry";
 #else
 constexpr const char* kStage = "version_dll";
 
-#ifdef V3_CHAIN_ENTRY
 template <typename T>
 v3::chain::Call<T> RealProc(const char* name) noexcept {
   return v3::chain::Call<T>(name);
 }
-#else
-HMODULE RealVersion() {
-  static HMODULE mod = []() -> HMODULE {
-    wchar_t sys[MAX_PATH]{};
-    UINT n = GetSystemDirectoryW(sys, MAX_PATH);
-    if (!n || n + 16 >= MAX_PATH) return nullptr;
-    std::wstring path(sys, n);
-    path += L"\\version.dll";
-    return LoadLibraryW(path.c_str());
-  }();
-  return mod;
-}
-
-template <typename T>
-T RealProc(const char* name) {
-  HMODULE m = RealVersion();
-  return m ? (T)GetProcAddress(m, name) : nullptr;
-}
-#endif
 #endif
 
 std::int64_t CurrentUtcSec() noexcept {
@@ -112,14 +92,14 @@ bool ConsumeValidArmedToken(const wchar_t* token_path,
   return true;
 }
 
-// Builds <dir>\V3Performance\.launch_armed into a stack buffer (zero heap allocations).
-bool BuildTokenPathStack(const wchar_t* exe_path, std::size_t dir_len,
-                         wchar_t (&out_path)[1088]) noexcept {
-  constexpr wchar_t kSuffix[] = L"\\V3Performance\\.launch_armed";
-  constexpr std::size_t kSuffixLen = (sizeof(kSuffix) / sizeof(wchar_t)) - 1;
+template <std::size_t N>
+bool BuildPathStack(const wchar_t* exe_path, std::size_t dir_len,
+                    const wchar_t (&suffix)[N],
+                    wchar_t (&out_path)[1088]) noexcept {
+  constexpr std::size_t kSuffixLen = N - 1;
   if (dir_len + kSuffixLen + 1 > 1088) return false;
   for (std::size_t i = 0; i < dir_len; ++i) out_path[i] = exe_path[i];
-  for (std::size_t i = 0; i <= kSuffixLen; ++i) out_path[dir_len + i] = kSuffix[i];
+  for (std::size_t i = 0; i <= kSuffixLen; ++i) out_path[dir_len + i] = suffix[i];
   return true;
 }
 
@@ -130,20 +110,27 @@ const wchar_t* FindLastSlash(const wchar_t* path, DWORD len) noexcept {
   return nullptr;
 }
 
-// Loader-lock-safe stack-only check for DllMain (no heap allocation, no CRT locks, no file open).
-bool HasArmedTokenFileLoaderSafe() noexcept {
-  wchar_t exe_path[1024]{};
-  const DWORD n = GetModuleFileNameW(nullptr, exe_path, 1024);
-  if (!n || n >= 1024) return false;
-  const wchar_t* slash = FindLastSlash(exe_path, n);
-  if (!slash || !v3::play_launch::is_victoria3_basename(slash + 1)) return false;
+// Loader-lock-safe stack-only existence check for DllMain (no heap, no CRT locks, no file open).
+template <std::size_t N>
+bool HasEntryStack(const wchar_t* exe_path, std::size_t dir_len,
+                   const wchar_t (&suffix)[N], bool reject_dir) noexcept {
+  wchar_t candidate[1088]{};
+  if (!BuildPathStack(exe_path, dir_len, suffix, candidate)) return false;
+  const DWORD attr = GetFileAttributesW(candidate);
+  if (attr == INVALID_FILE_ATTRIBUTES) return false;
+  return !reject_dir || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
 
-  wchar_t token_path[1088]{};
-  if (!BuildTokenPathStack(exe_path, static_cast<std::size_t>(slash - exe_path), token_path)) {
-    return false;
+std::uintptr_t ActivationModeFromEnvOrToken(const wchar_t* exe_path, std::size_t dir_len) noexcept {
+  wchar_t active[4]{};
+  const DWORD active_len = GetEnvironmentVariableW(L"V3PERF_ACTIVE", active, 4);
+  if (active_len == 1 && active[0] == L'0') return 0;
+  if (active_len == 1 && active[0] == L'1') return kActivateByEnv;
+  if (active_len == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND &&
+      HasEntryStack(exe_path, dir_len, L"\\V3Performance\\.launch_armed", true)) {
+    return kActivateByToken;
   }
-  const DWORD attr = GetFileAttributesW(token_path);
-  return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+  return 0;
 }
 
 DWORD WINAPI StartPerformance(LPVOID param) {
@@ -170,7 +157,7 @@ DWORD WINAPI StartPerformance(LPVOID param) {
   wchar_t stack_token_path[1088]{};
   std::wstring heap_token_path;
   const wchar_t* token_path_ptr = nullptr;
-  if (BuildTokenPathStack(path_ptr, dir_len, stack_token_path)) {
+  if (BuildPathStack(path_ptr, dir_len, L"\\V3Performance\\.launch_armed", stack_token_path)) {
     token_path_ptr = stack_token_path;
   } else {
     heap_token_path.assign(path_ptr, dir_len);
@@ -218,7 +205,7 @@ DWORD WINAPI StartPerformance(LPVOID param) {
     return 0;
   }
   using Run = void (WINAPI*)();
-  const auto run = reinterpret_cast<Run>(GetProcAddress(module, "V3Run"));
+  const auto run = reinterpret_cast<Run>(reinterpret_cast<void*>(GetProcAddress(module, "V3Run")));
   if (!run) {
     const DWORD err = GetLastError();
     std::string details = "dll_name=" + v3::diag::module_basename_utf8(dll.c_str()) + "\n";
@@ -228,6 +215,22 @@ DWORD WINAPI StartPerformance(LPVOID param) {
   run();
   return 0;
 }
+
+#ifndef V3_PLUGIN_ENTRY
+DWORD WINAPI StartChain(LPVOID param) {
+  const auto mode = reinterpret_cast<std::uintptr_t>(param);
+  HMODULE self = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(&StartChain), &self) ||
+      !self) {
+    return 0;
+  }
+  if (!v3::chain::initialize(self)) return 0;
+  if (mode != 0) return StartPerformance(param);
+  return 0;
+}
+#endif
 }  // namespace
 
 #ifndef V3_PLUGIN_ENTRY
@@ -320,45 +323,42 @@ __declspec(dllexport) BOOL APIENTRY GetFileVersionInfoByHandle(DWORD flags, HAND
 }
 
 }  // extern "C"
-#endif
-
-
-#ifdef V3_CHAIN_ENTRY
-static DWORD WINAPI StartChain(void* context) {
-  if (!v3::chain::initialize(static_cast<HMODULE>(context))) return 0;
-  wchar_t active[4]{};
-  const DWORD n = GetEnvironmentVariableW(L"V3PERF_ACTIVE", active, 4);
-  if (n == 1 && active[0] == L'1') return StartPerformance(reinterpret_cast<LPVOID>(kActivateByEnv));
-  if (!n && HasArmedTokenFileLoaderSafe()) return StartPerformance(reinterpret_cast<LPVOID>(kActivateByToken));
-  return 0;
-}
 
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
   if (reason != DLL_PROCESS_ATTACH) return TRUE;
   DisableThreadLibraryCalls(self);
-  wchar_t exe[1024]{};
-  const DWORD n = GetModuleFileNameW(nullptr, exe, 1024);
-  const auto slash = n && n < 1024 ? FindLastSlash(exe, n) : nullptr;
-  if (!slash || !v3::play_launch::is_victoria3_basename(slash+1)) return TRUE;
-  if (!v3::chain::pin(self)) return TRUE;
-  HANDLE worker = CreateThread(nullptr, 0, StartChain, self, 0, nullptr);
-  if (worker) CloseHandle(worker);
+  wchar_t exe_path[1024]{};
+  const DWORD n = GetModuleFileNameW(nullptr, exe_path, 1024);
+  if (!n || n >= 1024) return TRUE;
+  const wchar_t* slash = FindLastSlash(exe_path, n);
+  if (!slash || !v3::play_launch::is_victoria3_basename(slash + 1)) return TRUE;
+  const std::size_t dir_len = static_cast<std::size_t>(slash - exe_path);
+
+  const std::uintptr_t mode = ActivationModeFromEnvOrToken(exe_path, dir_len);
+  const bool has_chain_candidate =
+      HasEntryStack(exe_path, dir_len, L"\\version_orig.dll", false) ||
+      HasEntryStack(exe_path, dir_len, L"\\V3Performance\\chain_dll.txt", false);
+  if (mode == 0 && !has_chain_candidate) return TRUE;
+  if (has_chain_candidate && !v3::chain::pin(self)) return TRUE;
+
+  const auto entry = has_chain_candidate ? &StartChain : &StartPerformance;
+  HANDLE thread = CreateThread(nullptr, 0, entry,
+                               reinterpret_cast<LPVOID>(mode), 0, nullptr);
+  if (thread) CloseHandle(thread);
   return TRUE;
 }
 #else
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
   if (reason == DLL_PROCESS_ATTACH) {
     DisableThreadLibraryCalls(self);
-    wchar_t active[4]{};
-    const DWORD active_len = GetEnvironmentVariableW(L"V3PERF_ACTIVE", active, 4);
-    if (active_len == 1 && active[0] == L'0') return TRUE;
+    wchar_t exe_path[1024]{};
+    const DWORD n = GetModuleFileNameW(nullptr, exe_path, 1024);
+    if (!n || n >= 1024) return TRUE;
+    const wchar_t* slash = FindLastSlash(exe_path, n);
+    if (!slash || !v3::play_launch::is_victoria3_basename(slash + 1)) return TRUE;
+    const std::size_t dir_len = static_cast<std::size_t>(slash - exe_path);
 
-    std::uintptr_t mode = 0;
-    if (active_len == 1 && active[0] == L'1') {
-      mode = kActivateByEnv;
-    } else if (active_len == 0 && HasArmedTokenFileLoaderSafe()) {
-      mode = kActivateByToken;
-    }
+    const std::uintptr_t mode = ActivationModeFromEnvOrToken(exe_path, dir_len);
     if (mode == 0) return TRUE;
 
     HANDLE thread = CreateThread(nullptr, 0, &StartPerformance,

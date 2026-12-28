@@ -14,7 +14,7 @@ Successful launches also produce log entries. If the current session is missing,
 
 For the [optional plugin built from source](CONTRIBUTING.md), also look for `bootstrap=plugin_entry` in the same `session_active` record. If you only see an error with `stage=plugin_entry`, use its `reason` to check the launch token or core module. For launcher records alone, verify that your host loads `plugins\V3PerformanceLoader.dll` early in the game process and keeps it loaded. Leave the existing third-party `version.dll` in place.
 
-For a [chain installation](../../README-CHAIN.md#english), find a second record with the same `pid` and both `stage=version_chain` and `reason=chain_ready`. If only `session_active` appears, check the original component. If you only see `chain_ready`, check how you launched the game. Disabling optimizations still lets the chain try to load the approved component.
+When using [built-in chain forwarding](../../README.en.md#chain-forwarding), find a second record with the same `pid` and `stage=version_chain` (`reason=chain_ready`, or `reason=chain_loaded_no_overrides` if the partner exports none of the 17 APIs). If only `session_active` appears, check `version_orig.dll` or `V3Performance\chain_dll.txt`. If only `version_chain` appears, check how you launched the game. Disabling optimizations still loads the partner DLL.
 
 ## Verify the download and installation
 
@@ -39,9 +39,9 @@ For a [chain installation](../../README-CHAIN.md#english), find a second record 
 | `size_mismatch` or `sha256_mismatch` | The game executable differs from the supported build. Check the Steam branch, game version and plugins that modify the executable. |
 | `open_failed` or `hash_failed` | Check read permissions. Close the game and any programs holding the file open, then retry. |
 | `smart_app_control_blocked` or `0xc0e90002` | Review Protection History in Windows Security. Verify the download source and checksums. If the block persists, leave protection enabled and report the filename and error code. |
-| `dll_corrupt_or_blocked`, `load_v3performance_failed` or `missing_v3run_export` | Check `dll_name`, `dll_subreason` and `dll_win32_error` if present. Look for missing, quarantined or mixed-version files. Verify the standard ZIP outside the game directory. Repair the plugin or chain entry with its own matching build. |
-| `Conflicting entry` | Check the original installation records for `dxgi.dll` or `version_orig.dll` before taking action. Other tools may still use shared components. |
-| `receipt_invalid` or `entry_hash_mismatch` | Use the installing Windows account. Verify `V3Performance\.chain-install` and the chain entry. Preserve the original file and backups. |
+| `dll_corrupt_or_blocked`, `load_v3performance_failed` or `missing_v3run_export` | Check `dll_name`, `dll_subreason` and `dll_win32_error` if present. Look for missing, quarantined or mixed-version files. Verify the standard ZIP outside the game directory. Repair the plugin entry with its matching build. |
+| `chain_config_invalid`, `partner_missing` or `partner_load_failed` | Verify `V3Performance\chain_dll.txt` contains a single UTF-8 `.dll` filename without paths, `..` or reserved names, and confirm the target x64 DLL exists and loads. Chain errors do not block `V3Performance`. |
+| `receipt_invalid` (legacy chain install) | If an older `V3Performance\.chain-install` remains, uninstall with that older chain package first before switching to the unified standard release. |
 | `armed_token_invalid_or_expired` | Close the launcher, run `Play.exe` again and enter the game within 15 minutes. |
 | `write_armed_token_failed` or `steam_uri_launch_failed` | Check that the patch folder is writable and Steam is running. Use the direct-launch option if offered. |
 | `armed_token_cleanup_failed` | A token may remain valid after a failed launch. Close the launcher and wait until more than 15 minutes have passed since token creation before testing with the patch off. |

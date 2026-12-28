@@ -66,28 +66,27 @@ python -B -m unittest tests.bootstrap
 ./deploy.ps1 -GameDir $gameDir -Plugin
 ```
 
-仍使用 `V3Performance\Play.exe` 启动。按[排错指南](TROUBLESHOOTING.md)核对本次运行记录。标准版、普通插件版和链式兼容版只选一种。升级或切换前，关闭游戏，在重新构建前用匹配的旧构建执行 `./deploy.ps1 -GameDir $gameDir -Plugin -Uninstall`。脚本逐一校验后只移走项目文件，保留第三方 `version.dll`、其他插件及日志。若仅剩日志，请将其备份到别处并移走空的 `V3Performance` 目录再部署。
+仍使用 `V3Performance\Play.exe` 启动。按[排错指南](TROUBLESHOOTING.md)核对本次运行记录。标准版（含内置链式转发）和普通插件版只选一种。升级或切换前，关闭游戏，在重新构建前用匹配的旧构建执行 `./deploy.ps1 -GameDir $gameDir -Plugin -Uninstall`。脚本逐一校验后只移走项目文件，保留第三方 `version.dll`、其他插件及日志。若仅剩日志，请将其备份到别处并移走空的 `V3Performance` 目录再部署。
 
 ---
 
-### 链式兼容实验
+### 内置链式转发与离线测试
 
-[适用条件和卸载说明](../README-CHAIN.md)。从其他入口切换时先用原包卸载。遇到 `dxgi.dll` 等文件冲突时，请先核对文件归属和其他插件的依赖，勿直接删除共享组件。
-
-先按上文用 UCRT64 和 64 位 PowerShell 完成正式构建，跳过部署。保留上次安装包供还原。构建和打包均不读取玩家的第三方原件。
+标准 `dist/version.dll` 已内置链式转发（无需单独打包第二个 ZIP）。部署到已有可信第三方 `version.dll` 的目录时，直接将第三方文件改名为 `version_orig.dll`（或在 `V3Performance\chain_dll.txt` 中写入单行 `.dll` 文件名）后照常安装，或直接通过 `deploy.ps1` 指定 `-ChainName`：
 
 ```powershell
-./build_chain.ps1
-./build_chain.ps1 -TestOnly
-python -B -m unittest tests.bootstrap tests.chain tests.test_package_chain
-./tests/test_install_chain.ps1
-python -B scripts/package_chain.py local
+# 自动将现有第三方 version.dll 原子重命名并在卸载时还原
+./deploy.ps1 -GameDir $gameDir -ChainName version_orig.dll
+./deploy.ps1 -GameDir $gameDir -Uninstall
+
+# 自定义目标名（同时写入 V3Performance\chain_dll.txt）
+./deploy.ps1 -GameDir $gameDir -ChainName custom_third.dll
+./deploy.ps1 -GameDir $gameDir -Uninstall
 ```
 
-- 第一个命令生成 `dist-chain/`。标准版和普通插件版共用的五个程序文件必须逐个相同。系统路径通过 Windows 系统根目录定位。两份清单仅记录项目产物，`chain.sha256` 恰好六行，不能加入原件哈希。
-- `-TestOnly` 单独生成离线宿主和两个可区分的模拟组件。测试入口只接受测试宿主的哈希，交付入口保留游戏校验。用同一测试入口和两份不同的本地记录检查 2 个委托接口、15 个系统补齐接口、初始化重入、多线程、错误码、原件和入口替换、记录损坏、禁用与过期凭证。部署测试只使用临时数据文件。支持目录联接的测试环境可再运行 `./tests/test_install_chain.ps1 -WithJunction`。
-- [打包脚本](../scripts/package_chain.py)固定 14 个文件，遇到额外文件、旧清单和安装记录时拒绝打包。结果在 `release_out/`，`local` 是包名标签。CI 用正式构建核对文件清单和哈希，不生成链式安装包。公开发布仍只上传标准版。不要将第三方原件、安装记录、个人路径、原始日志或本机产物入库。
-- 实机验证使用隔离副本，先验证有冲突时不移动文件。再对同一包分别执行安装、读档、退出和卸载，比较原件恢复前后的 SHA-256。对照同一进程的两条成功记录，并验证原组件实际功能。不能从导出数量推断功能完整或性能收益。跨系统盘、不同账户和不同第三方组件要分别实测。
+- `./build.ps1` 会在测试区编译 `.local/chain-test/{host.exe, partner.dll, partner2.dll, partner_no_exports.dll}`。随后运行 `python -B -m unittest tests.bootstrap tests.chain` 直接以真实的 `dist/version.dll` 验证默认转发、自定义 `chain_dll.txt`（BOM/注释/空行/非法拒绝）、零导出组件、缺失/加载失败、非 `victoria3.exe` 拒绝及跨版本转发行为。
+- `./tests/test_deploy.ps1` 在临时夹具中覆盖 `-ChainName version_orig.dll`、自定义 `-ChainName`、非法名称拒绝、与 `-Plugin` 互斥以及安装/卸载失败回滚。
+- 实机验证时建议先用隔离副本确认两层日志（`stage=version_chain` 与 `stage=runtime`/`reason=session_active`）、原组件功能、读档/退出及停用优化时的转发行为。不要将第三方原件、个人路径、原始日志或本机产物入库。
 
 ## 三、新增一项引擎优化的标准流程
 
@@ -153,6 +152,6 @@ python -B scripts/check_docs.py
 - **代码**按 [CI 工作流](../.github/workflows/release.yml) 和[常用命令](#常用命令)运行自动发现的 Python 单测及部署测试。改动原生代码时验证诊断版和正式版，每次构建后立即运行 `python -B -m unittest tests.bootstrap`。
 - **所有提交**：更新相关文档或测试，排除 `.local/`、`dist/`、构建产物、临时存档和个人路径。
 
-PR 始终检查文档和版本信息。只改 Markdown 时到此结束。其余改动仅涉及 Python 时加跑脚本和部署测试。修改 `tests/bootstrap.py`、`tests/chain.py`、`scripts/package_chain.py`、原生源码、工作流或其他文件时，还会并行验证 Win64 标准版与诊断版。改名时同时检查新旧路径。同一 PR 推送新提交会取消旧检查。PR 不打包，只有 `v*` 版本标签可触发发布。
+PR 始终检查文档和版本信息。只改 Markdown 时到此结束。其余改动仅涉及 Python 时加跑脚本和部署测试。修改 `tests/bootstrap.py`、`tests/chain.py`、原生源码、工作流或其他文件时，还会并行验证 Win64 标准版与诊断版（标准版矩阵跑 `tests.bootstrap` 与 `tests.chain`）。改名时同时检查新旧路径。同一 PR 推送新提交会取消旧检查。PR 不打包，只有 `v*` 版本标签可触发发布单一标准 ZIP。
 
 本项目源码采用 **MIT + No Capture License（MITNC-1.1，`LicenseRef-MITNC-1.1`）**，详见 [LICENSE](../LICENSE)。提交贡献即表示同意您的代码按该项目许可条款发布；`third_party/minhook` 维持原有 BSD-2-Clause 许可不变。

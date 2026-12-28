@@ -7,10 +7,14 @@ $game = Join-Path $root 'Victoria 3'
 $bin = Join-Path $game 'binaries'
 $exe = Join-Path $bin 'victoria3.exe'
 $version = Join-Path $bin 'version.dll'
+$versionOrig = Join-Path $bin 'version_orig.dll'
+$customPartner = Join-Path $bin 'custom_third.dll'
 $loader = Join-Path $bin 'plugins\V3PerformanceLoader.dll'
 $other = Join-Path $bin 'plugins\Other.dll'
 $core = Join-Path $bin 'V3Performance'
+$chainCfg = Join-Path $core 'chain_dll.txt'
 $deploy = Join-Path $root 'deploy.ps1'
+$deployFail = Join-Path $root 'deploy_fail.ps1'
 
 function Write-Fixture([string]$Path, [string]$Text) {
     [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path)) | Out-Null
@@ -36,7 +40,13 @@ try {
     # Substitute only the expected digest in the isolated copy, keeping the real hash check.
     $source = [IO.File]::ReadAllText((Join-Path $repoRoot 'deploy.ps1'))
     $expected = 'E7FE351A1428A6FC402C3C3369E682671A3483C76CEBC1969DF50C84E8056A25'
-    Write-Fixture $deploy ($source.Replace($expected, (Get-FileHash -LiteralPath $exe).Hash))
+    $patched = $source.Replace($expected, (Get-FileHash -LiteralPath $exe).Hash)
+    Write-Fixture $deploy $patched
+    # Variant that fails at final entry commit to exercise full install rollback.
+    $sentinel = '[IO.File]::Move($pending, $entry)'
+    Assert-Fixture ($patched.Contains($sentinel)) 'Missing entry commit sentinel in deploy.ps1'
+    Write-Fixture $deployFail ($patched.Replace($sentinel, "throw 'injected commit failure'"))
+
     $modules = 'Play.exe','V3Performance.dll','V3Memory.dll','V3TaskQueue.dll','V3Scheduler.dll'
     $notice = Join-Path $core 'MinHook-LICENSE.txt'
     foreach ($dist in 'dist','dist-plugin') {
@@ -45,13 +55,22 @@ try {
     Write-Fixture (Join-Path $root 'dist\version.dll') 'normal'
     Write-Fixture (Join-Path $root 'dist-plugin\plugins\V3PerformanceLoader.dll') 'plugin'
 
-    foreach ($conflict in (Join-Path $bin 'version_orig.dll'), (Join-Path $core '.chain-install')) {
-        Write-Fixture $conflict 'chain'
-        Assert-Rejected { & $deploy -GameDir $game -Plugin } 'Existing version chain'
-        Assert-Rejected { & $deploy -GameDir $game -Uninstall } 'Existing version chain'
-        [IO.File]::Delete($conflict)
-    }
+    $legacyReceipt = Join-Path $core '.chain-install'
+    Write-Fixture $legacyReceipt 'legacy'
+    Assert-Rejected { & $deploy -GameDir $game -Plugin } 'legacy chain receipt'
+    Assert-Rejected { & $deploy -GameDir $game -Uninstall } 'legacy chain receipt'
+    Assert-Rejected { & $deploy -GameDir $game -ChainName 'version_orig.dll' } 'legacy chain receipt'
+    [IO.File]::Delete($legacyReceipt)
     [IO.Directory]::Delete($core, $false)
+
+    # -ChainName validation and mutual exclusion with -Plugin.
+    Assert-Rejected { & $deploy -GameDir $game -Plugin -ChainName 'version_orig.dll' } 'Cannot combine'
+    foreach ($bad in '../a.dll', 'sub\a.dll', 'sub/a.dll', 'version.dll', 'V3Performance.dll',
+                     'V3Scheduler.dll', 'V3TaskQueue.dll', 'V3Memory.dll', 'V3PerformanceLoader.dll',
+                     'steam_api64.dll', 'foo.txt', '.dll', 'a..b.dll', ' version_orig.dll') {
+        Assert-Rejected { & $deploy -GameDir $game -ChainName $bad } 'Invalid -ChainName'
+    }
+
     Write-Fixture $exe 'wrong build'
     Assert-Rejected { & $deploy -GameDir $game -Plugin } 'Unsupported game build'
     Write-Fixture $exe 'supported fixture'
@@ -67,6 +86,12 @@ try {
     Assert-Rejected { & $deploy -GameDir $bin -Plugin } 'non-empty'
     Assert-Fixture (!(Test-Path -LiteralPath $core)) 'Partial installation after invalid package'
     Write-Fixture $play 'dist-plugin/Play.exe'
+
+    # Reject -Plugin when chain_dll.txt exists.
+    Write-Fixture $chainCfg "custom_third.dll`n"
+    Assert-Rejected { & $deploy -GameDir $game -Plugin } 'chain_dll.txt'
+    [IO.File]::Delete($chainCfg)
+    [IO.Directory]::Delete($core, $false)
 
     & $deploy -GameDir $game -Plugin
     Assert-Fixture ([IO.File]::ReadAllText($loader) -eq 'plugin') 'Wrong plugin entry'
@@ -108,6 +133,7 @@ try {
     Remove-Item -LiteralPath $core
     Remove-Item -LiteralPath $version
 
+    # Standard install / uninstall.
     & $deploy -GameDir $game
     Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'normal') 'Wrong standard entry'
     Assert-Fixture ([IO.File]::ReadAllText($livePlay) -eq 'dist/Play.exe') 'Wrong standard module'
@@ -115,6 +141,76 @@ try {
     & $deploy -GameDir $bin -Uninstall
     Assert-Fixture (!(Test-Path -LiteralPath $version) -and !(Test-Path -LiteralPath $core)) 'Standard files left behind'
     Assert-Fixture ([IO.File]::ReadAllText($other) -eq 'unrelated') 'Unrelated plugin removed'
+
+    # Unified chain mode: missing / self-matching / existing target rejections.
+    Assert-Rejected { & $deploy -GameDir $game -ChainName 'version_orig.dll' } 'third-party version.dll'
+    Write-Fixture $version 'normal'
+    Assert-Rejected { & $deploy -GameDir $game -ChainName 'version_orig.dll' } 'already matches'
+    Write-Fixture $version 'external'
+    Write-Fixture $versionOrig 'occupied'
+    Assert-Rejected { & $deploy -GameDir $game -ChainName 'version_orig.dll' } 'already exists'
+    Remove-Item -LiteralPath $versionOrig
+
+    # Default chain target (version_orig.dll): rollback, install, auto-restore uninstall.
+    Assert-Rejected { & $deployFail -GameDir $game -ChainName 'version_orig.dll' } 'injected commit failure'
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'external') 'Partner not restored on rollback'
+    Assert-Fixture (!(Test-Path -LiteralPath $versionOrig) -and !(Test-Path -LiteralPath $core)) 'Leftover files after rollback'
+
+    & $deploy -GameDir $game -ChainName 'version_orig.dll'
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'normal') 'Wrong chained standard entry'
+    Assert-Fixture ([IO.File]::ReadAllText($versionOrig) -eq 'external') 'Wrong renamed version_orig.dll'
+    Assert-Fixture (!(Test-Path -LiteralPath $chainCfg)) 'chain_dll.txt should not be written for version_orig.dll'
+    Assert-Fixture (@(Get-ChildItem -LiteralPath $core).Count -eq $modules.Count) 'Unexpected chain files'
+    & $deploy -GameDir $bin -Uninstall
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'external') 'version_orig.dll not restored'
+    Assert-Fixture (!(Test-Path -LiteralPath $versionOrig) -and !(Test-Path -LiteralPath $core)) 'Chain files left behind'
+
+    # Manual rename workflow: standard install without -ChainName leaves version_orig.dll intact and uninstall restores it.
+    [IO.File]::Move($version, $versionOrig)
+    & $deploy -GameDir $game
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'normal') 'Wrong manual-chain entry'
+    Assert-Fixture ([IO.File]::ReadAllText($versionOrig) -eq 'external') 'Manual version_orig.dll altered'
+    & $deploy -GameDir $game -Uninstall
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'external') 'Manual version_orig.dll not restored'
+    Assert-Fixture (!(Test-Path -LiteralPath $versionOrig) -and !(Test-Path -LiteralPath $core)) 'Manual chain leftovers'
+
+    # Custom chain target (custom_third.dll): rollback, chain_dll.txt creation, mismatch rejection, locked rollback, cleanup & restore.
+    Assert-Rejected { & $deployFail -GameDir $game -ChainName 'custom_third.dll' } 'injected commit failure'
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'external') 'Custom partner not restored on rollback'
+    Assert-Fixture (!(Test-Path -LiteralPath $customPartner) -and !(Test-Path -LiteralPath $core)) 'Custom leftovers after rollback'
+
+    & $deploy -GameDir $game -ChainName 'custom_third.dll'
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'normal') 'Wrong custom-chain entry'
+    Assert-Fixture ([IO.File]::ReadAllText($customPartner) -eq 'external') 'Wrong renamed custom_third.dll'
+    Assert-Fixture ([IO.File]::ReadAllText($chainCfg).Trim() -eq 'custom_third.dll') 'Wrong chain_dll.txt contents'
+    $cfgBytes = [IO.File]::ReadAllBytes($chainCfg)
+    Assert-Fixture (-not ($cfgBytes.Length -ge 3 -and $cfgBytes[0] -eq 0xEF -and $cfgBytes[1] -eq 0xBB -and $cfgBytes[2] -eq 0xBF)) 'Unexpected UTF-8 BOM in chain_dll.txt'
+
+    Assert-Rejected { & $deploy -GameDir $game -Uninstall -ChainName 'other_third.dll' } 'does not match'
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'normal' -and (Test-Path -LiteralPath $chainCfg)) 'Mismatch uninstall modified files'
+
+    $lockedCustom = [IO.File]::Open($livePlay, 'Open', 'Read', 'Read')
+    try {
+        $rejected = $false
+        try { & $deploy -GameDir $game -Uninstall } catch { $rejected = $true }
+        Assert-Fixture $rejected 'Uninstalled custom chain while locked'
+    } finally { $lockedCustom.Dispose() }
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'normal' -and [IO.File]::ReadAllText($customPartner) -eq 'external' -and (Test-Path -LiteralPath $chainCfg)) 'Custom chain uninstall rollback failed'
+
+    & $deploy -GameDir $game -Uninstall
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'external') 'Custom partner not restored'
+    Assert-Fixture (!(Test-Path -LiteralPath $customPartner) -and !(Test-Path -LiteralPath $chainCfg) -and !(Test-Path -LiteralPath $core)) 'Custom chain leftovers'
+
+    # Reject NUL byte anywhere in chain_dll.txt on uninstall.
+    & $deploy -GameDir $game -ChainName 'custom_third.dll'
+    [IO.File]::WriteAllBytes($chainCfg, [byte[]]([Text.Encoding]::UTF8.GetBytes("# comment`n") + 0 + [Text.Encoding]::UTF8.GetBytes("custom_third.dll`n")))
+    Assert-Rejected { & $deploy -GameDir $game -Uninstall } 'NUL byte'
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'normal' -and (Test-Path -LiteralPath $chainCfg)) 'NUL chain_dll.txt modified files'
+    [IO.File]::WriteAllText($chainCfg, "custom_third.dll`n", [Text.UTF8Encoding]::new($false))
+    & $deploy -GameDir $game -Uninstall -ChainName 'custom_third.dll'
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'external') 'Explicit custom partner not restored'
+    Assert-Fixture (!(Test-Path -LiteralPath $customPartner) -and !(Test-Path -LiteralPath $chainCfg) -and !(Test-Path -LiteralPath $core)) 'Explicit custom chain leftovers'
+    Remove-Item -LiteralPath $version
 
     # Legacy packages had a seventh file. Verify it before moving even the entry.
     foreach ($dist in 'dist','dist-plugin') {
@@ -135,7 +231,7 @@ try {
         Assert-Fixture (!(Test-Path -LiteralPath $entry) -and !(Test-Path -LiteralPath $core)) 'Legacy files left behind'
         if ($plugin) { Assert-OtherFiles }
     }
-    Write-Output 'PASS standard and plugin install, verification, conflict checks and uninstall'
+    Write-Output 'PASS standard, chain and plugin install, verification, conflict checks, rollback and uninstall'
 } finally {
     if (Test-Path -LiteralPath $root) {
         $resolved = (Resolve-Path -LiteralPath $root).ProviderPath
