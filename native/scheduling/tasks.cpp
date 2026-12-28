@@ -8,6 +8,9 @@
 #include <cstring>
 #include "queue.hpp"
 #include "features.hpp"
+#ifdef V3_ACTION_BATCH
+#include "../ai/action_runtime.hpp"
+#endif
 #include "session_reset.hpp"
 #include "join_transfer.hpp"
 #include "../diag_log.hpp"
@@ -365,6 +368,10 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_pop_set_fast";
     if (!failed_module && !v3::queue_eval_fast::prepare(image, (mode & feature::queue_eval_fast) != 0))
         failed_module = "prepare_queue_eval_fast";
+#ifdef V3_ACTION_BATCH
+    if (!failed_module && !v3::action_batch::prepare(image,mode,record!=FALSE))
+        failed_module = "prepare_action_batch";
+#endif
     if (!failed_module && policy &&
         (hook_st = MH_CreateHook(entry, reinterpret_cast<void*>(notify_batch),
                                  reinterpret_cast<void**>(&original))) != MH_OK)
@@ -524,6 +531,9 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
         }
         n += static_cast<size_t>(wrote);
     }
+#endif
+#ifdef V3_ACTION_BATCH
+    n += v3::action_batch::summary(buf+n,cap-n);
 #endif
     n += v3::mp_gui_diag::format_summary(buf + n, cap - n, reset_window != FALSE);
 #ifdef V3_PROFILE

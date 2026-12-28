@@ -26,6 +26,32 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 离线验证可运行 `python -B -m unittest tests.test_benchmark_save tests.test_benchmark_install tests.test_benchmark_custom tests.test_compare_custom`。这些测试使用合成数据，不启动游戏。
 
+## 单机 AI 动作与地区目标实验
+
+在 Windows x64 1.15.3 上，使用原版脚本和无 Mod 存档测试单机五速。用 `-AiSchedule` 单独构建 CPU 实验包。关闭游戏后，按[贡献指南](CONTRIBUTING.md)部署到隔离副本。切换构建时用匹配的旧包卸载，再重编。
+
+```powershell
+./build.ps1 -AiSchedule
+python -B -m unittest tests.bootstrap tests.test_action_batch
+# 部署到隔离副本后，在同一份原版脚本、无 Mod 自选档上分别运行
+python -B scripts/benchmark.py tuned --game-dir "<隔离游戏目录>" --user-dir "<设置目录>" --save "<存档>" --ai-schedule region-check-cpu
+python -B scripts/benchmark.py tuned --game-dir "<隔离游戏目录>" --user-dir "<设置目录>" --save "<存档>" --ai-schedule region-cpu
+```
+
+| 参数 | 动作周期 | 地区目标 | 允许计时 |
+|---|---|---|---|
+| 省略 | 原路径 | 原路径 | 是 |
+| `verify`（5） | 对照原生结果 | 原路径 | 否 |
+| `cpu`（1） | 查表 | 原路径 | 是 |
+| `region-check-cpu`（13） | 对照原生结果 | 对照原生结果 | 否 |
+| `region-cpu`（9） | 查表 | 提前排除已证明不成立的目标 | 是 |
+
+先运行旁路模式，游戏照常使用原函数的输出，同时核对预测。确认两者一致后，再启用实际筛选。脚本会在启动前和退出后校验四份目标、立场及触发器文件。地区筛选适用于原版内容，联机时回到游戏原有路径。
+
+从本次 PID 的 `session_exit` 核对子模式。脚本在 `run.json` 保存 `action_counters`。普通与海军路径都应有实际核对或采用记录，`error` 和 `mismatch` 应为零。地区模式还须核对 `region` 下的 `work`、`rounds`、`changed`、`unknown`、`mismatch`，以及 `claims + ranks + subjects` 是否等于实际核对或应用次数。首次采集、失效重查、退出复查分别计入 `gather_us`、`recheck_us`、`final_us`。这些计数包含预热，不能直接从 120 天整段耗时中扣减。
+
+主线和实验包分别固定文件清单，只允许任务 DLL 不同。用同一无补丁基线配合 `scripts/compare.py` 逐个核对模拟与错误，保留原有安装校验。比较两种补丁时按日期与输入对齐，分别取 A 为主线、B 为实验包。每四次独立进程按实际运行顺序记为 t1 到 t4，ABBA 取 t1/t2 和 t4/t3，BAAB 取 t2/t1 和 t3/t4。对齐后使用未舍入端点。详见[实测记录](RESULTS.md#单机-ai-动作与地区目标实验)。
+
 ## 场景与输入
 
 首页展示的是 **v0.4.1 在 DX11 下的五组 120 天实测**。[开发测试存档](save/README.md)通过 Git LFS 按需下载。仓库不提供游戏、Mod 副本或原始运行目录。只克隆仓库可以跑离线单测，无法直接重跑全部历史场景。

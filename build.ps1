@@ -1,4 +1,4 @@
-param([switch]$TaskTiming, [string]$Toolchain = $env:V3_TOOLCHAIN)
+param([switch]$TaskTiming, [switch]$AiSchedule, [string]$Toolchain = $env:V3_TOOLCHAIN)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 if (-not $Toolchain -and (Test-Path -LiteralPath '.local\toolchain.txt')) {
@@ -31,6 +31,14 @@ foreach ($source in 'buffer', 'hook', 'trampoline', 'hde\hde64') {
 }
 $traceFlags = @()
 $traceSource = @()
+Build-Target native/ai/action_batch_test.cpp -o .local/action_batch_test.exe
+& .local\action_batch_test.exe
+if ($LASTEXITCODE -ne 0) { throw "AI schedule tests failed" }
+if ($AiSchedule) {
+    if ($TaskTiming) { throw "Use a separate build for AI schedule trials" }
+    $traceFlags = @('-DV3_ACTION_BATCH')
+    $traceSource = @('native/ai/action_runtime.cpp')
+}
 if ($TaskTiming) {
     $traceFlags = @('-DV3_PROFILE')
     Build-Target native/profiling/predictions_test.cpp -o .local/predictions_test.exe

@@ -25,6 +25,14 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 Run `python -B -m unittest tests.test_benchmark_save tests.test_benchmark_install tests.test_benchmark_custom tests.test_compare_custom` for offline checks with synthetic data and no game launch.
 
+## Experimental single-player AI filter
+
+Build with `./build.ps1 -AiSchedule` and follow the existing deployment checks for an isolated Windows 1.15.3 copy. This CPU-only option is separate from `-TaskTiming`. The default build omits the hooks.
+
+With a stock, unmodified game and a no-Mod custom save, run the tuned command above with `--ai-schedule region-check-cpu` first. It compares the predictions with the original results and is ineligible for speed comparisons. Check the matching process's exit summary and the counters in `run.json` before trying `--ai-schedule region-cpu`. For the action schedule alone use `verify` and then `cpu`. Omit the option to disable both paths.
+
+The launcher checks four relevant script files for regional trials. Additional overrides can still invalidate these assumptions. Use the [Chinese testing guide](../BENCHMARKING.md#单机-ai-动作与地区目标实验) for counter definitions and paired timing.
+
 ## Scenarios and inputs
 
 The README reports **five 120-day tests of v0.4.1 under DX11**. The repository includes the test code and summarized results. See [benchmark saves](../save/README.md) for availability and on-demand Git LFS downloads. Game files, mods and raw run directories are not distributed. You can run the offline unit tests from a fresh checkout. Reproducing historical runs requires additional inputs.
