@@ -6,6 +6,9 @@
 #include <string>
 #include "../diag_log.hpp"
 #include "../play_launch.hpp"
+#ifdef V3_CHAIN_ENTRY
+#include "version_chain.hpp"
+#endif
 
 namespace {
 enum : std::uintptr_t {
@@ -18,6 +21,12 @@ constexpr const char* kStage = "plugin_entry";
 #else
 constexpr const char* kStage = "version_dll";
 
+#ifdef V3_CHAIN_ENTRY
+template <typename T>
+v3::chain::Call<T> RealProc(const char* name) noexcept {
+  return v3::chain::Call<T>(name);
+}
+#else
 HMODULE RealVersion() {
   static HMODULE mod = []() -> HMODULE {
     wchar_t sys[MAX_PATH]{};
@@ -35,6 +44,7 @@ T RealProc(const char* name) {
   HMODULE m = RealVersion();
   return m ? (T)GetProcAddress(m, name) : nullptr;
 }
+#endif
 #endif
 
 std::int64_t CurrentUtcSec() noexcept {
@@ -313,6 +323,29 @@ __declspec(dllexport) BOOL APIENTRY GetFileVersionInfoByHandle(DWORD flags, HAND
 #endif
 
 
+#ifdef V3_CHAIN_ENTRY
+static DWORD WINAPI StartChain(void* context) {
+  if (!v3::chain::initialize(static_cast<HMODULE>(context))) return 0;
+  wchar_t active[4]{};
+  const DWORD n = GetEnvironmentVariableW(L"V3PERF_ACTIVE", active, 4);
+  if (n == 1 && active[0] == L'1') return StartPerformance(reinterpret_cast<LPVOID>(kActivateByEnv));
+  if (!n && HasArmedTokenFileLoaderSafe()) return StartPerformance(reinterpret_cast<LPVOID>(kActivateByToken));
+  return 0;
+}
+
+BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
+  if (reason != DLL_PROCESS_ATTACH) return TRUE;
+  DisableThreadLibraryCalls(self);
+  wchar_t exe[1024]{};
+  const DWORD n = GetModuleFileNameW(nullptr, exe, 1024);
+  const auto slash = n && n < 1024 ? FindLastSlash(exe, n) : nullptr;
+  if (!slash || !v3::play_launch::is_victoria3_basename(slash+1)) return TRUE;
+  if (!v3::chain::pin(self)) return TRUE;
+  HANDLE worker = CreateThread(nullptr, 0, StartChain, self, 0, nullptr);
+  if (worker) CloseHandle(worker);
+  return TRUE;
+}
+#else
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
   if (reason == DLL_PROCESS_ATTACH) {
     DisableThreadLibraryCalls(self);
@@ -334,3 +367,4 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
   }
   return TRUE;
 }
+#endif
