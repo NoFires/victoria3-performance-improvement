@@ -50,12 +50,18 @@ def parse(argv=None):
     p.add_argument('--mod', type=Path, action='append', default=[], help='Required mod directory, in load order')
     p.add_argument('--taskthreads', type=int, help='Native worker basis, omit for the game default')
     p.add_argument('--scheduler', action='store_true', help='Enable the experimental ideal-core hints')
-    p.add_argument('--mp-unlock', choices=('32', '64', '96'), help='32 ships, 64 host combat rebuild, 96 both in VC mode')
+    p.add_argument('--mp-unlock', choices=('32', '64', '96'), help='32 ships, 64 host combat rebuild, 96 both in VC or FULL mode')
     p.add_argument('--formation-trace', action='store_true', help='Record formation diagnostics in this run only')
     p.add_argument('--pop-object-trace', metavar='HOUR,BLOCKS', help='Trace one or three increasing population blocks at a logic hour')
     p.add_argument('--pop-witness', metavar='FIRST,SECOND,BLOCKS', help='Observe one or three increasing blocks in two 72-hour windows')
     p.add_argument('--region-order', action='store_true', help='Test travel region ordering with --formation-trace')
     p.add_argument('--check-resync', action='store_true', help='Host only. Check state links after OOS without requesting a full reload')
+    cache = p.add_mutually_exclusive_group()
+    cache.add_argument('--shadercache', type=Path, help='Shared shadercache directory to junction into userdir')
+    cache.add_argument('--no-shared-shadercache', action='store_true', help='Disable shared shadercache junction')
+    p.add_argument('--display-mode', choices=('borderless_fullscreen', 'windowed', 'fullscreen'),
+                   default='borderless_fullscreen',
+                   help='Display mode written to pdx_settings.json (default borderless_fullscreen)')
     p.add_argument('--start', action='store_true', help='Actually launch and wait for natural exit (Windows, pywin32)')
     a, extra = p.parse_known_args(argv)
     if extra:
@@ -92,8 +98,8 @@ def parse(argv=None):
         p.error('--mp-unlock 32 requires mode bits 61 and 62')
     if a.mp_unlock == 64 and a.mode & JOIN != JOIN:
         p.error('--mp-unlock 64 requires mode bits 62 and 63')
-    if a.mp_unlock == 96 and a.mode != (QUEUE_RESET | THREE):
-        p.error('--mp-unlock 96 requires exactly mode bits 32, 61, 62, 63')
+    if a.mp_unlock == 96 and a.mode not in (QUEUE_RESET | THREE, FULL):
+        p.error('--mp-unlock 96 requires paired VC mode (bits 32, 61, 62, 63) or FULL mode')
     if a.taskthreads is not None and not 4 <= a.taskthreads <= 2147483647:
         p.error('explicit taskthreads must be at least 4')
     return a
@@ -152,6 +158,55 @@ def save_json(path, data):
     tmp.replace(path)
 
 
+def has_entries(path):
+    try:
+        return path.is_dir() and any(path.iterdir())
+    except OSError:
+        return False
+
+
+def resolve_shadercache(a, run):
+    if os.name != 'nt' or a.no_shared_shadercache:
+        return None
+    if a.shadercache is not None:
+        return a.shadercache.resolve()
+    if run.parent != v3.LOCAL / 'mp':
+        return None
+    local_cache = v3.LOCAL / 'shadercache'
+    if has_entries(local_cache):
+        return local_cache.resolve()
+    docs_cache = Path.home() / 'Documents' / 'Paradox Interactive' / 'Victoria 3' / 'shadercache'
+    if has_entries(docs_cache):
+        return docs_cache.resolve()
+    return local_cache.resolve()
+
+
+def attach_shadercache(a, run):
+    target = resolve_shadercache(a, run)
+    if target is None:
+        return False
+    link = run / 'shadercache'
+    try:
+        run_resolved = run.resolve()
+        if target.is_relative_to(run_resolved) or run_resolved.is_relative_to(target):
+            return False
+        target.mkdir(parents=True, exist_ok=True)
+        if not target.is_dir():
+            return False
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+        if link.is_junction() and link.is_dir():
+            return True
+    except OSError:
+        pass
+    try:
+        if not link.exists() and not link.is_symlink() and not link.is_junction():
+            link.mkdir(exist_ok=True)
+    except OSError:
+        pass
+    return False
+
+
 def prepare(a, run):
     mods = [p.resolve(strict=True) for p in a.mod]
     install = a.exe.parent.parent
@@ -163,12 +218,14 @@ def prepare(a, run):
     run.mkdir(parents=True, exist_ok=False)
     if trace:
         trace.mkdir()
+    shared_shadercache = attach_shadercache(a, run)
     save_json(run / 'content_load.json', content)
     save_json(run / 'pdx_settings.json', {'game': {'autosave': 'never', 'save_on_exit': False},
-                                         'Graphics': {'display_mode': 'windowed'}})
+                                         'Graphics': {'display_mode': a.display_mode}})
     meta = dict(role=a.role, mode=a.mode, test_scheduler=int(a.scheduler), taskthreads=a.taskthreads, cpus=os.cpu_count(),
                 formation_trace=a.formation_trace, region_order=int(a.region_order), pop_object_trace=a.pop_object_trace,
                 new_game=a.new_game, mp_unlock=a.mp_unlock, check_resync=a.check_resync, pop_witness=a.pop_witness,
+                shared_shadercache=shared_shadercache,
                 delay=a.delay, mod_hashes=[mod_digest(dict(enabledMods=[m])) for m in content['enabledMods']])
     if a.save:
         target = run / 'save games/input.v3'

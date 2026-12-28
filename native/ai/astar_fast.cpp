@@ -11,7 +11,6 @@
 #include "../scheduling/session_reset.hpp"
 #include "../diag/mp_gui_diag.hpp"
 #include "astar_fast.hpp"
-#include "mp_unlock.hpp"
 
 namespace v3::astar_fast {
 namespace {
@@ -94,7 +93,7 @@ struct ReentryGuard {
 
 bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
     const auto role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
-    if (role && !v3::mp_unlock::enabled_for_role(v3::mp_unlock::kUnlockAstar, role)) {
+    if (role > 2) {
         mp_gui_diag::on_mp_astar_bypass();
         return orig_astar(self, query);
     }

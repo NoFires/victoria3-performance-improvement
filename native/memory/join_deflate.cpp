@@ -53,6 +53,7 @@ struct Rebuild {
     uint64_t resync{};
     unsigned small[16];
     std::unique_ptr<unsigned[]> storage;
+    int storage_cap{};
     StateList view{};
     bool busy{};
     Rebuild() noexcept { current = this; }
@@ -73,7 +74,12 @@ uint8_t role() noexcept {
 // A resync also issues a hotjoin command. Keep its rebuild on the original combat path.
 bool ordinary_join(uint64_t gen, Rebuild* frame = nullptr) noexcept {
     using namespace session_reset;
+    if (resync_pending.load(std::memory_order_acquire)) {
+        if (frame) frame->resync = gen;
+        return false;
+    }
     const auto previous = history[(gen-1) % history_size].load(std::memory_order_acquire);
+    if (gen == 2 && !previous) return true;
     if (!previous || (previous >> 40) != gen-1) return false;
     if (static_cast<Reset>(previous) != Reset::resync) return true;
     if (frame) frame->resync = gen;
@@ -102,9 +108,10 @@ const StateList* travel_view(const Byte* mgr, const StateList* list, const void*
         if (lookup_id_table(db,id,sentinel) == sentinel) {
             if (kept == i) {
                 if (static_cast<size_t>(list->size) > std::size(f->small)) {
-                    if (list->size > f->view.capacity) {
+                    if (list->size > f->storage_cap) {
                         f->storage.reset(new (std::nothrow) unsigned[list->size]);
-                        if (!f->storage) { f->view = {}; return list; }
+                        if (!f->storage) { f->storage_cap = 0; f->view = {}; return list; }
+                        f->storage_cap = list->size;
                     }
                     ids = f->storage.get();
                 }

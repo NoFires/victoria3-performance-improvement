@@ -248,7 +248,7 @@ public:
         const auto mode = schedule_mode.load(std::memory_order_relaxed);
         const auto session = mode == 3 ? session_reset::generation() : 0;
         LARGE_INTEGER begin{};
-        if (mode == 3 && (!image || !__atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE)))
+        if (mode == 3 && (!image || __atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE) <= 2))
             QueryPerformanceCounter(&begin);
         BatchFeedback* history = nullptr;
         bool probing = false;
@@ -259,6 +259,7 @@ public:
         job_.admitted = 0;
         job_.open = true;
         job_.slices = 1;
+        for (unsigned i = 0; i < w; ++i) job_.retry[i] = false;
         if (job_.queues) {
             blocks = blocks_per_worker * w;
             for (unsigned i = 0; i < job_.queues; ++i)
@@ -315,7 +316,7 @@ public:
         // Consume the published prefix once. The first gap still requires the lifetime join.
         if (mode == 3 && job_.remaining.load(std::memory_order_acquire) && begin.QuadPart > 0 &&
             session == session_reset::generation() &&
-            (!image || !__atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE))) {
+            (!image || __atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE) <= 2)) {
             while (merged < count && job_.partials[merged].ready.load(std::memory_order_acquire))
                 merge(job_.partials[merged++]);
             if (merged && merged < count) {
@@ -369,7 +370,7 @@ public:
             bool valid = QueryPerformanceCounter(&finish) && begin.QuadPart > 0 &&
                          finish.QuadPart > begin.QuadPart && w == total_workers &&
                          session == session_reset::generation() &&
-                         (!image || !__atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE));
+                         (!image || __atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE) <= 2);
             LONGLONG last = 0, second = 0;
             for (unsigned i = 0; i <= job_.admitted; ++i) {
                 const auto t = job_.queues_at[i].finished.QuadPart;
@@ -621,7 +622,7 @@ struct ThreadScratch {
 std::int64_t* WINAPI on_cnpm_eval(unsigned char* mov_type, std::int64_t* out,
                                   unsigned char* country, std::int32_t flag) {
     if (!image || !mov_type || !out || !country ||
-        __atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE) != 0 ||
+        __atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE) > 2 ||
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) - image_base != rva_cnpm_ret ||
         load_u<std::int32_t>(image + rva_db_init_flag) == 0) {
         return orig_cnpm_eval(mov_type, out, country, flag);

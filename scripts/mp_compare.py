@@ -106,6 +106,10 @@ def timeline(folder, meta, role, info):
     return ticks if times else [], times
 
 
+PAIRED_UNLOCK_MODE = (1 << 32) | (7 << 61)
+FULL_UNLOCK_MODE = 17651365469197731844  # v3.TASK_MODE | (1 << 32) | (3 << 62)
+
+
 def unlock_evidence(parts, meta, active):
     mask = meta.get('mp_unlock')
     if 'mp_unlock' not in meta and not any('[diag_mp_unlock]' in s for s in parts):
@@ -114,7 +118,7 @@ def unlock_evidence(parts, meta, active):
         return 'unknown'
     if not meta['mode']:
         return 0 if not mask and not parts and active == 'disabled' else 'unknown'
-    if mask == 96 and meta['mode'] != ((1 << 32) | (7 << 61)):
+    if mask == 96 and meta['mode'] not in (PAIRED_UNLOCK_MODE, FULL_UNLOCK_MODE):
         return 'unknown'
     need = (3 << 62) if mask == 64 else ((1 << 61) | (1 << 62))
     if active != 'active' or (mask and meta['mode'] & need != need):

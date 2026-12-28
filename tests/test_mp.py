@@ -320,20 +320,23 @@ class MPTests(unittest.TestCase):
 
     def test_ship_join_only(self):
         mode = run.QUEUE_RESET | run.THREE
-        for role in ('host', 'client'):
-            flags = ['--new-game', '--room', 'Test'] if role == 'host' else []
-            a = run.parse([role, '--mode', str(mode), '--mp-unlock', '96', *flags])
-            self.assertEqual(run.child_env(a, self.client)['V3PERF_MP_UNLOCK'], '96')
+        for m in (mode, run.FULL):
+            for role in ('host', 'client'):
+                flags = ['--new-game', '--room', 'Test'] if role == 'host' else []
+                a = run.parse([role, '--mode', str(m), '--mp-unlock', '96', *flags])
+                self.assertEqual(run.child_env(a, self.client)['V3PERF_MP_UNLOCK'], '96')
         meta = dict(mode=mode, mp_unlock=96)
         line = 'reason=session_exit\n[diag_mp_unlock] mask=0x60 ship_hook=1\n'
         self.assertEqual(report.unlock_evidence([line], meta, 'active'), 96)
+        self.assertEqual(report.unlock_evidence([line], dict(meta, mode=run.FULL), 'active'), 96)
         for bad in ('', line.replace('ship_hook=1','ship_hook=0'), line.replace('0x60','0x40'),
                     line.replace('session_exit','snapshot')):
             self.assertEqual(report.unlock_evidence([bad], meta, 'active'), 'unknown')
-        for other in (*[mode ^ (1 << bit) for bit in (32,61,62,63)], run.FULL):
+        for other in [mode ^ (1 << bit) for bit in (32,61,62,63)]:
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 run.parse(['client', '--mode', str(other), '--mp-unlock', '96'])
             self.assertEqual(report.unlock_evidence([line], dict(meta,mode=other), 'active'), 'unknown')
+        self.assertEqual(report.unlock_evidence([line], dict(meta, mode=run.QUICK), 'active'), 'unknown')
 
     def test_join_combat_opt_in(self):
         args = run.parse(['client', '--mode', str(run.THREE), '--mp-unlock', '64'])
@@ -342,7 +345,7 @@ class MPTests(unittest.TestCase):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 run.parse(['client', '--mode', str(case), '--mp-unlock', '64'])
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
-            run.parse(['client', '--mode', str(run.FULL), '--mp-unlock', '96'])
+            run.parse(['client', '--mode', str(run.QUICK), '--mp-unlock', '96'])
         meta = dict(mode=run.THREE, mp_unlock=64)
         sample = 'reason=session_exit\n[diag_mp_unlock] mask=0x40 ship_hook=0\n'
         self.assertEqual(report.unlock_evidence([sample], meta, 'active'), 64)
@@ -868,6 +871,85 @@ class MPTests(unittest.TestCase):
         log.write_bytes(b'[12:00:00][abc.cpp:123]: Spawning 12 normal worker threads\r\n'
                         b'[12:00:00][abc.cpp:124]: Spawning 6 below normal worker threads\r\n')
         self.assertEqual(run.worker_counts(self.base), {'normal': 12, 'below_normal': 6})
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows NTFS junction')
+    def test_shared_shadercache_junction(self):
+        import shutil
+        cache = self.base / 'shared shader cache'
+        cache.mkdir()
+        seed = cache / 'seed.bin'
+        seed.write_bytes(b'compiled')
+
+        # Mutually exclusive flags.
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            run.parse(['client', '--mode', '0', '--shadercache', str(cache), '--no-shared-shadercache'])
+
+        # Disabled mode creates no junction and records no local path.
+        a_off = run.parse(['client', '--mode', '0', '--no-shared-shadercache'])
+        meta_off = run.prepare(a_off, self.client)
+        self.assertIs(meta_off['shared_shadercache'], False)
+        self.assertFalse((self.client / 'shadercache').exists())
+        self.assertNotIn(str(self.base), json.dumps(meta_off))
+
+        # Explicit shared cache creates junction, passes writes through, and survives run cleanup.
+        target_run = self.base / 'host run'
+        a_on = run.parse(['host', '--room', 'Test', '--new-game', '--mode', '0', '--shadercache', str(cache)])
+        meta_on = run.prepare(a_on, target_run)
+        self.assertIs(meta_on['shared_shadercache'], True)
+        self.assertNotIn(str(cache), json.dumps(meta_on))
+        self.assertNotIn(str(self.base), json.dumps(meta_on))
+        link = target_run / 'shadercache'
+        self.assertTrue(link.is_dir())
+        self.assertTrue(link.is_junction())
+        self.assertEqual((link / 'seed.bin').read_bytes(), b'compiled')
+        (link / 'written.bin').write_bytes(b'ok')
+        self.assertEqual((cache / 'written.bin').read_bytes(), b'ok')
+        shutil.rmtree(target_run)
+        self.assertFalse(target_run.exists())
+        self.assertEqual(seed.read_bytes(), b'compiled')
+        self.assertEqual((cache / 'written.bin').read_bytes(), b'ok')
+
+        # Reject target nested inside run directory or pointing to an ancestor of run.
+        nested_run = self.base / 'nested_run'
+        nested_cache = nested_run / 'inner_cache'
+        a_nested = run.parse(['client', '--mode', '0', '--shadercache', str(nested_cache)])
+        meta_nested = run.prepare(a_nested, nested_run)
+        self.assertIs(meta_nested['shared_shadercache'], False)
+        self.assertFalse((nested_run / 'shadercache').is_junction())
+        self.assertFalse(nested_cache.exists())
+
+        anc_run = self.base / 'ancestor_run'
+        a_anc = run.parse(['client', '--mode', '0', '--shadercache', str(self.base)])
+        meta_anc = run.prepare(a_anc, anc_run)
+        self.assertIs(meta_anc['shared_shadercache'], False)
+        self.assertFalse((anc_run / 'shadercache').is_junction())
+
+        # Special shell metacharacters without spaces (no cmd.exe invocation).
+        amp_cache = self.base / 'cache&1'
+        amp_run = self.base / 'run&1'
+        a_amp = run.parse(['client', '--mode', '0', '--shadercache', str(amp_cache)])
+        meta_amp = run.prepare(a_amp, amp_run)
+        self.assertIs(meta_amp['shared_shadercache'], True)
+        self.assertTrue((amp_run / 'shadercache').is_junction())
+        (amp_run / 'shadercache' / 'amp.bin').write_bytes(b'safe')
+        self.assertEqual((amp_cache / 'amp.bin').read_bytes(), b'safe')
+        shutil.rmtree(amp_run)
+        self.assertEqual((amp_cache / 'amp.bin').read_bytes(), b'safe')
+
+    def test_display_mode_default_and_override(self):
+        a_default = run.parse(['client', '--mode', '0', '--no-shared-shadercache'])
+        run.prepare(a_default, self.client)
+        cfg = json.loads((self.client / 'pdx_settings.json').read_text(encoding='utf8'))
+        self.assertEqual(cfg['Graphics']['display_mode'], 'borderless_fullscreen')
+
+        a_win = run.parse(['host', '--room', 'Test', '--new-game', '--mode', '0',
+                           '--no-shared-shadercache', '--display-mode', 'windowed'])
+        run.prepare(a_win, self.host)
+        cfg_win = json.loads((self.host / 'pdx_settings.json').read_text(encoding='utf8'))
+        self.assertEqual(cfg_win['Graphics']['display_mode'], 'windowed')
+
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            run.parse(['client', '--mode', '0', '--display-mode', 'invalid'])
 
 
 if __name__ == '__main__':

@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <cstring>
 #include "market_delta_fast.hpp"
-#include "../ai/mp_unlock.hpp"
 #include "../scheduling/features.hpp"
 
 namespace v3::market_delta_fast {
@@ -88,16 +87,13 @@ NeedDeltaOut* WINAPI on_10434d0(NeedDeltaOut* out,
     const auto ret_rva = static_cast<std::uintptr_t>(
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
         reinterpret_cast<std::uintptr_t>(image));
-    std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+    const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
     auto eval = &eval_10434d0_fast<false>;
 #ifdef V3_PROFILE
     const bool sparse = !mp_flag && feature::combined_schedule();
     if (sparse) eval = &eval_10434d0_fast<true>;
     else if (mp_flag) tl_scratch.history.count = 0;
 #endif
-    if (v3::mp_unlock::enabled_for_role(v3::mp_unlock::kUnlockMarketDelta, mp_flag)) {
-        mp_flag = 0;
-    }
     if (gate_10434d0(mp_flag, ret_rva, out, good, need, delta, orig, state_s)) {
         unsigned char** const mgr_pp = fn_7d0400();
         const unsigned char* const mgr = mgr_pp ? *mgr_pp : nullptr;
@@ -133,15 +129,12 @@ std::int64_t* WINAPI on_c89450(std::int64_t* out,
     const auto ret_rva = static_cast<std::uintptr_t>(
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
         reinterpret_cast<std::uintptr_t>(image));
-    std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+    const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
     bool* direct = nullptr;
 #ifdef V3_PROFILE
     bool skipped = false;
     if (!mp_flag && feature::combined_schedule()) direct = &skipped;
 #endif
-    if (v3::mp_unlock::enabled_for_role(v3::mp_unlock::kUnlockMarketDelta, mp_flag)) {
-        mp_flag = 0;
-    }
     if (gate_c89450(mp_flag, ret_rva, out, good, state_or_tc, maps)) {
         unsigned char** const mgr_pp = fn_7d0400();
         const unsigned char* const mgr = mgr_pp ? *mgr_pp : nullptr;

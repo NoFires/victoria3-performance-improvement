@@ -402,11 +402,12 @@ inline void init(std::uint64_t mode, bool has_trace) noexcept {
     if (mode & feature::supply_astar_fast) allowed |= kUnlockSupplyPartA | kUnlockSupplyPartB;
     if (mode & feature::market_delta_fast) allowed |= kUnlockMarketDelta;
     if (mode & feature::queue_eval_fast) allowed |= kUnlockShipQueueBatch;
-    // The combined experiment is confined to the paired VC mode. No other mixed join bits.
+    // The combined experiment is confined to the paired VC or FULL mode. No other mixed join bits.
     constexpr auto paired = feature::smart_pace | feature::queue_eval_fast |
                             feature::mp_resync_guard | feature::mp_join_fast;
+    constexpr auto full = feature::player | feature::mp_resync_guard | feature::mp_join_fast;
     if ((raw == kUnlockJoinCombat && (mode & feature::mp_join_fast)) ||
-        (raw == (kUnlockJoinCombat | kUnlockShipQueueBatch) && mode == paired))
+        (raw == (kUnlockJoinCombat | kUnlockShipQueueBatch) && (mode == paired || mode == full)))
         allowed |= kUnlockJoinCombat;
     if ((raw & allowed) != raw) return;
     g_mp_unlock_mask.store(static_cast<std::uint32_t>(raw), std::memory_order_release);

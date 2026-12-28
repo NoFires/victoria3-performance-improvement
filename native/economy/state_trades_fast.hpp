@@ -78,15 +78,18 @@ struct ScopeState {
     std::atomic<std::uint32_t> active_depth{0};
     std::atomic<std::uint64_t> trade_epoch{1};
     std::atomic<std::uint64_t> session{1};
+    std::atomic<std::uint8_t> bound_role{0};
 
     void enter(std::uint8_t role = 0) noexcept {
         const auto entering_session = session_reset::generation();
         trade_epoch.fetch_add(1, std::memory_order_acq_rel);
         // A reset invalidates the whole batch until the last old guard exits.
-        if (active_depth.fetch_add(1, std::memory_order_acq_rel) == 0)
-            session.store(role ? 0 : entering_session, std::memory_order_release);
-        else if (role)
+        if (active_depth.fetch_add(1, std::memory_order_acq_rel) == 0) {
+            bound_role.store(role, std::memory_order_relaxed);
+            session.store(role <= 2 ? entering_session : 0, std::memory_order_release);
+        } else if (role > 2 || bound_role.load(std::memory_order_acquire) != role) {
             session.store(0, std::memory_order_release);
+        }
     }
 
     void exit() noexcept {
@@ -100,11 +103,15 @@ struct ScopeState {
     }
 
     // A role change need not advance the session. Poison both caches for all
-    // workers until the next outer trade, even if the role returns to zero.
+    // workers until the next outer trade, even if the role returns to bound_role.
     bool usable(std::uint8_t role) noexcept {
-        if (!role) return active();
-        if (session.load(std::memory_order_relaxed))
-            session.store(0, std::memory_order_release);
+        if (role <= 2 && active() && bound_role.load(std::memory_order_acquire) == role)
+            return true;
+        if (role > 2 || (active_depth.load(std::memory_order_acquire) != 0 &&
+                         bound_role.load(std::memory_order_acquire) != role)) {
+            if (session.load(std::memory_order_relaxed))
+                session.store(0, std::memory_order_release);
+        }
         return false;
     }
 
@@ -130,14 +137,14 @@ struct ScopeGuard {
 
 inline bool gate_941960(bool active, std::uint8_t mp_flag, std::uintptr_t ret_rva,
                         const void* market, const void* good) noexcept {
-    return active && mp_flag == 0 &&
+    return active && mp_flag <= 2 &&
            (ret_rva == kRet941960SiteA || ret_rva == kRet941960SiteB) &&
            market != nullptr && good != nullptr;
 }
 
 inline bool gate_dd6260(bool active, std::uint8_t mp_flag, std::uintptr_t ret_rva,
                         const void* state, const void* out, const void* good) noexcept {
-    return active && mp_flag == 0 && ret_rva == kRetDd6260Site &&
+    return active && mp_flag <= 2 && ret_rva == kRetDd6260Site &&
            state != nullptr && out != nullptr && good != nullptr;
 }
 

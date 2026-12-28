@@ -23,18 +23,22 @@ static void test_gates() {
     const void* p = &dummy;
     std::int64_t out = 0;
 
-    assert(st::gate_941960(true, 0, st::kRet941960SiteA, p, p));
-    assert(st::gate_941960(true, 0, st::kRet941960SiteB, p, p));
+    for (std::uint8_t role : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{2}}) {
+        assert(st::gate_941960(true, role, st::kRet941960SiteA, p, p));
+        assert(st::gate_941960(true, role, st::kRet941960SiteB, p, p));
+        assert(st::gate_dd6260(true, role, st::kRetDd6260Site, p, &out, p));
+    }
     assert(!st::gate_941960(false, 0, st::kRet941960SiteA, p, p));
-    assert(!st::gate_941960(true, 1, st::kRet941960SiteA, p, p));
+    assert(!st::gate_941960(true, 3, st::kRet941960SiteA, p, p));
+    assert(!st::gate_941960(true, 255, st::kRet941960SiteA, p, p));
     assert(!st::gate_941960(true, 0, 0xdd6ba2u, p, p));
     assert(!st::gate_941960(true, 0, st::kRetDd6260Site, p, p));
     assert(!st::gate_941960(true, 0, st::kRet941960SiteA, nullptr, p));
     assert(!st::gate_941960(true, 0, st::kRet941960SiteA, p, nullptr));
 
-    assert(st::gate_dd6260(true, 0, st::kRetDd6260Site, p, &out, p));
     assert(!st::gate_dd6260(false, 0, st::kRetDd6260Site, p, &out, p));
-    assert(!st::gate_dd6260(true, 1, st::kRetDd6260Site, p, &out, p));
+    assert(!st::gate_dd6260(true, 3, st::kRetDd6260Site, p, &out, p));
+    assert(!st::gate_dd6260(true, 255, st::kRetDd6260Site, p, &out, p));
     assert(!st::gate_dd6260(true, 0, st::kRet941960SiteA, p, &out, p));
     assert(!st::gate_dd6260(true, 0, st::kRetDd6260Site, nullptr, &out, p));
     assert(!st::gate_dd6260(true, 0, st::kRetDd6260Site, p, nullptr, p));
@@ -105,17 +109,45 @@ static void test_role_during_trade() {
         }
         return native;
     };
-    for (std::uint8_t other : {2, 1, 255}) {
-        st::ScopeGuard batch(scope);
-        assert(query(0, 1) == 1 && query(0, 2) == 1);
-        std::thread worker([&] { assert(query(other, 3) == 3); });
-        worker.join();
-        assert(query(0, 4) == 4);
-        st::ScopeGuard nested(scope);
-        assert(!scope.active());
+    for (std::uint8_t base_role : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{2}}) {
+        {
+            st::ScopeGuard batch(scope, base_role);
+            assert(scope.active());
+            assert(query(base_role, 1) == 1 && query(base_role, 2) == 1);
+            {
+                st::ScopeGuard same_nested(scope, base_role);
+                assert(scope.active());
+            }
+            assert(scope.active());
+        }
+        for (std::uint8_t other : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{3}, std::uint8_t{255}}) {
+            if (other == base_role) continue;
+            {
+                st::ScopeGuard batch(scope, base_role);
+                assert(query(base_role, 1) == 1 && query(base_role, 2) == 1);
+                std::thread worker([&] { assert(query(other, 3) == 3); });
+                worker.join();
+                assert(!scope.active());
+                assert(query(base_role, 4) == 4);
+                st::ScopeGuard nested(scope, base_role);
+                assert(!scope.active());
+            }
+            {
+                st::ScopeGuard batch(scope, base_role);
+                assert(scope.active());
+                st::ScopeGuard switch_nested(scope, other);
+                assert(!scope.active());
+                assert(!scope.usable(base_role));
+            }
+        }
     }
-    st::ScopeGuard mp(scope, 2);
-    assert(!scope.usable(0));
+    for (std::uint8_t invalid : {std::uint8_t{3}, std::uint8_t{255}}) {
+        st::ScopeGuard bad(scope, invalid);
+        assert(!scope.active());
+        for (std::uint8_t r : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{3}, std::uint8_t{255}}) {
+            assert(!scope.usable(r));
+        }
+    }
 }
 
 #ifdef V3_PROFILE

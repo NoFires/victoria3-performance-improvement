@@ -10,7 +10,8 @@ namespace v3::updateai_phases {
 constexpr bool selected(std::uint64_t mode, unsigned unlock, bool full_probe) noexcept {
     constexpr auto paired = feature::smart_pace | feature::queue_eval_fast |
                             feature::mp_resync_guard | feature::mp_join_fast;
-    return mode == paired && unlock == mp_unlock::kUnlockShipQueueBatch && !full_probe;
+    return !full_probe && mode == paired &&
+           (unlock & mp_unlock::kUnlockShipQueueBatch) != 0;
 }
 
 struct Stamp {

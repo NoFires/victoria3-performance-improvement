@@ -41,7 +41,12 @@ void test_unlock_gate() {
     check(full, true, L"18446744073709551616", L"32", 0);
     check(full, true, L"+17651365469197731844", L"32", 0);
     check(full, true, task.c_str(), L"65", 0, L"1");
-    check(full, true, task.c_str(), L"96", 0);
+    check(full, true, task.c_str(), L"96", 96);
+    check(full, false, task.c_str(), L"96", 0);
+    for (auto value : {L"65", L"97", L"127", L"128", L"+96", L"0x60"})
+        check(full, true, task.c_str(), value, 0);
+    for (auto bit : {guard, f::mp_join_fast, f::queue_eval_fast, f::smart_pace})
+        check(full ^ bit, true, std::to_wstring(full ^ bit).c_str(), L"96", 0);
     constexpr auto join = f::mp_join_fast | guard;
     const auto join_task = std::to_wstring(join);
     check(join, true, join_task.c_str(), L"64", mu::kUnlockJoinCombat);

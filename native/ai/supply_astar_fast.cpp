@@ -96,7 +96,7 @@ std::uint64_t active_updateai_epoch() noexcept {
         return 0ULL;
     }
     const auto role = __atomic_load_n(image + rva_mp_flag, __ATOMIC_RELAXED);
-    if (role && !v3::mp_unlock::enabled_for_role(v3::mp_unlock::kUnlockSupplyPartB, role)) {
+    if (role > 2) {
         return 0ULL;
     }
     return g_updateai_epoch.load(std::memory_order_acquire);
@@ -264,7 +264,7 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
     const std::uintptr_t ret_rva =
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) - image_base;
     const auto role = image ? __atomic_load_n(image + rva_mp_flag, __ATOMIC_RELAXED) : 0u;
-    const bool mp_blocked = role && !v3::mp_unlock::enabled_for_role(v3::mp_unlock::kUnlockSupplyPartA, role);
+    const bool mp_blocked = role > 2;
     if (tl_in_cbe060 || !image || !self || !query ||
         !is_cbe060_caller_ret(ret_rva) || mp_blocked ||
         load_u<std::uintptr_t>(self) != image_base + rva_vtable_pathfinder) {
