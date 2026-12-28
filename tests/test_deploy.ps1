@@ -45,6 +45,13 @@ try {
     Write-Fixture (Join-Path $root 'dist\version.dll') 'normal'
     Write-Fixture (Join-Path $root 'dist-plugin\plugins\V3PerformanceLoader.dll') 'plugin'
 
+    foreach ($conflict in (Join-Path $bin 'version_orig.dll'), (Join-Path $core '.chain-install')) {
+        Write-Fixture $conflict 'chain'
+        Assert-Rejected { & $deploy -GameDir $game -Plugin } 'Existing version chain'
+        Assert-Rejected { & $deploy -GameDir $game -Uninstall } 'Existing version chain'
+        [IO.File]::Delete($conflict)
+    }
+    [IO.Directory]::Delete($core, $false)
     Write-Fixture $exe 'wrong build'
     Assert-Rejected { & $deploy -GameDir $game -Plugin } 'Unsupported game build'
     Write-Fixture $exe 'supported fixture'

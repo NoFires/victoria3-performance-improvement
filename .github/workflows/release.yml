@@ -47,7 +47,7 @@ jobs:
           scope = 'all'
           if not paths:
               scope = 'docs'
-          elif all(p.endswith(b'.py') and p != b'tests/bootstrap.py' for p in paths):
+          elif all(p.endswith(b'.py') and p not in (b'tests/bootstrap.py', b'tests/chain.py', b'scripts/package_chain.py') for p in paths):
               scope = 'python'
           print('PR checks:', scope)
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
@@ -78,6 +78,8 @@ jobs:
         run: python -B -m unittest
       - name: Check standard and plugin deployment using fixtures
         run: ./tests/test_deploy.ps1
+      - name: Check chain install and restore on inert files
+        run: ./tests/test_install_chain.ps1
 
   win64:
     name: Win64 (${{ matrix.build }})
@@ -113,6 +115,16 @@ jobs:
           ./build.ps1 -TaskTiming:('${{ matrix.build }}' -eq 'TaskTiming') -Toolchain $toolchain
       - name: Verify both loader layouts and embedded notices
         run: python -B -m unittest tests.bootstrap
+      - name: Check optional chain build, offline host and package contents
+        if: matrix.build == 'Standard'
+        shell: pwsh
+        run: |
+          $toolchain = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'ucrt64\bin'
+          ./build_chain.ps1 -Toolchain $toolchain
+          ./build_chain.ps1 -TestOnly -Toolchain $toolchain
+          python -B -m unittest tests.chain
+          if ($LASTEXITCODE -ne 0) { throw "Offline chain tests failed" }
+          python -B -c "from scripts.package_chain import collect; collect()"
 
       - name: Package release archive and SHA256SUMS.txt
         id: package
