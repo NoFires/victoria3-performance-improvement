@@ -86,7 +86,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build: [Standard, TaskTiming]
+        build: [Standard, TaskTiming, WeekTiming]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -110,12 +110,13 @@ jobs:
         shell: pwsh
         run: |
           $toolchain = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'ucrt64\bin'
-          ./build.ps1 -TaskTiming:('${{ matrix.build }}' -eq 'TaskTiming') -Toolchain $toolchain
+          $build = '${{ matrix.build }}'
+          ./build.ps1 -TaskTiming:($build -eq 'TaskTiming') -WeekTiming:($build -eq 'WeekTiming') -Toolchain $toolchain
       - name: Verify both loader layouts, embedded notices and built-in chain forwarding
         if: matrix.build == 'Standard'
         run: python -B -m unittest tests.bootstrap tests.chain
       - name: Verify both loader layouts and embedded notices
-        if: matrix.build == 'TaskTiming'
+        if: matrix.build != 'Standard'
         run: python -B -m unittest tests.bootstrap
 
       - name: Package release archive and SHA256SUMS.txt

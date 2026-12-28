@@ -1,4 +1,5 @@
-param([switch]$TaskTiming, [string]$Toolchain = $env:V3_TOOLCHAIN)
+param([switch]$TaskTiming, [string]$Toolchain = $env:V3_TOOLCHAIN, [switch]$WeekTiming)
+if ($WeekTiming -and $TaskTiming) { throw 'WeekTiming and TaskTiming are separate diagnostic builds.' }
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 if (-not $Toolchain -and (Test-Path -LiteralPath '.local\toolchain.txt')) {
@@ -31,7 +32,15 @@ foreach ($source in 'buffer', 'hook', 'trampoline', 'hde\hde64') {
 }
 $traceFlags = @()
 $traceSource = @()
-if ($TaskTiming) {
+if ($WeekTiming) {
+    $traceFlags = @('-DV3_WEEK_TIMING')
+    $traceSource = @('native/profiling/weekly.cpp', 'native/profiling/valuation.cpp')
+    foreach ($unit in 'weekly_trace', 'valuation') {
+        Build-Target "native/profiling/${unit}_test.cpp" @traceFlags -o ".local/${unit}_test.exe"
+        & ".local/${unit}_test.exe"
+        if ($LASTEXITCODE -ne 0) { throw "$unit test failed" }
+    }
+} elseif ($TaskTiming) {
     $traceFlags = @('-DV3_PROFILE')
     Build-Target native/profiling/predictions_test.cpp -o .local/predictions_test.exe
     & .local\predictions_test.exe

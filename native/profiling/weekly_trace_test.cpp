@@ -1,0 +1,196 @@
+#include "weekly_trace.hpp"
+#include "weekly_cost.hpp"
+
+#include <cassert>
+#include <cstdio>
+#include <initializer_list>
+
+namespace {
+using v3::weekly::Frame;
+using v3::weekly::Row;
+
+Row& find(Frame& f, std::uintptr_t key) {
+    for (auto& row : f.rows) if (row.key == key) return row;
+    assert(false);
+    return f.rows[0];
+}
+
+void intervals() {
+    Frame f;
+    assert(!f.valid());
+    f.end = 5;
+    assert(!f.valid());
+    f.begin = 5;
+    assert(!f.valid());
+    f.begin = 6;
+    assert(!f.valid());
+    f.begin = 1;
+    assert(f.valid());
+    f.add(16, 1);
+    f.add(16, 0);
+    f.add(32, 3);
+    f.nested = 7;
+    assert(f.valid() && find(f, 16).calls == 2 && find(f, 16).ticks == 1);
+    f.add(16, 1);
+    assert(!f.valid());
+    f.end = 6;
+    assert(f.valid());
+    find(f, 16).ticks = -1;
+    assert(!f.valid());
+}
+
+void rejection() {
+    Frame f;
+    f.begin = 1;
+    f.end = INT64_MAX;
+    assert(!f.add(0, 0));
+    assert(!f.add(11, -1));
+    assert(f.lost == 2 && !f.valid());
+    for (auto& row : f.rows) assert(!row.key && !row.calls && !row.ticks);
+    f.lost = UINT32_MAX;
+    f.add(0, 0);
+    assert(f.lost == UINT32_MAX);
+
+    Frame g;
+    g.add(16, INT64_MAX - 1);
+    g.add(16, 1);
+    g.add(16, 1);
+    assert(g.lost == 1 && find(g, 16).ticks == INT64_MAX && find(g, 16).calls == 2);
+    g.add(32, 1);
+    find(g, 32).calls = UINT32_MAX;
+    g.add(32, 1);
+    assert(g.lost == 2 && find(g, 32).ticks == 1 && find(g, 32).calls == UINT32_MAX);
+
+    Frame h;
+    h.begin = 1;
+    h.end = INT64_MAX;
+    h.add(16, INT64_MAX - 1);
+    assert(h.valid());
+    h.add(32, 2);
+    assert(!h.valid());
+}
+
+void collisions() {
+    Frame f;
+    f.begin = 1;
+    f.end = 24;
+    // Both keys hash to the last slot. The second must wrap to slot zero.
+    Row* a = f.add(5168, 5);
+    Row* b = f.add(10336, 6);
+    assert(a == &f.rows[Frame::capacity - 1] && b == &f.rows[0]);
+    a->queue_ticks = 5;
+    a->queue_calls = 3;
+    assert(f.add(5168, 7) == a);
+    assert(a->ticks == 12 && b->ticks == 6);
+    assert(a->queue_calls == 3 && a->queue_ticks == 5 && b->queue_ticks == 0);
+    a->queue_ticks = 13;
+    assert(!f.valid());
+    a->queue_ticks = 12;
+#if UINTPTR_MAX > UINT32_MAX
+    constexpr std::uintptr_t high = (std::uintptr_t{1} << 32) + 5168;
+    f.add(high, 5);
+    assert(find(f, high).ticks == 5 && find(f, 5168).ticks == 12);
+#endif
+    assert(f.valid());
+}
+
+void score_spans() {
+    Frame f;
+    f.begin = 1;
+    f.end = 11;
+    auto& r = *f.add(16, 10);
+    r.queue_ticks = 4;
+    r.queue_calls = 1;
+    r.score_ticks = r.mode2_ticks = 6;
+    r.score_calls = r.mode2_calls = 2;
+    assert(f.valid());
+    const Row good = r;
+    auto reject = [&](std::uint64_t Row::*field, std::uint64_t value) {
+        r.*field = value;
+        assert(!f.valid());
+        r = good;
+    };
+    reject(&Row::queue_calls, 0);
+    reject(&Row::mode2_calls, 0);
+    reject(&Row::mode2_calls, 3);
+    reject(&Row::mode2_ticks, 7);
+    reject(&Row::score_ticks, 7);
+    reject(&Row::score_ticks, UINT64_MAX);
+    reject(&Row::queue_ticks, UINT64_MAX);
+    r.mode2_ticks = r.mode2_calls = r.score_calls = 0;
+    assert(!f.valid());
+    r = good;
+    r.queue_ticks = r.score_ticks = r.mode2_ticks = 0;
+    assert(f.valid());
+
+    Frame empty;
+    empty.begin = 1;
+    empty.end = 2;
+    constexpr std::uint64_t Row::* fields[] = {
+        &Row::queue_calls, &Row::queue_ticks, &Row::score_calls,
+        &Row::score_ticks, &Row::mode2_calls, &Row::mode2_ticks
+    };
+    for (auto field : fields) {
+        empty.rows[0].*field = 1;
+        assert(!empty.valid());
+        empty.rows[0].*field = 0;
+    }
+    assert(empty.valid());
+}
+
+void capacity() {
+    Frame f;
+    f.begin = 1;
+    f.end = 1 + Frame::capacity * 3;
+    for (unsigned i = 1; i <= Frame::capacity; ++i) f.add(i * 16, 1);
+    for (unsigned i = Frame::capacity; i; --i) f.add(i * 16, 2);
+    for (const auto& row : f.rows) assert(row.key && row.calls == 2 && row.ticks == 3);
+    assert(f.valid());
+    assert(!f.add(17, 0));
+    assert(f.lost == 1 && !f.valid());
+    f.add(16, 0);
+    assert(find(f, 16).calls == 3 && f.lost == 1);
+}
+} // namespace
+
+int main() {
+    using v3::weekly::read_window;
+    v3::weekly::Window window;
+    assert(read_window(L"24,2904", window) && window.start == 24 && window.end == 2904);
+    assert(read_window(L"120,1560", window) && window.start == 120 && window.end == 1560);
+    for (const auto* text : {L"", L"-24,2856", L"0,2880", L"25,2905", L"24,2910",
+                             L"24,2904x", L"24,24", L"24,48", L"24,4294967296",
+                             L"2147480760,2147483640"})
+        assert(!read_window(text, window));
+    assert(!read_window(nullptr, window));
+    using namespace v3::weekly;
+    Detail detail;
+    active_detail = &detail;
+    {
+        Child outer;
+        Child{}.queue(13);
+        outer.score(2, 19);
+    }
+    {
+        Child outer;
+        Child{}.score(2, 7);
+        outer.queue(10);
+    }
+    try {
+        Child unwind;
+        throw 1;
+    } catch (int) {}
+    Child{}.score(0, 3);
+    assert(active_detail == &detail);
+    active_detail = nullptr;
+    Child{}.queue(100);
+    assert(detail.queue.ticks == 10 && detail.queue.calls == 1);
+    assert(detail.score.ticks == 22 && detail.score.calls == 2);
+    assert(detail.mode2.ticks == 19 && detail.mode2.calls == 1);
+    intervals();
+    rejection();
+    collisions();
+    score_spans();
+    capacity();
+    std::puts("weekly_trace_test: intervals, aggregation, capacity and rejection passed");
+}

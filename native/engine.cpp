@@ -8,6 +8,9 @@
 #include <cstdio>
 #include <cwchar>
 #include <string>
+#ifdef V3_WEEK_TIMING
+extern "C" __declspec(dllimport) void WINAPI V3FlushWeekly(const wchar_t*);
+#endif
 #ifdef V3_PROFILE
 extern "C" __declspec(dllimport) void WINAPI V3FlushProfile(const wchar_t*);
 #endif
@@ -112,6 +115,9 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
     const auto profile = std::wstring(trace) + L".timings";
 #endif
     bool logged_session = false;
+#ifdef V3_WEEK_TIMING
+    const auto weekly_path = record ? std::wstring(trace) + L".weekly" : std::wstring{};
+#endif
     bool logged_mem_warn = false;
     bool logged_zero_cores = false;
     bool logged_astar_fb = false;
@@ -204,6 +210,9 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
             }
         }
         if (record) {
+#ifdef V3_WEEK_TIMING
+            V3FlushWeekly(weekly_path.c_str());
+#endif
 #ifdef V3_PROFILE
             if ((mode & v3::feature::mp_resync_guard) && sample_tick % 60u == 0u)
                 v3::diag::runtime::log_diag_snapshot("mp_snapshot", FALSE);
