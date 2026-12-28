@@ -23,7 +23,8 @@ struct Core {
 
 inline void include_cpu(std::vector<Core>& cores, const SYSTEM_CPU_SET_INFORMATION& info) {
     const auto& c = info.CpuSet;
-    if (c.Parked || (c.Allocated && !c.AllocatedToTargetProcess) ||
+    // Keep Parked cores: Windows 11 dynamically parks idle laptop cores and wakes them under load.
+    if ((c.Allocated && !c.AllocatedToTargetProcess) ||
         c.LogicalProcessorIndex >= sizeof(KAFFINITY) * 8) return;
     const auto bit = KAFFINITY{1} << c.LogicalProcessorIndex;
     for (auto& core : cores) {
@@ -100,6 +101,15 @@ inline unsigned caller_cpu_budget() noexcept try {
     return sets.refresh(caller) ? sets.budget(allowed) : 1;
 } catch (...) {
     return 1;
+}
+
+// Idea adapted from MIT-licensed Victoria 3 hybrid P+E core sizing formula.
+// Returns 0 (keep game default) unless the CPU is hybrid with >=4 P-cores and >=4 E-cores.
+constexpr unsigned recommended_hybrid_taskthreads(unsigned phys_p, unsigned phys_e) noexcept {
+    if (phys_p < 4u || phys_e < 4u) return 0u;
+    const unsigned total = phys_p + phys_e;
+    const unsigned weighted = ((phys_p + phys_e / 2u) * 5u - 1u) / 4u;
+    return total - 1u < weighted ? total - 1u : weighted;
 }
 
 // Stay in the thread's current group. Preserve a placement among equally fast cores.

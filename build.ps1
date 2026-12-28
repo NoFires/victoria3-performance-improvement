@@ -92,7 +92,7 @@ if ($LASTEXITCODE -ne 0) { throw "Auto resync test failed" }
 Build-Target native/scheduling/session_reset_test.cpp native/scheduling/session_reset.cpp @traceFlags -I "$mh\include" -o .local/session_reset_test.exe
 & .local\session_reset_test.exe
 if ($LASTEXITCODE -ne 0) { throw "Session reset test failed" }
-Build-Target -shared native/scheduling/tasks.cpp native/scheduling/session_reset.cpp native/scheduling/pace.cpp native/diag/mp_gui_diag.cpp native/map/diorama_opt.cpp native/map/marker_diff.cpp native/gui/military_cache.cpp native/gui/gui_update_fast.cpp native/population/parallel.cpp native/population/migration.cpp native/population/migration_commit.cpp native/population/cnpm_fast.cpp native/population/pop_fast.cpp native/population/pop_set_fast.cpp native/economy/state_trades_fast.cpp native/economy/market_delta_fast.cpp native/economy/queue_eval_fast.cpp native/memory/save_capacity.cpp native/ai/fast_paths.cpp native/ai/astar_fast.cpp native/ai/supply_astar_fast.cpp native/ai/ship_queue_batch_fast.cpp native/memory/join_deflate.cpp @traceFlags @traceSource -I "$mh\include" .local/memory.a .local/buffer.o .local/hook.o .local/trampoline.o .local/hde64.o -luser32 '-Wl,--out-implib,.local/tasks.a' -o "$out\V3TaskQueue.dll"
+Build-Target -shared native/scheduling/tasks.cpp native/scheduling/session_reset.cpp native/scheduling/pace.cpp native/diag/mp_gui_diag.cpp native/map/diorama_opt.cpp native/map/marker_diff.cpp native/gui/military_cache.cpp native/gui/gui_update_fast.cpp native/population/parallel.cpp native/population/migration.cpp native/population/migration_commit.cpp native/population/cnpm_fast.cpp native/population/pop_fast.cpp native/population/employment_commit_fast.cpp native/population/pop_set_fast.cpp native/economy/state_trades_fast.cpp native/economy/market_delta_fast.cpp native/economy/goods_price_fast.cpp native/economy/queue_eval_fast.cpp native/memory/save_capacity.cpp native/ai/fast_paths.cpp native/ai/astar_fast.cpp native/ai/supply_astar_fast.cpp native/ai/ship_queue_batch_fast.cpp native/memory/join_deflate.cpp @traceFlags @traceSource -I "$mh\include" .local/memory.a .local/buffer.o .local/hook.o .local/trampoline.o .local/hde64.o -luser32 '-Wl,--out-implib,.local/tasks.a' -o "$out\V3TaskQueue.dll"
 # Keep both notices in the launcher, including on an incremental rebuild.
 & "$toolchain\windres.exe" -I . -i native/licenses.rc -O coff -o .local/licenses.o
 if ($LASTEXITCODE -ne 0) { throw "License resource compilation failed" }
@@ -135,6 +135,7 @@ Build-Target native/ai/astar_fast_test.cpp -o .local/astar_fast_test.exe
 Build-Target native/ai/supply_astar_fast_test.cpp @traceFlags -o .local/supply_astar_fast_test.exe
 Build-Target native/ai/ship_queue_batch_fast_test.cpp -o .local/ship_queue_batch_fast_test.exe
 Build-Target native/population/pop_fast_test.cpp -o .local/pop_fast_test.exe
+Build-Target native/population/employment_commit_fast_test.cpp -o .local/employment_commit_fast_test.exe
 Build-Target native/population/pop_set_fast_test.cpp -o .local/pop_set_fast_test.exe
 Build-Target native/population/cnpm_fast_test.cpp -o .local/cnpm_fast_test.exe
 Build-Target native/population/cnpm_pool_test.cpp -DV3_PROFILE -I "$mh\include" -o .local/cnpm_pool_test.exe
@@ -149,6 +150,7 @@ Build-Target native/population/migration_commit_test.cpp @traceFlags -o .local/m
 Build-Target native/economy/state_trades_fast_test.cpp @traceFlags -o .local/state_trades_fast_test.exe
 Build-Target native/economy/employment_candidates_test.cpp -o .local/employment_candidates_test.exe
 Build-Target native/economy/market_delta_fast_test.cpp @traceFlags -o .local/market_delta_fast_test.exe
+Build-Target native/economy/goods_price_fast_test.cpp -o .local/goods_price_fast_test.exe
 Build-Target native/economy/queue_eval_fast_test.cpp @traceFlags -o .local/queue_eval_fast_test.exe
 $env:Path = "$(Resolve-Path $out);$env:Path"
 
@@ -156,8 +158,8 @@ $env:Path = "$(Resolve-Path $out);$env:Path"
 Build-Target -shared native/population/module.cpp '-Wl,--out-implib,.local/population.a' -o .local/population.dll
 Build-Target native/population/test.cpp .local/population.a -o .local/population_test.exe
 Build-Target native/pop_test.cpp -o .local/pop_test.exe
-foreach ($test in @('.local\build_id_test.exe', '.local\mp_gui_diag_test.exe', '.local\play_test.exe', '.local\queue_test.exe', '.local\pace_test.exe', '.local\diorama_opt_test.exe', '.local\marker_diff_test.exe', '.local\military_cache_test.exe', '.local\gui_update_fast_test.exe', '.local\ai_fast_test.exe', '.local\astar_fast_test.exe', '.local\supply_astar_fast_test.exe', '.local\ship_queue_batch_fast_test.exe', '.local\pop_fast_test.exe', '.local\pop_set_fast_test.exe', '.local\cnpm_fast_test.exe', '.local\wait_test.exe', '.local\task_pool_test.exe',
-                    '.local\save_capacity_test.exe', '.local\growth_test.exe', '.local\migration_test.exe', '.local\migration_commit_test.exe', '.local\state_trades_fast_test.exe', '.local\market_delta_fast_test.exe', '.local\queue_eval_fast_test.exe', '.local\scheduler_test.exe',
+foreach ($test in @('.local\build_id_test.exe', '.local\mp_gui_diag_test.exe', '.local\play_test.exe', '.local\queue_test.exe', '.local\pace_test.exe', '.local\diorama_opt_test.exe', '.local\marker_diff_test.exe', '.local\military_cache_test.exe', '.local\gui_update_fast_test.exe', '.local\ai_fast_test.exe', '.local\astar_fast_test.exe', '.local\supply_astar_fast_test.exe', '.local\ship_queue_batch_fast_test.exe', '.local\pop_fast_test.exe', '.local\employment_commit_fast_test.exe', '.local\pop_set_fast_test.exe', '.local\cnpm_fast_test.exe', '.local\wait_test.exe', '.local\task_pool_test.exe',
+                    '.local\save_capacity_test.exe', '.local\growth_test.exe', '.local\migration_test.exe', '.local\migration_commit_test.exe', '.local\state_trades_fast_test.exe', '.local\market_delta_fast_test.exe', '.local\goods_price_fast_test.exe', '.local\queue_eval_fast_test.exe', '.local\scheduler_test.exe',
                     '.local\employment_candidates_test.exe', '.local\population_test.exe', '.local\pop_test.exe')) {
     & $test
     if ($LASTEXITCODE -ne 0) { throw "Test failed: $test" }

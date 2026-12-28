@@ -8,6 +8,7 @@
 #include "../play_launch.hpp"
 #ifndef V3_PLUGIN_ENTRY
 #include "version_chain.hpp"
+#include "../scheduling/topology.hpp"
 #endif
 
 namespace {
@@ -217,6 +218,175 @@ DWORD WINAPI StartPerformance(LPVOID param) {
 }
 
 #ifndef V3_PLUGIN_ENTRY
+constexpr std::size_t kRvaCmdLineCall = 0x445cab4u;
+constexpr std::size_t kRvaIatGetCommandLineW = 0x456f7b8u;
+constexpr unsigned char kSigCmdLineCall[24] = {
+    0xff, 0x15, 0xfe, 0x2c, 0x11, 0x00, 0x48, 0x8b,
+    0xc8, 0x48, 0x8d, 0x54, 0x24, 0x60, 0xff, 0x15,
+    0xe0, 0x32, 0x11, 0x00, 0x4c, 0x8b, 0xe0, 0x48,
+};
+
+using GetCommandLineWFn = LPWSTR (WINAPI*)();
+GetCommandLineWFn g_orig_get_cmdline_w = nullptr;
+std::uintptr_t g_cmdline_mode = 0;
+INIT_ONCE g_cmdline_once = INIT_ONCE_STATIC_INIT;
+LPWSTR g_cmdline_result = nullptr;
+wchar_t g_cmdline_buf[32768]{};
+
+bool IsValidArmedTokenReadOnly(const wchar_t* token_path) noexcept {
+  char buf[256]{};
+  DWORD got = 0;
+  HANDLE f = CreateFileW(token_path, GENERIC_READ,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return false;
+  const BOOL ok = ReadFile(f, buf, sizeof(buf) - 1, &got, nullptr);
+  CloseHandle(f);
+  if (!ok || got == 0) return false;
+  std::int64_t token_sec = 0;
+  if (!v3::play_launch::parse_armed_token(std::string_view(buf, got), token_sec)) return false;
+  return v3::play_launch::is_armed_token_valid(token_sec, CurrentUtcSec());
+}
+
+unsigned DetectHybridTaskThreads() noexcept {
+  using CpuSetFn = BOOL (WINAPI*)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
+  HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+  if (!k32) return 0u;
+  const auto fn = reinterpret_cast<CpuSetFn>(
+      reinterpret_cast<void*>(GetProcAddress(k32, "GetSystemCpuSetInformation")));
+  if (!fn) return 0u;
+
+  alignas(8) unsigned char buf[16384]{};
+  ULONG needed = 0;
+  if (!fn(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buf), sizeof(buf),
+          &needed, GetCurrentProcess(), 0) ||
+      needed == 0 || needed > sizeof(buf)) {
+    return 0u;
+  }
+
+  struct CoreKey {
+    WORD group;
+    BYTE index;
+    BYTE eff;
+  };
+  CoreKey cores[256]{};
+  std::size_t n_cores = 0;
+  BYTE min_eff = 255;
+  BYTE max_eff = 0;
+
+  for (ULONG off = 0; off < needed;) {
+    if (needed - off < 8) return 0u;
+    const auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf + off);
+    if (info->Size < 8 || info->Size > needed - off) return 0u;
+    off += info->Size;
+    if (info->Type != CpuSetInformation) continue;
+    if (info->Size < sizeof(*info)) return 0u;
+    const auto& c = info->CpuSet;
+    // Keep Parked cores: Windows 11 dynamically parks idle laptop cores and wakes them under load.
+    if (c.Allocated && !c.AllocatedToTargetProcess) continue;
+    bool seen = false;
+    for (std::size_t i = 0; i < n_cores; ++i) {
+      if (cores[i].group == c.Group && cores[i].index == c.CoreIndex) {
+        seen = true;
+        break;
+      }
+    }
+    if (seen) continue;
+    if (n_cores >= 256) return 0u;
+    cores[n_cores++] = CoreKey{c.Group, c.CoreIndex, c.EfficiencyClass};
+    if (c.EfficiencyClass < min_eff) min_eff = c.EfficiencyClass;
+    if (c.EfficiencyClass > max_eff) max_eff = c.EfficiencyClass;
+  }
+  if (n_cores == 0 || min_eff == max_eff) return 0u;
+  unsigned phys_p = 0;
+  unsigned phys_e = 0;
+  for (std::size_t i = 0; i < n_cores; ++i) {
+    if (cores[i].eff == max_eff) ++phys_p;
+    else ++phys_e;
+  }
+  return v3::recommended_hybrid_taskthreads(phys_p, phys_e);
+}
+
+BOOL CALLBACK InitAutoTaskThreadsCmdLine(PINIT_ONCE, PVOID, PVOID*) noexcept {
+  g_cmdline_result = g_orig_get_cmdline_w ? g_orig_get_cmdline_w() : nullptr;
+  if (!g_cmdline_result) return TRUE;
+
+  wchar_t env[16]{};
+  if (GetEnvironmentVariableW(L"V3PERF_TEST_TRACE", env, 16) != 0 ||
+      GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
+    return TRUE;
+  }
+  const DWORD auto_len = GetEnvironmentVariableW(L"V3PERF_AUTO_TASKTHREADS", env, 16);
+  if (auto_len == 1 && env[0] == L'0') return TRUE;
+
+  if (g_cmdline_mode == kActivateByToken) {
+    const DWORD act_len = GetEnvironmentVariableW(L"V3PERF_ACTIVE", env, 16);
+    if (act_len == 1 && env[0] == L'0') return TRUE;
+    if (!(act_len == 1 && env[0] == L'1')) {
+      wchar_t exe[1024]{};
+      const DWORD n = GetModuleFileNameW(nullptr, exe, 1024);
+      if (!n || n >= 1024) return TRUE;
+      const wchar_t* slash = FindLastSlash(exe, n);
+      wchar_t token_path[1088]{};
+      if (!slash || !BuildPathStack(exe, static_cast<std::size_t>(slash - exe),
+                                    L"\\V3Performance\\.launch_armed", token_path) ||
+          !IsValidArmedTokenReadOnly(token_path)) {
+        return TRUE;
+      }
+    }
+  }
+
+  const unsigned rec = DetectHybridTaskThreads();
+  if (rec >= 4u &&
+      v3::diag::format_taskthreads_cmdline(g_cmdline_result, rec, g_cmdline_buf, 32768)) {
+    g_cmdline_result = g_cmdline_buf;
+  }
+  return TRUE;
+}
+
+LPWSTR WINAPI v3_GetCommandLineW() noexcept {
+  const DWORD saved = GetLastError();
+  InitOnceExecuteOnce(&g_cmdline_once, &InitAutoTaskThreadsCmdLine, nullptr, nullptr);
+  SetLastError(saved);
+  return g_cmdline_result;
+}
+
+// Loader-lock-safe IAT hook for Victoria 3 1.15.3 GetCommandLineW (no heap, no file I/O).
+void InstallCmdLineIatHook(HINSTANCE self, std::uintptr_t mode) noexcept {
+  HMODULE exe_mod = GetModuleHandleW(nullptr);
+  if (!exe_mod) return;
+  auto* const base = reinterpret_cast<unsigned char*>(exe_mod);
+  const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+  if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0x40 || dos->e_lfanew >= 0x1000) {
+    return;
+  }
+  const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+  if (nt->Signature != IMAGE_NT_SIGNATURE ||
+      nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+      nt->OptionalHeader.SizeOfImage <= kRvaIatGetCommandLineW + sizeof(void*)) {
+    return;
+  }
+  if (std::memcmp(base + kRvaCmdLineCall, kSigCmdLineCall, sizeof(kSigCmdLineCall)) != 0) {
+    return;
+  }
+  HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+  if (!k32) return;
+  void* const real_fn = reinterpret_cast<void*>(GetProcAddress(k32, "GetCommandLineW"));
+  if (!real_fn) return;
+  auto** const slot = reinterpret_cast<void**>(base + kRvaIatGetCommandLineW);
+  if (*slot != real_fn || !v3::chain::pin(self)) return;
+
+  DWORD old_prot = 0;
+  if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) return;
+  if (*slot == real_fn) {
+    g_orig_get_cmdline_w = reinterpret_cast<GetCommandLineWFn>(real_fn);
+    g_cmdline_mode = mode;
+    InterlockedExchangePointer(slot, reinterpret_cast<void*>(&v3_GetCommandLineW));
+  }
+  DWORD dummy = 0;
+  VirtualProtect(slot, sizeof(void*), old_prot, &dummy);
+}
+
 DWORD WINAPI StartChain(LPVOID param) {
   const auto mode = reinterpret_cast<std::uintptr_t>(param);
   HMODULE self = nullptr;
@@ -340,6 +510,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
       HasEntryStack(exe_path, dir_len, L"\\V3Performance\\chain_dll.txt", false);
   if (mode == 0 && !has_chain_candidate) return TRUE;
   if (has_chain_candidate && !v3::chain::pin(self)) return TRUE;
+  if (mode != 0) InstallCmdLineIatHook(self, mode);
 
   const auto entry = has_chain_candidate ? &StartChain : &StartPerformance;
   HANDLE thread = CreateThread(nullptr, 0, entry,

@@ -80,7 +80,7 @@
 
 ### 标准版
 
-1. 从 [GitHub Releases](https://github.com/NoFires/victoria3-performance-improvement/releases) 下载标准 ZIP（例如 `V3Performance-v0.4.3-win64-v3-1.15.3.zip`）和同一版本的 `SHA256SUMS.txt`。按[校验说明](docs/TROUBLESHOOTING.md#核对下载与安装)核对 ZIP。
+1. 从 [GitHub Releases](https://github.com/NoFires/victoria3-performance-improvement/releases) 下载标准 ZIP（例如 `V3Performance-v0.4.4-win64-v3-1.15.3.zip`）和同一版本的 `SHA256SUMS.txt`。按[校验说明](docs/TROUBLESHOOTING.md#核对下载与安装)核对 ZIP。
 2. 先解压到游戏目录外。把包里的 `version.dll` 和整个 `V3Performance` 文件夹复制到 `binaries`。如果提示替换或合并，取消操作并检查已有文件。
 3. 对照下面的目录。标准包共 6 个文件，`victoria3.exe` 是游戏原有文件。确认无误后直接看[启动与验证](#启动与验证)。
 
@@ -98,12 +98,11 @@ Victoria 3\binaries\
 
 ### 链式转发
 
-若 `binaries` 中已有可信且允许改名和延迟初始化的第三方 `version.dll`，**无需下载第二个包或额外安装器**。先关闭游戏并在游戏目录外备份原件与配置：
+若 `binaries\` 中已有可信且允许改名和延迟初始化的第三方 `version.dll`，**无需下载第二个包或额外安装器**。先关闭游戏并在游戏目录外备份原件与配置：
 
-1. 将第三方 `version.dll` 改名为 **`version_orig.dll`**（留在 `binaries\` 根目录）。
-   - 如需使用其他名称（例如 `custom_third.dll`），则改为在 `binaries\V3Performance\chain_dll.txt` 中写入该单行 `.dll` 文件名（UTF-8，支持空行与 `#` 注释，不得包含路径分隔符或 `..`，也不能与本项目文件或 `steam_api64.dll` 同名）。
-2. 按上文[标准版](#标准版)将 `version.dll` 和整个 `V3Performance` 复制到 `binaries\`。源码部署也可直接使用 `./deploy.ps1 -GameDir $gameDir -ChainName version_orig.dll`（或自定义文件名）。
-3. 本项目代理在原版直启或游戏版本更新当天仍会继续转发该第三方 DLL；`V3Performance.dll` 仍严格校验 `1.15.3` 版本，不会强行加载不兼容的优化模块。
+1. **最简方法（推荐）**：把游戏 `binaries\` 里原有的第三方 `version.dll` 改名为 **`version_orig.dll`**，然后直接解压本单 ZIP（放入本包的 `version.dll` 和 `V3Performance\`），无需安装器或任何额外配置即可共存（源码部署也可用 `./deploy.ps1 -GameDir $gameDir -ChainName version_orig.dll`）。
+2. **自定义文件名**：如果不想叫 `version_orig.dll`（或该名已被占），在 `binaries\V3Performance\chain_dll.txt` 里写一行你改后的 `.dll` 文件名（例如 `my_loader.dll`，UTF-8，自动忽略空行与 `#` 注释；不得含路径分隔符、`..`，也不得与本项目文件或 `steam_api64.dll` 同名），即可按自定义名加载。
+3. **直启/更新与插件说明**：即使不走 `Play.exe` 直接从 Steam 启动原版，或未来游戏更新版本，我们的 `version.dll` 仍会继续代为转发改名后的第三方 DLL（`V3Performance.dll` 仍严格校验 `1.15.3`，不会强行加载不兼容的优化模块）；若第三方加载器原生支持 `plugins\` 目录，也仍可通过源码构建 `-Plugin`（`plugins\V3PerformanceLoader.dll`）。
 
 ### 普通插件版
 
@@ -182,7 +181,7 @@ Victoria 3\binaries\
 <summary><b>兼容大型 Mod 与多人联机吗？</b></summary>
 
 - **常规 Mod**：已测试 *工业与财富 v3.0 DEV*、*Victorian Century* 和 *Cold War Project v0.3.1*。改写游戏 EXE 的 Mod 可能无法通过版本校验。
-- **多人联机**。建议房主和所有客户端安装同一份 `v0.4.3` 正式包，并保持游戏版本与 Mod 顺序一致。原有单机专用优化仍会回退。旧版 [VC 1878 双机实测](docs/RESULTS.md#双机进房与首周推进)在第 264 次校验时出现人口等 7 类差异，当时军事编队记录相同。联机仍有不同步风险。
+- **多人联机**。建议房主和所有客户端安装同一份 `v0.4.4` 正式包，并保持游戏版本与 Mod 顺序一致。15 项确定性与本地渲染优化已统一开放 `role <= 2`（单机、客机、房主均生效），`migration_direct_lookup` 仍限单机。最新 [VC 1878 8.5 分钟合并长跑](docs/RESULTS.md#统一-role--2-双机验证full----mp-unlock-96)实现退出前 `1,038/1,038`（`WM_CLOSE` 前 `1,295/1,295`）零差异。
 
 </details>
 
@@ -195,8 +194,10 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。当前版
 
 ## 核心优化一览
 
-`v0.4.3` 只发布一份正式包。照常运行 `Play.exe` 即可。除[原有掩码](native/scheduling/features.hpp)中的 **27 项生产特性** 外，还会按当前角色自动启用三项优化，无需设置环境变量。
+`v0.4.4` 只发布一份正式包（已内置链式转发）。照常运行 `Play.exe` 即可。除[原有掩码](native/scheduling/features.hpp)中的 **27 项生产特性** 外，还会按当前角色自动启用三项优化及 `v0.4.4` 的经济/就业/混合核增强，无需设置环境变量：
 
+- **混合核与笔记本调度**：自动禁用 Win11 EcoQoS 节流、兼容闲置核心停放，并在混合 P+E 核 CPU 上免配置自动追加推荐 `-taskthreads`（纯原版直启零介入；同构 CPU 不修改）；帧限器 `0x0682060` 高频自旋时定期让核。
+- **经济与就业无状态热路径**（随 `market_delta_fast` / `pop_qual_fast` 启用，100% 逐位等价、单机联机均生效）：`goods_price_fast`（`0x148b030`/`148b170`/`148a380`/`148a570`）与 `employment_commit_fast`（`jobs` `0xa39bd0`、`support` `0xe79b80`、`dependents` `0xe709e0`、便携 SSE2 `erase_id` `0x95b640`）。
 - **造船队列**。单机、房主和客户端均在每次遍历中去重，复用本次刷新的舰船统计。
 - **军事编队**。单机、房主和客户端均在并行任务结束后统一排序待更新区域。
 - **进房重建**。仅房主在其他玩家加入时复用战斗单位修正计算中的查表工作，减少本地状态重建开销。

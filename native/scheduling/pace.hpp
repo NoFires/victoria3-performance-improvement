@@ -181,6 +181,15 @@ constexpr bool is_voluntary_yield_site(uintptr_t rva) noexcept {
     }
 }
 
+// Idea adapted from MIT-licensed Victoria 3 frame-limiter spin-yield (10 MHz QPC -> ns).
+constexpr bool should_frame_pacer_yield(uint32_t call_index) noexcept {
+    return (call_index & 0xFFu) == 0u;
+}
+
+constexpr int64_t qpc_10mhz_to_ns(int64_t qpc) noexcept {
+    return qpc * 100LL;
+}
+
 uint64_t command_epoch() noexcept;
 unsigned long long fast_skip_count() noexcept;
 bool is_past_startup_grace() noexcept;

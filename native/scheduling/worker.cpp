@@ -14,10 +14,53 @@
 namespace {
 v3::CpuSets cpus;
 
+// Idea adapted from MIT-licensed Victoria 3 scheduler optimization (runtime-only, no affinity mask changes).
+struct PowerThrottlingState {
+    ULONG Version;
+    ULONG ControlMask;
+    ULONG StateMask;
+};
+constexpr ULONG kPowerThrottlingCurrentVersion = 1;
+constexpr ULONG kPowerThrottlingExecutionSpeed = 0x1;
+constexpr int kProcessPowerThrottling = 4;
+constexpr int kThreadPowerThrottling = 3;
+using SetProcessInfoFn = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+using SetThreadInfoFn = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+
+bool process_ecoqos_attempted = false;
+
+void disable_process_power_throttling() noexcept {
+    if (process_ecoqos_attempted) return;
+    process_ecoqos_attempted = true;
+    const HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (!k32) return;
+    const auto fn = reinterpret_cast<SetProcessInfoFn>(
+        reinterpret_cast<void*>(GetProcAddress(k32, "SetProcessInformation")));
+    if (!fn) return;
+    PowerThrottlingState state{kPowerThrottlingCurrentVersion,
+                               kPowerThrottlingExecutionSpeed,
+                               0u};
+    fn(GetCurrentProcess(), kProcessPowerThrottling, &state, sizeof(state));
+}
+
+void disable_thread_power_throttling(HANDLE thread) noexcept {
+    static const SetThreadInfoFn fn = []() noexcept -> SetThreadInfoFn {
+        const HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        if (!k32) return nullptr;
+        return reinterpret_cast<SetThreadInfoFn>(
+            reinterpret_cast<void*>(GetProcAddress(k32, "SetThreadInformation")));
+    }();
+    if (!fn || !thread) return;
+    PowerThrottlingState state{kPowerThrottlingCurrentVersion,
+                               kPowerThrottlingExecutionSpeed,
+                               0u};
+    fn(thread, kThreadPowerThrottling, &state, sizeof(state));
+}
+
 struct Thread {
     HANDLE handle = nullptr;
     ULONG64 last = 0, delta = 0;
-    bool sampled = false, hinted = false;
+    bool sampled = false, hinted = false, ecoqos_cleared = false;
     PROCESSOR_NUMBER original{}, current{};
 
     void restore() {
@@ -38,6 +81,10 @@ struct Thread {
                 return false;
             current = target;
             hinted = true;
+        }
+        if (!ecoqos_cleared) {
+            ecoqos_cleared = true;
+            disable_thread_power_throttling(handle);
         }
         core->taken = true;
         return true;
@@ -80,6 +127,7 @@ extern "C" __declspec(dllexport) void __stdcall V3ScheduleStop() {
 }
 
 extern "C" __declspec(dllexport) unsigned __stdcall V3ScheduleSample() try {
+    disable_process_power_throttling();
     if (!cpus.refresh()) {
         V3ScheduleStop();
         return 0;

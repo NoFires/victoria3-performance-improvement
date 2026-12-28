@@ -286,5 +286,19 @@ int main() {
         assert(!wt.update_and_ready(true, true, false, -2147483648));
         assert(wt.update_and_ready(true, true, false, 100));
     }
-    std::puts("PASS pace guards, lock gate, yield sites, input wrap-around, wait scheduling, post-render stamp, adaptive pace, and startup warmup");
+
+    // Frame-limiter spin-yield cadence (1 yield per 256 calls) and 10 MHz QPC -> ns conversion
+    {
+        unsigned yields = 0;
+        for (uint32_t i = 1; i <= 1024; ++i) {
+            if (should_frame_pacer_yield(i)) {
+                assert(i % 256u == 0u);
+                ++yields;
+            }
+        }
+        assert(yields == 4u);
+        assert(qpc_10mhz_to_ns(0) == 0LL);
+        assert(qpc_10mhz_to_ns(123456789LL) == 12345678900LL);
+    }
+    std::puts("PASS pace guards, lock gate, yield sites, input wrap-around, wait scheduling, post-render stamp, adaptive pace, startup warmup, and frame-pacer yield");
 }

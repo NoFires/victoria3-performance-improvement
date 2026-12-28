@@ -951,6 +951,88 @@ class MPTests(unittest.TestCase):
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             run.parse(['client', '--mode', '0', '--display-mode', 'invalid'])
 
+    def test_hybrid_taskthreads_and_frame_options(self):
+        self.assertEqual(run.recommended_hybrid_taskthreads(6, 8), 12)
+        self.assertEqual(run.recommended_hybrid_taskthreads(8, 8), 14)
+        self.assertEqual(run.recommended_hybrid_taskthreads(8, 16), 19)
+        self.assertEqual(run.recommended_hybrid_taskthreads(8, 0), 0)
+        self.assertEqual(run.recommended_hybrid_taskthreads(2, 8), 0)
+
+        with patch.object(run, 'resolve_hybrid_taskthreads', return_value=12):
+            a_hyb = run.parse(['client', '--mode', '0', '--no-shared-shadercache',
+                               '--taskthreads', 'auto', '--vsync', '--fps-cap', '60'])
+        self.assertEqual(a_hyb.taskthreads, 12)
+        self.assertIn('-taskthreads=12', run.command(a_hyb, self.client))
+        meta = run.prepare(a_hyb, self.client)
+        self.assertIs(meta['vsync'], True)
+        self.assertEqual(meta['fps_cap'], '60')
+        cfg = json.loads((self.client / 'pdx_settings.json').read_text(encoding='utf8'))
+        self.assertIs(cfg['Graphics']['vsync'], True)
+        self.assertEqual(cfg['Graphics']['setting_framerate_cap'], '60')
+
+        a_off = run.parse(['client', '--mode', '0', '--no-shared-shadercache',
+                           '--no-vsync', '--fps-cap', 'off'])
+        meta_off = run.prepare(a_off, self.base / 'client_off')
+        self.assertIs(meta_off['vsync'], False)
+        self.assertEqual(meta_off['fps_cap'], 'off')
+        cfg_off = json.loads((self.base / 'client_off' / 'pdx_settings.json').read_text(encoding='utf8'))
+        self.assertIs(cfg_off['Graphics']['vsync'], False)
+        self.assertEqual(cfg_off['Graphics']['setting_framerate_cap'], 'off')
+
+        with patch.object(run, 'resolve_hybrid_taskthreads', return_value=None):
+            a_uni = run.parse(['host', '--room', 'Test', '--new-game', '--mode', '0',
+                               '--no-shared-shadercache', '--taskthreads', 'auto'])
+        self.assertIsNone(a_uni.taskthreads)
+        self.assertFalse(any(s.startswith('-taskthreads=') for s in run.command(a_uni, self.host)))
+        meta_uni = run.prepare(a_uni, self.host)
+        self.assertIsNone(meta_uni['vsync'])
+        self.assertIsNone(meta_uni['fps_cap'])
+        cfg_uni = json.loads((self.host / 'pdx_settings.json').read_text(encoding='utf8'))
+        self.assertNotIn('vsync', cfg_uni['Graphics'])
+        self.assertNotIn('setting_framerate_cap', cfg_uni['Graphics'])
+
+        for bad in (['--taskthreads', '3'], ['--taskthreads', 'bad'],
+                    ['--fps-cap', '0'], ['--fps-cap', '240'], ['--vsync', '--no-vsync']):
+            with self.subTest(bad=bad), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                run.parse(['client', '--mode', '0', *bad])
+
+    def test_parse_and_query_cpu_sets(self):
+        def rec(group, logical, core, eff, flags=0, rec_type=0, size=32):
+            b = bytearray(size)
+            b[0:4] = size.to_bytes(4, 'little')
+            b[4:8] = rec_type.to_bytes(4, 'little')
+            b[12:14] = group.to_bytes(2, 'little')
+            b[14] = logical
+            b[15] = core
+            b[18] = eff
+            b[19] = flags
+            return bytes(b)
+
+        # Synthetic 12700H at idle: 6P x 2HT (eff=1) + 8E (eff=0), 18/20 LPs Parked=1!
+        # Only foreign-allocated (flags=0x2) cores are excluded; parked cores remain counted.
+        chunks = []
+        lp = 0
+        for core in range(6):
+            for _ht in range(2):
+                parked = 0x0 if lp in (4, 6) else 0x1
+                chunks.append(rec(0, lp, core, 1, flags=parked)); lp += 1
+        for core in range(6, 14):
+            chunks.append(rec(0, lp, core, 0, flags=0x1)); lp += 1
+        chunks.append(rec(0, lp, 14, 1, flags=0x2)); lp += 1  # allocated to another process -> excluded
+        # Exact 6P+8E with 18/20 parked -> still returns 12.
+        self.assertEqual(run.parse_cpu_sets_hybrid_taskthreads(b''.join(chunks)), 12)
+        # Adding one core allocated to us (flags=0x6) -> 7P+8E -> min(14, ((7+4)*5-1)//4) = 13.
+        chunks.append(rec(0, lp, 15, 1, flags=0x6))
+        self.assertEqual(run.parse_cpu_sets_hybrid_taskthreads(b''.join(chunks)), 13)
+        # Uniform efficiency class and truncated buffer return None.
+        uniform = b''.join(rec(0, i, i, 0) for i in range(8))
+        self.assertIsNone(run.parse_cpu_sets_hybrid_taskthreads(uniform))
+        self.assertIsNone(run.parse_cpu_sets_hybrid_taskthreads(uniform[:-5]))
+        if os.name == 'nt':
+            raw = run.query_cpu_sets_raw()
+            self.assertIsInstance(raw, bytes)
+            self.assertGreaterEqual(len(raw), 20)
+
 
 if __name__ == '__main__':
     unittest.main()
