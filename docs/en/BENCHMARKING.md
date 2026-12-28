@@ -57,6 +57,27 @@ One A/B pair measures the difference for that pair alone. For an ABBA test, run 
 
 Keep the hardware, graphics backend, mod contents and load order, autosave interval, and worker count fixed. Warm up for the first month, then measure the scenario's window from the first day of the next month. Record elapsed time, game days per second, CPU cycles, and the slowest weekly update. Divide baseline time by tuned time to calculate speedup.
 
+## Diagnose slow ticks and autonomous investment
+
+Close the game and uninstall any previous build with its matching files as described in [Contributing](CONTRIBUTING.md). Follow the local save setup above. This single-player example uses the standard entry. Keep this build to uninstall it before rebuilding for production.
+
+```powershell
+$gameDir = '<Victoria 3>\binaries'
+$save = '<path-to-save.v3>'
+./build.ps1 -WeekTiming
+python -B -m unittest tests.bootstrap tests.test_benchmark_timing tests.test_weekly_tasks tests.test_investment_report
+./deploy.ps1 -GameDir $gameDir
+python -B scripts/benchmark.py tuned --game-dir "$gameDir" --save "$save" --week-timing --investment-timing
+python -B scripts/weekly_tasks.py ".local/<run>" --offset 4 --details
+```
+
+`-WeekTiming` and `-TaskTiming` are mutually exclusive. Before copying inputs, the script checks that both the task and engine modules match the timing option for `tuned`. Omit `--investment-timing` for task profiling alone. Both modes require `tuned --week-timing` and use the scenario's normal 60- or 120-day window. The final command prints a fresh report for the captured directory, including tasks for each six-hour interval.
+
+- In `weekly.json`, `days` breaks each day into four ticks and `hours` groups tasks by time of day. Elapsed time includes outer tasks, unattributed execution and the gap before the next tick. Nested calls are included in their parents.
+- `--offset` counts days from the start modulo seven. By default the report selects the slowest group by **mean full-day duration**, then compares its midnight ticks with the other six groups. Use the same offset across runs.
+- Check `valuation.rows` for candidates, evaluations and estimates per tick. Equal scoring pass counts can hide different workloads. Mode 2 is part of scoring. Concurrent worker times in `estimate_ms` overlap. Use `us_per_estimate` to examine cost per call and keep worker totals separate from wall time.
+- Keep the full run directory locally. Reanalysis verifies file hashes, run evidence and a unique tick alignment within 80 ms. Investment data also requires a −6 game-hour shift and matching mode 2 counts. Recapture incomplete or older traces. Probes add overhead. `compare.py` rejects these diagnostic runs. Use a separate production build and paired benchmarks for speed claims.
+
 ## Isolate an optimization
 
 The standard commands run the default feature set. At startup, `scripts/benchmark.py` clears inherited `V3PERF_*` variables. `Play.exe` also clears experimental settings. Setting `V3PERF_TASK_TEST` in the shell alone has no effect.

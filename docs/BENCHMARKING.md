@@ -60,6 +60,31 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 1.15.3 的一个 120 天单机样本有 267 个任务键。旧表只能记录 256 个，文件头报告 58 次溢出，统计窗口内漏记 38 次。扩至 512 后，原 256 项次数不变，新增 11 项，窗口明细和总计均为 30,853 次。换存档或版本后仍须检查。
 
+## 定位每周慢 Tick 与自治投资开销
+
+当某些日期推进很慢时，先看一天中哪个 Tick 最慢，再检查该时段内各项任务。`-WeekTiming` 是单机诊断构建，与 `-TaskTiming` 互斥。沿用上文自选档准备步骤，退出游戏，按[贡献指南](CONTRIBUTING.md)用匹配的旧构建卸载已有安装。以下示例使用标准入口。构建会覆盖 `dist/`，切回正式版前也要先用本次构建卸载。
+
+```powershell
+$gameDir = '<Victoria 3>\binaries'
+$save = '<path-to-save.v3>'
+./build.ps1 -WeekTiming
+python -B -m unittest tests.bootstrap tests.test_benchmark_timing tests.test_weekly_tasks tests.test_investment_report
+./deploy.ps1 -GameDir $gameDir
+python -B scripts/benchmark.py tuned --game-dir "$gameDir" --save "$save" --week-timing --investment-timing
+```
+
+脚本在复制输入前核对任务模块和引擎模块的周计时标记。两者构建类型不一致，或 `tuned` 的计时选项与安装版本不符时，脚本会中止。只看任务时可省略 `--investment-timing`，减少对工作线程的计时干扰。两种采集都要求 `tuned --week-timing`，沿用默认任务组合及场景的 60 或 120 天窗口。成功后读取脚本打印的 `weekly.json`。如需按指定周期复查，将占位符替换为本轮目录，以下命令向标准输出写入 JSON，不修改原报告。
+
+```powershell
+python -B scripts/weekly_tasks.py ".local/<run>" --offset 4 --details
+```
+
+- `days` 按游戏日期给出 00、06、12、18 时四段耗时。`hours` 按时段汇总任务，`--details` 还会展开 `days[i].hours[j].tasks`。同一个 Tick 的 `span_ms` 由外层任务 `task_ms`、未归属执行时间 `unattributed_exec_ms` 和两次执行之间的 `gap_ms` 组成。嵌套调用只计入外层。间隔可能包含等待、调度及其他工作，不能直接判为 CPU 空闲。
+- 从计时首日算起，每七天一组，`--offset` 取 0 至 6。默认按**全天平均耗时**选出最慢的一组，再用该组的 **00 时**与其余六组的 00 时比较。`tasks[].extra_ms` 是两者的平均耗时差。跨轮核对时固定同一偏移，并检查其他时段，避免漏掉非午夜瓶颈。
+- 自治投资的 `mode2_ms` 已包含在 `score_ms` 内。`valuation.rows` 按相同的 Tick 顺序列出评分批次、候选、评估、估价和工作线程数。即使 `passes` 相同，`estimates` 也可能相差数倍。结合 `us_per_estimate` 区分工作量增加和单次变慢。`estimate_ms` 累计多个线程的耗时，可能超过推进线程的实际耗时，不能与之相加或相减。
+- 离线复查需要保留本机完整归档。脚本会复核运行记录和文件哈希，用原生计数器对齐日志中的 Tick 边界。对齐不唯一、时差或漂移超过 80 毫秒、记录截断或估价批次与任务次数不符时，停止分析。估价要求 `shift = -6`，即原生入口比日志日期早 6 个游戏小时。旧版实验格式不能混用，遇到问题应重新采集。
+- 这些探针有额外开销。诊断只输出带 `diagnostic_only` 的 `weekly.json`，`compare.py` 会拒绝该轮。要衡量提速，请恢复正式构建，按上文另跑成对基准。对外只分享脱敏汇总。
+
 ## 单项优化实验
 
 普通命令运行默认组合。`scripts/benchmark.py` 启动时清除外部 `V3PERF_*`，`Play.exe` 也会清除实验设置。只在终端设置 `V3PERF_TASK_TEST` 无法完成单项实验。
