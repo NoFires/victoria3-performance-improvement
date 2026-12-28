@@ -21,6 +21,10 @@ $loader = 'plugins\V3PerformanceLoader.dll'
 $plugins = Join-Path $bin 'plugins'
 $version = Join-Path $bin 'version.dll'
 $core = Join-Path $bin 'V3Performance'
+if ((Test-Path -LiteralPath (Join-Path $bin 'version_orig.dll')) -or
+    (Test-Path -LiteralPath (Join-Path $core '.chain-install'))) {
+    throw 'Existing version chain. Use its matching uninstaller before changing entries.'
+}
 if (Get-Process -Name victoria3 -ErrorAction SilentlyContinue) { throw 'Victoria 3 is still running.' }
 if ($Plugin) {
     $release = Join-Path $PSScriptRoot 'dist-plugin'
