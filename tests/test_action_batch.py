@@ -41,6 +41,16 @@ class ActionExperiment(unittest.TestCase):
             compare.conditions(dict(custom_save=True, profile='tuned', ai_schedule='verify',
                                     action_counters=data))
 
+    def test_action_only_excludes_regional_work(self):
+        for mode in ('cpu', 'verify'):
+            data = self.data.copy()
+            if mode == 'verify':
+                data.update(mode=5, applied=0, navy_applied=0, checked=399, navy_checked=299)
+            rec = self.record(data)
+            rec.add('[region_batch] rounds=1')
+            with self.assertRaisesRegex(ValueError, 'Unexpected regional filter'):
+                action_batch.evidence([rec], mode)
+
     def test_region_evidence(self):
         values = dict.fromkeys(action_batch.REGION_FIELDS, 0)
         values.update(rounds=185, work=185, claims=30, ranks=40, subjects=5,
@@ -56,6 +66,12 @@ class ActionExperiment(unittest.TestCase):
             rec.add('[region_batch] ' + ' '.join(f'{k}={v}' for k, v in row.items()))
             result = action_batch.evidence(iter([rec]), mode)
             self.assertEqual(result, dict(data, region=row))
+            marked = dict(row, expired=2, rechecks=3)
+            action_batch.validate(dict(data, region=marked), mode)
+            for key, bad in [('changed', 1), ('rechecks', 1), ('expired', True),
+                             ('expired', -1), ('expired', 4), ('mismatch', 1)]:
+                with self.subTest(mode=mode, key=key), self.assertRaises(ValueError):
+                    action_batch.validate(dict(data, region={**marked, key: bad}), mode)
             with self.assertRaises(ValueError):
                 action_batch.evidence([self.record(data)], mode)
             for key, bad in [('work', 0), ('changed', 1), ('unknown', 1), ('calls', 4),

@@ -60,14 +60,18 @@ def evidence(records, mode):
     counters = _read(records, '[action_batch]')
     if MODES.get(mode, 0) & REGION:
         counters['region'] = _read(records, '[region_batch]')
+    elif any(line.startswith('[region_batch] ') for line in records[0]):
+        raise ValueError('Unexpected regional filter in an action-only run')
     validate(counters, mode)
     return counters
 
 
 def _validate_region(row, verify):
-    if (not isinstance(row, dict) or set(row) != REGION_FIELDS
+    # Older sessions counted every invalidation as a failed check.
+    if (not isinstance(row, dict) or set(row) not in (REGION_FIELDS, REGION_FIELDS | {'expired'})
             or any(type(v) is not int or v < 0 for v in row.values())
             or any(row[k] for k in ('changed', 'unknown', 'mismatch'))
+            or row.get('expired', 0) > min(row['rounds'], row['rechecks'])
             or not 0 < row['work'] <= row['rounds']
             or not row['claims'] or not row['ranks']):
         raise ValueError('Unverified region snapshot')

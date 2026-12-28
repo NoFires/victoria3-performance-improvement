@@ -12,6 +12,36 @@ using Bits=std::uint64_t;
 constexpr unsigned pool_limit=4096;
 constexpr unsigned no_row=capacity;
 
+// A mutation marker requests a comparison only if the masks are used again.
+// A changed, marked snapshot expires for this pass. An unmarked change
+// could have affected earlier decisions and must fail the exit audit.
+enum class Check { unchanged, expired, failed };
+
+struct SnapshotState {
+    bool dirty{}, invalid{};
+
+    template<class Gather, class Same>
+    Check before_reuse(Gather gather, Same same) noexcept {
+        if (invalid) return Check::expired;
+        if (!dirty) return Check::unchanged;
+        if (!gather()) {
+            invalid=true;
+            return Check::failed;
+        }
+        if (!same()) {
+            invalid=true;
+            return Check::expired;
+        }
+        dirty=false;
+        return Check::unchanged;
+    }
+
+    template<class Audit>
+    bool exit_ok(Audit audit) const noexcept {
+        return invalid || dirty || audit();
+    }
+};
+
 // Rebuilt once per snapshot. Index zero is a valid region, not an empty slot.
 struct RegionIndex {
     struct Entry { std::uintptr_t key{}; unsigned row{}; };

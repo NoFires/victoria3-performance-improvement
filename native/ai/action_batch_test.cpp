@@ -10,7 +10,40 @@
 
 using namespace v3::action_batch;
 
+static void test_snapshot_lifetime() {
+    using region::Check;
+    region::SnapshotState state;
+    unsigned reads=0;
+    const auto gather=[&] { ++reads; return true; };
+    const auto different=[] { return false; };
+    const auto same=[] { return true; };
+    assert(state.before_reuse(gather,same)==Check::unchanged && !reads);
+    // Last action after the last lookup: no stale read and no exit failure.
+    state.dirty=true;
+    assert(state.exit_ok([&] { ++reads; return false; }) && !reads);
+    state={};
+    assert(!state.exit_ok(different));
+    assert(state.exit_ok(same));
+    // A successful recheck must re-arm the strict exit audit.
+    state.dirty=true;
+    assert(state.before_reuse(gather,same)==Check::unchanged && reads==1);
+    assert(!state.dirty && !state.invalid && !state.exit_ok(different));
+    state.dirty=true;
+    assert(state.before_reuse(gather,different)==Check::expired && reads==2);
+    assert(state.invalid && state.exit_ok(different));
+    assert(state.before_reuse(gather,same)==Check::expired && reads==2);
+    // Re-entry and a failed read also stop reuse. The next pass starts clean.
+    state={};
+    state.dirty=true;
+    assert(state.before_reuse(different,same)==Check::failed && state.invalid);
+    state={};
+    assert(state.before_reuse(gather,same)==Check::unchanged && reads==2);
+    state.invalid=true;
+    assert(state.exit_ok(different));
+}
+
 int main() {
+    test_snapshot_lifetime();
     static_assert(ordinary[0x34]==100 && ordinary[0x37]==30);
     assert(eligible(0,0x165be55,false,1) && eligible(0,0x165c565,false,2));
     assert(!eligible(1,0x165be55,false,1) && !eligible(2,0x165c565,false,2));

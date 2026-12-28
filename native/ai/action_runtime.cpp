@@ -141,7 +141,9 @@ Snapshot current, audit;
 std::atomic_flag owner=ATOMIC_FLAG_INIT;
 std::atomic<unsigned long long> serial{};
 thread_local unsigned long long generation{}, ticket{};
-thread_local bool scope{}, inside{}, dirty{}, invalid{};
+thread_local bool scope{}, inside{};
+thread_local SnapshotState snapshot{};
+Count expired{};
 Count rounds{}, work{}, elapsed{}, changed{}, fallback{}, claims{}, ranks{}, tests{}, passed{}, wrong{}, rechecks{};
 Count considered{}, subjects{}, unknown{}, gather_ticks{}, recheck_ticks{}, final_ticks{};
 using Ticks=unsigned long long;
@@ -171,7 +173,7 @@ bool known(P objective, unsigned kind, unsigned stance) noexcept {
 }
 
 bool safe() noexcept {
-    return !invalid && !role() && access() && !error.load(std::memory_order_relaxed) &&
+    return !snapshot.invalid && !role() && access() && !error.load(std::memory_order_relaxed) &&
         ticket==serial.load(std::memory_order_acquire) && generation==session_reset::generation();
 }
 
@@ -197,12 +199,14 @@ void WINAPI on_post(P task,P args) {
     } release;
     ticket=++serial;
     generation=session_reset::generation();
-    dirty=invalid=false;
+    snapshot={};
     scope=submit();
     if (scope) ++rounds;
     else ++fallback;
     post(task,args);
-    if (scope && safe() && (!timed_gather(audit,final_ticks) || !current.same(audit))) {
+    if (scope && safe() && !snapshot.exit_ok([] {
+            return timed_gather(audit,final_ticks) && current.same(audit);
+        })) {
         ++changed;
         error=-11;
     }
@@ -211,7 +215,7 @@ void WINAPI on_post(P task,P args) {
 void WINAPI on_sync(P ai,P seed) {
     const bool previous=inside;
     inside=scope && !previous && __builtin_return_address(0)==image+0x165d035;
-    if (previous) invalid=true;
+    if (previous) snapshot.invalid=true;
     sync_items(ai,seed);
     inside=previous;
 }
@@ -219,30 +223,30 @@ void WINAPI on_sync(P ai,P seed) {
 // Possible mutations in the three native passes. Any effects force an
 // exact re-read before reusing the precomputed masks, even in the same day.
 void WINAPI on_begin(P ai) {
-    if (scope && (!ai || ai[0x9c])) dirty=true;
+    if (scope && (!ai || ai[0x9c])) snapshot.dirty=true;
     begin_actions(ai);
 }
 template<PairFn* Fn> void WINAPI on_pending(P item,P seed) {
-    if (scope) dirty=true;
+    if (scope) snapshot.dirty=true;
     (*Fn)(item,seed);
-    if (scope) dirty=true;
+    if (scope) snapshot.dirty=true;
 }
 void WINAPI on_effect(P event,P context,P item) {
-    if (scope) dirty=true;
+    if (scope) snapshot.dirty=true;
     apply_effect(event,context,item);
-    if (scope) dirty=true;
+    if (scope) snapshot.dirty=true;
 }
 
 Decision reject_region(P country,P region,unsigned kind) noexcept {
     if (kind<2 || kind>4) return Decision::native;
-    if (dirty) {
+    const auto check=snapshot.before_reuse([] {
         ++rechecks;
-        if (!timed_gather(audit,recheck_ticks) || !current.same(audit)) {
-            ++changed;
-            invalid=true;
-            return Decision::native;
-        }
-        dirty=false;
+        return timed_gather(audit,recheck_ticks);
+    }, [] { return current.same(audit); });
+    if (check!=Check::unchanged) {
+        if (check==Check::expired) ++expired;
+        else ++changed;
+        return Decision::native;
     }
     const unsigned handle=read<unsigned>(country,0x18);
     const unsigned id=handle&0xffffff;
@@ -324,10 +328,10 @@ std::size_t summary(char* buf,std::size_t cap) noexcept {
         "[region_batch] rounds=%llu work=%llu us=%llu changed=%llu fallback=%llu "
         "claims=%llu ranks=%llu checked=%llu applied=%llu mismatch=%llu rechecks=%llu "
         "calls=%llu subjects=%llu unknown=%llu gather_us=%llu recheck_us=%llu "
-        "final_us=%llu\n",rounds.load(),work.load(),us(elapsed),changed.load(),
+        "final_us=%llu expired=%llu\n",rounds.load(),work.load(),us(elapsed),changed.load(),
         fallback.load(),claims.load(),ranks.load(),tests.load(),passed.load(),wrong.load(),
         rechecks.load(),considered.load(),subjects.load(),unknown.load(),
-        us(gather_ticks),us(recheck_ticks),us(final_ticks));
+        us(gather_ticks),us(recheck_ticks),us(final_ticks),expired.load());
     return n>0 && std::size_t(n)<cap ? std::size_t(n) : 0;
 }
 } // namespace v3::action_batch::region
