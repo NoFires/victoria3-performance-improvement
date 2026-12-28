@@ -47,6 +47,9 @@ namespace v3::pop_fast {
 bool prepare(unsigned char*, uint64_t);
 void stats(unsigned long long*);
 }
+namespace v3::employment_commit_fast {
+bool prepare(unsigned char*, bool);
+}
 namespace v3::migration {
 bool prepare(unsigned char*, uint64_t, bool);
 void activate_lookup();
@@ -102,6 +105,9 @@ unsigned long long schedule_changes() noexcept;
 void sparse_stats(unsigned long long*) noexcept;
 void incremental_stats(unsigned long long*) noexcept;
 #endif
+}
+namespace v3::goods_price_fast {
+bool prepare(unsigned char*, bool);
 }
 namespace v3::supply_astar_fast {
 #ifdef V3_PROFILE
@@ -317,6 +323,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     if (!failed_module && !v3::ai::prepare(image, mode, record)) failed_module = "prepare_ai";
     if (!failed_module && !v3::astar_fast::prepare(image, mode)) failed_module = "prepare_astar_fast";
     if (!failed_module && !v3::pop_fast::prepare(image, mode)) failed_module = "prepare_pop_fast";
+    if (!failed_module && !v3::employment_commit_fast::prepare(image, (mode & feature::pop_qual_fast) != 0))
+        failed_module = "prepare_employment_commit_fast";
     if (!failed_module && (mode & (feature::migration | feature::copy_slots | feature::migration_direct_lookup)) &&
         !v3::migration::prepare(image, mode, record)) failed_module = "prepare_migration";
     if (!failed_module && !v3::migration_commit::prepare(image, (mode & feature::migration_commit_fast) != 0))
@@ -333,6 +341,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_cnpm_fast";
     if (!failed_module && !v3::market_delta_fast::prepare(image, (mode & feature::market_delta_fast) != 0))
         failed_module = "prepare_market_delta_fast";
+    if (!failed_module && !v3::goods_price_fast::prepare(image, (mode & feature::market_delta_fast) != 0))
+        failed_module = "prepare_goods_price_fast";
     if (!failed_module && ((mode & feature::supply_astar_fast)
 #ifdef V3_PROFILE
                            || v3::mp_unlock::probe_enabled()

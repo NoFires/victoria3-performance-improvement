@@ -67,7 +67,7 @@ The filename alone tells you nothing about plugin support. Check the component's
 
 ### Standard package
 
-1. Get the standard ZIP (for example, `V3Performance-v0.4.3-win64-v3-1.15.3.zip`) and `SHA256SUMS.txt` from the [same release](https://github.com/NoFires/victoria3-performance-improvement/releases). [Verify the ZIP](docs/en/TROUBLESHOOTING.md#verify-the-download-and-installation).
+1. Get the standard ZIP (for example, `V3Performance-v0.4.4-win64-v3-1.15.3.zip`) and `SHA256SUMS.txt` from the [same release](https://github.com/NoFires/victoria3-performance-improvement/releases). [Verify the ZIP](docs/en/TROUBLESHOOTING.md#verify-the-download-and-installation).
 2. Extract the ZIP outside the game folder. Copy `version.dll` and the entire `V3Performance` folder into `binaries`. Cancel if prompted to merge folders or replace files.
 3. Check the layout below and skip to [launch and verification](#launch-and-verification). The archive contains six files. The game already supplies `victoria3.exe`.
 
@@ -85,12 +85,11 @@ Victoria 3\binaries\
 
 ### Chain forwarding
 
-If `binaries` already holds a trusted third-party `version.dll` that tolerates renaming and delayed initialization, **no second archive or installer is needed**. Close the game and back up the original file and settings outside the game folder:
+If `binaries\` already holds a trusted third-party `version.dll` that tolerates renaming and delayed initialization, **no second archive or installer is needed**. Close the game and back up the original file and settings outside the game folder:
 
-1. Rename the third-party `version.dll` to **`version_orig.dll`** inside `binaries\`.
-   - To use another filename (such as `custom_third.dll`), write that single `.dll` filename into `binaries\V3Performance\chain_dll.txt` (UTF-8, blank lines and `#` comments allowed, no path separators or `..`, and not matching any project DLL or `steam_api64.dll`).
-2. Copy `version.dll` and the entire `V3Performance` folder from the [standard package](#standard-package) into `binaries\`. Source deployments can also run `./deploy.ps1 -GameDir $gameDir -ChainName version_orig.dll` (or a custom filename).
-3. Forwarding still runs on direct Steam launches and on game-update days; `V3Performance.dll` still verifies `1.15.3` strictly and refuses to activate incompatible optimizations.
+1. **Simplest setup (recommended):** Rename the existing third-party `version.dll` in `binaries\` to **`version_orig.dll`**, then extract the single standard ZIP (copying this package's `version.dll` and `V3Performance\` folder). No installer or extra configuration is required (source deployments can also use `./deploy.ps1 -GameDir $gameDir -ChainName version_orig.dll`).
+2. **Custom filename:** If you prefer another name (or `version_orig.dll` is already taken), write one line containing the renamed `.dll` filename (for example, `my_loader.dll`) into `binaries\V3Performance\chain_dll.txt` (UTF-8; blank lines and `#` comments are ignored; path separators, `..`, project DLL names, and `steam_api64.dll` are rejected).
+3. **Direct launches, updates, and plugin option:** Even when launching vanilla directly from Steam without `Play.exe`—or on a future game update day—our `version.dll` continues forwarding the renamed partner DLL (`V3Performance.dll` still enforces `1.15.3` strictly and refuses to activate incompatible optimizations). If your loader natively supports a `plugins\` folder, you can still build `-Plugin` from source (`plugins\V3PerformanceLoader.dll`).
 
 ### Plugin
 
@@ -146,7 +145,7 @@ After the first four game days, idle single-player Speed 5 normally renders ever
 
 **What about mods and multiplayer?**
 
-Tests include Industry & Wealth, Victorian Century and Cold War Project. Mods that change the executable may fail validation. We recommend the same `v0.4.3` package, game version and mod load order for the host and all clients. Existing single-player restrictions still apply. In an [earlier VC 1878 multiplayer test](docs/RESULTS.md#双机进房与首周推进), sync check 264 found differences in seven categories including Pops, even though military formation records matched at that point. Desyncs remain possible.
+Tests include Industry & Wealth, Victorian Century and Cold War Project. Mods that change the executable may fail validation. We recommend the same `v0.4.4` package, game version and mod load order for the host and all clients. Fifteen deterministic and local rendering optimizations now run for `role <= 2` (single-player, client, and host), while `migration_direct_lookup` remains single-player only. The latest [VC 1878 8.5-minute run](docs/RESULTS.md#统一-role--2-双机验证full----mp-unlock-96) recorded `1,038/1,038` clean checks before exit (`1,295/1,295` before `WM_CLOSE`).
 
 **Why is memory use similar?**
 
@@ -154,8 +153,10 @@ DX11 driver allocations, terrain and loading buffers still account for much of t
 
 ## Optimizations
 
-There is one `v0.4.3` release package. Run `Play.exe` as usual. The [original mask](native/scheduling/features.hpp) still selects **27 features**. Three additional optimizations activate automatically according to your role.
+There is one `v0.4.4` release package with built-in chain forwarding. Run `Play.exe` as usual. The [original mask](native/scheduling/features.hpp) still selects **27 features**, alongside automatic role-based optimizations and `v0.4.4` hybrid-core, economy, and employment improvements:
 
+- **Hybrid-core and laptop pacing.** Disables Win11 EcoQoS throttling, retains parked cores during topology discovery, appends a recommended `-taskthreads` automatically on hybrid P+E CPUs without altering pure Steam launches or homogeneous CPUs, and yields periodically inside the frame-limiter spin site (`0x0682060`).
+- **Stateless economy and employment fast paths** (bit-exact, enabled with `market_delta_fast` / `pop_qual_fast` for `role <= 2`): `goods_price_fast` (`0x148b030`, `0x148b170`, `0x148a380`, `0x148a570`) and `employment_commit_fast` (`jobs` `0xa39bd0`, `support` `0xe79b80`, `dependents` `0xe709e0`, portable SSE2 `erase_id` `0x95b640`).
 - **Ship queues.** Single-player games, hosts and clients deduplicate entries per traversal and reuse ship statistics within each refresh.
 - **Military formations.** Single-player games, hosts and clients sort pending regions after parallel tasks finish.
 - **Join state rebuild.** Only the host reuses lookup work for combat unit modifiers when rebuilding local state as a player joins.

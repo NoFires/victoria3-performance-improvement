@@ -35,6 +35,8 @@ ObjectFn orig_graphics = nullptr;
 BeginFn orig_yield_ctor = nullptr;
 using VoidFn = void (WINAPI*)();
 VoidFn orig_render_if_needed = nullptr;
+using SteadyNowFn = int64_t* (WINAPI*)(int64_t*);
+SteadyNowFn orig_steady_now = nullptr;
 uint64_t active_mode = 0;
 #ifdef V3_PROFILE
 bool probe_yields = false;
@@ -67,6 +69,7 @@ std::atomic<unsigned long long> frames_rendered{};
 std::atomic<unsigned long long> wake_hits{};
 std::atomic<unsigned long long> labels_avoided{};
 std::atomic<unsigned long long> yield_fast_skips{};
+std::atomic<unsigned long long> frame_pacer_yields{};
 std::atomic<bool> past_startup_grace_atomic{false};
 
 struct Label {
@@ -512,6 +515,23 @@ uint64_t command_epoch() noexcept {
     return cmd_epoch.load(std::memory_order_acquire);
 }
 
+// Idea adapted from MIT-licensed Victoria 3 frame-limiter spin-yield (MinHook runtime detour).
+// Verified 1.15.3 0x0682060: returns out_rcx filled with qpc * 100 ns when QPF == 10 MHz.
+int64_t* WINAPI on_steady_now(int64_t* out) {
+    if (out && __builtin_return_address(0) == image + 0x37c0bec) {
+        thread_local uint32_t spin_count = 0;
+        if (should_frame_pacer_yield(++spin_count)) {
+            frame_pacer_yields.fetch_add(1, std::memory_order_relaxed);
+            SwitchToThread();
+        }
+        LARGE_INTEGER q;
+        QueryPerformanceCounter(&q);
+        *out = qpc_10mhz_to_ns(q.QuadPart);
+        return out;
+    }
+    return orig_steady_now(out);
+}
+
 unsigned long long fast_skip_count() noexcept {
     return yield_fast_skips.load(std::memory_order_relaxed);
 }
@@ -575,6 +595,12 @@ bool prepare(unsigned char* base, uint64_t mode) {
                           reinterpret_cast<void**>(&orig_poll)) != MH_OK ||
             MH_CreateHook(base + 0x23dc8b0, reinterpret_cast<void*>(on_graphics),
                           reinterpret_cast<void**>(&orig_graphics)) != MH_OK) return false;
+        if (hz == 10'000'000LL) {
+            if (!matches(base, 0x0682060, "\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x20\x48\x8b\xd9\xe8\x62\xe7\xd8\x03\x48\x8b\xf8\xe8\x3e\xe7") ||
+                !matches(base, 0x37c0be7, "\xe8\x74\x14\xec\xfc") ||
+                MH_CreateHook(base + 0x0682060, reinterpret_cast<void*>(on_steady_now),
+                              reinterpret_cast<void**>(&orig_steady_now)) != MH_OK) return false;
+        }
     }
     const bool need_yield_hook =
         (mode & (feature::release_short_label | feature::yield_fast_skip | feature::smart_lock_gate)) != 0;

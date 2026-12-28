@@ -6,6 +6,35 @@
 
 ## [Unreleased]
 
+## [v0.4.4] - 2026-12-29
+
+适用于 Steam Windows x64 的《维多利亚 3》1.15.3。**单份标准发布包已内置链式转发**，不再提供独立链式双包与 DPAPI 安装器。
+
+### 如何兼容其他第三方 `version.dll`
+1. **最简方法（推荐）**：把游戏 `binaries\` 里原有的第三方 `version.dll` 改名为 **`version_orig.dll`**，然后直接解压本单 ZIP（放入本包的 `version.dll` 和 `V3Performance\`），无需安装器或任何额外配置即可共存。
+2. **自定义文件名**：如果不想叫 `version_orig.dll`（或该名已被占），在 `binaries\V3Performance\chain_dll.txt` 里写一行你改后的 `.dll` 文件名（例如 `my_loader.dll`，自动忽略空行与 `#` 注释），即可按自定义名加载。
+3. **直启/更新与插件说明**：即使不走 `Play.exe` 直接从 Steam 启动原版，或未来游戏更新版本，本包的 `version.dll` 仍会继续代为转发改名后的第三方 DLL（`V3Performance.dll` 仍严格校验 `1.15.3`）；若第三方加载器原生支持 `plugins\` 目录，也仍可通过源码构建 `-Plugin`（`plugins\V3PerformanceLoader.dll`）。
+
+### Added
+- **统一单 ZIP 链式转发**：`version.dll` 预解析系统原生全部 17 个导出至内存表（免 `.idata` 硬编码、避免 Loader Lock 死锁、兼容 Wine/Proton），默认查找 `version_orig.dll`，支持 `V3Performance/chain_dll.txt`（UTF-8、可选 BOM、空行与 `#` 注释、安全文件名校验）自定义目标；无链式候选且未激活时零线程零日志返回；原版直启与游戏更新日仍可转发原组件（`V3Performance.dll` 仍严格校验 `1.15.3`）。
+- **混合大小核与笔记本专项优化**（思路参考 MIT 许可的社区性能优化实践，已对照 `1.15.3` 独立复核实现）：
+  - `V3Scheduler.dll` 动态关闭 Win11 EcoQoS（`PowerThrottling`）节流，并兼容 Win11 闲置核心停放（Core Parking），仅排除他进程独占核。
+  - `version.dll` 在激活启动且未显式指定 `-taskthreads` 时，经 `GetCommandLineW` IAT 安全路径零竞态自动追加混合核推荐 `-taskthreads`（纯原版直启零介入；同构 CPU 不修改）。
+  - 帧限器 `0x0682060` 在 `0x37c0bec` 高频自旋等待时每 256 次调用让核（`SwitchToThread()`），降低前台渲染抢核。
+- **经济与就业热路径加速**（零跨调用缓存、零堆分配、100% 逐位等价、单机与联机均适用）：
+  - `goods_price_fast`（随 `market_delta_fast` 启用）：`0x148b030` / `0x148b170` 原地加减（零和无副作用回退原函数）；`0x148a380` / `0x148a570` 消除 `int16 * 100000 / 100000` 往返乘法并用单调游标加速有序 breakdown 查询（含溢出与无序回退）。
+  - `employment_commit_fast`（随 `pop_qual_fast` 启用）：`jobs` `0xa39bd0` 内联人口查表并融合首遍求和、`support` `0xe79b80` 空表快退与单遍 Robin Hood 探测、`dependents` `0xe709e0` 消除往返定点数乘法（含符号与溢出守卫）、`erase_id` `0x95b640` 便携 SSE2 扫描与保序 `memmove`。
+- **联机评测工具增强**：`scripts/mp_run.py` 新增共享 `shadercache`（NTFS 目录联结免冷启重编，可用 `--no-shared-shadercache` 关闭）、默认 `borderless_fullscreen` 的 `--display-mode`、`--taskthreads auto` 以及 `--fps-cap` / `--vsync` / `--no-vsync`；`FULL` 模式支持搭配 `--mp-unlock 96`，`scripts/mp_compare.py` 同步支持解析。
+
+### Changed
+- **统一单机与联机确定性加速（`role <= 2`）**：15 项确定性与本地渲染优化（`cnpm_fast`、`migration_commit`、`migration` 复制路径、`pop_fast`、`pop_set_fast`、`parallel`、`military_cache`、`diorama_opt`、`marker_diff`、`state_trades_fast`、`queue_eval_fast`、`market_delta_fast`、`astar_fast`、`fast_paths`、`supply_astar_fast`）全部对单机/客机/房主生效，仅拒绝 `role > 2`；`migration_direct_lookup` 维持仅单机启用以对齐联机与换代安全不变量。
+- **VC 1878 8.5 分钟合并长跑验证**：异构双机（8C/16T 房主 + 14C/20T 笔记本客机，`taskthreads=12` + `fps_cap=60` + EcoQoS 关闭 + Wave 2）下，客机 `50.25d` 由 `198.67 s` 降至 **`114.94 s`**（**`1.73×`**），`151.75d` 由 `471.84 s` 降至 **`315.91 s`**（**`1.49×`**），`260d` 稳在 `0.469 d/s`；州贸易 `5c762b0` **`2.20×`**（CPU **`-60.7%`**），就业 `5c76310` **`1.66×`**；房主 `50.25d` 降至 **`66.58 s`**；退出前净快照 **`checks=1,038/1,038`**（`WM_CLOSE` 前 `1,295/1,295`）、逐刻 **`1,616/1,616`**、三块人口见证 **`78/78`** 全零差异。详见 [实测结果](RESULTS.md)。
+
+### Fixed
+- **修复热加入、重同步与并行重试 4 处边界问题**：完善 `session_reset` 重同步待决状态清理、`join_deflate` 首局放行与 `travel_view` 独立容量维护、`cnpm_fast` 每批 `job_.retry` 清零，并收敛 `updateai_phases::selected()` 仅在无冲突的 4 位 `paired` 模式下启用（消除 `-TaskTiming FULL` 下 `0x165c4c0`/`0x16e1e40`/`0x237d440` 重复挂钩）。
+- **修复 Win11 核心停放（Core Parking）误判**：`scripts/mp_run.py` 与 `V3Scheduler.dll` 不再排除闲置停放核（`Parked=1`），12700H 真机 `--taskthreads auto` 正确解析为 `12`。
+- **`state_trades_fast` / `queue_eval_fast` 会话安全加固**：`ScopeState` 绑定角色并在跨角色切换时毒化缓存；`queue_eval_fast` 入口新增 `session_reset::changed` 换代递增全部 5 个 epoch。
+
 ## [v0.4.3] - 2026-12-27
 
 适用于 Steam Windows x64 的《维多利亚 3》1.15.3。本次更新沿用 v0.4.3 版本号。之前下载过 v0.4.3 的玩家请重新下载，退出游戏后再替换文件。如果已有其他工具提供的 `version.dll`，请勿直接覆盖，参阅[安装指南](../README.md#安装与使用)。

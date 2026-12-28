@@ -34,6 +34,88 @@ DLLS = ('V3Performance.dll', 'V3Memory.dll', 'V3Scheduler.dll', 'V3TaskQueue.dll
 WORKERS = re.compile(rb'(?m)^\[\d\d:\d\d:\d\d\]\[[\w.]+:\d+\]: Spawning (\d+) (normal|below normal) worker threads\r?$')
 
 
+def recommended_hybrid_taskthreads(phys_p, phys_e):
+    """Match native/scheduling/topology.hpp hybrid P+E core sizing (0 = keep default)."""
+    if phys_p < 4 or phys_e < 4:
+        return 0
+    return min(phys_p + phys_e - 1, ((phys_p + phys_e // 2) * 5 - 1) // 4)
+
+
+def parse_cpu_sets_hybrid_taskthreads(raw):
+    """Parse SYSTEM_CPU_SET_INFORMATION bytes into a hybrid P+E taskthreads recommendation."""
+    if not raw:
+        return None
+    cores = {}
+    offset = 0
+    while offset + 8 <= len(raw):
+        rec_size = int.from_bytes(raw[offset:offset + 4], 'little')
+        rec_type = int.from_bytes(raw[offset + 4:offset + 8], 'little')
+        if rec_size < 8 or offset + rec_size > len(raw):
+            return None
+        if rec_type == 0 and rec_size >= 20:
+            group = int.from_bytes(raw[offset + 12:offset + 14], 'little')
+            core_idx = raw[offset + 15]
+            eff = raw[offset + 18]
+            flags = raw[offset + 19]
+            # Do not exclude Parked (flags & 0x1): Win11 parks idle cores dynamically and wakes them under load.
+            allocated = bool(flags & 0x2)
+            allocated_to_me = bool(flags & 0x4)
+            if not allocated or allocated_to_me:
+                key = (group, core_idx)
+                prev = cores.get(key)
+                if prev is None or eff > prev:
+                    cores[key] = eff
+        offset += rec_size
+    if len(set(cores.values())) < 2:
+        return None
+    top = max(cores.values())
+    phys_p = sum(1 for eff in cores.values() if eff == top)
+    phys_e = sum(1 for eff in cores.values() if eff < top)
+    rec = recommended_hybrid_taskthreads(phys_p, phys_e)
+    return rec or None
+
+
+def query_cpu_sets_raw():
+    """Query SYSTEM_CPU_SET_INFORMATION bytes for the current process on Windows."""
+    if os.name != 'nt':
+        return None
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    get_cpu_sets = getattr(k32, 'GetSystemCpuSetInformation', None)
+    if get_cpu_sets is None:
+        return None
+    k32.GetCurrentProcess.argtypes = []
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    get_cpu_sets.argtypes = [ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG),
+                             wintypes.HANDLE, wintypes.ULONG]
+    get_cpu_sets.restype = wintypes.BOOL
+    proc = k32.GetCurrentProcess()
+    size = wintypes.ULONG(0)
+    get_cpu_sets(None, 0, ctypes.byref(size), proc, 0)
+    if not size.value:
+        return None
+    buf = ctypes.create_string_buffer(size.value)
+    if not get_cpu_sets(buf, size.value, ctypes.byref(size), proc, 0):
+        return None
+    return buf.raw[:size.value]
+
+
+def resolve_hybrid_taskthreads():
+    """Return recommended worker count on hybrid P+E CPUs, or None to keep game default."""
+    return parse_cpu_sets_hybrid_taskthreads(query_cpu_sets_raw())
+
+
+def parse_taskthreads(raw):
+    if raw == 'auto':
+        return 'auto'
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError('expected "auto" or integer >= 4') from exc
+    if not 4 <= val <= 2147483647:
+        raise argparse.ArgumentTypeError('explicit taskthreads must be at least 4')
+    return val
+
+
 def parse(argv=None):
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument('role', choices=('host', 'client'))
@@ -48,7 +130,15 @@ def parse(argv=None):
     room.add_argument('--manual-client', action='store_true', help='Allow a visible client for manual joining')
     p.add_argument('--delay', type=int, help='Host auto-start delay in seconds (default 120)')
     p.add_argument('--mod', type=Path, action='append', default=[], help='Required mod directory, in load order')
-    p.add_argument('--taskthreads', type=int, help='Native worker basis, omit for the game default')
+    p.add_argument('--taskthreads', type=parse_taskthreads,
+                   help='Native worker basis (integer >= 4 or "auto" for hybrid P+E sizing); omit for game default')
+    vsync = p.add_mutually_exclusive_group()
+    vsync.add_argument('--vsync', action='store_const', const=True, default=None,
+                       help='Set Graphics.vsync=true in pdx_settings.json')
+    vsync.add_argument('--no-vsync', dest='vsync', action='store_const', const=False,
+                       help='Set Graphics.vsync=false in pdx_settings.json')
+    p.add_argument('--fps-cap', choices=('off', '30', '60', '90', '120', '144', '165'),
+                   help='Set verified Graphics.setting_framerate_cap enum in pdx_settings.json')
     p.add_argument('--scheduler', action='store_true', help='Enable the experimental ideal-core hints')
     p.add_argument('--mp-unlock', choices=('32', '64', '96'), help='32 ships, 64 host combat rebuild, 96 both in VC or FULL mode')
     p.add_argument('--formation-trace', action='store_true', help='Record formation diagnostics in this run only')
@@ -100,7 +190,9 @@ def parse(argv=None):
         p.error('--mp-unlock 64 requires mode bits 62 and 63')
     if a.mp_unlock == 96 and a.mode not in (QUEUE_RESET | THREE, FULL):
         p.error('--mp-unlock 96 requires paired VC mode (bits 32, 61, 62, 63) or FULL mode')
-    if a.taskthreads is not None and not 4 <= a.taskthreads <= 2147483647:
+    if a.taskthreads == 'auto':
+        a.taskthreads = resolve_hybrid_taskthreads()
+    elif a.taskthreads is not None and not 4 <= a.taskthreads <= 2147483647:
         p.error('explicit taskthreads must be at least 4')
     return a
 
@@ -220,9 +312,15 @@ def prepare(a, run):
         trace.mkdir()
     shared_shadercache = attach_shadercache(a, run)
     save_json(run / 'content_load.json', content)
+    graphics = {'display_mode': a.display_mode}
+    if a.vsync is not None:
+        graphics['vsync'] = a.vsync
+    if a.fps_cap is not None:
+        graphics['setting_framerate_cap'] = a.fps_cap
     save_json(run / 'pdx_settings.json', {'game': {'autosave': 'never', 'save_on_exit': False},
-                                         'Graphics': {'display_mode': a.display_mode}})
+                                         'Graphics': graphics})
     meta = dict(role=a.role, mode=a.mode, test_scheduler=int(a.scheduler), taskthreads=a.taskthreads, cpus=os.cpu_count(),
+                vsync=a.vsync, fps_cap=a.fps_cap,
                 formation_trace=a.formation_trace, region_order=int(a.region_order), pop_object_trace=a.pop_object_trace,
                 new_game=a.new_game, mp_unlock=a.mp_unlock, check_resync=a.check_resync, pop_witness=a.pop_witness,
                 shared_shadercache=shared_shadercache,
@@ -398,7 +496,7 @@ def main():
     a = parse()
     if not a.start:
         print(json.dumps(dict(preview=True, role=a.role, mode=a.mode, new_game=a.new_game, mods=len(a.mod), delay=a.delay,
-                              taskthreads=a.taskthreads, scheduler=a.scheduler, mp_unlock=a.mp_unlock,
+                              taskthreads=a.taskthreads, vsync=a.vsync, fps_cap=a.fps_cap, scheduler=a.scheduler, mp_unlock=a.mp_unlock,
                               formation_trace=a.formation_trace, region_order=a.region_order,
                               pop_object_trace=a.pop_object_trace, pop_witness=a.pop_witness, check_resync=a.check_resync)))
         return
