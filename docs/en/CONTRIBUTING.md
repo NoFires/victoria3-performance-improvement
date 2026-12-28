@@ -28,7 +28,9 @@
 
 Use Windows x64, PowerShell, MSYS2 UCRT64 with GCC 13+ (C++20) and Python 3.11+ (CI uses 3.12). The build searches `-Toolchain`, `V3_TOOLCHAIN`, `.local/toolchain.txt`, `PATH` and the default UCRT64 folder, in that order.
 
-**Upgrading or uninstalling?** Close the game first. Before rebuilding, set `$gameDir` to the installed binaries directory and run `./deploy.ps1 -GameDir $gameDir -Uninstall` with the matching old `dist`. The script verifies hashes and moves files to a local backup. Check for leftover logs and back them up. Installation refuses to overwrite an existing `version.dll` or `V3Performance` directory.
+**Install only one project entry.** Close the game and launcher before deployment. For the [plugin](#optional-plugin-entry-for-an-existing-third-party-versiondll) or [chain](#experimental-chain-entry) entry, stop before the standard deployment command and use the matching instructions below.
+
+**Upgrading or uninstalling the standard entry?** Before rebuilding, set `$gameDir` to the installed binaries directory and run `./deploy.ps1 -GameDir $gameDir -Uninstall` with the matching old `dist`. The script verifies hashes and moves files to a local backup. Check for leftover logs and back them up. Installation refuses to overwrite an existing `version.dll` or `V3Performance` directory.
 
 Run commands from the repository root. `python -B -m unittest` discovers `tests/test_*.py`. To run one module, use a command such as `python -B -m unittest tests.test_mp`. The deployment test uses temporary files. Run `tests/bootstrap.py` separately after each build because it checks the compiled files.
 
@@ -43,7 +45,7 @@ python -B -m unittest
 python -B -m unittest tests.bootstrap
 ./build.ps1
 python -B -m unittest tests.bootstrap
-# Stop here for offline testing. Close the game before deployment.
+# Stop here for offline testing, the plugin entry or the chain entry.
 ./deploy.ps1 -GameDir $gameDir
 ```
 
@@ -59,7 +61,25 @@ Complete the offline checks above, skip the standard deployment command and keep
 ./deploy.ps1 -GameDir $gameDir -Plugin
 ```
 
-Start through `V3Performance\Play.exe` as usual and check this session's log in the [troubleshooting guide](TROUBLESHOOTING.md). Install only one project entry at a time. To upgrade or switch modes, close the game and run `./deploy.ps1 -GameDir $gameDir -Plugin -Uninstall` with the matching old build before rebuilding. The script verifies all hashes before moving the project files. It leaves the third-party `version.dll`, other plugins and logs in place. Back up any remaining logs outside `V3Performance` before reinstalling.
+Start through `V3Performance\Play.exe` as usual and check this session's log in the [troubleshooting guide](TROUBLESHOOTING.md). Install only one project entry at a time. To upgrade or switch modes, close the game and run `./deploy.ps1 -GameDir $gameDir -Plugin -Uninstall` with the matching old build before rebuilding. The script verifies all hashes before moving the project files. It leaves the third-party `version.dll`, other plugins and logs in place. If only logs remain, move them elsewhere and remove the empty `V3Performance` directory before reinstalling. Check unfamiliar files before moving them.
+
+### Experimental chain entry
+
+For Steam Windows x64 1.15.3 single-player, check the [chain guide](../../README-CHAIN.md#english) first. The trusted third-party `version.dll` must tolerate renaming and delayed initialization. Uninstall any previous entry with its own package. If a file such as `dxgi.dll` conflicts, check which package installed it and which plugins depend on it. Leave shared files in place. Complete the production build above in 64-bit PowerShell with UCRT64. **Skip `./deploy.ps1`.** Building and packaging require no access to the player's DLL.
+
+```powershell
+./build_chain.ps1
+./build_chain.ps1 -TestOnly
+python -B -m unittest tests.bootstrap tests.chain tests.test_package_chain
+./tests/test_install_chain.ps1
+python -B scripts/package_chain.py local
+```
+
+- `dist-chain/` shares five byte-identical files with `dist/` and `dist-plugin/`. Both manifests cover only project files. `chain.sha256` must have exactly six lines.
+- `-TestOnly` builds a separate entry restricted to the offline host. Two mock DLLs and separate receipts exercise the same entry, including two delegated APIs, 15 system fallbacks, reentry, concurrency, error codes, changed files, invalid receipts and activation checks. The installer test uses temporary files. Add `-WithJunction` where supported.
+- [Packaging](../../scripts/package_chain.py) enforces a 14-file archive and rejects extra files, obsolete manifests and installation receipts. The example writes `release_out/V3Performance-local-chain-win64-v3-1.15.3.zip`. CI validates the chain files and hashes against the standard build without producing a chain archive. Pull requests publish no archives. Public releases ship only the standard package. Keep local builds, third-party files and receipts out of commits.
+
+For a live test, use an isolated copy. Confirm conflicts stop installation before any files move. Extract the ZIP outside the game, back up the original DLL and record its SHA-256. Run `Install.cmd`, launch `V3Performance\Play.exe` and check [both log records for the same process](ARCHITECTURE.md#experimental-chain-entry). Verify the third-party feature, load a save and exit. Repeat with optimizations disabled. Before upgrading or switching entries, close the game and launcher, run the same package's `Uninstall.cmd` under the installing Windows account and verify the restored DLL's hash. Test different system drives, accounts and third-party DLLs separately.
 
 ## Adding an optimization
 

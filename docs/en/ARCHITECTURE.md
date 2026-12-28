@@ -25,6 +25,17 @@ The build embeds both license texts from the repository in `Play.exe` via `nativ
 
 **Optional plugin entry.** The source build also produces six files in `dist-plugin/`. This layout replaces the project's `version.dll` with `plugins\V3PerformanceLoader.dll` and keeps the same five files in `V3Performance\`. Use the [plugin deployment instructions](CONTRIBUTING.md) only with an existing trusted third-party `version.dll` and a compatible host that loads the plugin early and keeps it loaded until the game exits. Install only one entry. The plugin uses the same activation checks and has no system API forwarders. Verify `bootstrap=plugin_entry` in this session's `session_active` record.
 
+### Experimental chain entry
+
+The [chain package](../../README-CHAIN.md#english) uses a separately built `version.dll` to delegate version queries to one existing DLL. The ordinary plugin depends on a host loading the project. Test each direction independently and install only one project entry. The chain entry never scans plugin directories. Standard and plugin builds omit delegation.
+
+- [Static imports](../../native/bootstrap/chain_system.S) bind all 17 APIs to `\\?\GLOBALROOT\SystemRoot\System32\version.dll` without embedding a drive letter. This covers early queries. Before moving files, the [installer](../../install_chain.ps1) compares this file's SHA-256 with that of the copy in the Windows system directory.
+- Installation requires an existing, user-approved x64 `version.dll` exporting at least one supported API. It becomes `version_orig.dll`. [Current-user DPAPI](../../chain_binding.ps1) protects a local `.chain-install` receipt containing hashes of the manifest, original DLL and new entry. Startup verifies the receipt and both DLLs. Uninstall also verifies the manifest and all project binaries. Use the same account and matching package to uninstall before replacing either DLL. This detects changes but cannot establish initial trust or protect against malicious code running as the same user.
+- The [entry](../../native/bootstrap/version.cpp) pins itself and schedules one worker without waiting. File checks, third-party loading and core startup run outside the project's `DllMain`. The third-party DLL must tolerate deferred initialization and follow [Windows loader restrictions](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain). Components that need the very first call are incompatible.
+- A mismatched game executable uses only system APIs. For a verified game, the worker holds the original file open against writes and deletion, checks its hash and verifies the loaded file's identity before publishing the complete [dispatch table](../../native/bootstrap/version_chain.hpp). Calls during initialization, missing exports and same-thread reentry use Windows APIs. Delegated failures retain the provider's return value and last error without retrying.
+
+After [installation](CONTRIBUTING.md#experimental-chain-entry), find two records from the same launch and PID in `V3Performance\v3perf_error.log`. Look for `stage=version_chain` with `reason=chain_ready` and `stage=runtime` with `reason=session_active`. Export counts show API coverage only. Verify actual third-party behavior, save loading and clean exit separately. Without an activation flag or valid token, the verified third-party DLL should still load while the performance core stays off.
+
 ### 1.1 Standard launch sequence
 
 ```mermaid

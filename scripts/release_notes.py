@@ -23,9 +23,9 @@ def render(tag, archive, repo):
                   lambda m: f"]({urljoin(base + '/docs/', m[1])})", body)
     return f"""[中文安装指南]({base}/README.md#安装与使用) · [English installation guide]({base}/README.en.md#installation)
 
-下载 `{archive}`，使用同一版本的 `SHA256SUMS.txt` 核对压缩包。将 `version.dll` 和 `V3Performance/` 解压到游戏的 `binaries/`，保持 Steam 运行并打开 `V3Performance/Play.exe`。
+**标准版**　先关闭游戏和启动器。若 `binaries/` 中已有 `version.dll`、`version_orig.dll` 或 `V3Performance/`，请先看上方安装指南，勿覆盖或合并。首次安装时，用同一版本的 `SHA256SUMS.txt` 核对 `{archive}`，解压到游戏目录外，再将 `version.dll` 和整个 `V3Performance/` 复制到 `binaries/`。保持 Steam 运行并打开 `V3Performance/Play.exe`。
 
-Verify the ZIP against `SHA256SUMS.txt`. Extract both entries directly into `binaries/` and run `V3Performance/Play.exe` with Steam open.
+**Standard package.** Close the game and launcher. If `binaries/` already contains `version.dll`, `version_orig.dll` or `V3Performance/`, consult the guide above before proceeding. Do not overwrite or merge files. For a fresh install, verify the ZIP against `SHA256SUMS.txt`, extract outside the game folder, then copy `version.dll` and the entire `V3Performance/` folder into `binaries/`. Run `V3Performance/Play.exe` with Steam open.
 
 ## {tag}
 
