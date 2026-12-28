@@ -3,6 +3,7 @@
 
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
 
 namespace {
@@ -151,9 +152,49 @@ void capacity() {
     f.add(16, 0);
     assert(find(f, 16).calls == 3 && f.lost == 1);
 }
+void timeline_bounds() {
+    v3::profiling::TaskTrace trace;
+    Frame frame;
+    frame.begin = 100;
+    frame.end = 200;
+    assert(!trace.enabled() && !trace.reserve(0));
+    assert(frame.record({101, 102, 1}, trace) && !trace.enabled());
+    assert(trace.reserve(2) && !trace.reserve(2));
+    assert(frame.record({103, 110, 1}, trace));
+    assert(frame.record({110, 110, 2}, trace));
+    assert(frame.valid() && find(frame, 1).ticks == 8);
+    assert(!frame.record({111, 112, 2}, trace) && !frame.valid());
+    v3::profiling::TaskTrace overlap;
+    assert(overlap.reserve(3) && overlap.append({101, 110, 1}));
+    assert(!overlap.append({109, 115, 2}));
+    assert(!overlap.append({112, 111, 2}));
+    assert(!overlap.append({111, 115, 0}));
+}
+
+// Feed both native serializers to the offline Python reader in tests.bootstrap.
+bool fixture(bool tasks) {
+    constexpr int n = 60 * 4 + 3;
+    auto frames = std::make_unique<Frame[]>(n);
+    v3::profiling::TaskTrace trace;
+    if (!trace.reserve(n * 2)) return false;
+    for (int i = 0; i < n; ++i) {
+        auto& frame = frames[i];
+        frame.hour = 18 + 6 * i;
+        frame.after = frame.hour + 6;
+        const auto t = frame.begin = 1'000'000 + 200'000 * i;
+        frame.end = t + 50'000;
+        if (!frame.record({t + 100, t + 3100 + i, 0x1af}, trace) ||
+            !frame.record({t + 4000, t + 6000, 0x1af}, trace)) return false;
+    }
+    if (tasks) return trace.write(stdout, 1'000'000);
+    return v3::weekly::write_trace(stdout, 17, 1'000'000, {24, 1464}, frames.get(), n);
+}
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--tasks")) return fixture(true) ? 0 : 1;
+    if (argc == 2 && !std::strcmp(argv[1], "--week")) return fixture(false) ? 0 : 1;
+    timeline_bounds();
     using v3::weekly::read_window;
     v3::weekly::Window window;
     assert(read_window(L"24,2904", window) && window.start == 24 && window.end == 2904);

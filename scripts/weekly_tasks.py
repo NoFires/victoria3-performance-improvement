@@ -122,7 +122,54 @@ def _align(frames, qpf, times, origin):
     return offset, worst
 
 
-def read_week(path, *, pid, start, end, times, origin):
+def _task_timing(path, native, qpf, offset, count):
+    """Match the five-column task timeline to all native frames in integer QPC units."""
+    sequence = 0
+    peaks = {}
+    with Path(path).open(encoding='ascii') as stream:
+        for index, tick in enumerate(native):
+            # The weekly rows determine how many events belong to each frame,
+            # even for zero-duration tasks exactly on a shared boundary.
+            expected = {f'{key:x}': row[:2] for key, row in tick.tasks.items()}
+            observed = {}
+            previous = tick.begin
+            for _ in range(sum(row[0] for row in expected.values())):
+                sequence += 1
+                fields = stream.readline(128).rstrip('\n').split(',')
+                if (len(fields) != 5 or fields[0] != str(sequence) or fields[1] not in expected
+                        or fields[4] != str(qpf) or any(len(s) > 19 or not s.isdecimal() for s in fields[2:4])):
+                    raise ValueError(f'Invalid task timing row {sequence} in native tick {index}')
+                key = fields[1]
+                begin, end = map(int, fields[2:4])
+                if not previous <= begin <= end <= tick.end:
+                    raise ValueError(f'Overlapping or out-of-bounds task timing row {sequence}')
+                previous = end
+                duration = end - begin
+                calls, ticks = observed.get(key, (0, 0))
+                observed[key] = (calls + 1, ticks + duration)
+                # Guards must reconcile too, but never enter the reported window.
+                if offset <= index < offset + count:
+                    if key not in peaks:
+                        peaks[key] = dict(key='0x' + key, name=TASK_NAMES.get(int(key, 16)),
+                                          calls=0, ticks=0, max_ticks=-1)
+                    peak = peaks[key]
+                    peak['calls'] += 1
+                    peak['ticks'] += duration
+                    if duration > peak['max_ticks']:
+                        peak.update(max_ticks=duration, max_tick=index - offset, max_sequence=sequence)
+            if observed != expected:
+                raise ValueError(f'Task timing totals disagree with native tick {index}')
+        if stream.read(1):
+            raise ValueError('Unexpected trailing task timings')
+
+    tasks = sorted(peaks.values(), key=lambda row: -row['max_ticks'])
+    for row in tasks:
+        row['max_ms'] = row.pop('max_ticks') * 1000 / qpf
+        row['mean_ms'] = row.pop('ticks') * 1000 / (qpf * row['calls'])
+    return dict(calls=sum(row['calls'] for row in tasks), tasks=tasks)
+
+
+def read_week(path, *, pid, start, end, times, origin, task_path=None):
     """Return the matched 60 or 120 game days in seconds. Shift is entry hour minus log hour."""
     if (type(pid) is not int or not 0 < pid < 2**32 or type(start) is not int or type(end) is not int
             or start <= 0 or start % 24 or end - start not in (60 * 24, 120 * 24) or end + 12 >= 2**31):
@@ -143,7 +190,10 @@ def read_week(path, *, pid, start, end, times, origin):
         for j, (_, field_name) in enumerate(COMPONENTS):
             frame[field_name] = {key: (r[2 * j], r[2 * j + 1] / qpf) for key, r in tick.tasks.items()}
         frames.append(frame)
-    return dict(shift=(offset - 1) * 6, max_error_ms=error * 1000, qpf=qpf, frames=frames)
+    trace = dict(shift=(offset - 1) * 6, max_error_ms=error * 1000, qpf=qpf, frames=frames)
+    if task_path is not None:
+        trace['task_timing'] = _task_timing(task_path, native, qpf, offset, count)
+    return trace
 
 
 def _totals(frames, include_tasks):
@@ -241,36 +291,38 @@ def summarize(trace, offset=None, *, details=False):
     tasks = sum(r['extra_ms'] for r in rows)
     execution = delta(lambda f: f['execution'])
     total = delta(lambda f: f['span'])
-    return dict(diagnostic_only=True, shift=trace['shift'], max_error_ms=trace['max_error_ms'],
+    result = dict(diagnostic_only=True, shift=trace['shift'], max_error_ms=trace['max_error_ms'],
                 offset=offset, slowest_offset=slow, day_mean_seconds=averages,
                 selected_days=len(chosen), other_days=len(other), window_seconds=sum(daily),
                 nested=sum(f['nested'] for f in frames), midnight_extra_ms=total,
                 task_extra_ms=tasks, unattributed_exec_extra_ms=execution - tasks,
                 gap_extra_ms=total - execution, tasks=rows,
                 hours=[_totals(frames[i::4], True) for i in range(4)], days=_days(frames, details))
+    if 'task_timing' in trace:
+        result['task_timing'] = trace['task_timing']
+    return result
 
 
 def report(folder, meta, offset=None, *, details=False):
     """Recheck the benchmark archive before attributing its elapsed time."""
-    from benchmark import DAYS, custom_window, tick_times, week_file_names, week_window, window, window_days
+    from benchmark import DAYS, custom_window, tick_times, week_file_hashes, week_window, window, window_days
     from compare import inspect_run
-    from v3 import ALLOCATOR, EXE_HASH, TASK_MODE, digest
+    from v3 import ALLOCATOR, EXE_HASH, TASK_MODE
 
     folder = Path(folder)
     if not isinstance(meta, dict):
         raise ValueError('Expected weekly run metadata')
     investment = meta.get('investment_timing', False)
+    task_timing = meta.get('task_timing', False)
     custom = meta.get('custom_save', False)
-    if (meta.get('week_timing') is not True or type(investment) is not bool or type(custom) is not bool
+    if (meta.get('week_timing') is not True or type(investment) is not bool
+            or type(task_timing) is not bool or type(custom) is not bool
             or meta.get('profile') != 'tuned' or meta.get('exe_sha256') != EXE_HASH
             or type(meta.get('exit_code')) is not int or meta['exit_code'] != 0 or 'failure' in meta
             or meta.get('task_mode') != TASK_MODE or meta.get('allocator') != ALLOCATOR
-            or not meta.get('files_verified') or any(folder.glob('engine.csv.timings*'))):
+            or not meta.get('files_verified')):
         raise ValueError('Expected a completed isolated weekly timing run')
-    files = week_file_names(investment)
-    if (any(path.name not in files for path in folder.glob('engine.csv.weekly*'))
-            or any(not (folder / name).is_file() for name in files)
-            or meta.get('week_files') != {name: digest(folder / name) for name in files}):
+    if meta.get('week_files') != week_file_hashes(folder, investment, task_timing):
         raise ValueError('Weekly timing files changed after capture')
     rows = (folder / 'engine.csv').read_text(encoding='ascii').splitlines()
     if not rows or any(len(cols) != 75 or int(cols[0]) != meta.get('pid') or int(cols[8]) != TASK_MODE
@@ -293,7 +345,8 @@ def report(folder, meta, offset=None, *, details=False):
     times = tick_times(folder, date, days)
     origin = float((folder / 'week-clock.txt').read_text(encoding='ascii'))
     args = dict(pid=meta['pid'], start=start, end=end)
-    trace = read_week(folder / 'engine.csv.weekly', times=times, origin=origin, **args)
+    task_path = folder / 'engine.csv.timings' if task_timing else None
+    trace = read_week(folder / 'engine.csv.weekly', times=times, origin=origin, task_path=task_path, **args)
     result = summarize(trace, offset, details=details)
     if investment:
         from investment_report import read_valuations

@@ -39,7 +39,7 @@ def engine_proof(meta, records):
     if not records or not records[0] or int(records[0][0]) != meta['pid']:
         raise ValueError('Missing engine evidence or PID mismatch')
     if custom:
-        # User-provided saves use the current production build and compact CSV layout.
+        # User-provided saves require the default mask and compact CSV layout.
         if mode != TASK_MODE or any(len(row) != 75 or
                                     not re.fullmatch(r'(?:0[xX])?[0-9a-fA-F]+', row[2]) or
                                     any(not field.isdecimal() for field in row[:2] + row[3:])
@@ -350,10 +350,12 @@ def inspect_run(folder, meta=None, *, weekly=False):
         if (meta.get('week_timing') is not True or meta.get('session_active') is not True
                 or not isinstance(meta.get('error_log_sha256'), list)):
             raise ValueError('Incomplete weekly timing evidence')
-    elif (any(key in meta for key in ('week_timing', 'investment_timing', 'week_files'))
+    # Legacy probes can produce .timings with an explicit, non-default mask.
+    elif (any(key in meta for key in ('week_timing', 'investment_timing', 'task_timing', 'week_files'))
           or (folder / 'week-clock.txt').exists() or (folder / 'weekly.json').exists()
-          or any(folder.glob('engine.csv.weekly*'))):
-        raise ValueError('Weekly timing is diagnostic only. Repeat without --week-timing to compare speed.')
+          or any(folder.glob('engine.csv.weekly*'))
+          or (meta.get('task_mode') in (None, 0, TASK_MODE) and any(folder.glob('engine.csv.timings*')))):
+        raise ValueError('Timing data is diagnostic only. Use the production build without timing flags to compare speed.')
     custom = meta.get('custom_save') is True
     if type(meta.get('exit_code')) is not int or meta['exit_code'] != 0:
         raise ValueError('Game did not exit cleanly')

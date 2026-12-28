@@ -36,7 +36,7 @@
 
 **升级或卸载**时先关闭游戏，保留与已安装文件完全匹配的旧版 `dist`。指定同一游戏目录运行 `./deploy.ps1 -GameDir $gameDir -Uninstall`，其中 `$gameDir` 为实际的 `binaries` 路径。脚本校验哈希后将文件移到本地备份目录。若旧目录仍有日志，请先备份并检查剩余内容。安装程序不会覆盖已有的 `version.dll` 或 `V3Performance` 目录。
 
-**初装或升级后重装**时按以下顺序执行。三种构建共用 `dist`，先分别验证 `-TaskTiming` 和 [`-WeekTiming`](BENCHMARKING.md#定位每周慢-tick-与自治投资开销)，最后生成正式版。任一步失败时先排查原因，不要部署。
+**初装或升级后重装**时按以下顺序执行。两次构建共用 `dist`，先验证[统一诊断版](BENCHMARKING.md#定位每周慢-tick-与自治投资开销)，最后生成正式版。任一步失败时先排查原因，不要部署。
 
 ```powershell
 $gameDir = '<Victoria 3>\binaries'  # 替换为实际路径
@@ -44,8 +44,6 @@ python -m pip install psutil
 python -B -m unittest
 ./tests/test_deploy.ps1
 ./build.ps1 -TaskTiming
-python -B -m unittest tests.bootstrap
-./build.ps1 -WeekTiming
 python -B -m unittest tests.bootstrap
 ./build.ps1
 python -B -m unittest tests.bootstrap
@@ -151,9 +149,9 @@ python -B scripts/check_docs.py
 - **玩法与模拟**：说明优化涉及哪些计算，附上模拟一致性验证结果。
 - **存档**：涉及存档读写时，保持游戏版本和 Mod 配置不变。启用补丁载入旧档并另存，停用后读取新档并继续游玩。模拟结果或存档状态哈希一致不能替代这项验证。
 - **画面**：涉及渲染时，对比同一场景的远景、近景和镜头移动效果，说明可见差异。检查地图、战场和界面信息是否清晰，以及五速无操作后恢复操作或暂停时刷新是否正常。
-- **代码**按 [CI 工作流](../.github/workflows/release.yml) 和[常用命令](#常用命令)运行自动发现的 Python 单测及部署测试。改动原生代码时验证两种诊断版和正式版，每次构建后立即运行 `python -B -m unittest tests.bootstrap`。
+- **代码**按 [CI 工作流](../.github/workflows/release.yml) 和[常用命令](#常用命令)运行自动发现的 Python 单测及部署测试。改动原生代码时验证诊断版和正式版，每次构建后立即运行 `python -B -m unittest tests.bootstrap`。
 - **所有提交**：更新相关文档或测试，排除 `.local/`、`dist/`、构建产物、临时存档和个人路径。
 
-PR 始终检查文档和版本信息。只改 Markdown 时到此结束。其余改动仅涉及 Python 时加跑脚本和部署测试。修改 `tests/bootstrap.py`、`tests/chain.py`、原生源码、工作流或其他文件时，还会并行验证 Win64 标准版、`-TaskTiming` 和 `-WeekTiming`（标准版矩阵跑 `tests.bootstrap` 与 `tests.chain`）。改名时同时检查新旧路径。同一 PR 推送新提交会取消旧检查。PR 不打包，只有 `v*` 版本标签可触发发布单一标准 ZIP。
+PR 始终检查文档和版本信息。只改 Markdown 时到此结束。其余改动仅涉及 Python 时加跑脚本和部署测试。修改 `tests/bootstrap.py`、`tests/chain.py`、原生源码、工作流或其他文件时，还会并行验证 Win64 标准版与诊断版（标准版矩阵跑 `tests.bootstrap` 与 `tests.chain`）。改名时同时检查新旧路径。同一 PR 推送新提交会取消旧检查。PR 不打包，只有 `v*` 版本标签可触发发布单一标准 ZIP。
 
 本项目源码采用 **MIT + No Capture License（MITNC-1.1，`LicenseRef-MITNC-1.1`）**，详见 [LICENSE](../LICENSE)。提交贡献即表示同意您的代码按该项目许可条款发布；`third_party/minhook` 维持原有 BSD-2-Clause 许可不变。

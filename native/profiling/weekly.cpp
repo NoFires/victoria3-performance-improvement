@@ -1,7 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#include <MinHook.h>
+#include "timing_hooks.hpp"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -21,8 +21,9 @@ Tick original_tick{};
 Task original_task{};
 Byte* image{};
 Window window;
-constexpr int capacity = 120 * 4 + 3;
-Frame frames[capacity];
+int capacity{};
+std::unique_ptr<Frame[]> frames;
+profiling::TaskTrace timeline;
 int count{};
 bool with_valuations{};
 long long frequency{};
@@ -71,16 +72,20 @@ void WINAPI task(void* logic, const Byte* item) {
         failed.store(true);
         throw;
     }
-    const auto elapsed = now() - start;
+    const profiling::TaskSpan span{start, now(), key};
     active_detail = nullptr;
     inside = false;
-    if (auto* row = frame->add(key < 0x612f000 ? key : 0, elapsed)) {
+    // Fan out the same observation. The timeline also covers the guards so
+    // an offline reader can independently verify every native frame.
+    if (auto* row = frame->record(span, timeline)) {
         row->queue_calls += detail.queue.calls;
         row->queue_ticks += detail.queue.ticks;
         row->score_calls += detail.score.calls;
         row->score_ticks += detail.score.ticks;
         row->mode2_calls += detail.mode2.calls;
         row->mode2_ticks += detail.mode2.ticks;
+    } else {
+        failed.store(true);
     }
 }
 
@@ -117,53 +122,45 @@ void WINAPI tick(Byte* self) {
     if (h == window.end + 6) sealed.store(true, std::memory_order_release);
 }
 
-template<class T> bool hook(unsigned rva, T callback, T& original) {
-    return MH_CreateHook(image + rva, reinterpret_cast<void*>(callback),
-                         reinterpret_cast<void**>(&original)) == MH_OK;
-}
-
 bool write(FILE* out) {
-    if (std::fprintf(out, "week,2,%lu,%lld,%d,%d\n", GetCurrentProcessId(),
-                     frequency, window.start, window.end) < 0) return false;
-    for (int i = 0; i < count; ++i) {
-        const auto& f = frames[i];
-        if (!f.valid() || std::fprintf(out, "tick,%d,%d,%d,%lld,%lld,%u\n", i,
-                f.hour, f.after, f.begin, f.end, f.nested) < 0) return false;
-        for (const auto& row : f.rows)
-            if (row.key && std::fprintf(out, "task,%d,%llu,%u,%lld,%llu,%llu,%llu,%llu,%llu,%llu\n",
-                    i, row.key, row.calls, row.ticks, row.queue_calls, row.queue_ticks,
-                    row.score_calls, row.score_ticks, row.mode2_calls, row.mode2_ticks) < 0)
-                return false;
-    }
-    return true;
+    return write_trace(out, GetCurrentProcessId(), frequency, window, frames.get(), count);
 }
 } // namespace
 
+bool active() noexcept { return image != nullptr; }
+
 bool prepare(Byte* base, uint64_t mode) {
     wchar_t value[24]{};
-    auto n = GetEnvironmentVariableW(L"V3PERF_WEEK_WINDOW", value, 24);
-    wchar_t flag[2]{};
-    const auto size = GetEnvironmentVariableW(L"V3PERF_INVESTMENT_TIMING", flag, 2);
-    if (size && (size != 1 || flag[0] != L'1')) return false;
-    if (!n) return !size;
-    with_valuations = size != 0;
+    const auto n = GetEnvironmentVariableW(L"V3PERF_WEEK_WINDOW", value, 24);
+    const auto flag = [](const wchar_t* name, bool& enabled) {
+        wchar_t text[2]{};
+        const auto size = GetEnvironmentVariableW(name, text, 2);
+        enabled = size != 0;
+        return !enabled || (size == 1 && text[0] == L'1');
+    };
+    bool with_tasks{};
+    if (!flag(L"V3PERF_TASK_TIMING", with_tasks) ||
+        !flag(L"V3PERF_INVESTMENT_TIMING", with_valuations)) return false;
+    if (!n) return !with_tasks && !with_valuations;
     LARGE_INTEGER freq{};
     if (!base || n >= 24 || mode != feature::player ||
         GetEnvironmentVariableW(L"V3PERF_TASK_TEST", nullptr, 0) ||
+        GetEnvironmentVariableW(L"V3PERF_SCHEDULE", nullptr, 0) ||
         !read_window(value, window) ||
         !QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return false;
-    if (std::memcmp(base + 0xcb3dd0, "\x40\x55\x53\x56\x57\x41\x54\x41\x56\x41\x57\x48\x8d\x6c\x24\xd9\x48\x81\xec\xf0\x00\x00\x00\x83", 24) ||
-        std::memcmp(base + 0x1480100, "\x40\x55\x53\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\xac\x24\xe8\xfc\xff\xff\x48\x81\xec", 24) ||
-        std::memcmp(base + 0x1486d62, "\x49\x8b\xd7\x49\x8b\xcd\xe8\x93\x93\xff\xff\xc5\xfb\x10\x74\x24\x48\x80\x7c\x24\x50\x00\x75\x2a", 24))
-        return false;
+    if (!profiling::tick_signature(base) || !profiling::task_signature(base)) return false;
+    capacity = (window.end - window.start) / 6 + 3;
+    frames.reset(new (std::nothrow) Frame[capacity]);
+    if (!frames || (with_tasks && !timeline.reserve(capacity * Frame::capacity))) return false;
     frequency = freq.QuadPart;
     image = base;
     if (with_valuations && !valuation::prepare(base, window.start, window.end, frequency))
         return false;
-    return hook(0xcb3dd0, tick, original_tick) && hook(0x1480100, task, original_task);
+    return profiling::install_tick(base, tick, original_tick) &&
+           profiling::install_task(base, task, original_task);
 }
 
-extern "C" __declspec(dllexport) void WINAPI V3FlushWeekly(const wchar_t* path) {
+void flush(const wchar_t* path) {
     static bool done{};
     if (done || !sealed.load(std::memory_order_acquire) || failed.load()) return;
     const auto publish = [](const std::wstring& name, bool (*writer)(FILE*)) {
@@ -174,8 +171,11 @@ extern "C" __declspec(dllexport) void WINAPI V3FlushWeekly(const wchar_t* path) 
         return !std::fclose(f) && ok &&
                MoveFileExW(tmp.c_str(), name.c_str(), MOVEFILE_REPLACE_EXISTING);
     };
-    const std::wstring name(path);
-    if (with_valuations && !publish(name + L".valuation", valuation::write)) return;
-    done = publish(name, write);
+    const std::wstring trace(path);
+    const auto write_tasks = [](FILE* f) { return timeline.write(f, frequency); };
+    if (timeline.enabled() && !publish(trace + L".timings", write_tasks)) return;
+    if (with_valuations && !publish(trace + L".weekly.valuation", valuation::write)) return;
+    // The mandatory summary is the completion marker for all requested files.
+    done = publish(trace + L".weekly", write);
 }
 } // namespace v3::weekly

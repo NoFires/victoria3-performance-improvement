@@ -11,11 +11,9 @@
 #include "auto_resync.hpp"
 #include "../economy/queue_eval_fast.hpp"
 #include "../scheduling/features.hpp"
-#ifdef V3_WEEK_TIMING
+#ifdef V3_PROFILE
 #include "../profiling/weekly_cost.hpp"
 #include "../profiling/valuation.hpp"
-#endif
-#ifdef V3_PROFILE
 #include "formation_trace.hpp"
 #include "region_order.hpp"
 #include "../scheduling/join_transfer.hpp"
@@ -346,7 +344,7 @@ std::uint8_t WINAPI hook_steam_send(void* ctx, const void* peer, const void* dat
 }
 
 std::uintptr_t WINAPI hook_inv_score_167(void* pool, std::int32_t mode) {
-#ifdef V3_WEEK_TIMING
+#ifdef V3_PROFILE
     v3::weekly::Child cost;
     v3::valuation::Pass pass(cost.parent && mode == 2, pool);
 #endif
@@ -354,7 +352,7 @@ std::uintptr_t WINAPI hook_inv_score_167(void* pool, std::int32_t mode) {
     const std::uintptr_t res = orig_inv_score_167(pool, mode);
     const std::uint64_t t1 = qpc_now();
     g_state.on_inv_score_167(t1 > t0 ? (t1 - t0) : 0ULL);
-#ifdef V3_WEEK_TIMING
+#ifdef V3_PROFILE
     cost.score(mode, t1 > t0 ? (t1 - t0) : 0ULL);
 #endif
     return res;

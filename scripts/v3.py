@@ -39,9 +39,11 @@ def check_game(exe):
 
 
 def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False,
-           week_window=None, investment_timing=False):
-    if investment_timing and week_window is None:
-        raise ValueError('--investment-timing 需要 --week-timing')
+           week_window=None, investment_timing=False, task_timing=False):
+    if type(task_timing) is not bool or type(investment_timing) is not bool:
+        raise ValueError('无效的诊断选项')
+    if (investment_timing or task_timing) and week_window is None:
+        raise ValueError('诊断明细需要共享的周计时窗口')
     if week_window is not None:
         if not (tuned and test_args and trace):
             raise ValueError('周任务计时仅支持带追踪的优化组回放')
@@ -74,8 +76,10 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False,
         if tuned and trace:
             env['V3PERF_TEST_TRACE'] = str(trace)
             if week_window is not None:
-                # Leave V3PERF_TASK_TEST unset to preserve the player scheduler.
+                # Keep the default mask. Legacy experiment bits can claim the same hooks.
                 env['V3PERF_WEEK_WINDOW'] = ','.join(map(str, week_window))
+                if task_timing:
+                    env['V3PERF_TASK_TIMING'] = '1'
                 if investment_timing:
                     env['V3PERF_INVESTMENT_TIMING'] = '1'
         if not visible:

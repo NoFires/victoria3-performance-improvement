@@ -4,6 +4,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <MinHook.h>
+#include "timing_hooks.hpp"
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -190,7 +191,7 @@ bool prepare_dispatch(unsigned char* base, unsigned mode) {
         !check(0xf9ed4d, "\x0f\xb6\x05\x24\xe8\xcf\x04\xa8\xfd") ||
         !check(0xf9ee09, "\x8b\x70\x08\x39\xb3\xd8\x00\x00\x00") ||
         !check(0xf9eead, "\x89\xbb\xd0\x00\x00\x00\x89\xb3\xd8\x00\x00\x00") ||
-        !check(0xcb3dd0, "\x40\x55\x53\x56\x57\x41\x54\x41\x56\x41\x57\x48\x8d\x6c\x24\xd9\x48\x81\xec\xf0\x00\x00\x00\x83") ||
+        !v3::profiling::tick_signature(base) ||
         !check(0x1479945, "\x48\x8b\x05\x24\x74\x7f\x04\x48\x8b\x80\x08\x06\x00\x00") ||
         !check(0xf9ede4, "\x48\x63\x48\x70") ||
         !check(0x6c2360, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x57\x48\x83\xec\x20\x48\x8b\xf9\x48\x8d\x4c\x24\x30\xe8") ||
@@ -218,7 +219,7 @@ bool prepare_dispatch(unsigned char* base, unsigned mode) {
             !hook(0xbce210, on_event<2>, events[2]) ||
             !prepare_stages(base, mode, hz)) return false;
     }
-    return hook(0xf9ecf0, on_poll, poll) && hook(0xcb3dd0, on_execute, execute) &&
+    return hook(0xf9ecf0, on_poll, poll) && v3::profiling::install_tick(base, on_execute, execute) &&
            hook(0x6c2360, on_sleep, sleep_for) && hook(0x23dc8b0, on_graphics, graphics);
 }
 

@@ -120,11 +120,25 @@ def week_window(year, month=1, *, custom_save=False):
     return first * 24, (first + days) * 24
 
 
-def week_file_names(investment_timing=False):
-    if type(investment_timing) is not bool:
-        raise ValueError('Invalid investment timing marker')
+def week_file_names(investment_timing=False, task_timing=False):
+    if type(investment_timing) is not bool or type(task_timing) is not bool:
+        raise ValueError('Invalid diagnostic timing marker')
     names = ('week-clock.txt', 'engine.csv.weekly', 'ticks.csv')
-    return names + ('engine.csv.weekly.valuation',) if investment_timing else names
+    if investment_timing:
+        names += ('engine.csv.weekly.valuation',)
+    if task_timing:
+        names += ('engine.csv.timings',)
+    return names
+
+
+def week_file_hashes(folder, investment_timing=False, task_timing=False):
+    # Capture and offline analysis must accept exactly the same set of traces.
+    names = week_file_names(investment_timing, task_timing)
+    if (any(not (folder / name).is_file() for name in names)
+            or any(p.name not in names for pattern in ('engine.csv.weekly*', 'engine.csv.timings*')
+                   for p in folder.glob(pattern))):
+        raise ValueError('Weekly timing files missing or mixed with unrelated diagnostic files')
+    return {name: digest(folder / name) for name in names}
 
 
 def user_directory():
@@ -429,11 +443,13 @@ def prepare_custom(save, user_dir, folder):
 
 def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year=None,
            game_dir=None, save=None, user_dir=None, visible=False, week_timing=False,
-           investment_timing=False):
-    if investment_timing and not week_timing:
-        raise ValueError('--investment-timing 需要 --week-timing')
+           investment_timing=False, task_timing=False):
+    if any(type(flag) is not bool for flag in (week_timing, investment_timing, task_timing)):
+        raise ValueError('无效的诊断选项')
+    # Fine-grained reports share the same tick boundaries and archive checks.
+    week_timing = week_timing or investment_timing or task_timing
     if week_timing and profile != 'tuned':
-        raise ValueError('--week-timing 仅适用于 tuned')
+        raise ValueError('--week-timing、--task-timing 和 --investment-timing 仅适用于 tuned')
     preparing = profile == 'seed1914'
     tuned = profile not in ('base', 'seed1914')
     if save is not None and (navy_copy or late or war is not None or year is not None or preparing):
@@ -449,16 +465,16 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
     exe = resolve_exe(game_dir)
     check_game(exe)
     install = verify_install(exe, tuned=tuned)
-    if tuned:
-        # Check the paired import/export name in the hash-verified files without
-        # loading them. A partial rebuild can leave the two modules out of sync.
+    if tuned or install:
+        # Check both sides of the import/export pair without loading either DLL.
+        # Older single-purpose builds lack the shared diagnostics interface.
         for name in ('V3TaskQueue.dll', 'V3Performance.dll'):
-            module = exe.parent / 'V3Performance' / name
-            weekly = b'V3FlushWeekly\0' in module.read_bytes()
-            if week_timing and not weekly:
-                raise ValueError(f'{name} 缺少周计时入口，请完整构建并部署 -WeekTiming 诊断版')
-            if weekly and not week_timing:
-                raise ValueError(f'{name} 为周计时版，请指定 --week-timing 或恢复正式构建')
+            data = (exe.parent / 'V3Performance' / name).read_bytes()
+            unified = b'V3FlushDiagnostics\0' in data
+            if week_timing and not unified:
+                raise ValueError(f'{name} 缺少统一诊断入口，请完整构建并部署新版 -TaskTiming 诊断版')
+            if not week_timing and (unified or b'V3FlushWeekly\0' in data or b'V3FlushProfile\0' in data):
+                raise ValueError(f'{name} 为诊断版，请恢复正式构建后测速，或用统一诊断版和 tuned --week-timing 采集')
     folder = LOCAL / (profile + dt.datetime.now().strftime('_%Y%m%d_%H%M%S_%f'))
     if save is not None:
         meta, content = prepare_custom(save, user_dir, folder)
@@ -472,7 +488,7 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
     meta.update(files_verified=install, profile=profile, visible=visible,
                 settings_sha256=digest(folder / 'pdx_settings.json'))
     if week_timing:
-        meta.update(week_timing=True, investment_timing=investment_timing)
+        meta.update(week_timing=True, investment_timing=investment_timing, task_timing=task_timing)
     with exclusive_run():
         return run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing)
 
@@ -557,7 +573,7 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
     timing = {}
     if meta.get('week_timing'):
         timing = dict(week_window=week_window(meta['year'], meta['month'], custom_save=meta.get('custom_save', False)),
-                      investment_timing=meta['investment_timing'])
+                      investment_timing=meta['investment_timing'], task_timing=meta['task_timing'])
     args = ['-userdir=' + folder.as_posix(), '-debug_mode', '-handsoff', '-run_until=' + until,
             '-loadsave=input', '-no_notifications', '-no_crash_reporter', '-only_log_asserts',
             '-noaudio', '-nofilewatcher']
@@ -619,12 +635,10 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
         if tuned and not (folder / 'engine.csv').is_file():
             raise RuntimeError('游戏没有生成原生调度记录')
         if timing:
-            names = week_file_names(meta['investment_timing'])
-            if (any(not (folder / name).is_file() for name in names)
-                    or any(p.name not in names for p in folder.glob('engine.csv.weekly*'))
-                    or any(folder.glob('engine.csv.timings*'))):
-                raise RuntimeError('周任务计时文件缺失或混入其他诊断，请检查构建和启动参数')
-            meta['week_files'] = {name: digest(folder / name) for name in names}
+            try:
+                meta['week_files'] = week_file_hashes(folder, meta['investment_timing'], meta['task_timing'])
+            except ValueError as exc:
+                raise RuntimeError('诊断计时文件缺失或混入未启用的诊断，请检查构建和启动参数') from exc
         # Only seal a successful run once all post-run checks have passed.
         record_exit(folder, meta, history, exit_code)
     except BaseException as error:
@@ -645,7 +659,7 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
 def run_and_measure(options):
     directory = replay(**vars(options))
     meta = json.loads((directory / 'run.json').read_text())
-    if getattr(options, 'week_timing', False):
+    if meta.get('week_timing'):
         from weekly_tasks import report
         weekly = report(directory, meta)
         path = directory / 'weekly.json'
@@ -669,8 +683,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('profile', choices=['base', 'tuned'])
     parser.add_argument('--navy-copy', action='store_true')
-    parser.add_argument('--week-timing', action='store_true', help='仅 tuned 和 -WeekTiming 构建，按 Tick 记录任务耗时')
-    parser.add_argument('--investment-timing', action='store_true', help='配合 --week-timing 细分投资估价耗时')
+    timing = parser.add_argument_group('单机诊断', '仅限 tuned 和新版 -TaskTiming 构建，任一选项均采集共享周窗口，可组合使用')
+    timing.add_argument('--week-timing', action='store_true', help='按 Tick 汇总任务耗时并比较每周慢日')
+    timing.add_argument('--task-timing', action='store_true', help='同时记录每次外层任务调用的起止时间')
+    timing.add_argument('--investment-timing', action='store_true', help='同时统计自治投资估价的工作量和耗时')
     parser.add_argument('--game-dir', type=Path, help='游戏根目录、binaries 目录或 victoria3.exe')
     parser.add_argument('--visible', action='store_true', help='显示自动基准游戏窗口，两组须使用相同选项')
     parser.add_argument('--user-dir', type=Path, help='提供设置与 Mod 列表的只读来源，默认使用文档中的 Victoria 3')

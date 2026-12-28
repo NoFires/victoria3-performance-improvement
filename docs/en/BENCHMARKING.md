@@ -64,19 +64,22 @@ Close the game and uninstall any previous build with its matching files as descr
 ```powershell
 $gameDir = '<Victoria 3>\binaries'
 $save = '<path-to-save.v3>'
-./build.ps1 -WeekTiming
+./build.ps1 -TaskTiming
 python -B -m unittest tests.bootstrap tests.test_benchmark_timing tests.test_weekly_tasks tests.test_investment_report
 ./deploy.ps1 -GameDir $gameDir
-python -B scripts/benchmark.py tuned --game-dir "$gameDir" --save "$save" --week-timing --investment-timing
+python -B scripts/benchmark.py tuned --game-dir "$gameDir" --save "$save" --week-timing --task-timing --investment-timing
 python -B scripts/weekly_tasks.py ".local/<run>" --offset 4 --details
 ```
 
-`-WeekTiming` and `-TaskTiming` are mutually exclusive. Before copying inputs, the script checks that both the task and engine modules match the timing option for `tuned`. Omit `--investment-timing` for task profiling alone. Both modes require `tuned --week-timing` and use the scenario's normal 60- or 120-day window. The final command prints a fresh report for the captured directory, including tasks for each six-hour interval.
+One `-TaskTiming` build supports every combination. The old `-WeekTiming` switch selects the same build, including when both are supplied. Rebuild older diagnostic binaries. The launcher checks the task and engine modules before copying inputs.
+
+All three run options require `tuned`. Each activates the scenario's 60- or 120-day window and produces `weekly.json`. Use `--week-timing` alone for per-tick totals. Add `--task-timing` for individual outer task intervals in `engine.csv.timings` and `--investment-timing` for valuation counters in `engine.csv.weekly.valuation`. The last two together include the weekly summary automatically. Keep explicit `V3PERF_TASK_TEST` and `V3PERF_SCHEDULE` experiments separate. The final command rechecks the captured directory and prints per-tick details.
 
 - In `weekly.json`, `days` breaks each day into four ticks and `hours` groups tasks by time of day. Elapsed time includes outer tasks, unattributed execution and the gap before the next tick. Nested calls are included in their parents.
 - `--offset` counts days from the start modulo seven. By default the report selects the slowest group by **mean full-day duration**, then compares its midnight ticks with the other six groups. Use the same offset across runs.
+- `task_timing.tasks` lists peak and mean duration per call. Use the zero-based `max_tick` for the selected window and the one-based `max_sequence` for the source row. The timeline shares timestamps with task totals. Counts and elapsed counter units must match for every task in every tick, including the three guards. Guards are excluded from the report.
 - Check `valuation.rows` for candidates, evaluations and estimates per tick. Equal scoring pass counts can hide different workloads. Mode 2 is part of scoring. Concurrent worker times in `estimate_ms` overlap. Use `us_per_estimate` to examine cost per call and keep worker totals separate from wall time.
-- Keep the full run directory locally. Reanalysis verifies file hashes, run evidence and a unique tick alignment within 80 ms. Investment data also requires a −6 game-hour shift and matching mode 2 counts. Recapture incomplete or older traces. Probes add overhead. `compare.py` rejects these diagnostic runs. Use a separate production build and paired benchmarks for speed claims.
+- Keep the full run directory locally. Reanalysis verifies file hashes, run evidence and a unique tick alignment within 80 ms. Investment data also requires a −6 game-hour shift and matching mode 2 counts. Recapture incomplete or older traces. Probes add overhead and profiling builds handle some features such as ship queues differently. `compare.py` rejects these diagnostic runs. Use a separate production build and paired benchmarks for speed claims.
 
 ## Isolate an optimization
 

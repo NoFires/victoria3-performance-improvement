@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include "task_trace.hpp"
 
 namespace v3::weekly {
 
@@ -65,6 +66,12 @@ struct Frame {
         return reject();
     }
 
+    Row* record(const profiling::TaskSpan& span, profiling::TaskTrace& timeline) noexcept {
+        if (span.key >= 0x612f000 || span.begin < begin || span.begin <= 0 ||
+            span.end < span.begin || !timeline.append(span)) return reject();
+        return add(span.key, span.end - span.begin);
+    }
+
     bool valid() const noexcept {
         if (lost || begin <= 0 || end <= begin) return false;
         // Subtract to avoid overflowing when several rows are corrupt.
@@ -95,5 +102,22 @@ private:
         return nullptr;
     }
 };
+
+inline bool write_trace(FILE* out, unsigned long pid, long long frequency, Window window,
+                        const Frame* frames, int count) {
+    if (std::fprintf(out, "week,2,%lu,%lld,%d,%d\n", pid,
+                     frequency, window.start, window.end) < 0) return false;
+    for (int i = 0; i < count; ++i) {
+        const auto& f = frames[i];
+        if (!f.valid() || std::fprintf(out, "tick,%d,%d,%d,%lld,%lld,%u\n", i,
+                f.hour, f.after, f.begin, f.end, f.nested) < 0) return false;
+        for (const auto& row : f.rows)
+            if (row.key && std::fprintf(out, "task,%d,%llu,%u,%lld,%llu,%llu,%llu,%llu,%llu,%llu\n",
+                    i, row.key, row.calls, row.ticks, row.queue_calls, row.queue_ticks,
+                    row.score_calls, row.score_ticks, row.mode2_calls, row.mode2_ticks) < 0)
+                return false;
+    }
+    return true;
+}
 
 } // namespace v3::weekly

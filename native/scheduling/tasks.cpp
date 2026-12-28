@@ -30,9 +30,6 @@ void construction_stats(unsigned long long*);
 unsigned long long schedule_changes() noexcept;
 #endif
 }
-#ifdef V3_WEEK_TIMING
-namespace v3::weekly { bool prepare(unsigned char*, uint64_t); }
-#endif
 namespace v3::pace {
 bool prepare(unsigned char*, uint64_t);
 void stats(unsigned long long*);
@@ -135,6 +132,10 @@ void stats(unsigned long long*);
 #include "../diag/region_order.hpp"
 #else
 #include "../ai/updateai_commit_probe.hpp"
+namespace v3::weekly {
+bool prepare(unsigned char*, uint64_t);
+bool active() noexcept;
+}
 bool prepare_profile(unsigned char*, unsigned);
 bool prepare_search(unsigned char*, unsigned);
 void search_stats(unsigned long long*);
@@ -299,11 +300,9 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
 #endif
     if (!v3::session_reset::prepare(image, reset_sessions))
         failed_module = "prepare_mp_resync_guard";
-#ifdef V3_WEEK_TIMING
+#ifdef V3_PROFILE
     if (!failed_module && record && !v3::weekly::prepare(image, mode))
         failed_module = "prepare_weekly";
-#endif
-#ifdef V3_PROFILE
     v3::mp_unlock::init(mode, record != FALSE);
     if (!failed_module && !v3::employment_runtime::prepare(image, mode, record != FALSE))
         failed_module = "prepare_employment_candidates";
@@ -315,7 +314,9 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     const bool hook_inner_stages =
         (mode & (feature::state_trades_fast | feature::migration_commit_fast |
                  feature::cnpm_fast)) == 0;
-    if (!failed_module &&
+    // The window already owns the task and tick sites. It accepts only
+    // the default mask and excludes schedule and manual profiling experiments.
+    if (!failed_module && !v3::weekly::active() &&
         !v3::wall_profile::prepare(image, (mode & feature::wall_profile) != 0,
                                    hook_inner_stages, mode))
         failed_module = "prepare_wall_profile";
@@ -397,15 +398,12 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     }
     // M1 probes are optional unless an experiment depends on their observer slots.
     [[maybe_unused]] const auto mask = v3::mp_gui_diag::prepare(image, mode);
-#ifdef V3_WEEK_TIMING
-    if (record && GetEnvironmentVariableW(L"V3PERF_WEEK_WINDOW", nullptr, 0) &&
-        !v3::mp_gui_diag::is_167fca0_hooked()) {
+#ifdef V3_PROFILE
+    if (v3::weekly::active() && !v3::mp_gui_diag::is_167fca0_hooked()) {
         log_task_fail("prepare_weekly_score", mode);
         MH_Uninitialize();
         return FALSE;
     }
-#endif
-#ifdef V3_PROFILE
     if ((mode & feature::mp_join_fast) && !v3::join_transfer::prepare(image, mask)) {
         log_task_fail("prepare_mp_join_fast", mode);
         MH_Uninitialize();

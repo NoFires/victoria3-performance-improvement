@@ -41,6 +41,80 @@ class WeeklyTasksTest(unittest.TestCase):
         self.path.write_text('\n'.join(self.rows if rows is None else rows), encoding='ascii')
         return read_week(self.path, **(self.args | changes))
 
+    def timeline(self, offset=1):
+        """Split the synthetic 20-tick tasks into three calls with a known maximum."""
+        rows = []
+        count = len(self.args['times']) - 1
+        for line in self.rows[1:]:
+            tag, index, *fields = line.split(',')
+            if tag == 'tick':
+                begin = int(fields[2])
+                continue
+            tick = int(index) - offset
+            durations = (0, 5, 15) if tick == 2 else (0, 10, 10)
+            if not 0 <= tick < count:
+                durations = (0, 0, 20)  # A guard would win if incorrectly included.
+            if int(fields[1]) == 1:
+                durations = (int(fields[2]),)
+            for duration in durations:
+                rows.append(f'{len(rows)+1},{int(fields[0]):x},{begin},{begin+duration},1000')
+                begin += duration
+        return rows
+
+    def test_reconcile_task_timings(self):
+        timeline = self.path.with_name('engine.csv.timings')
+        for offset in range(3):
+            self.trace(offset=offset)
+            # Include a second task ending exactly at the tick boundary.
+            self.rows.insert(3 + 2 * offset, f'task,{offset},42,1,10,0,0,0,0,0,0')
+            timeline.write_text('\n'.join(self.timeline(offset)))
+            trace = self.read(task_path=timeline)
+            totals = summarize(trace)['task_timing']
+            self.assertEqual(totals['calls'], 721)
+            main, extra = totals['tasks']
+            self.assertEqual((main['key'], main['calls'], main['max_ms']), ('0x17', 720, 15))
+            self.assertAlmostEqual(main['mean_ms'], 20 / 3)
+            self.assertEqual((main['max_tick'], main['max_sequence']), (2, 10 + offset * 3))
+            self.assertEqual((extra['key'], extra['calls'], extra['max_ms']), ('0x2a', 1, 10))
+            self.assertEqual(extra['max_tick'], 0)
+
+    def test_per_key_timing_counts_and_ticks(self):
+        self.rows.insert(3, 'task,0,42,1,10,0,0,0,0,0,0')
+        rows = self.timeline()
+        timeline = self.path.with_name('engine.csv.timings')
+        for bad_rows in (
+                ['1,2a,101000,101000,1000', *rows[1:]],  # same durations, wrong counts
+                [*rows[:2], '3,17,101000,101019,1000', '4,2a,101019,101030,1000', *rows[4:]]):
+            # Both edits preserve the overall task count and duration for this frame.
+            timeline.write_text('\n'.join(bad_rows))
+            with self.assertRaisesRegex(ValueError, 'totals disagree'):
+                self.read(task_path=timeline)
+
+    def test_bad_task_timings(self):
+        timeline = self.path.with_name('engine.csv.timings')
+        rows = self.timeline()
+        bad_rows = (
+            (0, '2,17,101000,101000,1000'),  # sequence
+            (0, '1,17,101000,101000,1001'),  # frequency
+            (0, '1,0x17,101000,101000,1000'),
+            (0, '1,17,101000,101000,1000,1'),
+            (0, '1,17,100999,101000,1000'),  # before guard
+            (2, '3,17,101000,101019,1000'),  # guard sum
+            (4, '5,17,101200,101200,1000'),  # missing elapsed ticks
+            (5, '6,17,101209,101219,1000'),  # overlap despite correct total
+            (5, '6,17,101221,101231,1000'),  # crosses boundary
+            (5, '6,17,101220,101210,1000'),
+            (5, '6,18,101210,101220,1000'),  # different key
+        )
+        for i, bad in bad_rows:
+            timeline.write_text('\n'.join([*rows[:i], bad, *rows[i+1:]]))
+            with self.subTest(row=bad), self.assertRaises(ValueError):
+                self.read(task_path=timeline)
+        for bad in ([], rows[:-1], rows + [rows[-1]]):
+            timeline.write_text('\n'.join(bad))
+            with self.subTest(length=len(bad)), self.assertRaises(ValueError):
+                self.read(task_path=timeline)
+
     def test_alignment_and_closed_boundary(self):
         for days in (60, 120):
             for offset in range(3):
@@ -110,6 +184,7 @@ class WeeklyTasksTest(unittest.TestCase):
         inspect.assert_called_once_with(folder, meta, weekly=True)
         self.assertTrue(r['diagnostic_only'])
         self.assertNotIn('valuation', r)
+        self.assertNotIn('task_timing', r)
         self.assertEqual(r['selected_days'], 17)
         self.assertAlmostEqual(r['window_seconds'], 96)
         self.assertAlmostEqual(r['tasks'][0]['window_seconds'], 9.6)
@@ -119,7 +194,8 @@ class WeeklyTasksTest(unittest.TestCase):
             report(folder, [])
         for bad in (dict(pid=14), dict(week_timing=False), dict(exit_code=1), dict(failure='failed'),
                     dict(task_mode=0), dict(allocator={}), dict(files_verified={}), dict(profile='base'),
-                    dict(investment_timing=True), dict(investment_timing=1), dict(investment_timing=None)):
+                    dict(investment_timing=True), dict(investment_timing=1), dict(investment_timing=None),
+                    dict(task_timing=True), dict(task_timing=1), dict(task_timing=None)):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 report(folder, meta | bad)
         for name in list(meta['week_files']):
@@ -168,6 +244,34 @@ class WeeklyTasksTest(unittest.TestCase):
             folder, meta = self.archive(investment=True, offset=offset)
             with self.assertRaisesRegex(ValueError, 'shift'):
                 report(folder, meta)
+
+    @patch('compare.inspect_run')
+    def test_combined_archive(self, inspect):
+        folder, meta = self.archive(investment=True, offset=0)
+        path = folder / 'engine.csv.timings'
+        path.write_text('\n'.join(self.timeline(offset=0)) + '\n')
+        meta['task_timing'] = True
+        meta['week_files'][path.name] = v3.digest(path)
+        result = report(folder, meta)
+        self.assertEqual(result['valuation']['totals']['estimates'], 34)
+        timings = result['task_timing']
+        self.assertEqual(timings['calls'], 480 * 3)
+        self.assertEqual(timings['tasks'][0]['name'], 'HandleAutonomousInvestment')
+        self.assertEqual(timings['tasks'][0]['max_ms'], 15)
+        self.assertAlmostEqual(result['tasks'][0]['window_seconds'], 9.6)
+        with self.assertRaises(ValueError):
+            report(folder, meta | dict(task_timing=False))
+        other = folder / 'engine.csv.timings.wall_profile'
+        other.touch()
+        with self.assertRaises(ValueError):
+            report(folder, meta)
+        other.unlink()
+        path.write_text(path.read_text() + '\n')
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            report(folder, meta)
+        meta['week_files'][path.name] = v3.digest(path)
+        with self.assertRaisesRegex(ValueError, 'trailing'):
+            report(folder, meta)
 
     @patch('compare.inspect_run')
     def test_unexpected_files(self, inspect):

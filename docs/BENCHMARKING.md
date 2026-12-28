@@ -62,18 +62,28 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 ## 定位每周慢 Tick 与自治投资开销
 
-当某些日期推进很慢时，先看一天中哪个 Tick 最慢，再检查该时段内各项任务。`-WeekTiming` 是单机诊断构建，与 `-TaskTiming` 互斥。沿用上文自选档准备步骤，退出游戏，按[贡献指南](CONTRIBUTING.md)用匹配的旧构建卸载已有安装。以下示例使用标准入口。构建会覆盖 `dist/`，切回正式版前也要先用本次构建卸载。
+当某些日期推进很慢时，先看一天中哪个 Tick 最慢，再检查该时段内各项任务。`-TaskTiming` 构建一次即可切换或组合下表中的单机诊断。旧构建参数 `-WeekTiming` 仍可用，与 `-TaskTiming` 同时传入也只构建一次。沿用上文自选档准备步骤，退出游戏，按[贡献指南](CONTRIBUTING.md)用匹配的旧构建卸载已有安装。以下示例使用标准入口。构建会覆盖 `dist/`，切回正式版前也要先用本次构建卸载。
 
 ```powershell
 $gameDir = '<Victoria 3>\binaries'
 $save = '<path-to-save.v3>'
-./build.ps1 -WeekTiming
+./build.ps1 -TaskTiming
 python -B -m unittest tests.bootstrap tests.test_benchmark_timing tests.test_weekly_tasks tests.test_investment_report
 ./deploy.ps1 -GameDir $gameDir
-python -B scripts/benchmark.py tuned --game-dir "$gameDir" --save "$save" --week-timing --investment-timing
+python -B scripts/benchmark.py tuned --game-dir "$gameDir" --save "$save" --week-timing --task-timing --investment-timing
 ```
 
-脚本在复制输入前核对任务模块和引擎模块的周计时标记。两者构建类型不一致，或 `tuned` 的计时选项与安装版本不符时，脚本会中止。只看任务时可省略 `--investment-timing`，减少对工作线程的计时干扰。两种采集都要求 `tuned --week-timing`，沿用默认任务组合及场景的 60 或 120 天窗口。成功后读取脚本打印的 `weekly.json`。如需按指定周期复查，将占位符替换为本轮目录，以下命令向标准输出写入 JSON，不修改原报告。
+三个运行参数都可单独传给 `tuned`，也可任意组合。任一参数都会开启场景对应的 60 或 120 天窗口，生成同一份 `weekly.json`。脚本在复制输入前核对引擎和任务模块的统一诊断标记。旧的独立诊断包须重新构建。
+
+| 参数 | 用途 | 采集内容 |
+|---|---|---|
+| `--week-timing` | 找出慢日和慢 Tick | 共享的逐 Tick 任务汇总，记录在 `engine.csv.weekly` |
+| `--task-timing` | 区分偶发长调用和频繁短调用 | 额外保存 `engine.csv.timings`，列出每次外层任务的起止计数 |
+| `--investment-timing` | 检查自治投资工作量 | 额外保存 `engine.csv.weekly.valuation`，按 Tick 统计候选和估价 |
+
+在同一轮中，任务汇总和逐次明细共用一对计时读数。跑 `--task-timing --investment-timing` 就能得到全部三项结果。只需定位慢日时，单用 `--week-timing` 能省去逐次记录和工作线程估价探针。采集时沿用默认任务掩码。旧的 `V3PERF_TASK_TEST` 和 `V3PERF_SCHEDULE` 实验仍单独运行，避免多次挂钩同一入口。
+
+如需按指定周期复查，将占位符替换为本轮目录。以下命令向标准输出写入 JSON，保留原报告。
 
 ```powershell
 python -B scripts/weekly_tasks.py ".local/<run>" --offset 4 --details
@@ -81,9 +91,10 @@ python -B scripts/weekly_tasks.py ".local/<run>" --offset 4 --details
 
 - `days` 按游戏日期给出 00、06、12、18 时四段耗时。`hours` 按时段汇总任务，`--details` 还会展开 `days[i].hours[j].tasks`。同一个 Tick 的 `span_ms` 由外层任务 `task_ms`、未归属执行时间 `unattributed_exec_ms` 和两次执行之间的 `gap_ms` 组成。嵌套调用只计入外层。间隔可能包含等待、调度及其他工作，不能直接判为 CPU 空闲。
 - 从计时首日算起，每七天一组，`--offset` 取 0 至 6。默认按**全天平均耗时**选出最慢的一组，再用该组的 **00 时**与其余六组的 00 时比较。`tasks[].extra_ms` 是两者的平均耗时差。跨轮核对时固定同一偏移，并检查其他时段，避免漏掉非午夜瓶颈。
+- `task_timing.tasks` 按单次峰值 `max_ms` 排序。结合次数 `calls` 和均值 `mean_ms` 判断是否为偶发峰值。`max_tick` 从窗口首个 Tick 的 0 开始，`max_sequence` 从原始时间线的 1 开始。时间线包含前后共三个边界帧，报告仅统计对齐后的窗口。明细和汇总按任务逐帧核对次数和原始计数差，越界、重叠、溢出、缺行均使本轮无效。
 - 自治投资的 `mode2_ms` 已包含在 `score_ms` 内。`valuation.rows` 按相同的 Tick 顺序列出评分批次、候选、评估、估价和工作线程数。即使 `passes` 相同，`estimates` 也可能相差数倍。结合 `us_per_estimate` 区分工作量增加和单次变慢。`estimate_ms` 累计多个线程的耗时，可能超过推进线程的实际耗时，不能与之相加或相减。
 - 离线复查需要保留本机完整归档。脚本会复核运行记录和文件哈希，用原生计数器对齐日志中的 Tick 边界。对齐不唯一、时差或漂移超过 80 毫秒、记录截断或估价批次与任务次数不符时，停止分析。估价要求 `shift = -6`，即原生入口比日志日期早 6 个游戏小时。旧版实验格式不能混用，遇到问题应重新采集。
-- 这些探针有额外开销。诊断只输出带 `diagnostic_only` 的 `weekly.json`，`compare.py` 会拒绝该轮。要衡量提速，请恢复正式构建，按上文另跑成对基准。对外只分享脱敏汇总。
+- 探针有额外开销，诊断构建下造船等路径也与正式版存在差异。诊断只输出带 `diagnostic_only` 的 `weekly.json`，`compare.py` 会拒绝该轮。要衡量提速，请恢复正式构建，按上文另跑成对基准。对外只分享脱敏汇总。
 
 ## 单项优化实验
 
