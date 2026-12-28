@@ -28,12 +28,15 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 ## 单机 AI 动作与地区目标实验
 
-在 Windows x64 1.15.3 上，使用原版脚本和无 Mod 存档测试单机五速。用 `-AiSchedule` 单独构建 CPU 实验包。关闭游戏后，按[贡献指南](CONTRIBUTING.md)部署到隔离副本。切换构建时用匹配的旧包卸载，再重编。
+在 Windows x64 1.15.3 上用 `-AiSchedule` 单独构建 CPU 实验包。只测动作查表时可以使用与存档匹配的 Mod 播放集。地区筛选仅用于原版脚本、无 Mod 存档。关闭游戏后，按[贡献指南](CONTRIBUTING.md)部署到隔离副本。切换构建时用匹配的旧包卸载，再重编。
 
 ```powershell
 ./build.ps1 -AiSchedule
 python -B -m unittest tests.bootstrap tests.test_action_batch
-# 部署到隔离副本后，在同一份原版脚本、无 Mod 自选档上分别运行
+# 部署后先验证动作查表，再单独计时
+python -B scripts/benchmark.py tuned --game-dir "<隔离游戏目录>" --user-dir "<设置目录>" --save "<存档>" --ai-schedule verify
+python -B scripts/benchmark.py tuned --game-dir "<隔离游戏目录>" --user-dir "<设置目录>" --save "<存档>" --ai-schedule cpu
+# 仅在原版脚本、无 Mod 自选档上追加两轮
 python -B scripts/benchmark.py tuned --game-dir "<隔离游戏目录>" --user-dir "<设置目录>" --save "<存档>" --ai-schedule region-check-cpu
 python -B scripts/benchmark.py tuned --game-dir "<隔离游戏目录>" --user-dir "<设置目录>" --save "<存档>" --ai-schedule region-cpu
 ```
@@ -46,9 +49,13 @@ python -B scripts/benchmark.py tuned --game-dir "<隔离游戏目录>" --user-di
 | `region-check-cpu`（13） | 对照原生结果 | 对照原生结果 | 否 |
 | `region-cpu`（9） | 查表 | 提前排除已证明不成立的目标 | 是 |
 
-先运行旁路模式，游戏照常使用原函数的输出，同时核对预测。确认两者一致后，再启用实际筛选。脚本会在启动前和退出后校验四份目标、立场及触发器文件。地区筛选适用于原版内容，联机时回到游戏原有路径。
+先运行对应的旁路模式，游戏照常使用原函数的输出，同时核对预测。确认两者一致后，再启用实际计算。仅地区模式会在启动前和退出后校验四份目标、立场及触发器文件。联机时回到游戏原有路径。测量动作查表用主线与 `cpu` 对照。测量地区筛选的额外收益用同一实验包的 `cpu` 与 `region-cpu` 对照。
 
-从本次 PID 的 `session_exit` 核对子模式。脚本在 `run.json` 保存 `action_counters`。普通与海军路径都应有实际核对或采用记录，`error` 和 `mismatch` 应为零。地区模式还须核对 `region` 下的 `work`、`rounds`、`changed`、`unknown`、`mismatch`，以及 `claims + ranks + subjects` 是否等于实际核对或应用次数。首次采集、失效重查、退出复查分别计入 `gather_us`、`recheck_us`、`final_us`。这些计数包含预热，不能直接从 120 天整段耗时中扣减。
+从本次 PID 的 `session_exit` 核对子模式。脚本在 `run.json` 保存 `action_counters`。普通与海军路径都应有实际核对或采用记录，`error` 和 `mismatch` 应为零。地区模式还须核对 `region` 下的 `work`、`rounds` 及 `claims + ranks + subjects` 是否等于实际核对或应用次数。首次采集、失效重查、退出复查分别计入 `gather_us`、`recheck_us`、`final_us`。这些计数包含预热，不能直接从 120 天整段耗时中扣减。
+
+地区模式的 `changed`、`unknown`、`mismatch` 必须为零。已标记且复用前确认发生变化的快照计入 `expired`，只回退本轮，次数不能超过 `rounds` 或 `rechecks`。旧记录可能没有该列。最后一次查表后发生的已标记写入无需复查。详见[快照失效规则](ENGINE_RE_NOTES.md#ai-地区目标的必要条件)。
+
+CI 在触发 Win64 构建时同时编译标准版、诊断版和 `AiSchedule`，分别运行原生单测及入口测试。发布仍只打包标准版。
 
 主线和实验包分别固定文件清单，只允许任务 DLL 不同。用同一无补丁基线配合 `scripts/compare.py` 逐个核对模拟与错误，保留原有安装校验。比较两种补丁时按日期与输入对齐，分别取 A 为主线、B 为实验包。每四次独立进程按实际运行顺序记为 t1 到 t4，ABBA 取 t1/t2 和 t4/t3，BAAB 取 t2/t1 和 t3/t4。对齐后使用未舍入端点。详见[实测记录](RESULTS.md#单机-ai-动作与地区目标实验)。
 

@@ -86,7 +86,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build: [Standard, TaskTiming]
+        build: [Standard, TaskTiming, AiSchedule]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -110,7 +110,8 @@ jobs:
         shell: pwsh
         run: |
           $toolchain = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'ucrt64\bin'
-          ./build.ps1 -TaskTiming:('${{ matrix.build }}' -eq 'TaskTiming') -Toolchain $toolchain
+          $build = '${{ matrix.build }}'
+          ./build.ps1 -TaskTiming:($build -eq 'TaskTiming') -AiSchedule:($build -eq 'AiSchedule') -Toolchain $toolchain
       - name: Verify both loader layouts and embedded notices
         run: python -B -m unittest tests.bootstrap
 

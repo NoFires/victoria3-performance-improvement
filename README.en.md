@@ -134,15 +134,6 @@ The release keeps summary counters. It excludes M3A ZIP and transfer experiments
 
 ## Development
 
-### Single-player AI benchmark
-
-On an unmodded 1836 save, the two CPU optimizations together improved simulation speed by **6.89%** over the upstream build (median of four paired 120-day runs at speed 5).
-
-- **Country and naval AI look up actions that are due.** Action periods repeat every 600 scheduling steps, so each ordered action list needs just one table. The game still selects variable periods from current conditions. Naval AI reads only the two action types it uses.
-- **Regional AI filters objectives before scoring.** Each day the CPU groups countries by rank and records their regions in two sets of bitmaps. One includes all local countries, the other excludes confirmed subjects. If every lower-ranked country in a region is a subject, the AI can skip the checks for subjugation and protection while still considering friendship. The game evaluates and scores the remaining options in their original order.
-
-Build with `./build.ps1 -AiSchedule` and add `--ai-schedule region-cpu` to the custom-save benchmark. [Run the benchmark](docs/en/BENCHMARKING.md#experimental-single-player-ai-filter) · [See all eight runs](docs/RESULTS.md#单机-ai-动作与地区目标实验)
-
 English guides cover the main workflows. The Chinese references hold the full experiment history and ongoing engineering notes. Use the language link at the top of each guide to switch.
 
 [Contributing](docs/en/CONTRIBUTING.md) · [Architecture](docs/en/ARCHITECTURE.md) · [Engine notes and RVAs](docs/en/ENGINE_RE_NOTES.md) · [Roadmap](docs/en/ROADMAP_SPECS.md) · [Benchmarking](docs/en/BENCHMARKING.md)

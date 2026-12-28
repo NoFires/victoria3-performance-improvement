@@ -31,7 +31,9 @@ Build with `./build.ps1 -AiSchedule` and follow the existing deployment checks f
 
 With a stock, unmodified game and a no-Mod custom save, run the tuned command above with `--ai-schedule region-check-cpu` first. It compares the predictions with the original results and is ineligible for speed comparisons. Check the matching process's exit summary and the counters in `run.json` before trying `--ai-schedule region-cpu`. For the action schedule alone use `verify` and then `cpu`. Omit the option to disable both paths.
 
-The launcher checks four relevant script files for regional trials. Additional overrides can still invalidate these assumptions. Use the [Chinese testing guide](../BENCHMARKING.md#单机-ai-动作与地区目标实验) for counter definitions and paired timing.
+For a modded save, keep the matching playset and compare the upstream build with `--ai-schedule cpu` after a successful `--ai-schedule verify` run. On stock content, compare `cpu` with `region-cpu` on the same experimental build to isolate the regional filter.
+
+Only regional trials check the four relevant script files. A marked snapshot that changes before reuse counts as `expired` and falls back for the current pass. A final marked write needs no further check. Unexpected changes still fail validation. See the [Chinese testing guide](../BENCHMARKING.md#单机-ai-动作与地区目标实验) for counter definitions and paired timing.
 
 ## Scenarios and inputs
 
