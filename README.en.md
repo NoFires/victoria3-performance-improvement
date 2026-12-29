@@ -24,7 +24,7 @@ V3 Performance uses MinHook to optimize thread scheduling, Speed-5 rendering, mu
 
 At **Speed 5 in single-player**, five 120-day runs reached **1.43×–4.97×** the unpatched speed and used **22.9%–61.2%** fewer CPU cycles. In the 2009 save, days with a weekly update took **1.76 seconds on average, down from 14.10**. [Compare all five saves](#five-120-day-saves).
 
-These tests used the same 1878 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) save. Multiplayer averages cover 50.25 game days in the earlier unpatched run and about 20 minutes per machine with `v0.5.0`. The `check6` timings compare the three-day sync check with `v0.4.4`.
+These tests used the same 1878 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) save. Multiplayer averages cover 50.25 game days in the earlier unpatched run and about 20 minutes per machine with `v0.5.0`, including time after divergence. Over the common 830.5 days before the first counter difference, the client averaged **0.7139 days/s** and the host **1.0421 days/s**. The `check6` timings compare the three-day sync check with `v0.4.4`.
 
 | Scenario and measurement window | Unpatched → `v0.5.0` | vs. unpatched | vs. earlier patch | Save and sync checks |
 |---|---:|---:|---|---|
@@ -173,14 +173,19 @@ After the first four game days, idle single-player Speed 5 normally renders ever
 
 **Why is memory use similar?**
 
-DX11 driver allocations, terrain and loading buffers still account for much of the memory footprint. Tests showed roughly 0.1%–2.0% lower memory use with the existing models and texture budget.
+DX11 driver allocations, terrain and loading buffers still account for much of the memory footprint. Tests with the original texture budget showed roughly 0.1%–2.0% lower memory use. On the 16 GB test laptop, the current source enabled texture streaming automatically. Steady-state Private Bytes fell by 2.70 GiB over the 60-day test, with graphics settings unchanged on disk.
 
 ## Optimizations
+
+**Source changes since `v0.5.0`** ([test results and conditions](docs/en/RESULTS.md))
+
+- **Waves 1 and 2.** In single-player, `invest_priority_fast` skips branches that cannot be selected and `invest_eval_fast` speeds up order calculations while preserving the order of random draws. The scheduler uses CPU Sets to favor performance cores, splits three state trade batches into smaller jobs, starts longer `UpdateAI` jobs first and rebalances normal and below-normal priority workers.
+- **Memory and saves.** On systems with up to 17 GiB of RAM, `low_mem_gfx` defaults to a 2048 MiB texture streaming cache at runtime and requests DX11 memory trimming on minimize, long pauses and save changes. In single-player, `stream_save` frees segments as compression consumes them. Large per-thread caches allocate on demand.
 
 There is one `v0.5.0` release package with built-in chain forwarding. Run `Play.exe` as usual. The [original mask](native/scheduling/features.hpp) still selects **27 features**, alongside automatic role-based optimizations:
 
 - **Lock-free OOS checksum acceleration (`oos_checksum_fast`).** Hooks `0x3e4b180` (skips the global RWLock with inline 2B Fletcher-16) and `0x3de69f0` (`<= 8 B` unrolled path plus `4096 B` chunked folding preserving `0xffff`) as zero-frame leaf functions, cutting client `check6_ms` compared with `v0.4.4` from `589.4 ms` to **`136.4 ms`** (`4.32×`) and host from `223.6 ms` to **`67.8 ms`** (`3.30×`) while also speeding up binary saves.
-- **Wave 3 autonomous investment parallelism (`invest_priority_fast`).** Hooks `0x166b2d0` (with `queue_eval_fast`, deferred under `wall_profile`) to precompute `64–512`-state countries in parallel and commit PRNG-bearing state serially in original order, cutting single-player VC 1878 60-day runtime from `55.26 s` in `v0.4.2` to **`51.17 s`** (**`3.06×`** vs vanilla).
+- **Wave 3 autonomous investment parallelism (`invest_priority_fast`).** Hooks `0x166b2d0` (with `queue_eval_fast`, deferred under `wall_profile`, now single-player only in source) to precompute `64–512`-state countries in parallel and commit PRNG-bearing state serially in original order, cutting single-player VC 1878 60-day runtime from `55.26 s` in `v0.4.2` to **`51.17 s`** (**`3.06×`** vs vanilla).
 - **Multiplayer-safe idle GUI and render pacing.** Applies `50 ms` (20 Hz) wall-clock render and UI-walk pacing on idle Speed-5 `mp_role == 1 || 2` with `<1 ms` wake on input, focus, or command changes (without touching network polling or lockstep).
 - **Zero-copy `UpdateStateTrades` (`0xda4650`) snapshots.** Uses 32B stack snapshots and RAII restoration on `simulate_flag == 1` (`84%` hit rate) to avoid heap `GoodsMap` deep copies, and removes unused Release `emutls` and diagnostic lock overhead from hot paths.
 - **Multiplayer infrastructure updates (`infra_sync_fix`).** Switches `CTickTask_UpdateStateInfrastructure` (`0xdde080`) to serial execution (flag `2`) in multiplayer to avoid concurrent writes to travel connections. Single-player keeps its original path. The `4:Counters` (`travel_connection`) desync did not recur in the two-player test.

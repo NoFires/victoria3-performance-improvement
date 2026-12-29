@@ -268,6 +268,6 @@ using EpochQueryFn = uint64_t (*)() noexcept;
 void set_updateai_epoch_fn(EpochQueryFn fn) noexcept;
 void enable_epoch_pass_cache(bool enabled) noexcept;
 uint64_t current_updateai_epoch() noexcept;
-EpochStatePassCache& tls_epoch_pass_cache() noexcept;
+EpochStatePassCache* tls_epoch_pass_cache() noexcept;
 
 } // namespace v3::astar_fast

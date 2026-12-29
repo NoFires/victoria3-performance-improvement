@@ -264,6 +264,8 @@ public:
     void reset_session() noexcept {
         // The session can change before UpdateAI advances its epoch.
         begin_epoch(0);
+        seg_arena_.clear();
+        seg_arena_.shrink_to_fit();
         for (auto& slot : slots_) slot.epoch = 0;
     }
 

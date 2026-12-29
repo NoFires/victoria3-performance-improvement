@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <MinHook.h>
 #include "dependency_join.hpp"
+#include "multicore_boost.hpp"
 #include "session_reset.hpp"
 
 namespace v3::dependency_join {
@@ -39,7 +40,10 @@ struct Batch {
 
 unsigned char WINAPI on_split(void* label, void* range, void* job, std::uintptr_t arg, void* work) {
     Batch batch(__builtin_return_address(0));
-    return split(label, range, job, arg, work);
+    v3::multicore_boost::notify_split_enter(static_cast<const unsigned char*>(job));
+    const unsigned char ret = split(label, range, job, arg, work);
+    v3::multicore_boost::notify_split_exit();
+    return ret;
 }
 
 void WINAPI on_submit(Byte* group, int count, std::uintptr_t arg, void* source) {

@@ -10,6 +10,7 @@
 #ifdef V3_PROFILE
 #include <wincrypt.h>
 #include "save_capacity.hpp"
+#include "stream_save.hpp"
 #include "../ai/mp_unlock.hpp"
 #endif
 #include "combat_join.hpp"
@@ -370,6 +371,10 @@ bool fresh_input(Byte* input, uint64_t gen, const char*& reason) noexcept {
 
 bool WINAPI on_zip(Byte* archive, Byte* input, const void* name, int method, int level) {
     const auto ret = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - reinterpret_cast<uintptr_t>(image);
+    // Avoid double-hooking 0x3ba8dd0 in V3_PROFILE: forward format 2/3 saves to stream_save.
+    if (ret == 0x36868bdu) {
+        return v3::stream_save::dispatch_zip(archive, input, name, method, level, orig_zip);
+    }
     if (!zip_site(ret)) return orig_zip(archive, input, name, method, level);
     const auto r = role();
     const auto gen = session_reset::generation();

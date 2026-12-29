@@ -6,6 +6,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <new>
+#include <type_traits>
 #include <vector>
 #include "../scheduling/features.hpp"
 #include "../scheduling/session_reset.hpp"
@@ -78,7 +80,24 @@ inline const unsigned char* edge_other(const unsigned char* edge,
     return (b == cur) ? a : nullptr;
 }
 
-thread_local StatePassCache tl_cache{};
+template <typename T, bool InitReset = false>
+__attribute__((noinline)) T* alloc_tls_once() noexcept {
+    struct Holder {
+        T* p = nullptr;
+        ~Holder() noexcept { delete p; }
+    };
+    thread_local Holder h{};
+    if (!h.p) {
+        h.p = new (std::nothrow) T();
+        if constexpr (InitReset) {
+            if (h.p) h.p->reset();
+        }
+    }
+    return h.p;
+}
+
+thread_local StatePassCache* tl_cache = nullptr;
+static_assert(std::is_trivially_destructible_v<decltype(tl_cache)>);
 thread_local std::vector<Node40> tl_heap{};
 thread_local std::vector<uint32_t> tl_mark{};
 thread_local std::vector<int64_t> tl_g_score{};
@@ -107,11 +126,15 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
     ReentryGuard guard;
     thread_local uint64_t seen = 1;
     if (session_reset::changed(seen)) {
-        tl_cache.reset();
+        if (tl_cache) tl_cache->reset();
         tl_heap.clear();
+        tl_heap.shrink_to_fit();
         tl_mark.clear();
+        tl_mark.shrink_to_fit();
         tl_g_score.clear();
+        tl_g_score.shrink_to_fit();
         tl_came_from.clear();
+        tl_came_from.shrink_to_fit();
     }
 
     const auto* self_8 = load<const unsigned char*>(self + 8);
@@ -253,8 +276,22 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
 
     const uint64_t ai_epoch =
         g_epoch_pass_cache_enabled.load(std::memory_order_acquire) ? current_updateai_epoch() : 0ULL;
-    EpochStatePassCache* ep_cache = (ai_epoch != 0ULL) ? &tls_epoch_pass_cache() : nullptr;
-    if (!ep_cache) tl_cache.reset();
+    EpochStatePassCache* ep_cache = (ai_epoch != 0ULL) ? alloc_tls_once<EpochStatePassCache>() : nullptr;
+    if (ep_cache) {
+        thread_local uint64_t ep_seen = 1;
+        if (session_reset::changed(ep_seen)) {
+            for (auto& entry : ep_cache->entries) entry.epoch = 0;
+        }
+    }
+    StatePassCache* local_cache = nullptr;
+    if (!ep_cache) {
+        if (!tl_cache) {
+            tl_cache = alloc_tls_once<StatePassCache, true>();
+        } else {
+            tl_cache->reset();
+        }
+        local_cache = tl_cache;
+    }
     if (tl_heap.capacity() < 1024) tl_heap.reserve(1024);
     tl_heap.clear();
 
@@ -271,15 +308,15 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
         if (ep_cache) {
             if (ep_cache->lookup(ai_epoch, land_country, sea_country, state_id, sea_key, cached))
                 return cached;
-        } else if (tl_cache.lookup(state_id, sea_key, cached)) {
+        } else if (local_cache && local_cache->lookup(state_id, sea_key, cached)) {
             return cached;
         }
         const void* st = native_state_get(&state_id);
         const bool res = native_state_pass(cache_map, war_mgr, is_sea ? sea_country : land_country, st);
         if (ep_cache) {
             ep_cache->insert(ai_epoch, land_country, sea_country, state_id, sea_key, res);
-        } else {
-            tl_cache.insert(state_id, sea_key, res);
+        } else if (local_cache) {
+            local_cache->insert(state_id, sea_key, res);
         }
         return res;
     };
@@ -464,11 +501,15 @@ uint64_t current_updateai_epoch() noexcept {
     return fn ? fn() : 0ULL;
 }
 
-EpochStatePassCache& tls_epoch_pass_cache() noexcept {
-    thread_local EpochStatePassCache tl_epoch_cache{};
+EpochStatePassCache* tls_epoch_pass_cache() noexcept {
+    thread_local EpochStatePassCache* tl_epoch_cache = nullptr;
     thread_local uint64_t seen = 1;
+    if (!tl_epoch_cache) {
+        tl_epoch_cache = alloc_tls_once<EpochStatePassCache>();
+        if (!tl_epoch_cache) return nullptr;
+    }
     if (session_reset::changed(seen)) {
-        for (auto& entry : tl_epoch_cache.entries) entry.epoch = 0;
+        for (auto& entry : tl_epoch_cache->entries) entry.epoch = 0;
     }
     return tl_epoch_cache;
 }

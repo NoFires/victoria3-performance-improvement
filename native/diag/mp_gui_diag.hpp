@@ -20,7 +20,11 @@ constexpr std::size_t kDayHistBuckets = 7;
 constexpr std::size_t kLogRingCap = 64;
 constexpr std::size_t kLogMsgMax = 192;
 constexpr std::size_t kFreezeRingCap = 32;
+#ifdef V3_PROFILE
+constexpr std::size_t kOosMismatchCap = 96; // Keep the category list within the 16 KiB shared report.
+#else
 constexpr std::size_t kOosMismatchCap = 16;
+#endif
 constexpr std::size_t kDisconnectCap = 8;
 constexpr std::size_t kClickDropCap = 16;
 constexpr std::size_t kMaxPdxMsgLen = 65536;
@@ -1326,9 +1330,12 @@ struct DiagState {
                 oos.mismatch_count = 0;
                 const std::int32_t n = std::min(local_cnt, remote_cnt);
                 if (local_u32 && remote_u32) {
-                    for (std::int32_t i = 0; i < n && oos.mismatch_count < kOosMismatchCap; ++i) {
+                    for (std::int32_t i = 0; i < n; ++i) {
                         if (local_u32[i] != remote_u32[i]) {
-                            OosMismatch& m = oos.mismatches[oos.mismatch_count++];
+                            // Keep mis exact so a clipped category list cannot pass as complete.
+                            const auto slot = oos.mismatch_count++;
+                            if (slot >= kOosMismatchCap) continue;
+                            OosMismatch& m = oos.mismatches[slot];
                             m.idx = static_cast<std::uint32_t>(i);
                             m.local_val = local_u32[i];
                             m.remote_val = remote_u32[i];
@@ -1657,17 +1664,20 @@ struct DiagState {
         }
 #endif
         if (mp_ok) {
-            if (snap_oos.mismatch_count > 0) {
+            if (snap_oos.mismatch_count > 0 && snap_oos.local_cnt == snap_oos.remote_cnt) {
                 w.printf("oos_diff:");
-                const std::uint32_t lim = std::min(snap_oos.mismatch_count, 8u);
+#ifdef V3_PROFILE
+                const bool names_only = track_checks();
+#else
+                constexpr bool names_only = false;
+#endif
+                const auto lim = std::min<std::uint32_t>(snap_oos.mismatch_count, names_only ? kOosMismatchCap : 8u);
                 for (std::uint32_t i = 0; i < lim; ++i) {
                     const OosMismatch& m = snap_oos.mismatches[i];
-#ifdef V3_PROFILE
-                    if (track_checks()) {
+                    if (names_only) {
                         w.printf(" [%u:%s]", m.idx, m.cat);
                         continue;
                     }
-#endif
                     w.printf(" [%u:%s %08x!=%08x]", m.idx, m.cat, m.local_val, m.remote_val);
                 }
                 w.printf("\n");

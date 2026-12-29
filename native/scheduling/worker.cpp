@@ -57,9 +57,16 @@ void disable_thread_power_throttling(HANDLE thread) noexcept {
     fn(thread, kThreadPowerThrottling, &state, sizeof(state));
 }
 
+int thread_priority_tier(HANDLE thread) noexcept {
+    const int prio = GetThreadPriority(thread);
+    if (prio == THREAD_PRIORITY_ERROR_RETURN) return 0;
+    return prio >= THREAD_PRIORITY_NORMAL ? 1 : 0;
+}
+
 struct Thread {
     HANDLE handle = nullptr;
     ULONG64 last = 0, delta = 0;
+    int priority_tier = 0;
     bool sampled = false, hinted = false, ecoqos_cleared = false;
     PROCESSOR_NUMBER original{}, current{};
 
@@ -136,12 +143,12 @@ extern "C" __declspec(dllexport) unsigned __stdcall V3ScheduleSample() try {
     std::erase_if(threads, [](const auto& item) {
         return WaitForSingleObject(item.second.handle, 0) == WAIT_OBJECT_0;
     });
-    // A full system thread snapshot is expensive. Existing handles suffice
-    // between worker-pool changes, while new threads get default OS scheduling.
+    // A full system thread snapshot is expensive. Poll faster during startup or
+    // while under-assigned, then relax to 15 s once all physical cores are placed.
     const auto now = GetTickCount64();
-    if (now >= discover_at) {
+    const bool discovered = now >= discover_at;
+    if (discovered) {
         discover(caller);
-        discover_at = now + 15000;
     }
     ranked.clear();
     for (auto& [id, t] : threads) {
@@ -153,18 +160,27 @@ extern "C" __declspec(dllexport) unsigned __stdcall V3ScheduleSample() try {
         }
         if (t.sampled && cycles > t.last) {
             t.delta = cycles - t.last;
+            t.priority_tier = thread_priority_tier(t.handle);
             ranked.push_back(&t);
         } else t.restore();
         t.last = cycles;
         t.sampled = true;
     }
-    std::sort(ranked.begin(), ranked.end(), [](const Thread* a, const Thread* b) {
+    // Keep NORMAL+ threads (main/logic & N pool) ahead of BELOW_NORMAL background workers
+    // so isolated BN threads cannot steal P-core ideal hints. Equal pairs stay TID-ordered.
+    std::stable_sort(ranked.begin(), ranked.end(), [](const Thread* a, const Thread* b) {
+        if (a->priority_tier != b->priority_tier) return a->priority_tier > b->priority_tier;
         return a->delta > b->delta;
     });
+    // cpus.cores is sorted by EfficiencyClass descending and filtered by allowed
+    // process CPU sets/affinity, so busiest threads claim P-cores first before E-cores.
     unsigned assigned = 0;
     for (auto* t : ranked) {
         if (assigned < cpus.cores.size() && t->place()) ++assigned;
         else t->restore();
+    }
+    if (discovered) {
+        discover_at = now + (assigned < cpus.cores.size() ? 2500ULL : 15000ULL);
     }
     return assigned;
 } catch (...) {

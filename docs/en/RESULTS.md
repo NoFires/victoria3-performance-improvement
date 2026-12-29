@@ -2,20 +2,64 @@
 
 [简体中文](../RESULTS.md) | **English** · [Home](../../README.en.md) · [Reproduction guide](BENCHMARKING.md)
 
+## Wave 1, Wave 2 and 16 GB memory tests
+
+These measurements predate the supply pathfinding cache allocation fallback fix. The fix has only been tested offline.
+
+### VC 1878 single-player and multiplayer
+
+The 9700X desktop ran 60 game days with `V3PERF_SPIN_PARK_US=0`. Both comparisons use this series’ `v0.5.0` baseline. The historical Wave 3 figures below come from a separate run.
+
+| Configuration | Time for 60 days | Change vs. baseline | Changes and checks |
+|---|---:|---:|---|
+| `v0.5.0` | 54.877 s | — | Baseline for this series |
+| Wave 1 | 52.240 s | +5.05% throughput | CPU Sets and hybrid-core priorities. `invest_priority_fast` pruned 5,580/5,581 cases (99.98%). All 11,149/11,149 shadow checks matched. |
+| Wave 2 | **52.043 s** (1.153 days/s) | −5.16% elapsed time | All 1,807,655/1,807,655 `invest_eval_fast` shadow checks matched. `multicore_boost` split three `UpdateStateTrades` batches into smaller jobs, scheduled `UpdateAI` longest processing time first (LPT) and rebalanced the N/BN pools. `ABANDONED_PAGE_DECOMMIT=1` was enabled. |
+
+From baseline to Wave 2, effective core use rose from 3.859 to 3.993 (+3.5%) and the working set fell by 207 MiB. All 7/7 saves matched byte for byte (`231cc0ab641f`).
+
+With a 9700X host, the 12700H client (6P+8E, 16 GB) averaged **0.7639 days/s** over 1,235.75 days, **6.0%** above the `v0.5.0` client average of 0.7205 days/s. Both rates cover full client runs. Neither measures the common synchronized interval. The test recorded zero `4:Counters` differences. This finding covers only that desync category.
+
+### 16 GB memory tests
+
+| Measure | Conditions and finding |
+|---|---|
+| `low_mem_gfx` | At ≤17 GiB of physical RAM, `auto` temporarily enables texture streaming with a 2048 MiB budget. Forcing it on the desktop reduced memory use by 3.2 GiB. |
+| `stream_save` | The desktop test used a 32 KiB ring buffer and released 78 segments during compression. The 221,084,399 B compressed `SAV0103` save matched the simulation and reloaded without loss. Peak reductions beyond `save_capacity` were 202.0 MiB for `priv_max`, 122.9 MiB for `peak_pagefile` and 108.2 MiB for `miCommit`. |
+| DX11 memory | The render thread calls `IDXGIDevice3::Trim()` via the backend at `[0x5c71208]` on minimize, after 30 seconds paused or on a new load generation. No isolated savings were reported. |
+| Lazy TLS initialization | Release `V3TaskQueue.dll` shrank from 3,123,712 B to 762,880 B (−75.6%). Its `.rdata` section shrank by 92.3%. |
+| Startup synchronization | With `Local\V3PerfTasksReady_<pid>`, the 9700X logged `pool_cfg=12,6->14,4` and `pool_late=0`. |
+
+### Clean Release on the 16 GB laptop
+
+The 6P+8E laptop used the default `auto` mode with no environment overrides and compressed autosaves. The table compares the complete configuration with the laptop baseline. Desktop savings above are separate.
+
+| Metric | Earlier baseline | Clean Release | Change |
+|---|---:|---:|---:|
+| Steady-state Private Bytes over 60 days | 18,363.9 MiB | **15,609.1 MiB** | −2.70 GiB |
+| Steady-state `peak_pf` over 60 days | 18,419.8 MiB | **15,655.9 MiB** | −2.70 GiB |
+| Peak `miCommit` | 10,244.7 MiB | 9,556.0 MiB | −688.7 MiB |
+| Page faults over 60 days | — | — | −14.4% |
+| Time for 60 days | 80.093 s | 80.281 s | Nearly unchanged |
+
+During a compressed autosave, `priv` peaked at 17,155.4 MiB and `pf` at 17,276.0 MiB. The latter remained 1.12 GiB below the earlier steady-state `peak_pf`. The 50,451,669 B `autosave.v3` returned `testzip=null`. After exit, `pdx_settings.json` still held `quality="medium"` and `texture_streaming=false`.
+
+**Allocator settings.** Keep `MIMALLOC_ABANDONED_PAGE_DECOMMIT=1` and the page and segment delays (`MIMALLOC_DECOMMIT_DELAY`, `MIMALLOC_SEGMENT_DECOMMIT_DELAY`) at `(10,100)`. Tests ruled out `(0,0)` after an OOM crash (`0xCA5437`), a crash on exit, 4.1× as many page faults and a 2% slowdown. With `(5,25)`, peak `miCommit` rose by 84 MiB and elapsed time increased by 0.51 s.
+
 ## v0.5.0 Single-player and multiplayer highlights
 
 `v0.5.0` supports **both single-player and multiplayer** on Steam Victoria 3 `1.15.3` (Windows x64). See the full [Chinese `v0.5.0` section](../RESULTS.md#v050-联机与单机实测) for per-phase breakdowns.
 
 The 1878 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) save took **51.173 seconds for 60 days** at Speed 5, down from 156.525 seconds unpatched (**3.06×**, 1.173 days/s). That is 7.4% less time than the 55.259 seconds recorded with `v0.4.2`. All 11,158 Wave 3 shadow checks matched. The 265,129,325-byte save matched after excluding 66 naval tooltip tokens.
 
-The two-player test used the same save. The unpatched rate covers 50.25 game days of an earlier run. The `v0.5.0` rates cover about 20 minutes per machine. The last column measures only the checksum operation that runs every three days.
+The two-player test used the same save. The unpatched rate covers 50.25 game days of an earlier run. The full-run `v0.5.0` rates below include time after the first divergence. In the common 830.5 days before it, the client averaged 0.7139 days/s and the host 1.0421 days/s. The last column measures only the checksum operation that runs every three days.
 
 | Machine | Days simulated | Unpatched → `v0.5.0` (days/s) | Speedup | `v0.4.4` → `v0.5.0` (days/s) | `check6` time vs. `v0.4.4` (ms) |
 |---|---:|---:|---:|---:|---:|
 | Laptop client (14C/20T) | 951.75 | 0.253 → 0.7205 | **2.85×** | 0.469 → 0.7205 (1.54×) | 589.4 → 136.4 (4.32×) |
 | Desktop host (8C/16T) | 1,452.50 | 0.579 → 1.1328 | **1.96×** | 0.808 → 1.1328 (1.40×) | 223.6 → 67.8 (3.30×) |
 
-With `infra_sync_fix` enabled, the previous `4:Counters` (`travel_connection`) desync did not recur. The client stayed in sync for 3,323 ticks (about 831 days or 19.4 minutes), up from 1,038 ticks. At tick 3,324 (`1881.1.10`, 21.6 minutes), a `RANDOM_COUNT` divergence appeared. The host logged its first desync at 1,534.8 seconds.
+With `infra_sync_fix` enabled, the previous `4:Counters` (`travel_connection`) desync did not recur. The client stayed in sync for 3,323 ticks (about 831 days or 19.4 minutes), up from 1,038 ticks. At tick 3,324 (`1881.1.10`, 21.6 minutes), a `RANDOM_COUNT` divergence appeared. The host logged its first desync at 1,534.8 seconds. At game hour `60277776`, six game hours before the client reported the mismatch, the client had consumed 194 fewer random draws. Command counts still matched. These records do not establish the cause.
 
 ## Five 120-day scenarios
 

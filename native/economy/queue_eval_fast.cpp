@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <new>
+#include <type_traits>
 #include "queue_eval_fast.hpp"
 #ifdef V3_PROFILE
 #include "../profiling/wall_profile.hpp"
@@ -71,32 +73,57 @@ alignas(64) std::atomic<std::uint64_t> g_diag_ungated_08c60a0{0};
 alignas(64) std::atomic<std::uint64_t> g_diag_ungated_09649b0{0};
 alignas(64) std::atomic<std::uint64_t> g_diag_ungated_0dda1c0{0};
 
-// Keep the frequently paired scope and counters in one MinGW TLS lookup.
+template <typename T>
+__attribute__((noinline)) T* alloc_tls_once() noexcept {
+    struct Holder {
+        T* p = nullptr;
+        ~Holder() noexcept { delete p; }
+    };
+    thread_local Holder h{};
+    if (!h.p) h.p = new (std::nothrow) T();
+    return h.p;
+}
+
+// Keep the frequently paired scope, counters, and lazy heap cache pointers in one trivially
+// destructible MinGW TLS lookup so hot hooks incur zero __tls_guard/__cxa_thread_atexit overhead.
 struct RuntimeScope : InvScopeState {
     std::uint64_t pending_mp_bypass = 0;
     std::uint64_t pending_tooltip_bypass = 0;
     std::uint64_t pending_ungated_08c60a0 = 0;
     std::uint64_t pending_ungated_09649b0 = 0;
     std::uint64_t pending_ungated_0dda1c0 = 0;
-#ifdef V3_PROFILE
-    // A scope that only forwards multiplayer calls needs no owner index.
     MultiOwnerCountIndex* owner = nullptr;
-    MultiOwnerCountIndex& counts() noexcept {
-        thread_local MultiOwnerCountIndex storage{};
-        if (!owner) owner = &storage;
-        return *owner;
+    QueueCountIndex* queue = nullptr;
+    ForeignBucketIndex* foreign = nullptr;
+    Dda1c0Cache<kDdaMemoSlots>* dda = nullptr;
+    F1867ba0Cache<kF1867ba0MemoSlots>* f1867 = nullptr;
+
+    MultiOwnerCountIndex* counts() noexcept {
+        if (!owner) owner = alloc_tls_once<MultiOwnerCountIndex>();
+        return owner;
     }
+    QueueCountIndex* queues() noexcept {
+        if (!queue) queue = alloc_tls_once<QueueCountIndex>();
+        return queue;
+    }
+    ForeignBucketIndex* foreigns() noexcept {
+        if (!foreign) foreign = alloc_tls_once<ForeignBucketIndex>();
+        return foreign;
+    }
+    Dda1c0Cache<kDdaMemoSlots>* dda_memo() noexcept {
+        if (!dda) dda = alloc_tls_once<Dda1c0Cache<kDdaMemoSlots>>();
+        return dda;
+    }
+    F1867ba0Cache<kF1867ba0MemoSlots>* f1867ba0_memo() noexcept {
+        if (!f1867) f1867 = alloc_tls_once<F1867ba0Cache<kF1867ba0MemoSlots>>();
+        return f1867;
+    }
+#ifdef V3_PROFILE
     std::uint64_t evictions() const noexcept { return owner ? owner->evict_resets : 0; }
 #endif
 };
+static_assert(std::is_trivially_destructible_v<RuntimeScope>);
 thread_local RuntimeScope tl_scope{};
-#ifndef V3_PROFILE
-thread_local MultiOwnerCountIndex tl_count_index{};
-#endif
-thread_local QueueCountIndex tl_queue_index{};
-thread_local ForeignBucketIndex tl_foreign_index{};
-thread_local Dda1c0Cache<kDdaMemoSlots> tl_dda_memo{};
-thread_local F1867ba0Cache<kF1867ba0MemoSlots> tl_1867ba0_memo{};
 thread_local std::uint64_t tl_pending_dda628 = 0;
 thread_local std::uint64_t tl_pending_dda_memo = 0;
 thread_local std::uint64_t tl_pending_1867ba0 = 0;
@@ -262,20 +289,17 @@ std::uint16_t WINAPI on_08f78f0(unsigned char* entry, std::uint32_t edx_queued,
                     g_count_index_resets.fetch_add(1, std::memory_order_relaxed);
 #endif
                 } else {
-#ifdef V3_PROFILE
-                    auto& index = tl_scope.counts();
-#else
-                    auto& index = tl_count_index;
-#endif
-                    if (!index.apply_entry_flip(tl_scope.inv_epoch, tl_scope.count_epoch,
-                                                         entry, new_active)) {
+                    if (tl_scope.owner &&
+                        !tl_scope.owner->apply_entry_flip(tl_scope.inv_epoch, tl_scope.count_epoch,
+                                                          entry, new_active)) {
                         tl_scope.bump_count_epoch();
 #ifdef V3_PROFILE
                         g_count_index_resets.fetch_add(1, std::memory_order_relaxed);
 #endif
                     }
-                    if (!tl_queue_index.apply_entry_flip(tl_scope.inv_epoch, tl_scope.queue_epoch,
-                                                         entry, new_active)) {
+                    if (tl_scope.queue &&
+                        !tl_scope.queue->apply_entry_flip(tl_scope.inv_epoch, tl_scope.queue_epoch,
+                                                          entry, new_active)) {
                         tl_scope.bump_queue_epoch();
                     }
                     if (ret_rva == kRet8f78f0SiteB) {
@@ -292,14 +316,15 @@ std::uint16_t WINAPI on_08f78f0(unsigned char* entry, std::uint32_t edx_queued,
 DdaOut16* eval_dda1c0_core(const unsigned char* state_rcx, DdaOut16* out_rdx,
                            const unsigned char* btype_r8, std::uint64_t flags_r9) {
     bool scanned = false;
+    MultiOwnerCountIndex* const counts = tl_scope.counts();
 #ifdef V3_PROFILE
     Dda628MissReason miss_reason = Dda628MissReason::none;
     std::uint64_t ensure_dt = 0;
     const std::uint64_t t_o1 = qpc_now();
-    const bool hit_o1 = try_eval_dda628_o1(
+    const bool hit_o1 = counts != nullptr && try_eval_dda628_o1(
         state_rcx, out_rdx, btype_r8, flags_r9,
         tl_scope.inv_epoch, tl_scope.count_epoch,
-        tl_scope.counts(), g_native, scanned,
+        *counts, g_native, scanned,
         &miss_reason, &qpc_now, &ensure_dt);
     if (scanned) {
         g_prof_ensure_owner.record(ensure_dt);
@@ -307,9 +332,10 @@ DdaOut16* eval_dda1c0_core(const unsigned char* state_rcx, DdaOut16* out_rdx,
     if (hit_o1) {
         g_prof_dda628_o1.record(qpc_now() - t_o1);
 #else
-    if (try_eval_dda628_o1(state_rcx, out_rdx, btype_r8, flags_r9,
+    if (counts != nullptr &&
+        try_eval_dda628_o1(state_rcx, out_rdx, btype_r8, flags_r9,
                            tl_scope.inv_epoch, tl_scope.count_epoch,
-                           tl_count_index, g_native, scanned)) {
+                           *counts, g_native, scanned)) {
 #endif
         if (scanned) {
             g_owner_scans.fetch_add(1, std::memory_order_relaxed);
@@ -319,8 +345,9 @@ DdaOut16* eval_dda1c0_core(const unsigned char* state_rcx, DdaOut16* out_rdx,
     }
 
     const std::uint64_t dda_ep = tl_scope.dda_epoch;
+    Dda1c0Cache<kDdaMemoSlots>* const dda_memo = tl_scope.dda_memo();
     DdaOut16 cached{};
-    if (tl_dda_memo.lookup(dda_ep, state_rcx, btype_r8, flags_r9, cached)) {
+    if (dda_memo && dda_memo->lookup(dda_ep, state_rcx, btype_r8, flags_r9, cached)) {
         *out_rdx = cached;
         record_hit(g_dda_memo_hits, tl_pending_dda_memo);
         return out_rdx;
@@ -333,8 +360,8 @@ DdaOut16* eval_dda1c0_core(const unsigned char* state_rcx, DdaOut16* out_rdx,
 #ifdef V3_PROFILE
     g_prof_orig_dda1c0.record(qpc_now() - t_orig);
 #endif
-    if (res != nullptr && dda_ep != 0 && tl_scope.dda_epoch == dda_ep) {
-        tl_dda_memo.store(dda_ep, state_rcx, btype_r8, flags_r9, *res);
+    if (dda_memo && res != nullptr && dda_ep != 0 && tl_scope.dda_epoch == dda_ep) {
+        dda_memo->store(dda_ep, state_rcx, btype_r8, flags_r9, *res);
     }
     return res;
 }
@@ -383,9 +410,10 @@ std::uint32_t WINAPI on_08c60a0(const unsigned char* queue_rcx,
         } else if (queue_rcx != nullptr && btype_rdx != nullptr && state_r8 != nullptr) {
             std::uint32_t out_count = 0u;
             bool scanned = false;
-            if (try_eval_08c60a0(queue_rcx, btype_rdx, state_r8,
-                                 tl_scope.inv_epoch, tl_scope.queue_epoch,
-                                 tl_queue_index, out_count, scanned)) {
+            QueueCountIndex* const q = tl_scope.queues();
+            if (q && try_eval_08c60a0(queue_rcx, btype_rdx, state_r8,
+                                      tl_scope.inv_epoch, tl_scope.queue_epoch,
+                                      *q, out_count, scanned)) {
 #ifdef V3_PROFILE
                 if (scanned) g_q_scans.fetch_add(1, std::memory_order_relaxed);
                 record_hit(g_q_hits, tl_pending_q_hits);
@@ -416,10 +444,13 @@ std::uint32_t WINAPI on_09649b0(const unsigned char* investor_rcx,
             std::uint32_t out_count = 0u;
             std::uint32_t q_scans = 0u;
             bool f_scanned = false;
-            if (try_eval_09649b0(investor_rcx, btype_rdx, state_r8,
-                                 tl_scope.inv_epoch, tl_scope.queue_epoch, tl_scope.foreign_epoch,
-                                 tl_queue_index, tl_foreign_index, g_native.get_country,
-                                 out_count, q_scans, f_scanned)) {
+            QueueCountIndex* const q = tl_scope.queues();
+            ForeignBucketIndex* const f = tl_scope.foreigns();
+            if (q && f && try_eval_09649b0(investor_rcx, btype_rdx, state_r8,
+                                           tl_scope.inv_epoch, tl_scope.queue_epoch,
+                                           tl_scope.foreign_epoch,
+                                           *q, *f, g_native.get_country,
+                                           out_count, q_scans, f_scanned)) {
 #ifdef V3_PROFILE
                 if (q_scans > 0u) g_q_scans.fetch_add(q_scans, std::memory_order_relaxed);
                 if (f_scanned) g_f_scans.fetch_add(1, std::memory_order_relaxed);
@@ -484,8 +515,9 @@ void WINAPI on_1867ba0(const void* btype_rcx, const void* rdx_unused, const void
                          r9d, arg5, err_arg6, tooltip_arg7)) {
             const std::uint64_t dda_ep = tl_scope.dda_epoch;
             const std::uint64_t in_err = *err_arg6;
+            F1867ba0Cache<kF1867ba0MemoSlots>* const memo_1867 = tl_scope.f1867ba0_memo();
             std::uint64_t cached_out = 0;
-            if (tl_1867ba0_memo.lookup(dda_ep, btype_rcx, state_r8, in_err, cached_out)) {
+            if (memo_1867 && memo_1867->lookup(dda_ep, btype_rcx, state_r8, in_err, cached_out)) {
                 *err_arg6 = cached_out;
                 record_hit(g_f1867ba0_hits, tl_pending_1867ba0);
                 return;
@@ -497,8 +529,8 @@ void WINAPI on_1867ba0(const void* btype_rcx, const void* rdx_unused, const void
 #ifdef V3_PROFILE
             g_prof_1867ba0_gated.record(qpc_now() - t0);
 #endif
-            if (dda_ep != 0 && tl_scope.dda_epoch == dda_ep) {
-                tl_1867ba0_memo.store(dda_ep, btype_rcx, state_r8, in_err, *err_arg6);
+            if (memo_1867 && dda_ep != 0 && tl_scope.dda_epoch == dda_ep) {
+                memo_1867->store(dda_ep, btype_rcx, state_r8, in_err, *err_arg6);
             }
             return;
         }

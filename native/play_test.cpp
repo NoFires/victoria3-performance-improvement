@@ -1,5 +1,5 @@
 // Offline unit tests for Play.exe CLI parsing, path resolution, and .launch_armed token logic.
-#include "play_launch.hpp"
+#include "play_env.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -165,6 +165,25 @@ int main() {
         assert(!is_smart_app_control_error(225u));
     }
 
-    std::puts("play_test: CLI parsing, paths, FILETIME, .launch_armed token/expiry/skew, post-dowser, SAC OK");
+    // 6. A player launch keeps UI and thread preferences, never simulation overrides.
+    {
+        const wchar_t* removed[] = {L"V3PERF_TEST_TRACE", L"V3PERF_TASK_TEST", L"v3perf_infra_serial",
+                                    L"V3PERF_WAVE3", L"V3PERF_OOS_CHECKSUM_FAST", L"V3PERF_ACTIVE",
+                                    L"V3PERF_PACE_MS_EXTRA"};
+        const wchar_t* kept[] = {L"v3perf_pace_ms", L"V3PERF_PACE_MAX_MS", L"V3PERF_MP_PACE_MS",
+                                 L"V3PERF_GUI_TICKS", L"V3PERF_AUTO_TASKTHREADS", L"SteamAppId"};
+        for (auto name : removed) assert(SetEnvironmentVariableW(name, L"0"));
+        for (auto name : kept) assert(SetEnvironmentVariableW(name, L"0"));
+        assert(clear_experiment_env() == ERROR_SUCCESS);
+        for (auto name : removed) {
+            assert(!GetEnvironmentVariableW(name, nullptr, 0) && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+        }
+        for (auto name : kept) {
+            wchar_t value[2]{};
+            assert(GetEnvironmentVariableW(name, value, 2) == 1 && value[0] == L'0');
+        }
+    }
+
+    std::puts("play_test: CLI parsing, paths, FILETIME, .launch_armed token/expiry/skew, post-dowser, SAC, env OK");
     return 0;
 }

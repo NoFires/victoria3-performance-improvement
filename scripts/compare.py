@@ -10,7 +10,7 @@ from benchmark import (DAYS, IW1920_MOD_NAME, VC1878_MOD_NAME, custom_plan, fixt
 from benchmark_errors import read_errors
 from benchmark_install import LEGACY_NOTICE, MODULES
 from benchmark_save import read_date
-from v3 import ALLOCATOR, EXE_HASH, TASK_MODE, digest
+from v3 import ALLOCATOR, EXE_HASH, LEGACY_ALLOCATOR, TASK_MODE, digest
 
 
 def valid_hash(value):
@@ -271,7 +271,7 @@ def custom_window(folder, meta):
     if (any(args.count(flag) != 1 for flag in ('-debug_mode', '-handsoff', '-loadsave=input'))
             or sum(arg.startswith('-loadsave=') for arg in args) != 1
             or sum(arg.startswith('-run_until=') for arg in args) != 1
-            or meta['allocator'] not in ({}, ALLOCATOR)):
+            or meta['allocator'] not in ({}, LEGACY_ALLOCATOR, ALLOCATOR)):
         raise ValueError('Unexpected custom benchmark command or allocator')
     hash_keys = ('save_sha256', 'content_sha256', 'mods_sha256', 'settings_sha256')
     if (meta.get('profile') != ('tuned' if meta['allocator'] else 'base') or
@@ -282,13 +282,13 @@ def custom_window(folder, meta):
     return date.year, date.month, start, checkpoint, until
 
 
-def custom_dlc(debug):
-    """Keep the declared inventory separate from the VFS mounts in this run."""
+def loaded_content(debug):
+    """Read DLC descriptors, actual VFS mounts and the complete ordered Mod list."""
     # 1.15.3 prefixes the DLC heading with the application log source.
     # Only a directly following Mod heading closes the list, even when empty.
     headers = list(re.finditer(r'^(?:\[\d\d:\d\d:\d\d\]\[jominiapplication\.cpp:\d+\]: )?DLC:[ \t]*$',
                                debug, re.M))
-    ends = list(re.finditer(r'^Mod:[ \t]*$', debug, re.M))
+    ends = list(re.finditer(r'^Mod:[ \t]*\n', debug, re.M))
     if len(headers) != 1 or len(ends) != 1 or headers[0].end() >= ends[0].start():
         raise ValueError('Missing or ambiguous DLC section in debug log')
     inventory = []
@@ -316,10 +316,13 @@ def custom_dlc(debug):
     declared = {path.casefold().split('/')[1] for path in inventory if path.count('/') >= 2}
     if len(set(mounted)) != len(mounted) or not set(mounted) <= declared:
         raise ValueError('Duplicate or undeclared DLC mount')
-    return inventory, sorted(mounted)
+    # Only the lines immediately after Mod: describe mods. DLC uses the same syntax.
+    rows = re.compile(r'(?:[^|\r\n]+\|[^\r\n]+(?:\n|$))*').match(debug, ends[0].end())
+    mods = [tuple(line.split('|', 1)) for line in rows[0].splitlines()]
+    return inventory, sorted(mounted), mods
 
 
-def custom_mods(folder, debug):
+def verify_custom_mods(folder, mods):
     # Compare the archived playset to the one used in the run. Do not consult live
     # mod directories, which can change after collection and may not be available.
     content = json.loads((folder / 'input_content.json').read_text('utf-8-sig'))
@@ -329,15 +332,9 @@ def custom_mods(folder, debug):
     if not isinstance(enabled, list) or any(not isinstance(mod, dict) or not isinstance(mod.get('path'), str)
                                            or not mod['path'] for mod in enabled):
         raise ValueError('Invalid custom mod playset')
-    # The preceding DLC section uses the same Name|path syntax as the Mod list.
-    blocks = re.findall(r'^Mod:\s*?\n((?:[^|\r\n]+\|[^\r\n]+(?:\n|$))*)', debug, re.M)
-    if len(blocks) != 1:
-        raise ValueError('Missing or ambiguous Mod list in debug log')
-    mods = [tuple(line.split('|', 1)) for line in blocks[0].splitlines()]
     if len(mods) != len(enabled) or any(mod.get('name') and mod['name'] != name
                                          for mod, (name, _) in zip(enabled, mods)):
         raise ValueError('Custom mod load not confirmed in debug log')
-    return mods
 
 
 def inspect_run(folder, meta=None):
@@ -365,23 +362,15 @@ def inspect_run(folder, meta=None):
             f'-run_until={until}' not in meta['command']):
         raise ValueError('Unexpected game build or input')
     # Do not stitch a partial DLC section to a Mod heading from another file.
-    separator = '\n\n' if custom else '\n'
-    debug = separator.join(p.read_text('utf8', errors='replace') for p in (folder / 'logs').glob('debug*.log'))
+    debug = '\n\n'.join(p.read_text('utf8', errors='replace') for p in (folder / 'logs').glob('debug*.log'))
+    inventory, mounted, mods = loaded_content(debug)
     if custom:
-        inventory, mounted = custom_dlc(debug)
-        mods = custom_mods(folder, debug)
-    elif year == 1878:
-        mods = re.findall(r'^(' + re.escape(VC1878_MOD_NAME) + r')\|(.+)$', debug, re.M)
-        if [m[0] for m in mods] != [VC1878_MOD_NAME]:
-            raise ValueError('Required Victorian Century mod missing or unexpected')
-    elif year == 1920:
-        mods = re.findall(r'^(' + re.escape(IW1920_MOD_NAME) + r')\|(.+)$', debug, re.M)
-        if [m[0] for m in mods] != [IW1920_MOD_NAME]:
-            raise ValueError('Required Industry & Wealth mod missing or unexpected')
+        verify_custom_mods(folder, mods)
     else:
-        mods = re.findall(r'^(Naval Treaty Expanded|Iron & Steam: Naval Overhaul)\|(.+)$', debug, re.M)
-        if [m[0] for m in mods] != ['Naval Treaty Expanded', 'Iron & Steam: Naval Overhaul']:
-            raise ValueError('Required naval mods missing or loaded out of order')
+        expected_mods = {1878: [VC1878_MOD_NAME], 1920: [IW1920_MOD_NAME]}.get(
+            year, ['Naval Treaty Expanded', 'Iron & Steam: Naval Overhaul'])
+        if [name for name, _ in mods] != expected_mods:
+            raise ValueError('Unexpected Mod list or order for fixed benchmark')
     if 'Quit: Quit from inside game' not in debug:
         raise ValueError('Incomplete run')
     manifest = meta.get('error_log_sha256')
@@ -389,8 +378,7 @@ def inspect_run(folder, meta=None):
         raise ValueError('Invalid error log manifest')
     errors = read_errors(folder, manifest)
     stats = measure(folder, start, days=days)
-    if custom:
-        stats.update(dlc=inventory, mounted_dlc=mounted)
+    stats.update(dlc=inventory, mounted_dlc=mounted)
     if 'gfx_vk_master_context.cpp' in debug and 'Selected device:' in debug:
         stats['renderer'] = 'Vulkan'
     elif 'gfx_dx11_master_context.cpp' in debug and 'Selected adapter:' in debug:

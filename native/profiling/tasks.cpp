@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include "../diag/seed_trace.hpp"
 
 bool prepare_handoffs(unsigned char*, unsigned);
 void flush_handoffs(const wchar_t*);
@@ -37,6 +38,7 @@ unsigned sequence{};
 void WINAPI timed(void* logic, const unsigned char* task) {
     if (reinterpret_cast<uintptr_t>(__builtin_return_address(0)) != image + 0x1486d6d)
         return execute(logic, task);
+    auto seed_guard = v3::seed_trace::make_guard(static_cast<const unsigned char*>(logic), task);
     const auto id = GetCurrentThreadId();
     DWORD previous = 0;
     if (writer.load(std::memory_order_relaxed) != id &&

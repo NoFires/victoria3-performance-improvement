@@ -100,6 +100,16 @@ void WINAPI hook_oos_detected(void* ctx) {
 char pop_run[33]{};
 std::atomic_flag pop_signalled{};
 
+// One empty table is a length mismatch. Two empty tables provide no comparison.
+constexpr bool has_sync_sample(std::int32_t local, bool have_local,
+                               std::int32_t remote, bool have_remote) noexcept {
+    return (local || remote) && (local == 0 || (local > 0 && have_local)) &&
+           (remote == 0 || (remote > 0 && have_remote));
+}
+static_assert(has_sync_sample(0, false, 1, true) && has_sync_sample(1, true, 0, false));
+static_assert(!has_sync_sample(0, true, 0, true) && !has_sync_sample(1, false, 2, true) &&
+              !has_sync_sample(-1, true, 2, true));
+
 // Local logic clock at the callback, not a packet timestamp or the graphics frame.
 std::optional<std::int32_t> sync_hour(std::uint64_t generation, unsigned role=1) noexcept {
     const auto app_slot = reinterpret_cast<const std::uintptr_t*>(g_image + 0x5c70d70);
@@ -183,11 +193,11 @@ void WINAPI hook_oos_dump(void* mgr_v, const void* remote_v, const void* meta) {
             }
 
 #ifdef V3_PROFILE
-            if (track && local_cnt > 0 && remote_cnt > 0 && local_u32 && remote_u32) {
+            if (track && has_sync_sample(local_cnt, local_u32, remote_cnt, remote_u32)) {
                 const auto now = qpc_now();
                 const auto hour = sync_hour(generation);
                 g_state.on_sync_check(true, !differs, sync_tick, now, g_qpf, hour);
-                if (differs && pop_run[0]) {
+                if (differs && local_cnt && remote_cnt && pop_run[0]) {
                     event.emplace();
                     event->generation = generation;
                     event->role = 1;

@@ -218,9 +218,13 @@ int WINAPI on_market_walk(void* country, void** wrap_pp) {
     }
     struct MarketScopeGuard {
         MarketCache& mc;
-        explicit MarketScopeGuard(MarketCache& c) : mc(c) { mc.begin_market(); }
         ~MarketScopeGuard() noexcept { mc.end_market(); }
-    } scope(tls_cache);
+    } scope{tls_cache};
+    try {
+        tls_cache.begin_market();
+    } catch (const std::bad_alloc&) {
+        tls_cache.end_market();
+    }
 
     return orig_market_walk(country, wrap_pp);
 }
@@ -266,7 +270,7 @@ void WINAPI on_calc_shares(const unsigned char* culture, const unsigned char* sr
                            std::int64_t rem_emig, const unsigned char* dst_vec,
                            const unsigned char* accept_map, std::int64_t* total_out,
                            unsigned char* dst_shares) {
-    if (!image || !tls_cache.active || tls_in_ef070 || tls_session != session_reset::generation() ||
+    if (!image || !tls_cache.active || tls_in_ef070 || tls_in_ecae0 || tls_session != session_reset::generation() ||
         __atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE) > 2 ||
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) - image_base != rva_calc_shares_ret) {
         orig_calc_shares(culture, src_state, rem_emig, dst_vec, accept_map, total_out, dst_shares);

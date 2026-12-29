@@ -14,10 +14,15 @@
 #include "../diag/infra_sync_fix.hpp"
 #include "../diag/mp_gui_diag.hpp"
 #include "../memory/oos_checksum_fast.hpp"
+#include "../memory/low_mem_gfx.hpp"
+#include "../memory/stream_save.hpp"
 #include "../economy/invest_priority_fast.hpp"
+#include "../economy/invest_eval_fast.hpp"
+#include "multicore_boost.hpp"
 #include "../wait/policy.hpp"
 #ifdef V3_PROFILE
 #include "../diag/formation_trace.hpp"
+#include "../diag/seed_trace.hpp"
 #include "../economy/employment_runtime.hpp"
 #include "../profiling/schedule_trace.hpp"
 #endif
@@ -384,6 +389,22 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         !v3::invest_priority_fast::prepare(
             image, (mode & feature::queue_eval_fast) != 0 && (mode & feature::wall_profile) == 0))
         failed_module = "prepare_invest_priority_fast";
+    if (!failed_module &&
+        !v3::invest_eval_fast::prepare(
+            image, (mode & feature::queue_eval_fast) != 0 && (mode & feature::wall_profile) == 0))
+        failed_module = "prepare_invest_eval_fast";
+#ifdef V3_PROFILE
+    const bool mcb_combined = v3::feature::combined_schedule();
+    const bool mcb_allow_split = !mcb_combined;
+    const bool mcb_allow_park = !(mcb_combined || (mode & feature::search) != 0);
+#else
+    constexpr bool mcb_allow_split = true;
+    constexpr bool mcb_allow_park = true;
+#endif
+    if (!failed_module &&
+        !v3::multicore_boost::prepare(image, mode != feature::memory_only,
+                                      mcb_allow_split, mcb_allow_park))
+        failed_module = "prepare_multicore_boost";
     if (!failed_module && policy &&
         (hook_st = MH_CreateHook(entry, reinterpret_cast<void*>(notify_batch),
                                  reinterpret_cast<void**>(&original))) != MH_OK)
@@ -416,12 +437,35 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         return FALSE;
     }
 #ifdef V3_PROFILE
+    const bool exec_hooked =
+        (mode & feature::timing) != 0 || (mode & feature::wall_profile) != 0 ||
+        v3::schedule_trace::enabled || v3::mp_gui_diag::week_tasks_enabled(mode);
+    if (!v3::seed_trace::prepare(image, !exec_hooked)) {
+        log_task_fail("prepare_seed_trace", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
     if ((mode & feature::mp_join_fast) && !v3::join_transfer::prepare(image, mask)) {
         log_task_fail("prepare_mp_join_fast", mode);
         MH_Uninitialize();
         return FALSE;
     }
 #endif
+    if (!v3::low_mem_gfx::prepare(image, mode != feature::memory_only)) {
+        log_task_fail("prepare_low_mem_gfx", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+#ifdef V3_PROFILE
+    const bool stream_hook_zip = (mode & feature::mp_join_fast) == 0;
+#else
+    constexpr bool stream_hook_zip = true;
+#endif
+    if (!v3::stream_save::prepare(image, (mode & feature::compact_save) != 0, stream_hook_zip)) {
+        log_task_fail("prepare_stream_save", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
     const MH_STATUS enable_st = MH_EnableHook(MH_ALL_HOOKS);
     if (enable_st != MH_OK) {
         const DWORD error = GetLastError();
@@ -537,6 +581,7 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
     n += v3::state_trades_fast::review_summary(buf + n, cap - n);
     n += v3::state_trades_fast::p1_summary(buf + n, cap - n);
     n += v3::invest_priority_fast::summary(buf + n, cap - n);
+    n += v3::invest_eval_fast::summary(buf + n, cap - n);
     n += v3::schedule_trace::format(buf + n, cap - n);
     if (v3::feature::combined_schedule()) {
         unsigned long long search[3]{}, sparse[4]{}, incremental[5]{}, groups[4]{};
@@ -604,6 +649,68 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
             buf[n] = '\0';
         } else {
             n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::seed_trace::dump_recent(buf + n, cap - n, 32, true);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::multicore_boost::format_summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::low_mem_gfx::format_summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        unsigned long long ss[6]{};
+        v3::stream_save::stats(ss);
+        const int ss_w = std::snprintf(
+            buf + n, cap - n,
+            "[stream_save] saves_streamed=%llu fallbacks=%llu segs_freed=%llu "
+            "bytes_streamed=%llu peak_bytes_saved=%llu seek_fails=%llu\n",
+            ss[0], ss[1], ss[2], ss[3], ss[4], ss[5]);
+        if (ss_w <= 0 || static_cast<std::size_t>(ss_w) >= cap - n) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += static_cast<std::size_t>(ss_w);
         }
     }
 #endif

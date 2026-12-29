@@ -17,9 +17,9 @@ if __package__:
 import v3
 from benchmark import mod_digest
 if __package__:
-    from .mp_compare import region_counters, valid_pop_trace, valid_witness
+    from .mp_compare import DLLS, region_counters, valid_pop_trace, valid_witness
 else:
-    from mp_compare import region_counters, valid_pop_trace, valid_witness
+    from mp_compare import DLLS, region_counters, valid_pop_trace, valid_witness
 
 RESET = 1 << 62
 JOIN = 3 << 62
@@ -30,7 +30,6 @@ FULL = v3.TASK_MODE | THREE
 QUICK = (FULL ^ 4) | (1 << 14)
 MODES = (0, RESET, RESET | PACE, JOIN, THREE, THREE | (1 << 60), QUEUE_RESET, QUEUE_RESET | PACE,
          QUEUE_RESET | THREE, v3.TASK_MODE | RESET, FULL, QUICK)
-DLLS = ('V3Performance.dll', 'V3Memory.dll', 'V3Scheduler.dll', 'V3TaskQueue.dll')
 WORKERS = re.compile(rb'(?m)^\[\d\d:\d\d:\d\d\]\[[\w.]+:\d+\]: Spawning (\d+) (normal|below normal) worker threads\r?$')
 
 

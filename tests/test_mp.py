@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import formation_compare as formation
 import mp_run as run
 import mp_compare as report
 
@@ -52,7 +53,8 @@ class MPTests(unittest.TestCase):
     def test_control(self):
         a = run.parse(['client', '--mode', '0'])
         with patch.dict(os.environ, {'V3PERF_TASK_TEST': '1', 'V3PERF_TEST_TRACE': 'stale',
-                                     'MIMALLOC_EAGER_COMMIT': '1'}):
+                                     'MIMALLOC_EAGER_COMMIT': '1',
+                                     'MIMALLOC_ABANDONED_PAGE_DECOMMIT': '0'}):
             env = run.child_env(a, self.client)
             self.assertEqual({k: v for k, v in env.items() if k.upper().startswith(('V3PERF_', 'MIMALLOC_'))},
                              {'V3PERF_ACTIVE': '0'})
@@ -428,6 +430,21 @@ class MPTests(unittest.TestCase):
                           f'tasks_slow=1 role={2 if host else 1} h=12 span_ms=100..2200 wall_ms=2100.0 n=3 lost=0']
             (p / 'diagnostics.log').write_text('\n'.join(lines) + '\n')
 
+    def test_identical_invalid_module_manifests_do_not_verify(self):
+        self.pair()
+        files = {'version.dll': 'a'*64, **{dll: 'b'*64 for dll in run.DLLS}}
+        wrong = dict(files)
+        wrong['Play.exe'] = wrong.pop('V3TaskQueue.dll')
+        for modules in (wrong, {**files, 'version.dll': None}, list(files)):
+            with self.subTest(modules=modules):
+                for p in (self.host, self.client):
+                    path = p / 'pid.json'
+                    run.save_json(path, dict(json.loads(path.read_text()), modules=modules))
+                result = report.compare(self.host, self.client)
+                self.assertEqual(result['status'], 'incomplete')
+                for side in ('host', 'client'):
+                    self.assertIn('missing_module_hashes', result[side]['issues'])
+
     def test_join_window(self):
         self.pair()
         r = report.compare(self.host, self.client)
@@ -752,6 +769,41 @@ class MPTests(unittest.TestCase):
         later = report.compare(self.host, self.client, before_hour=60258000)
         self.assertEqual(later['common'], r['common'])
 
+    def test_earlier_tick_counter_difference_limits_pace(self):
+        dates = [f'1878.10.{d}.{h}' for d in range(1, 5) for h in (0, 6, 12, 18)]
+        self.pair(dates=dates)
+        start = report.game_hour(report.stamp(dates[0]))
+        for p, role in ((self.host, 2), (self.client, 1)):
+            meta = json.loads((p / 'pid.json').read_text())
+            run.save_json(p / 'pid.json', dict(meta, formation_trace=True, region_order=1,
+                                               pop_witness=f'{start},{start+108},16,81,109'))
+            path = p / 'diagnostics.log'
+            raw = path.read_text().replace('[diag_join]', f'[diag_check_time] role={role} gen={role+7}\n[diag_join]')
+            if role == 1:
+                raw = raw.replace('equal=3', f'equal=2 first_diff_tick=14 first_diff_hour={start+84}')
+            path.write_text(raw + '[diag_pop_witness] recorded=39 saved=39 rejected=0 dropped=0 failed=0\n')
+            (p / 'formation').mkdir()
+            (p / 'formation/tick-counts-0000.bin').write_bytes(b''.join(
+                formation.TICK.pack(role+7, start+6*i, role, 20+i, i, 500-(194 if i==13 and role==1 else 0), i, 1, i)
+                for i in range(15)))
+            # OOS before the second witness window must not hide the earlier counter difference.
+            (p / 'formation/pop-witness-0000.bin').write_bytes(b''.join(
+                formation.WITNESS.pack(role+7, role, start+6*i, block, 3*i+j, 0, 998, 6, 20, 99, 123, 456)
+                for i in range(13) for j, block in enumerate((16, 81, 109))))
+        r = report.compare(self.host, self.client)
+        self.assertEqual(r['status'], 'oos')
+        self.assertIn('incomplete_pop_witness', r['client']['issues'])
+        self.assertNotIn('unverified_tick_counts', r['issues'])
+        self.assertEqual(r['client']['first_diff']['hour'], start+84)
+        self.assertEqual(r['intervals'], 11)
+        self.assertEqual(r['client']['first_diff']['earlier_counters'],
+                         dict(logic_hour=start+78, tick=33, client_minus_host={'seed_count': -194}))
+        self.assertEqual(report.compare(self.host, self.client, before_hour=start+24)['intervals'], 2)
+        (self.client / 'formation/tick-counts-0000.bin').write_bytes(b'short')
+        bad = report.compare(self.host, self.client)
+        self.assertIn('unverified_tick_counts', bad['issues'])
+        self.assertNotIn('earlier_counters', bad['client']['first_diff'])
+
     def test_first_diff_after_february(self):
         self.pair(dates=('1836.2.28.12', '1836.2.28.18', '1836.3.1', '1836.3.1.6', '1836.3.1.12'))
         path = self.client / 'diagnostics.log'
@@ -785,6 +837,20 @@ class MPTests(unittest.TestCase):
         client = report.compare(self.host, self.client)['client']
         self.assertIn('inconsistent_first_diff_categories', client['issues'])
         self.assertNotIn('categories', client['first_diff'])
+
+    def test_first_diff_many_categories(self):
+        self.pair()
+        path = self.client / 'diagnostics.log'
+        raw = path.read_text().replace('equal=3', 'equal=2 first_diff_tick=3324 first_diff_hour=60277782')
+        raw = raw.replace('oos=0/', 'oos=1/').replace('dump=0 sync=0 mis=0', 'dump=1 sync=3324 mis=COUNT')
+        for count, shown in ((9, 9), (16, 16), (17, 17), (24, 24), (96, 96),
+                             (16, 8), (24, 16), (97, 96), (97, 97)):
+            with self.subTest(count=count, shown=shown):
+                labels = {'0': 'RANDOM_COUNT', **{str(i): f'cat_{i}' for i in range(1, shown)}}
+                detail = 'oos_diff:' + ''.join(f' [{i}:{name}]' for i, name in labels.items())
+                path.write_text(raw.replace('mis=COUNT', f'mis={count}').replace('[diag_join]', detail + '\n[diag_join]'))
+                first = report.compare(self.host, self.client)['client']['first_diff']
+                self.assertEqual(first.get('categories'), labels if count == shown <= 96 else None)
 
     def test_inconsistent_first_diff_hour(self):
         self.pair()

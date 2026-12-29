@@ -1,6 +1,7 @@
 #include "build_id.hpp"
 #include "diag_log.hpp"
 #include "runtime_diag.hpp"
+#include "memory/low_mem_gfx.hpp"
 #include "scheduling/features.hpp"
 #include <atomic>
 #include <cerrno>
@@ -39,6 +40,14 @@ uint64_t snapshot_fingerprint(const unsigned long long task[19],
     for (int i = 24; i <= 42; ++i) mix_u64(extra[i]);
     return h;
 }
+void signal_tasks_ready_event() noexcept {
+    wchar_t name[64]{};
+    if (!v3::low_mem_gfx::format_tasks_ready_event_name(GetCurrentProcessId(), name, 64)) return;
+    if (HANDLE h = OpenEventW(EVENT_MODIFY_STATE, FALSE, name)) {
+        SetEvent(h);
+        CloseHandle(h);
+    }
+}
 } // namespace
 
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
@@ -67,6 +76,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
         details += v3::diag::read_launcher_settings_fields(exe_dir);
         details += format_build_check(check);
         v3::diag::append_error_log(log_dir, "v3run", check.reason, check.win32_error, details);
+        signal_tasks_ready_event();
         return;
     }
     wchar_t trace[32768]{};
@@ -77,12 +87,14 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
     const DWORD length = record ? GetEnvironmentVariableW(L"V3PERF_TASK_TEST", test, sizeof(test) / sizeof(*test)) : 0;
     if (length >= sizeof(test) / sizeof(*test)) {
         v3::diag::append_error_log(log_dir, "v3run", "task_test_env_too_long", 0, {});
+        signal_tasks_ready_event();
         return;
     }
     if (length) {
         if (std::wcsspn(test, L"0123456789") != length) {
             v3::diag::append_error_log(log_dir, "v3run", "task_test_env_non_numeric", 0,
                                        "V3PERF_TASK_TEST=" + v3::diag::wide_to_utf8(test) + "\n");
+            signal_tasks_ready_event();
             return;
         }
         wchar_t* end;
@@ -91,6 +103,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
         if (errno || *end || !v3::feature::valid(mode)) {
             v3::diag::append_error_log(log_dir, "v3run", "task_test_mode_invalid", 0,
                                        "V3PERF_TASK_TEST=" + v3::diag::wide_to_utf8(test) + "\n");
+            signal_tasks_ready_event();
             return;
         }
     }
@@ -100,8 +113,10 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
         std::snprintf(buf, sizeof(buf), "mode=%llu\nrecord=%d\n",
                       static_cast<unsigned long long>(mode), record ? 1 : 0);
         v3::diag::append_error_log(log_dir, "v3run", "v3start_tasks_failed", GetLastError(), buf);
+        signal_tasks_ready_event();
         return;
     }
+    signal_tasks_ready_event();
     if (mode != v3::feature::memory_only) v3::diag::runtime::mark_tasks_ready();
     bool run_scheduler = !length;
     if (record && length && (mode & v3::feature::mp_resync_guard)) {

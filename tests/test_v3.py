@@ -35,6 +35,7 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(args[0], [str(v3.EXE)])
         self.assertEqual(kw['env']['V3PERF_ACTIVE'], '1')
         self.assertEqual(kw['env']['MIMALLOC_EAGER_COMMIT'], '0')
+        self.assertEqual(kw['env']['MIMALLOC_ABANDONED_PAGE_DECOMMIT'], '1')
         self.assertEqual(before, v3.os.environ)
         v3.launch(v3.EXE, tuned=False)
         self.assertEqual(start.call_args.args[0], [str(v3.EXE)])

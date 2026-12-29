@@ -123,6 +123,11 @@ struct ObjectHeader {
 };
 struct ObjectRow { u32 slot, token, endpoint; };
 inline u32 object_hour{}, object_blocks[3]{}, object_count{};
+
+// Keep one matching population and formation frame for a late object trace.
+inline bool capture_frame(u32 used, u32 hour) noexcept {
+    return used < 128 || (used == 128 && object_hour && hour == object_hour);
+}
 inline std::atomic<unsigned> object_claimed{};
 inline std::atomic<unsigned> object_saved{}, object_failed{};
 inline std::atomic<const char*> object_reason{"none"};
@@ -440,7 +445,7 @@ inline u32 pop_check(CheckTimer& timer) {
             pop_owner.clear(std::memory_order_release);
         }
     } guard;
-    if (pop_serial.load() >= 128) {
+    if (!capture_frame(pop_serial.load(),timer.hour)) {
         ++pop_skipped;
         return timer.call();
     }
@@ -526,7 +531,7 @@ inline u32 WINAPI on_check(const void* logic, u32 category) {
         ++skipped;
         return timer.call();
     }
-    if (serial.load(std::memory_order_relaxed) >= 128 || owner.test_and_set(std::memory_order_acquire)) {
+    if (owner.test_and_set(std::memory_order_acquire)) {
         ++skipped;
         return timer.call();
     }
@@ -540,6 +545,10 @@ inline u32 WINAPI on_check(const void* logic, u32 category) {
             owner.clear(std::memory_order_release);
         }
     } guard;
+    if (!capture_frame(serial.load(std::memory_order_relaxed),timer.hour)) {
+        ++skipped;
+        return timer.call();
+    }
     Context c;
     batch.h = {};
     auto& h = batch.h;

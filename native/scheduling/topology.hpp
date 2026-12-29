@@ -36,16 +36,80 @@ inline void include_cpu(std::vector<Core>& cores, const SYSTEM_CPU_SET_INFORMATI
     cores.push_back({c.Group, c.CoreIndex, c.EfficiencyClass, bit});
 }
 
-// The scheduler uses process defaults. A helper pool also respects the
-// caller's narrower selection without changing any Windows placement settings.
+inline void sort_cores_by_efficiency(std::vector<Core>& cores) noexcept {
+    std::stable_sort(cores.begin(), cores.end(), [](const Core& a, const Core& b) noexcept {
+        if (a.efficiency != b.efficiency) return a.efficiency > b.efficiency;
+        if (a.group != b.group) return a.group < b.group;
+        return a.index < b.index;
+    });
+}
+
+inline void restrict_cores_to_group_mask(std::vector<Core>& cores, WORD group,
+                                         KAFFINITY mask) noexcept {
+    if (!mask) {
+        cores.clear();
+        return;
+    }
+    std::erase_if(cores, [group, mask](Core& core) noexcept {
+        if (core.group != group) return true;
+        core.siblings &= mask;
+        return core.siblings == 0;
+    });
+}
+
+inline bool cpu_set_id_allowed(const std::vector<ULONG>& ids,
+                               const std::vector<ULONG>& selected,
+                               ULONG id) noexcept {
+    return (ids.empty() || std::find(ids.begin(), ids.end(), id) != ids.end()) &&
+           (selected.empty() || std::find(selected.begin(), selected.end(), id) != selected.end());
+}
+
+inline bool build_cores_from_cpu_sets(std::vector<Core>& cores, const BYTE* data, ULONG size,
+                                      const std::vector<ULONG>& ids,
+                                      const std::vector<ULONG>& selected) {
+    cores.clear();
+    if (!data || !size) return false;
+    for (ULONG offset = 0; offset < size;) {
+        if (size - offset < 8) return false;
+        const auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(data + offset);
+        if (info->Size < 8 || info->Size > size - offset) return false;
+        offset += info->Size;
+        if (info->Type != CpuSetInformation) continue;
+        if (info->Size < sizeof(*info)) return false;
+        if (cpu_set_id_allowed(ids, selected, info->CpuSet.Id))
+            include_cpu(cores, *info);
+    }
+    sort_cores_by_efficiency(cores);
+    return !cores.empty();
+}
+
+// Only apply a single-group process affinity mask when the process occupies
+// exactly one processor group. Never project a group-relative mask onto others.
+inline bool query_single_group_process_affinity(HANDLE process, GROUP_AFFINITY& out) noexcept {
+    out = {};
+    USHORT group_count = 1;
+    WORD group = 0;
+    if (!GetProcessGroupAffinity(process, &group_count, &group) || group_count != 1)
+        return false;
+    DWORD_PTR proc_mask = 0;
+    DWORD_PTR sys_mask = 0;
+    if (!GetProcessAffinityMask(process, &proc_mask, &sys_mask) || !proc_mask || !sys_mask)
+        return false;
+    out.Group = group;
+    out.Mask = static_cast<KAFFINITY>(proc_mask);
+    return true;
+}
+
+// The scheduler uses process defaults intersected with process affinity when
+// single-group. A helper pool also respects the caller's narrower selection
+// without changing any Windows placement settings.
 struct CpuSets {
     std::vector<Core> cores;
     std::vector<BYTE> data;
     std::vector<ULONG> ids, selected;
 
     bool allows(ULONG id) const noexcept {
-        return (ids.empty() || std::find(ids.begin(), ids.end(), id) != ids.end()) &&
-               (selected.empty() || std::find(selected.begin(), selected.end(), id) != selected.end());
+        return cpu_set_id_allowed(ids, selected, id);
     }
 
     bool refresh(HANDLE caller = nullptr) {
@@ -69,16 +133,10 @@ struct CpuSets {
         data.resize(size);
         if (!GetSystemCpuSetInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(
                 data.data()), size, &size, process, 0)) return false;
-        for (ULONG offset = 0; offset < size;) {
-            if (size - offset < 8) return false;
-            auto* info = reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(data.data() + offset);
-            if (info->Size < 8 || info->Size > size - offset) return false;
-            offset += info->Size;
-            if (info->Type != CpuSetInformation) continue;
-            if (info->Size < sizeof(*info)) return false;
-            if (allows(info->CpuSet.Id))
-                include_cpu(cores, *info);
-        }
+        if (!build_cores_from_cpu_sets(cores, data.data(), size, ids, selected)) return false;
+        GROUP_AFFINITY proc_affinity{};
+        if (query_single_group_process_affinity(process, proc_affinity))
+            restrict_cores_to_group_mask(cores, proc_affinity.Group, proc_affinity.Mask);
         return !cores.empty();
     }
 

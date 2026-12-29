@@ -115,6 +115,28 @@ class CustomComparisonTest(unittest.TestCase):
             _, errors = compare.inspect_run(self.base, meta)
         self.assertEqual(errors, {'legacy': 1})
 
+    def test_pinned_runs_check_all_loaded_mods_and_dlc(self):
+        mods = 'Naval Treaty Expanded|1.0\nIron & Steam: Naval Overhaul|1.0'
+        for folder, meta in ((self.base, self.left), (self.tuned, self.right)):
+            del meta['custom_save']
+            meta['task_mode'] = 0
+            (folder / 'run.json').write_text(json.dumps(meta))
+            log = folder / 'logs/debug.log'
+            log.write_text(log.read_text().replace('Example mod|1.0', mods).replace('dlc/one', 'dlc/pack/one'))
+        (self.tuned / 'engine.csv').write_text(','.join(engine_row()[:8]))
+        log = self.tuned / 'logs/debug.log'
+        original = log.read_text()
+        with (patch('compare.fixture_save', return_value=(None, self.left['save_sha256'])),
+              patch('compare.state_digest', return_value='a'*64)):
+            self.assertTrue(compare.compare(self.base, self.tuned)['same_simulation'])
+            for change in (original.replace(mods, mods + '\nExtra mod|1.0'),
+                           original.replace('Mod:\n', ''), original.replace('DLC:\n', ''),
+                           original.replace('one.dlc', 'two.dlc'),
+                           original + '[virtualfilesystem_physfs.cpp:460]: Mounted Data: <install>/game/dlc/pack\n'):
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'Mod|DLC'):
+                    log.write_text(change)
+                    compare.compare(self.base, self.tuned)
+
     def test_standard_without_mods(self):
         for folder, meta in ((self.base, self.left), (self.tuned, self.right)):
             for name in ('input_content.json', 'content_load.json'):
@@ -304,3 +326,12 @@ class CustomComparisonTest(unittest.TestCase):
             compare.engine_proof(meta, [row])
         row[19:21] = ['3', '2']
         self.assertEqual(compare.engine_proof(meta, [row])['migration_skipped'], 2)
+
+    def test_custom_accepts_legacy_allocator_and_rejects_unknown(self):
+        legacy = self.right | dict(allocator=v3.LEGACY_ALLOCATOR)
+        (self.tuned / 'run.json').write_text(json.dumps(legacy))
+        self.assertTrue(compare.compare(self.base, self.tuned)['same_simulation'])
+        bad = self.right | dict(allocator=v3.ALLOCATOR | {'MIMALLOC_EAGER_COMMIT': '1'})
+        (self.tuned / 'run.json').write_text(json.dumps(bad))
+        with self.assertRaisesRegex(ValueError, 'allocator'):
+            compare.compare(self.base, self.tuned)

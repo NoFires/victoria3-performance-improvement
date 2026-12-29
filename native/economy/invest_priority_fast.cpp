@@ -90,6 +90,24 @@ std::atomic<unsigned long long> g_par_calls{0};
 std::atomic<unsigned long long> g_par_states{0};
 std::atomic<unsigned long long> g_shadow_checked{0};
 std::atomic<unsigned long long> g_shadow_mismatches{0};
+std::atomic<unsigned long long> g_pruned_mode1{0};
+std::atomic<unsigned long long> g_pruned_mode2{0};
+std::atomic<unsigned long long> g_both_evals{0};
+
+// Accumulate pruning stats once per 0x166b2d0 batch on the calling thread (no TLS, no per-state lock).
+void record_batch_branch_stats(const EvalSlot* slots, std::int32_t count) noexcept {
+    unsigned long long p1 = 0, p2 = 0, both = 0;
+    for (std::int32_t i = 0; i < count; ++i) {
+        if (slots[i].ready == 0u || slots[i].needs_mode_prng == 0u) continue;
+        const auto branch = static_cast<ModePrngBranch>(slots[i].mode_branch);
+        if (branch == ModePrngBranch::only_mode2) ++p1;
+        else if (branch == ModePrngBranch::only_mode1) ++p2;
+        else ++both;
+    }
+    if (p1) g_pruned_mode1.fetch_add(p1, std::memory_order_relaxed);
+    if (p2) g_pruned_mode2.fetch_add(p2, std::memory_order_relaxed);
+    if (both) g_both_evals.fetch_add(both, std::memory_order_relaxed);
+}
 #endif
 
 // Preallocated slot buffers guarded exclusively by g_wave3_busy (zero heap churn per call).
@@ -161,6 +179,7 @@ void eval_one_state(const PriorityCtx* ctx, const unsigned char* orig_cand,
     slot.ready = 0;
     slot.pass_if_b81 = 0;
     slot.needs_mode_prng = 0;
+    slot.mode_branch = 0;
     slot.eval_mode = 0;
     slot.mode_threshold = 0;
     slot.state = nullptr;
@@ -281,6 +300,7 @@ void eval_one_state(const PriorityCtx* ctx, const unsigned char* orig_cand,
 
     std::int32_t eval_mode = 0;
     std::uint8_t needs_mode_prng = 0;
+    ModePrngBranch mode_branch = ModePrngBranch::both;
     std::int64_t mode_threshold = 0;
     if (query_flag != 0) {
         const std::int32_t owner_mode = fn_166e220(cand_copy);
@@ -310,7 +330,8 @@ void eval_one_state(const PriorityCtx* ctx, const unsigned char* orig_cand,
             mode_threshold = calc_mode_prng_threshold(
                 ev, load_pod<std::int64_t>(g_image + kRvaModePrngCoeff));
             needs_mode_prng = 1u;
-            eval_mode = 1;
+            mode_branch = classify_mode_prng_branch(mode_threshold);
+            eval_mode = (mode_branch == ModePrngBranch::only_mode2) ? 2 : 1;
         }
     }
 
@@ -346,13 +367,23 @@ void eval_one_state(const PriorityCtx* ctx, const unsigned char* orig_cand,
     }
 
     if (needs_mode_prng != 0u) {
-        alignas(16) unsigned char eval_result_mode2[0x50]{};
-        std::memcpy(eval_result_mode2, eval_result, sizeof(eval_result_mode2));
-        fn_164d390(eval_result, 1, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
-        fn_164d390(eval_result_mode2, 2, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
-        std::memcpy(slot.eval_result_alt, eval_result_mode2, kEvalResultSize);
+        if (mode_branch == ModePrngBranch::only_mode1) {
+            fn_164d390(eval_result, 1, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
+            std::memcpy(slot.eval_result, eval_result, kEvalResultSize);
+        } else if (mode_branch == ModePrngBranch::only_mode2) {
+            fn_164d390(eval_result, 2, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
+            std::memcpy(slot.eval_result_alt, eval_result, kEvalResultSize);
+        } else {
+            alignas(16) unsigned char eval_result_mode2[0x50]{};
+            std::memcpy(eval_result_mode2, eval_result, sizeof(eval_result_mode2));
+            fn_164d390(eval_result, 1, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
+            fn_164d390(eval_result_mode2, 2, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
+            std::memcpy(slot.eval_result, eval_result, kEvalResultSize);
+            std::memcpy(slot.eval_result_alt, eval_result_mode2, kEvalResultSize);
+        }
     } else {
         fn_164d390(eval_result, eval_mode, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
+        std::memcpy(slot.eval_result, eval_result, kEvalResultSize);
     }
     if (destroy_b) fn_864520(buf_b);
     if (destroy_a) fn_864520(buf_a);
@@ -360,13 +391,13 @@ void eval_one_state(const PriorityCtx* ctx, const unsigned char* orig_cand,
     slot.ready = 1;
     slot.pass_if_b81 = pass_if_b81;
     slot.needs_mode_prng = needs_mode_prng;
+    slot.mode_branch = static_cast<std::uint8_t>(mode_branch);
     slot.eval_mode = eval_mode;
     slot.mode_threshold = mode_threshold;
     slot.state = state;
     slot.building = building;
     slot.cand_state_id = state_id;
     std::memcpy(slot.cand_scope, scope_bytes, kScopeBytes);
-    std::memcpy(slot.eval_result, eval_result, kEvalResultSize);
     slot.computed = 1;
 }
 
@@ -744,6 +775,7 @@ void WINAPI on_166b2d0(PriorityCtx* ctx, unsigned char* country) {
 
         p->run_parallel(&shadow_ctx, shadow_cand, country, state_ids, state_count,
                         g_par_slots, tls_snap, budget);
+        record_batch_branch_stats(g_par_slots, state_count);
         bool ok = true;
         for (std::int32_t i = 0; i < state_count; ++i) {
             g_ser_slots[i].computed = 0;
@@ -778,6 +810,9 @@ void WINAPI on_166b2d0(PriorityCtx* ctx, unsigned char* country) {
 #endif
 
     p->run_parallel(ctx, ctx->cand, country, state_ids, state_count, g_par_slots, tls_snap, budget);
+#ifdef V3_PROFILE
+    record_batch_branch_stats(g_par_slots, state_count);
+#endif
     for (std::int32_t i = 0; i < state_count; ++i) {
         if (g_par_slots[i].ready != 0u) {
             commit_one_state(ctx, country, g_par_slots[i]);
@@ -922,7 +957,10 @@ std::size_t summary(char* buf, std::size_t cap) {
         g_par_calls.load(std::memory_order_relaxed),
         g_par_states.load(std::memory_order_relaxed),
         g_shadow_checked.load(std::memory_order_relaxed),
-        g_shadow_mismatches.load(std::memory_order_relaxed));
+        g_shadow_mismatches.load(std::memory_order_relaxed),
+        g_pruned_mode1.load(std::memory_order_relaxed),
+        g_pruned_mode2.load(std::memory_order_relaxed),
+        g_both_evals.load(std::memory_order_relaxed));
 }
 #endif
 

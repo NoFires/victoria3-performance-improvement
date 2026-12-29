@@ -18,10 +18,14 @@ TASK_MODE = (4 | 2048 | 32768 | 2097152 | 268435456 | 2147483648 |
              (1 << 43) | (1 << 44) | (1 << 45) |
              (1 << 49) | (1 << 50) | (1 << 52) | (1 << 53) | (1 << 54) |
              (1 << 55) | (1 << 58) | (1 << 60) | (1 << 61))  # Must match feature::player.
-ALLOCATOR = {
+LEGACY_ALLOCATOR = {
     'MIMALLOC_EAGER_COMMIT': '0',
     'MIMALLOC_DECOMMIT_DELAY': '10',
     'MIMALLOC_SEGMENT_DECOMMIT_DELAY': '100',
+}
+ALLOCATOR = {
+    **LEGACY_ALLOCATOR,
+    'MIMALLOC_ABANDONED_PAGE_DECOMMIT': '1',
 }
 
 

@@ -21,6 +21,7 @@
 #include "../scheduling/features.hpp"
 #include "../economy/queue_eval_fast.hpp"
 #include "../diag/mp_gui_diag.hpp"
+#include "../diag/seed_trace.hpp"
 #include "../ai/updateai_commit_probe.hpp"
 #include "wall_profile.hpp"
 #include "schedule_trace.hpp"
@@ -876,6 +877,7 @@ void WINAPI hook_task_exec(P logic, const Byte* task) {
         orig_task_exec(logic, task);
         return;
     }
+    auto seed_guard = v3::seed_trace::make_guard(static_cast<const unsigned char*>(logic), task);
     if (schedule_trace::enabled) {
         const auto rva = load<uintptr_t>(task + 8) - reinterpret_cast<uintptr_t>(image);
         return schedule_trace::measure(rva,

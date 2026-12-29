@@ -98,16 +98,16 @@ inline bool prepare(unsigned char* base, bool enabled) noexcept {
 #ifdef V3_PROFILE
     g_serialized.store(0, std::memory_order_relaxed);
 #endif
-    if (!enabled || !base || !env_enabled()) return true;
-    if (std::memcmp(base + kInfraTaskSetupRva, kInfraTaskSetupSig, 24) != 0) {
-        return true;
-    }
-    g_image = base;
+    if (!enabled || !env_enabled()) return true;
+    // A missing determinism fix must fail the batch before any hooks are enabled.
+    if (!base || std::memcmp(base + kInfraTaskSetupRva, kInfraTaskSetupSig, 24) != 0) return false;
+    void* original = nullptr;
     if (MH_CreateHook(base + kInfraTaskSetupRva,
-                      reinterpret_cast<void*>(hook_setup),
-                      reinterpret_cast<void**>(&orig_setup)) != MH_OK) {
+                      reinterpret_cast<void*>(hook_setup), &original) != MH_OK || !original) {
         return false;
     }
+    orig_setup = reinterpret_cast<SetupFn>(original);
+    g_image = base;
     g_enabled.store(true, std::memory_order_release);
     return true;
 }
