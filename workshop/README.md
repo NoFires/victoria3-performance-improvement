@@ -27,7 +27,7 @@ Benchmarks below compare calendar speed against unpatched runs of the same saves
 
 **Modded save · SP 60 days · Patch v0.5.0 (with Wave 3)**
 
-- 1878 Victorian Century · 156.53 → 51.17 s · **3.06×** (1.173 d/s, -7.4% vs v0.4.2's 55.26 s; 11,158/11,158 shadow checks, bit-exact 265 MB save)
+- 1878 Victorian Century · 156.53 → 51.17 s · **3.06×** (1.173 d/s, bit-exact 265 MB save)
 
 **Modded saves · SP 120 days each · Patch v0.4.1**
 
@@ -39,8 +39,8 @@ Benchmarks below compare calendar speed against unpatched runs of the same saves
 
 **Multiplayer · 1878 Victorian Century · 2-PC 20-min test · Patch v0.5.0**
 
-- Client laptop (14C/20T) · 0.253 → 0.7205 d/s · **2.85×** (**+53.6% / 1.54×** vs v0.4.4's 0.469; 951.75d / 2.6y; check6 589.4 → 136.4 ms / **4.32×**)
-- Host desktop (8C/16T) · 0.579 → 1.1328 d/s · **1.96×** (**+40.2% / 1.40×** vs v0.4.4's 0.808; 1,452.50d / ~4y; check6 223.6 → 67.8 ms / **3.30×**)
+- Client laptop (14C/20T) · 0.253 → 0.7205 d/s · **2.85×** (951.75 days / 2.6 years; 3-day checksum 589.4 → 136.4 ms / **4.32×**)
+- Host desktop (8C/16T) · 0.579 → 1.1328 d/s · **1.96×** (1,452.50 days / ~4 years; 3-day checksum 223.6 → 67.8 ms / **3.30×**)
 
 The 1894 and 1902 saves use Iron & Steam and Naval Treaty Expanded. Results depend on your hardware, save size and mod list.
 
@@ -48,10 +48,10 @@ The 1894 and 1902 saves use Iron & Steam and Naval Treaty Expanded. Results depe
 
 ## What gets faster?
 
-- **Construction and private investment.** Fewer repeated queue and project checks; v0.5.0 adds Wave 3 parallel priority precompute to cut weekly stalls.
-- **Markets and pops.** Faster goods pricing, trade, migration and employment; v0.5.0 adds in-place zero-copy snapshots for `0xda4650` state trades.
-- **CPU scheduling and MP checksums.** Less thread waiting and hybrid P+E core tuning; v0.5.0 adds lock-free 3-day OOS checks (also speeding up binary saves).
-- **Idle Speed 5 pacing.** Lower screen/UI refresh when idle in SP; v0.5.0 adds MP-safe 50 ms wall-clock GUI pacing with <1 ms wake-up on input.
+- **Construction and private investment.** Fewer repeated queue and project checks plus parallel autonomous investment priority precompute to cut weekly stalls.
+- **Markets and pops.** Faster goods pricing, trade, migration and employment, with in-place zero-copy snapshots for state trade simulation.
+- **CPU scheduling and MP checksums.** Less thread waiting, hybrid P+E core tuning and lock-free 3-day OOS checks (also speeding up binary saves).
+- **Idle Speed 5 pacing.** Lower screen and UI refresh when idle (50 ms wall-clock pacing in MP) with <1 ms wake-up on input.
 
 ## Gameplay, saves and graphics
 
@@ -63,9 +63,9 @@ The 1894 and 1902 saves use Iron & Steam and Naval Treaty Expanded. Results depe
 
 **Multiplayer acceleration and sync fixes are supported.** Use the same patch version, game version, mods and load order on host and all clients.
 
-- 15 deterministic/rendering optimizations plus 5 new MP/shared optimizations run in MP; see MP benchmarks above.
+- Deterministic simulation, local rendering and checksum optimizations run across single-player, clients and hosts; see MP benchmarks above.
 - Fixes a vanilla 1.15.3 multicore race in `0xdde080` that caused `4:Counters` (`travel_connection`) desyncs (SP stays parallel).
-- In the 20-min test above, the client's clean sync streak rose **3.2×** from 1,038 to **3,323/3,323 ticks (831 days / 19.4 min)**, with host zero desyncs through 1500.5 s. One late `[0:RANDOM_COUNT]` divergence hit at `tick=3324` (21.6 min, 1881.1.10; host logged `oos=1/1534.8s`), tracked for follow-up. Other mods may differ.
+- In the 20-min test above, the client ran **3,323/3,323 ticks (831 days / 19.4 min)** with zero desyncs, and the host had zero desyncs through 1500.5 s. One late `[0:RANDOM_COUNT]` divergence hit at `tick=3324` (21.6 min, 1881.1.10; host logged `oos=1/1534.8s`), tracked for follow-up. Other mods may differ.
 
 ## First-time installation
 
