@@ -61,11 +61,11 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 | 首页场景 | 参数 | 当前测量窗口 | 额外输入或限制 |
 |---|---|---|---|
-| 1894 · 轻量档 | `--year 1894 --navy-copy` | 120 天 | `warm/save games/input.v3` 须匹配 `INPUT_HASH`，另需两份固定海军 Mod |
-| 1902 · 多线战争档 | `--war 1` | 120 天 | 1 月战争存档、对应运行清单和海军 Mod 副本。7 月档是另一场景 |
-| 1920 · 大型 Mod 后期档 | `--year 1920` | 120 天 | `iw1920` 下的存档、清单及匹配的 Mod |
-| 1878 · 多人联机档 | `--year 1878` | **60 天** | 依赖 `vc1878` 存档、清单及 Mod。该命令不能复现首页的 120 天窗口 |
-| 2009 · 现代剧本档 | 暂无入口 | 不适用 | 仅有历史结果 |
+| 1894 · 轻量档 | `--year 1894 --navy-copy` | 120 天 | `warm/save games/input.v3` 须匹配 `INPUT_HASH`，另需[海军条约拓展](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) + [铁与蒸汽：海军大修](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174) |
+| 1902 · 多线战争档 | `--war 1` | 120 天 | 1 月战争存档、对应运行清单和两份 Mod 副本（[海军条约拓展](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) + [铁与蒸汽：海军大修](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174)）。7 月档是另一场景 |
+| 1920 · 大型 Mod 后期档 | `--year 1920` | 120 天 | `iw1920` 下的存档、清单及匹配的[工业与财富](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737) |
+| 1878 · 多人联机档 | `--year 1878` | **60 天** | 依赖 `vc1878` 存档、清单及 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)。该命令不能复现首页的 120 天窗口 |
+| 2009 · 现代剧本档 | 暂无入口 | 不适用 | [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)，仅有历史结果 |
 
 路径相对于本地 `.local/`。所有场景均需 `warm/pdx_settings.json` 和预热后的 `warm/shadercache`。海军场景还需 `warm/content_load.json` 和 `navy/` 下的对应副本。具体输入检查见 `fixture_save()` 和 `replay()`。当前脚本设置半年自动保存，历史 1878 和 2009 两组使用每月自动保存。
 
@@ -223,7 +223,7 @@ VC 1878 的 10 月 8 日 12 至 18 时落在单机预热月，应从原始时点
 
 **零性能补丁对照**。两端各用新进程和新用户目录，在游戏子进程中清除继承的 `V3PERF_*` 与 `MIMALLOC_*`，仅设 `V3PERF_ACTIVE=0`。记录 EXE、代理和本项目四个性能 DLL 的实际加载状态。代理可在，四个性能 DLL 必须均未加载。核对无新追踪文件、无本次激活记录。用原生日志检查双方共同到达的日期、OOS 分类、转储、非预期断连和错误。中途断线的样本只保留已完成的测项。禁用时缺少校验统计，不能用空日志证明每次比较均相等。VC 组保留 VC，另开无内容 Mod 的 1836 新局单独验证。
 
-1. 两端使用已获授权的正式安装，各设独立 `-userdir`，无需复制游戏。保持游戏版本和 DLC 一致，不改日常账号或播放集。无内容 Mod 时，测试目录 `content_load.json` 的 `enabledMods` 与 `enabledUGC` 均为空数组。VC 1878 只启用存档必需的同版 Victorian Century。
+1. 两端使用已获授权的正式安装，各设独立 `-userdir`，无需复制游戏。保持游戏版本和 DLC 一致，不改日常账号或播放集。无内容 Mod 时，测试目录 `content_load.json` 的 `enabledMods` 与 `enabledUGC` 均为空数组。VC 1878 只启用存档必需的同版 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)。
 2. 用脚本直接启动游戏，仅给游戏子进程传入 `V3PERF_ACTIVE=1`、`V3PERF_TASK_TEST=<本组掩码>`、`V3PERF_TEST_TRACE=<本机本轮新建的 engine.csv 路径>` 和 [scripts/v3.py](../scripts/v3.py) 的三项设置 `MIMALLOC_EAGER_COMMIT=0`、`MIMALLOC_DECOMMIT_DELAY=10`、`MIMALLOC_SEGMENT_DECOMMIT_DELAY=100`。按 PID 逐行核对 CSV 第 9 列十进制无符号 64 位掩码。显式测试模式下，第 4 列默认全为 0。
    - 仅在 Release 或 `-TaskTiming` 已开启追踪且显式掩码含 bit 62 时，可给本次游戏子进程额外传入 `V3PERF_TEST_SCHEDULER=1`，复用生产调度器的理想处理器提示。仅接受单字符 `1`。第 4 列记录每次采样成功分配提示的线程数，首行建立基线时为 0 属正常。核对目标窗口内后续采样至少一次大于 0，全零则调度效果未验证。非零只能证明分配过提示，提速仍需同掩码配对测量。恢复默认测试时移除此变量，重新启动游戏并核对第 4 列全为 0。
 3. 记录进房、首个同步点、共同推进到的游戏日期和计划退出时间。两端正常退出后分别核对退出码 0 和各自 PID 的 `session_exit`，确认 `active_mode` 匹配、`hooks_mask=0xfff`、房主 `max_mp=2`、客户端 `max_mp=1`。`[diag_mp]` 的 `sync` 仅记录校验差异发生时的 tick，锁竞争还可能使 OOS 详情缺失。须对照双端游戏日志核查 OOS、无效命令和断线时间，区分计划退出与中途掉线，不能仅凭 `oos=0` 判定通过。
@@ -292,7 +292,7 @@ VC 1878 的 10 月 8 日 12 至 18 时落在单机预热月，应从原始时点
 - 新候选的 `fresh` 只统计满足[本次序列化输出与热加入时序检查](ENGINE_RE_NOTES.md#26-热加入压缩与轮询)后选择等级 1 的调用。它同时计入 `fast` 和 `bypass`，不计入 `bad_gen`。`bypass` 表示未完成重复键观察。压缩失败仍可能计入 `fast`，须另查 `zip_fail`、传输和双端同步。旧日志缺少 `fresh` 时不能推断其值。
 - `fresh_reason` 只解释首个仍因代次变化回退的样本。`no_output` 表示未取得可用的单次序列化结果，`no_h` 表示序列化前后未满足热加入边界，`layout` 表示当前流与输出描述符的身份或布局检查失败，`other` 还需结合 `args_ok`、代次与角色判断。仅见 `resets=H` 或 `same_thread=0` 不足以证明快压条件成立。
 
-**VC 1878 公开房间**。两端只启用同版 Victorian Century，使用独立 `-userdir`。正式游戏用 `-host_server=<公开房名> -loadsave=VC1878` 读档时，`dedicated_server.log` 实测默认要求人数和延时均为 0，房主会自动推进。两次开房在客户端加入前分别预跑了 12 和 10 个 tick，均须排除。需要人工控制起点时，由房主暂停并确认日志最后一次切换为 `Paused: true`、游戏时钟停止。双方选国就绪且暂停时刻一致后再解除暂停，从共同推进的首个 tick 计时。
+**VC 1878 公开房间**。两端只启用同版 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)，使用独立 `-userdir`。正式游戏用 `-host_server=<公开房名> -loadsave=VC1878` 读档时，`dedicated_server.log` 实测默认要求人数和延时均为 0，房主会自动推进。两次开房在客户端加入前分别预跑了 12 和 10 个 tick，均须排除。需要人工控制起点时，由房主暂停并确认日志最后一次切换为 `Paused: true`、游戏时钟停止。双方选国就绪且暂停时刻一致后再解除暂停，从共同推进的首个 tick 计时。
 
 1.15.3 双机实测追加 `-auto_run_num_players=2 -auto_run_start_delay_sec=120`，在独立隐藏桌面保留原生渲染，不加 `-nographics` 或 `-handsoff`。先核对 `Number of required players: 2` 和 `Start delay (s): 120`。从 `Init auto run` 起算满 120 秒且有效玩家达到门槛后才允许推进。本轮初始化约 132 秒、客户端加入约 64 秒后才见 `Starting auto run`、速度索引 `4`（五速）和 `Paused: false`。这组参数不能保证等到双方选国就绪，房主是否计入人数仍待单独核实。持续联机不加 `-run_until`。两端本地日期可相差数周，较快房主到期会退出，客机仍在追赶。验收窗口按较慢端的真实同步检查裁切。
 

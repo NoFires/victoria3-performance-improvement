@@ -16,7 +16,7 @@
 
 V3 Performance uses MinHook to optimize thread scheduling, Speed-5 rendering, multiplayer checksums and simulation work at runtime for **both single-player and multiplayer**. It targets late-game slowdowns, especially weekly construction updates in large modded campaigns.
 
-Across five 120-day single-player saves, Speed 5 ran **`1.40×–2.80×`** faster (**`-21%–46%`** CPU cycles; *Cold War Project* weekly peak **`109.96 → 15.91 s` / `6.91×`**), `v0.4.3` unmodded 8-year ran **`1.46×`** (`458.64 → 314.30 s`), and `v0.5.0` *Victorian Century* 1878 SP 60-day reached **`3.06×`** (`156.53 → 51.17 s`). In a 20-minute heterogeneous MP test, the laptop client reached **`2.85×`** (**`1.54×`** vs `v0.4.4`, `check6` **`4.32×`**) and the desktop host reached **`1.96×`** (**`1.40×`** vs `v0.4.4`, `check6` **`3.30×`**), while `infra_sync_fix` eliminated the vanilla `0xdde080` race and extended zero-desync ticks **`3.2×`** to **`3,323/3,323` (`19.4` min)**.
+Across five 120-day single-player saves, Speed 5 ran **`1.43×–2.80×`** faster (**`-23%–46%`** CPU cycles; *[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)* weekly peak **`109.96 → 15.91 s` / `6.91×`**), `v0.4.3` unmodded 8-year ran **`1.46×`** (`458.64 → 314.30 s`), and `v0.5.0` *[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)* 1878 SP 60-day reached **`3.06×`** (`156.53 → 51.17 s`). In a 20-minute heterogeneous MP test, the laptop client reached **`2.85×`** (**`1.54×`** vs `v0.4.4`, `check6` **`4.32×`**) and the desktop host reached **`1.96×`** (**`1.40×`** vs `v0.4.4`, `check6` **`3.30×`**), while `infra_sync_fix` eliminated the vanilla `0xdde080` race and extended zero-desync ticks **`3.2×`** to **`3,323/3,323` (`19.4` min)**.
 
 ## Benchmarks
 
@@ -24,27 +24,27 @@ Across five 120-day single-player saves, Speed 5 ran **`1.40×–2.80×`** faste
 
 | Scenario / side | Baseline → `v0.5.0` | Speedup | Checks / sync notes |
 |---|---:|---:|---|
-| **1878 · SP 60-day** (*Victorian Century*, with Wave 3) | `156.53 → 51.17 s` (`1.173 d/s`) | **3.06×** (`7.4%` faster than `v0.4.2` `55.26 s`) | `11,158/11,158` zero-diff shadow; byte-identical 265 MB save |
+| **1878 · SP 60-day** (*[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)*, with Wave 3) | `156.53 → 51.17 s` (`1.173 d/s`) | **3.06×** (`7.4%` faster than `v0.4.2` `55.26 s`) | `11,158/11,158` zero-diff shadow; byte-identical 265 MB save |
 | **1878 · MP client** (14C/20T laptop, 20 min, `951.75 d`) | `0.253 → 0.7205 d/s` | **2.85×** (**`+53.6% / 1.54×`** vs `v0.4.4` `0.469 d/s`) | `check6` `589.4 → 136.4 ms` (**`4.32×`**); zero-desync `1,038 → 3,323/3,323` ticks (**`3.2×`** / `19.4 min`) |
 | **1878 · MP host** (8C/16T desktop, 20 min, `1,452.50 d`) | `0.579 → 1.1328 d/s` | **1.96×** (**`+40.2% / 1.40×`** vs `v0.4.4` `0.808 d/s`) | `check6` `223.6 → 67.8 ms` (**`3.30×`**); `oos=0` through `1500.5 s` (`oos=1/1534.8s` after client `tick=3324`) |
 
 `infra_sync_fix` eliminates the vanilla `1.15.3` `0xdde080` multiplayer race causing `4:Counters` (`travel_connection`) desyncs; a separate late `[0:RANDOM_COUNT]` divergence appeared at `tick=3324` (`1881.1.10`, `21.6` min) and remains under investigation. See [full results](docs/RESULTS.md#v050-联机与单机实测) and [English summary](docs/en/RESULTS.md).
 
-### v0.4.1 Five 120-day saves
+### Five 120-day saves
 
-These are **v0.4.1** results on the same machine with DX11 and default settings. Each run measured 120 game days after a month of warm-up. Both builds used the same autosave schedule per save, every six months for the first three rows and monthly for the last two.
+Same Windows x64 machine, DX11, default settings, 120 game days after a one-month warm-up (half-year autosaves for the first three rows, monthly for the last two). **Rows `1894`, `1902`, and `1920` are Release `v0.5.0` against the unchanged baselines; rows `1878` and `2009` retain their original same-baseline `v0.4.1` pairs** due to cross-day environment drift, pending same-branch/same-version retests.
 
-Values show **base → patched**. The lightweight save is a Great Britain campaign. The 1878 *Victorian Century* save came from a multiplayer campaign and was benchmarked in single-player.
+Values show **base → patched**. The lightweight save is a Great Britain campaign. The 1878 *[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)* save came from a multiplayer campaign and was benchmarked in single-player.
 
 <!-- benchmarks:start -->
 
 | Save and mods | Elapsed (s) | Speedup | Game days/s | Weekly update day avg. (s) | Weekly update day peak (s) | CPU cycle change |
 |---|---:|---:|---:|---:|---:|---:|
-| **1894 · Lightweight save**<br>*Naval Treaty Expanded* + *Iron & Steam: Naval Overhaul* | `26.78 → 17.75` | **1.51×** | `4.48 → 6.76` | `0.483 → 0.362` | `0.568 → 0.438` | **-21.1%** |
-| **1902 · Multi-front war**<br>*Naval Treaty Expanded* + *Iron & Steam: Naval Overhaul* | `34.26 → 22.85` | **1.50×** | `3.50 → 5.25` | `0.598 → 0.441` | `0.653 → 0.494` | **-26.2%** |
-| **1920 · Late game with a major mod**<br>*工业与财富 / Industry & Wealth v3.0 DEV* | `50.99 → 36.45` | **1.40×** | `2.35 → 3.29` | `1.070 → 0.825` | `1.405 → 0.995` | **-20.7%** |
-| **1878 · Multiplayer save**<br>*Victorian Century* | `258.41 → 115.45` | **2.24×** | `0.46 → 1.04` | `4.912 → 2.148` | `6.928 → 3.463` | **-45.6%** |
-| **2009 · Modern-day scenario**<br>*Cold War Project v0.3.1* | `297.05 → 105.92` | **2.80×** | `0.40 → 1.13` | `14.102 → 3.869` | `109.960 → 15.911` | **-33.1%** |
+| **1894 · Lightweight save**<br>*[Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983)* + *[Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174)* | `26.78 → 17.22` | **1.55×** | `4.48 → 6.97` | `0.483 → 0.350` | `0.568 → 0.437` | **-23.6%** |
+| **1902 · Multi-front war**<br>*[Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983)* + *[Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174)* | `34.26 → 21.70` | **1.58×** | `3.50 → 5.53` | `0.598 → 0.418` | `0.653 → 0.467` | **-29.9%** |
+| **1920 · Late game with a major mod**<br>*[工业与财富 / Industry & Wealth](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737)* | `50.99 → 35.60` | **1.43×** | `2.35 → 3.37` | `1.070 → 0.790` | `1.405 → 0.962` | **-22.9%** |
+| **1878 · Multiplayer save**<br>*[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)* | `258.41 → 115.45` | **2.24×** | `0.46 → 1.04` | `4.912 → 2.148` | `6.928 → 3.463` | **-45.6%** |
+| **2009 · Modern-day scenario**<br>*[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)* | `297.05 → 105.92` | **2.80×** | `0.40 → 1.13` | `14.102 → 3.869` | `109.960 → 15.911` | **-33.1%** |
 
 <!-- benchmarks:end -->
 
@@ -157,7 +157,7 @@ After the first four game days, idle single-player Speed 5 normally renders ever
 
 **What about mods and multiplayer?**
 
-Tests include Industry & Wealth, Victorian Century and Cold War Project. Mods that change the executable may fail validation. Both **single-player and multiplayer** are supported; we recommend the same `v0.5.0` package, game version and mod load order for the host and all clients. Fifteen deterministic and local rendering optimizations now run for `role <= 2` (single-player, client, and host), while `migration_direct_lookup` remains single-player only. In the `v0.5.0` 20-minute heterogeneous VC 1878 MP run, the client sustained **`0.7205 d/s`** (`0.253 → 0.7205`, **`2.85×`** vs baseline, **`+53.6% / 1.54×`** vs `v0.4.4` `0.469 d/s`, `check6` **`589.4 → 136.4 ms` / `4.32×`**) over `951.75` days, and the host sustained **`1.1328 d/s`** (`0.579 → 1.1328`, **`1.96×`** vs baseline, **`+40.2% / 1.40×`** vs `v0.4.4` `0.808 d/s`, `check6` **`223.6 → 67.8 ms` / `3.30×`**; `oos=0` through `1500.5 s` before `oos=1/1534.8s` after client `tick=3324`) over `1,452.50` days; `infra_sync_fix` eliminated the vanilla `4:Counters` (`travel_connection`) desync and lifted the zero-desync streak **`3.2×`** to **`3,323/3,323` ticks (`831` days / `19.4` min)**, with a separate late `[0:RANDOM_COUNT]` divergence at `tick=3324` (`1881.1.10`, `21.6` min) remaining under investigation. See [results](docs/en/RESULTS.md).
+Tests include [Industry & Wealth](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737), [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272), [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030), [Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) and [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174). Mods that change the executable may fail validation. Both **single-player and multiplayer** are supported; we recommend the same `v0.5.0` package, game version and mod load order for the host and all clients. Fifteen deterministic and local rendering optimizations now run for `role <= 2` (single-player, client, and host), while `migration_direct_lookup` remains single-player only. In the `v0.5.0` 20-minute heterogeneous VC 1878 MP run, the client sustained **`0.7205 d/s`** (`0.253 → 0.7205`, **`2.85×`** vs baseline, **`+53.6% / 1.54×`** vs `v0.4.4` `0.469 d/s`, `check6` **`589.4 → 136.4 ms` / `4.32×`**) over `951.75` days, and the host sustained **`1.1328 d/s`** (`0.579 → 1.1328`, **`1.96×`** vs baseline, **`+40.2% / 1.40×`** vs `v0.4.4` `0.808 d/s`, `check6` **`223.6 → 67.8 ms` / `3.30×`**; `oos=0` through `1500.5 s` before `oos=1/1534.8s` after client `tick=3324`) over `1,452.50` days; `infra_sync_fix` eliminated the vanilla `4:Counters` (`travel_connection`) desync and lifted the zero-desync streak **`3.2×`** to **`3,323/3,323` ticks (`831` days / `19.4` min)**, with a separate late `[0:RANDOM_COUNT]` divergence at `tick=3324` (`1881.1.10`, `21.6` min) remaining under investigation. See [results](docs/en/RESULTS.md).
 
 **Why is memory use similar?**
 
@@ -182,7 +182,7 @@ The release keeps summary counters. It excludes M3A ZIP and transfer experiments
 
 | Area | What changes |
 |---|---|
-| Construction queue and weekly updates | Add O(1) queue-count indices, foreign-investment bucketing, tooltip-free fast paths (`queue_eval_fast`) and finer construction parallelism (`construction_grain`) to cut heavy late-game weekly peaks (such as *Cold War Project* `109.96 s → 15.91 s`) without changing build order or results. |
+| Construction queue and weekly updates | Add O(1) queue-count indices, foreign-investment bucketing, tooltip-free fast paths (`queue_eval_fast`) and finer construction parallelism (`construction_grain`) to cut heavy late-game weekly peaks (such as *[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)* `109.96 s → 15.91 s`) without changing build order or results. |
 | Rendering and scheduling | Pace idle Speed-5 frames (`smart_pace`, `adaptive_pace`), skip redundant idle UI tree walks (`gui_update_skip`), avoid redundant lock yields and short-label allocations (`yield_fast_skip`, `release_short_label`), calibrate waits (`wait`), suggest available physical cores to Windows (`V3Scheduler.dll`), and tune mimalloc decommit delays (`V3Memory.dll`). |
 | Economy, trade and markets | Reuse read-only trade-treaty and goods-cost queries within state trade scopes (`state_trades_fast`), inline unchanged market delta work with zero heap allocations (`market_delta_fast`), and refine pricing and market parallelism (`pricing_grain`, `market_grain`). |
 | Population and politics | Batch economic migration commits with zero-copy lookups (`migration_commit_fast`, `migration_direct_lookup`, `copy_slots`), maintain O(1) pop-set removal indices (`pop_set_fast`), parallelize movement evaluation with deterministic merge order (`cnpm_fast`), and streamline pop qualification updates (`pop_qual_fast`). |

@@ -58,11 +58,11 @@ The table lists the options currently supported by [scripts/benchmark.py](../../
 
 | README scenario | Options | Current measurement window | Required inputs and limitations |
 |---|---|---|---|
-| 1894 · Lightweight save | `--year 1894 --navy-copy` | 120 days | `warm/save games/input.v3` must match `INPUT_HASH`. Supply the two pinned naval mods. |
-| 1902 · Multi-front war | `--war 1` | 120 days | January war save, matching run manifest, and copies of the naval mods. The July save is a separate scenario. |
-| 1920 · Late game with a major mod | `--year 1920` | 120 days | Save, manifest, and matching mod under `iw1920`. |
-| 1878 · Multiplayer save | `--year 1878` | **60 days** | Requires the save, manifest, and mod under `vc1878`. This command cannot reproduce the 120-day window in the README. |
-| 2009 · Modern-day scenario | No CLI option | N/A | Historical results only. |
+| 1894 · Lightweight save | `--year 1894 --navy-copy` | 120 days | `warm/save games/input.v3` must match `INPUT_HASH`. Supply [Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) and [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174). |
+| 1902 · Multi-front war | `--war 1` | 120 days | January war save, matching run manifest, and copies of [Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) and [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174). The July save is a separate scenario. |
+| 1920 · Late game with a major mod | `--year 1920` | 120 days | Save, manifest, and matching [Industry & Wealth](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737) files under `iw1920`. |
+| 1878 · Multiplayer save | `--year 1878` | **60 days** | Requires the save, manifest, and [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) files under `vc1878`. This command cannot reproduce the 120-day window in the README. |
+| 2009 · Modern-day scenario | No CLI option | N/A | [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030). Historical results only. |
 
 Paths are relative to the local `.local/` directory. All scenarios require `warm/pdx_settings.json` and a populated `warm/shadercache`. Naval scenarios also require `warm/content_load.json` and matching copies under `navy/`. See `fixture_save()` and `replay()` for input validation. The current script saves every six months. The historical 1878 and 2009 runs used monthly autosaves.
 

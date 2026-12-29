@@ -139,7 +139,7 @@ python -B -m unittest tests.bootstrap
 
 只改一种语言的正文时，也要同时提交 `workshop/listing.json` 中对应的标题。单独提交 `schinese` 正文会清空中文标题，即使 Steam 返回成功。发布后分别用 `&l=schinese` 和 `&l=english` 检查访客页的标题、排版和下载链接。
 
-两版首页共用 `docs/RESULTS.md` 的五组实测表。在第一列按 `**年份 · 中文名称** / English name（Mod 名称，测试窗口…）` 填写场景。更新数据后运行 `python -B scripts/check_docs.py --sync` 并检查差异。文档检查使用 Python 3.11+，在项目根目录运行以下命令。
+两版首页共用 `docs/RESULTS.md` 的五组实测表。在第一列按 `**年份 · 中文名称** / English name（Mod 名称，测试窗口…）` 填写场景。Mod 只写名称并链接到对应的 Steam 创意工坊条目。更新数据后运行 `python -B scripts/check_docs.py --sync` 并检查差异。文档检查使用 Python 3.11+，在项目根目录运行以下命令。
 
 ```powershell
 python -m pip install -r scripts/docs-requirements.txt

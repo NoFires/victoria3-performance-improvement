@@ -93,7 +93,7 @@ Steam URI requests are asynchronous. `ok_steam_uri` only confirms Windows accept
 | Lock-free OOS checksum (`oos_checksum_fast`) | Yes | Yes | Yes | `0x3e4b180` reads immutable `max_token` lock-free with inline 2B Fletcher-16; `0x3de69f0` unrolls short buffers and uses division-free `4096 B` chunked folding (preserving `0xffff`). Both are zero-frame leaf functions and compose cleanly with `formation_trace`. Toggles: `V3PERF_OOS_CHECKSUM_FAST=0`, `V3PERF_OOS_FLETCHER=0`. |
 | Infrastructure task MP serialization (`infra_sync_fix`) | No (pass-through) | Yes | Yes | Hooks `CTickTask_UpdateStateInfrastructure` (`0xdde080`); for `mp_role == 1 \|\| 2`, replaces parallel bit `0` with deterministic serial bit `2`, preventing unlocked concurrent writes to `[edge+4]` / `[world+0x4958]` that cause `4:Counters` desyncs. Toggle: `V3PERF_INFRA_SERIAL=0`. |
 
-Check `[diag_mp_unlock] mask=0x60 ship_hook=1` and `[diag_region_order] enabled=1` for installation. `[ship_queue_batch]` and `[diag_join_combat]` report actual usage. Release excludes M3A ZIP and transfer experiments, raw formation samples and experimental timing probes. We recommend using the same package on both ends. In an earlier VC 1878 test, sync check 264 reported differences in seven categories including Pops while military formation records matched. Region ordering cannot guarantee that the entire game stays in sync.
+Check `[diag_mp_unlock] mask=0x60 ship_hook=1` and `[diag_region_order] enabled=1` for installation. `[ship_queue_batch]` and `[diag_join_combat]` report actual usage. Release excludes M3A ZIP and transfer experiments, raw formation samples and experimental timing probes. We recommend using the same package on both ends. In an earlier [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) 1878 test, sync check 264 reported differences in seven categories including Pops while military formation records matched. Region ordering cannot guarantee that the entire game stays in sync.
 
 ### 2.1 The original 27 feature bits
 
@@ -159,7 +159,7 @@ Other switches outside the default mask include `batch` (0–1), `pool` (3), `gr
 | Former 61, `enqueue_eval_fast` | Cache enqueue evaluation | Increased time by 1.598 s in isolation. Removed and reassigned bit 61 to `queue_eval_fast`. |
 | 39, `smart_lock_gate` | Suppress unconditional lock release at `0x1480316` | Slower by 0.647 s in 1894 and 0.913 s in 1902. Still selectable, excluded from `player`. |
 | `pop_religion_dedup` / `pop_remove_sse2` | Deduplication and SSE2 removal | Removed after isolated 1902 regressions of 0.154 s and 0.496 s respectively. |
-| `vc_task_grain` / `invest_dedup` | Country chunk sizes and investment deduplication | In VC 1878, the longest tasks were inside individual countries or markets. Deduplication found only 103 matches. Both were removed. |
+| `vc_task_grain` / `invest_dedup` | Country chunk sizes and investment deduplication | In [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) 1878, the longest tasks were inside individual countries or markets. Deduplication found only 103 matches. Both were removed. |
 
 ### 2.4 Implementation pitfalls (`v0.5.0`)
 
