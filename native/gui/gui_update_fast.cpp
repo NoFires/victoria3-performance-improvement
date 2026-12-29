@@ -22,6 +22,7 @@ UpdateCtxFn orig_update_ctx = nullptr;
 WalkRootFn orig_walk_root = nullptr;
 unsigned char* image = nullptr;
 DWORD self_pid = 0;
+long long hz = 0;
 uint32_t gui_tick_span = kDefaultGuiTicks;
 
 std::atomic<unsigned long long> skip_count{};
@@ -34,8 +35,21 @@ thread_local UiLogic tl_owner{};
 thread_local v3::pace::WarmupTracker tl_warmup{};
 thread_local bool tl_in_update_ctx = false;
 thread_local bool tl_skip_active = false;
+thread_local uint8_t tl_skip_role = 0;
+thread_local uint64_t tl_skip_cmd_epoch = 0;
 thread_local unsigned tl_skipped_walks = 0;
 thread_local unsigned tl_ran_walks = 0;
+
+long long qpc_now() noexcept {
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    return q.QuadPart;
+}
+
+long long current_mp_pace_ticks() noexcept {
+    const unsigned ms = v3::pace::mp_pace_ms();
+    return (ms > 0u && hz > 0) ? (hz * static_cast<long long>(ms)) / 1000LL : 0LL;
+}
 
 template<class T>
 inline T load(const void* p) noexcept {
@@ -66,7 +80,7 @@ uint32_t read_gui_ticks_env() noexcept {
     return clamp_gui_ticks(val);
 }
 
-bool has_recent_foreground_input() noexcept {
+bool has_recent_foreground_input(uint32_t grace_ms = v3::pace::kSpInputGraceMs) noexcept {
     HWND fg = GetForegroundWindow();
     if (!fg || !IsWindowVisible(fg) || IsIconic(fg)) return false;
     DWORD fg_pid = 0;
@@ -74,7 +88,7 @@ bool has_recent_foreground_input() noexcept {
     if (fg_pid != self_pid) return false;
     LASTINPUTINFO lii{sizeof(lii), 0};
     if (!GetLastInputInfo(&lii)) return false;
-    return v3::pace::input_is_recent(GetTickCount(), lii.dwTime, 250u);
+    return v3::pace::input_is_recent(GetTickCount(), lii.dwTime, grace_ms);
 }
 
 bool read_dirty_150(const unsigned char* gui_ctx) noexcept {
@@ -86,11 +100,14 @@ bool read_dirty_150(const unsigned char* gui_ctx) noexcept {
            load<uint8_t>(sub_150 + 0x60) != 0;
 }
 
-GuiUpdateInput sample_state(const unsigned char* gui_ctx) noexcept {
+GuiUpdateInput sample_state(const unsigned char* gui_ctx, long long mp_pace_ticks) noexcept {
     GuiUpdateInput in{};
     if (!gui_ctx || !image) return in;
     in.gui_ctx = reinterpret_cast<uintptr_t>(gui_ctx);
-    in.single_player = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0;
+    in.mp_role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
+    in.single_player = (in.mp_role == 0u);
+    in.tt_cnt = load<uint32_t>(gui_ctx + 0x1c4);
+    in.cmd_epoch = v3::pace::command_epoch();
     const auto owner = live_logic(image);
     if (session_reset::changed(tl_session) || tl_owner != owner) {
         tl_cache.invalidate();
@@ -111,26 +128,38 @@ GuiUpdateInput sample_state(const unsigned char* gui_ctx) noexcept {
     in.focus_same = load<uintptr_t>(gui_ctx + 0x110) == load<uintptr_t>(gui_ctx + 0x698);
     in.past_startup_grace = tl_warmup.update_and_ready(
         in.in_game, in.running, in.first_start_pending, in.tick_date);
-    if (in.single_player && in.in_game && in.running && !in.first_start_pending &&
+    const bool mp_eligible = (in.mp_role == 1u || in.mp_role == 2u) && mp_pace_ticks > 0;
+    if (in.in_game && in.running && !in.first_start_pending &&
         in.past_startup_grace && in.speed == 4 && !in.dirty_150 && in.focus_same) {
-        in.recent_input = has_recent_foreground_input();
+        if (in.single_player) {
+            in.recent_input = has_recent_foreground_input(v3::pace::kSpInputGraceMs);
+        } else if (mp_eligible) {
+            in.recent_input = has_recent_foreground_input(v3::pace::kMpInputGraceMs);
+        }
     }
+    if (mp_eligible) in.now_qpc = qpc_now();
     return in;
 }
 
 struct UpdateScopeGuard {
     bool prev_in = false;
     bool prev_skip = false;
+    uint8_t prev_role = 0;
+    uint64_t prev_cmd_epoch = 0;
     unsigned prev_skipped = 0;
     unsigned prev_ran = 0;
 
-    explicit UpdateScopeGuard(bool skip) noexcept
+    UpdateScopeGuard(bool skip, uint8_t role, uint64_t epoch) noexcept
         : prev_in(tl_in_update_ctx),
           prev_skip(tl_skip_active),
+          prev_role(tl_skip_role),
+          prev_cmd_epoch(tl_skip_cmd_epoch),
           prev_skipped(tl_skipped_walks),
           prev_ran(tl_ran_walks) {
         tl_in_update_ctx = true;
         tl_skip_active = skip;
+        tl_skip_role = role;
+        tl_skip_cmd_epoch = epoch;
         tl_skipped_walks = 0;
         tl_ran_walks = 0;
     }
@@ -138,6 +167,8 @@ struct UpdateScopeGuard {
     ~UpdateScopeGuard() noexcept {
         tl_in_update_ctx = prev_in;
         tl_skip_active = prev_skip;
+        tl_skip_role = prev_role;
+        tl_skip_cmd_epoch = prev_cmd_epoch;
         tl_skipped_walks = prev_skipped;
         tl_ran_walks = prev_ran;
     }
@@ -156,29 +187,31 @@ void WINAPI on_update_ctx(unsigned char* gui_ctx) {
         return;
     }
 
-    const GuiUpdateInput pre = sample_state(gui_ctx);
+    const long long mp_pace_ticks = current_mp_pace_ticks();
+    const GuiUpdateInput pre = sample_state(gui_ctx, mp_pace_ticks);
     if (!pre.in_game) return orig_update_ctx(gui_ctx);
-    const uint32_t pre_tt = load<uint32_t>(gui_ctx + 0x1c4);
-    const bool skip = should_skip_widget_walk(pre, tl_cache, gui_tick_span);
+    const bool skip = pre.single_player
+                          ? should_skip_widget_walk(pre, tl_cache, gui_tick_span)
+                          : should_skip_widget_walk_mp(pre, tl_cache, mp_pace_ticks);
     const uint16_t old_stamp = load<uint16_t>(gui_ctx + 0x4bc);
 
     unsigned skipped = 0;
     unsigned ran = 0;
     {
-        UpdateScopeGuard guard(skip);
+        UpdateScopeGuard guard(skip, pre.mp_role, pre.cmd_epoch);
         orig_update_ctx(gui_ctx);
         skipped = tl_skipped_walks;
         ran = tl_ran_walks;
     }
 
     if (!tl_owner.logic || tl_session != session_reset::generation() || tl_owner != live_logic(image) ||
-        pre.single_player != (__atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0)) {
+        pre.mp_role != __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED)) {
         tl_cache.invalidate();
         tl_warmup.reset();
         return;
     }
     const uint32_t post_tt = load<uint32_t>(gui_ctx + 0x1c4);
-    const uint32_t tt_cnt = pre_tt > post_tt ? pre_tt : post_tt;
+    const uint32_t tt_cnt = pre.tt_cnt > post_tt ? pre.tt_cnt : post_tt;
 
     if (skip && skipped == 2u) {
         // Auditor guard #80a: preserve widget visit stamp when both 0x38d6550 walks are skipped.
@@ -191,9 +224,15 @@ void WINAPI on_update_ctx(unsigned char* gui_ctx) {
     run_count.fetch_add(1, std::memory_order_relaxed);
     v3::mp_gui_diag::on_gui_update_sample(tt_cnt, pre.dirty_150, pre.focus_same, pre.recent_input, false);
     if (ran == 2u) {
-        const GuiUpdateInput post = sample_state(gui_ctx);
-        if (should_record_after_run(post, ran, pre.tick_date)) {
-            tl_cache.record(post.gui_ctx, post.tick_date);
+        const GuiUpdateInput post = sample_state(gui_ctx, mp_pace_ticks);
+        if (pre.single_player && post.single_player) {
+            if (should_record_after_run(post, ran, pre.tick_date)) {
+                tl_cache.record(post.gui_ctx, post.tick_date);
+                return;
+            }
+        } else if (!pre.single_player && should_record_after_run_mp(post, ran, pre.mp_role, pre.cmd_epoch)) {
+            tl_cache.record(post.gui_ctx, post.tick_date, post.mp_role, post.tt_cnt,
+                            post.cmd_epoch, post.now_qpc);
             return;
         }
     }
@@ -204,8 +243,13 @@ void WINAPI on_walk_root(void* mgr, void* root, uint16_t stamp, void** out) {
     const uintptr_t ret = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) -
                           reinterpret_cast<uintptr_t>(image);
     if (tl_in_update_ctx && (ret == 0x38cfe8b || ret == 0x38cfeae)) {
+        const uint8_t cur_role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
+        const bool role_ok = (cur_role == tl_skip_role) &&
+                             (cur_role == 0u ||
+                              ((cur_role == 1u || cur_role == 2u) &&
+                               v3::pace::command_epoch() == tl_skip_cmd_epoch));
         if (tl_skip_active && tl_session == session_reset::generation() &&
-            __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0 && tl_owner == live_logic(image)) {
+            role_ok && tl_owner == live_logic(image)) {
             ++tl_skipped_walks;
             return;
         }
@@ -221,6 +265,8 @@ bool prepare(unsigned char* base, bool enabled) {
     if (!enabled) return true;
     image = base;
     self_pid = GetCurrentProcessId();
+    LARGE_INTEGER freq{};
+    hz = (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) ? freq.QuadPart : 0LL;
     gui_tick_span = read_gui_ticks_env();
 
     const bool sigs_ok =

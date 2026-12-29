@@ -47,8 +47,11 @@ DWORD self_pid = 0;
 long long hz = 0;
 long long pace_ticks = 0;
 long long pace_max_ticks = 0;
+long long mp_pace_ticks = 0;
 long long last_gfx_ticks = 0;
 long long last_render_qpc = 0;
+uint64_t last_mp_render_cmd_epoch = 0;
+bool mp_force_render_next = false;
 WarmupTracker warmup_tracker{};
 HANDLE wake_session = nullptr;
 HANDLE wake_main = nullptr;
@@ -56,6 +59,7 @@ HANDLE wake_main = nullptr;
 std::atomic<long long> last_dispatch_qpc{};
 std::atomic<long long> last_render_qpc_atomic{};
 std::atomic<long long> effective_pace_ticks_atomic{};
+std::atomic<unsigned> mp_pace_ms_atomic{0};
 std::atomic<uint64_t> cmd_epoch{1};
 std::atomic<unsigned long long> dispatch_seq{};
 std::atomic<unsigned long long> completed_seq{};
@@ -118,7 +122,18 @@ unsigned read_pace_max_ms(unsigned base_ms) noexcept {
     return clamp_pace_max_ms(val, base_ms);
 }
 
-bool has_recent_foreground_input() noexcept {
+unsigned read_mp_pace_ms() noexcept {
+    wchar_t buf[32]{};
+    const DWORD len = GetEnvironmentVariableW(L"V3PERF_MP_PACE_MS", buf, sizeof(buf) / sizeof(*buf));
+    if (!len || len >= sizeof(buf) / sizeof(*buf)) return kDefaultMpPaceMs;
+    if (std::wcsspn(buf, L"0123456789") != len) return kDefaultMpPaceMs;
+    wchar_t* end = nullptr;
+    const unsigned long long val = std::wcstoull(buf, &end, 10);
+    if (!end || *end) return kDefaultMpPaceMs;
+    return clamp_mp_pace_ms(val);
+}
+
+bool has_recent_foreground_input(uint32_t grace_ms = kSpInputGraceMs) noexcept {
     HWND fg = GetForegroundWindow();
     if (!fg || !IsWindowVisible(fg) || IsIconic(fg)) return false;
     DWORD fg_pid = 0;
@@ -126,7 +141,7 @@ bool has_recent_foreground_input() noexcept {
     if (fg_pid != self_pid) return false;
     LASTINPUTINFO lii{sizeof(lii), 0};
     if (!GetLastInputInfo(&lii)) return false;
-    return input_is_recent(GetTickCount(), lii.dwTime, 250u);
+    return input_is_recent(GetTickCount(), lii.dwTime, grace_ms);
 }
 
 void WINAPI on_poll(unsigned char* p) {
@@ -304,6 +319,8 @@ void discard_frame() noexcept {
     disarm_frame();
     warmup_tracker.reset();
     last_gfx_ticks = last_render_qpc = 0;
+    last_mp_render_cmd_epoch = 0;
+    mp_force_render_next = false;
 }
 
 void WINAPI on_graphics(unsigned char* p) {
@@ -338,9 +355,15 @@ void WINAPI on_graphics(unsigned char* p) {
     const bool running = sim_running && warmup_done;
     const long long now = qpc_now();
     const long long ld = last_dispatch_qpc.load(std::memory_order_relaxed);
-    const bool recent_input = (single_player && in_game && running && speed == 4 && ld > 0)
-                                  ? has_recent_foreground_input()
-                                  : false;
+    const bool is_mp_role = (mp_role == 1u || mp_role == 2u);
+    const bool mp_pace_on = is_mp_role && mp_pace_ticks > 0 && (active_mode & feature::smart_pace) != 0;
+    const bool recent_input =
+        (single_player && in_game && running && speed == 4 && ld > 0)
+            ? has_recent_foreground_input(kSpInputGraceMs)
+            : ((mp_pace_on && in_game && running && speed == 4)
+                   ? has_recent_foreground_input(kMpInputGraceMs)
+                   : false);
+    const uint64_t cur_cmd_epoch = cmd_epoch.load(std::memory_order_acquire);
     const bool in_flight = (completed_seq.load(std::memory_order_acquire) <
                             dispatch_seq.load(std::memory_order_acquire)) ||
                            last_pending.load(std::memory_order_relaxed);
@@ -358,7 +381,14 @@ void WINAPI on_graphics(unsigned char* p) {
         single_player, in_game, running, ld > 0, recent_input, in_flight, speed,
         now, ld, last_render_qpc, eff_pace_ticks, hz
     };
-    const bool skip = should_pace(state);
+    const bool skip_sp = should_pace(state);
+    const MpPaceState mp_state{
+        mp_role, in_game, running, first_start_pending, warmup_done, recent_input,
+        mp_force_render_next, speed, cur_cmd_epoch, last_mp_render_cmd_epoch,
+        now, last_render_qpc, mp_pace_ticks
+    };
+    const bool skip_mp = mp_pace_on && should_pace_mp(mp_state);
+    const bool skip = skip_sp || skip_mp;
     // After native rendering only module slots are safe to inspect.
     const auto changed = [&] {
         return session_reset::generation() != session ||
@@ -369,7 +399,7 @@ void WINAPI on_graphics(unsigned char* p) {
     };
     // Input and wait can both cross an unload. Never follow the saved logic/pause objects.
     const auto invalid = [&] {
-        return changed() || (active && (load<const unsigned char*>(p + 0x28) != app ||
+        return changed() || ((active || skip_mp) && (load<const unsigned char*>(p + 0x28) != app ||
             !settled_game(app) || load<const unsigned char*>(app + 0x608) != logic ||
             session_reset::generation() != session));
     };
@@ -382,10 +412,18 @@ void WINAPI on_graphics(unsigned char* p) {
         invalidated = session_reset::generation() != session;
     }
     if (skip && !invalidated) {
-        const unsigned skips = in_flight ? 0u : idle_skips.fetch_add(1, std::memory_order_relaxed);
-        const unsigned wait_ms = compute_wait_ms(now, last_render_qpc, eff_pace_ticks, hz, in_flight, skips);
-        if (wait_ms > 0 && wake_main)
-            MsgWaitForMultipleObjects(1, &wake_main, FALSE, wait_ms, QS_ALLINPUT);
+        if (skip_mp) {
+            const unsigned wait_ms = compute_mp_wait_ms(now, last_render_qpc, mp_pace_ticks, hz);
+            if (wait_ms > 0 &&
+                MsgWaitForMultipleObjects(0, nullptr, FALSE, wait_ms, QS_ALLINPUT) == WAIT_OBJECT_0) {
+                mp_force_render_next = true;
+            }
+        } else {
+            const unsigned skips = in_flight ? 0u : idle_skips.fetch_add(1, std::memory_order_relaxed);
+            const unsigned wait_ms = compute_wait_ms(now, last_render_qpc, eff_pace_ticks, hz, in_flight, skips);
+            if (wait_ms > 0 && wake_main)
+                MsgWaitForMultipleObjects(1, &wake_main, FALSE, wait_ms, QS_ALLINPUT);
+        }
         invalidated = invalid();
     }
     if (invalidated) {
@@ -413,6 +451,10 @@ void WINAPI on_graphics(unsigned char* p) {
     last_gfx_ticks = done >= render_start ? (done - render_start) : 0LL;
     last_render_qpc = done;
     last_render_qpc_atomic.store(done, std::memory_order_release);
+    if (is_mp_role) {
+        last_mp_render_cmd_epoch = cur_cmd_epoch;
+        mp_force_render_next = false;
+    }
     if (session_reset::generation() != session) return discard_frame();
     v3::mp_gui_diag::on_graphics_sample(done, hz, in_game, sim_running, speed, mp_role,
                                         tick_date, recent_input, active, warmup_done, last_gfx_ticks,
@@ -515,6 +557,10 @@ uint64_t command_epoch() noexcept {
     return cmd_epoch.load(std::memory_order_acquire);
 }
 
+unsigned mp_pace_ms() noexcept {
+    return mp_pace_ms_atomic.load(std::memory_order_acquire);
+}
+
 // Idea adapted from MIT-licensed Victoria 3 frame-limiter spin-yield (MinHook runtime detour).
 // Verified 1.15.3 0x0682060: returns out_rcx filled with qpc * 100 ns when QPF == 10 MHz.
 int64_t* WINAPI on_steady_now(int64_t* out) {
@@ -543,6 +589,8 @@ bool is_past_startup_grace() noexcept {
 bool prepare(unsigned char* base, uint64_t mode) {
     image = base;
     active_mode = mode;
+    mp_pace_ticks = 0;
+    mp_pace_ms_atomic.store(0u, std::memory_order_release);
 #ifdef V3_PROFILE
     probe_yields = (mode & feature::opt_probe) != 0;
 #endif
@@ -571,8 +619,11 @@ bool prepare(unsigned char* base, uint64_t mode) {
         self_pid = GetCurrentProcessId();
         const unsigned pace_ms = read_pace_ms();
         const unsigned pace_max_ms = read_pace_max_ms(pace_ms);
+        const unsigned mp_ms = read_mp_pace_ms();
         pace_ticks = (hz * static_cast<long long>(pace_ms)) / 1000LL;
         pace_max_ticks = (hz * static_cast<long long>(pace_max_ms)) / 1000LL;
+        mp_pace_ticks = (hz * static_cast<long long>(mp_ms)) / 1000LL;
+        mp_pace_ms_atomic.store(mp_ms, std::memory_order_release);
         effective_pace_ticks_atomic.store(pace_ticks, std::memory_order_relaxed);
         if (!matches(base, 0xf9ecf0, "\x48\x89\x5c\x24\x18\x55\x56\x57\x48\x8d\x6c\x24\xb9\x48\x81\xec\x90\x00\x00\x00\xc5\xf8\x29\xb4") ||
             !matches(base, 0xf9d86f, "\xe8\x7c\x14\x00\x00") ||

@@ -1,0 +1,8 @@
+v0.5.0
+- Notice-only Workshop page (supports single-player & multiplayer) pointing to GitHub Releases (no DLL, EXE, or game overrides included).
+- Single standard ZIP with built-in version.dll chain forwarding: rename an existing third-party version.dll to version_orig.dll or list its filename on one line in V3Performance\chain_dll.txt.
+- Added lock-free 3-day MP OOS checksum fast path (oos_checksum_fast): cuts client check6 by 4.32x (589.4 -> 136.4 ms) and host check6 by 3.30x (223.6 -> 67.8 ms), while also speeding up binary save serialization.
+- Added Wave 3 parallel autonomous investment priority precompute (invest_priority_fast): cuts SP VC 1878 60-day time from vanilla 156.53 s to 51.17 s (3.06x, 1.173 d/s), with 11,158/11,158 zero-mismatch shadow checks and bit-exact 265 MB save parity.
+- Added MP-safe idle GUI wall-clock pacing (50 ms at idle Speed 5, <1 ms input wake-up) and in-place zero-copy snapshots for UpdateStateTrades (0xda4650).
+- Fixed vanilla Victoria 3 1.15.3 0xdde080 MP multicore race behind 4:Counters desyncs (SP stays fully parallel with no speed loss).
+- 20-minute heterogeneous 2-PC VC 1878 MP test: client 0.253 -> 0.7205 d/s (2.85x vs baseline over 951.75 days / 2.6 years); host 0.579 -> 1.1328 d/s (1.96x vs baseline over 1,452.5 days / ~4 years; zero desyncs through 1500.5 s before oos=1/1534.8s after client tick 3324). Client ran 3,323/3,323 ticks (831 days / 19.4 min) with zero desyncs and 4:Counters eliminated; one late RANDOM_COUNT divergence occurred at tick 3324 / 21.6 min, tracked for follow-up.

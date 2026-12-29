@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cwchar>
 #include "../scheduling/session_reset.hpp"
+#include "../memory/oos_checksum_fast.hpp"
 
 namespace v3::formation_trace {
 using u32 = std::uint32_t;
@@ -207,7 +208,7 @@ struct ObjectContext {
             closed = true;
         } else if (caller==0xebb6ae) {
             if (!closed || depth || id!=16) objects.reject("terminator");
-            auto result = original_token(stream.writer,id);
+            auto result = v3::oos_checksum_fast::write_token_fast(stream.writer, id, original_token);
             add(2,stream.state());
             ++slot;
             kind = field = candidate = required = 0;
@@ -224,7 +225,7 @@ struct ObjectContext {
             candidate = id>=0x1b && id<=0x6fff ? id : 0;
             if (candidate) before = stream.state();
         }
-        return original_token(stream.writer,id);
+        return v3::oos_checksum_fast::write_token_fast(stream.writer, id, original_token);
     }
 };
 inline thread_local ObjectContext* object_context{};
@@ -237,12 +238,12 @@ inline thread_local ObjectContext* object_context{};
                                         reinterpret_cast<std::uintptr_t>(image));
     if ((mask & formation_bit) && context && w == context->writer && context->field)
         context->on_token(id);
-    return original_token(w, id);
+    return v3::oos_checksum_fast::write_token_fast(w, id, original_token);
 }
 
 inline std::uintptr_t WINAPI on_token(const void* w, u32 id) {
     const auto mask = active.load(std::memory_order_relaxed);
-    if (!mask) return original_token(w, id);
+    if (!mask) return v3::oos_checksum_fast::write_token_fast(w, id, original_token);
     return trace_token(w,id,mask,__builtin_return_address(0));
 }
 

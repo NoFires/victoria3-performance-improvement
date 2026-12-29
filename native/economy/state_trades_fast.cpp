@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
+#include "market_delta_fast.hpp"
 #include "market_rows.hpp"
 #ifdef V3_PROFILE
 #include "../scheduling/features.hpp"
@@ -20,21 +21,36 @@ namespace {
 using UpdateStateTradesFn = void (WINAPI*)(void*);
 using HasTradeFn = std::uint8_t (WINAPI*)(const void*, const void*);
 using GoodCostFn = std::int64_t* (WINAPI*)(const void*, std::int64_t*, const void*);
+using EvalTradeSimFn = void (WINAPI*)(unsigned char*, unsigned char*);
+using ResolveStateFn = void* (WINAPI*)(const void*);
+using CalcTradeBaseFn = std::int64_t* (WINAPI*)(std::int64_t*, void*, const void*, std::uint8_t, const void*);
+using AdjustTradeFn = std::int64_t* (WINAPI*)(void*, std::int64_t*, const void*, std::uint8_t, std::int64_t);
 
 constexpr std::uintptr_t kRvaUpdateStateTrades = 0xde08e0u;
 constexpr std::uintptr_t kRvaHasTrade = 0x941960u;
 constexpr std::uintptr_t kRvaGoodCost = 0xdd6260u;
+constexpr std::uintptr_t kRvaEvalTradeSim = 0xda4650u;
+constexpr std::uintptr_t kRvaCalcTradeBase = 0xc8c210u;
+constexpr std::uintptr_t kRvaAdjustTrade = 0xdafb90u;
+constexpr std::uintptr_t kRvaResolveState = 0x735760u;
 constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
 constexpr std::uint64_t kHitFlushMask = 63u;
 
 UpdateStateTradesFn orig_de08e0 = nullptr;
 HasTradeFn orig_941960 = nullptr;
 GoodCostFn orig_dd6260 = nullptr;
+EvalTradeSimFn orig_da4650 = nullptr;
+ResolveStateFn fn_735760 = nullptr;
+CalcTradeBaseFn fn_c8c210 = nullptr;
+AdjustTradeFn fn_dafb90 = nullptr;
 unsigned char* image = nullptr;
 
 ScopeState g_scope{};
 alignas(64) std::atomic<unsigned long long> g_hits_941960{0};
 alignas(64) std::atomic<unsigned long long> g_hits_dd6260{0};
+#ifdef V3_PROFILE
+bool g_p1_hooked = false;
+#endif
 
 template <typename Value, std::size_t Slots>
 struct LocalCache {
@@ -157,6 +173,86 @@ std::int64_t* WINAPI on_dd6260(const void* state, std::int64_t* out, const void*
     if (gate_dd6260(g_scope.usable(mp_flag), mp_flag, ret_rva, state, out, good))
         return cached_dd6260(state, out, good);
     return orig_dd6260(state, out, good);
+}
+
+void WINAPI on_da4650(unsigned char* rec, unsigned char* maps) {
+    const auto ret_rva = static_cast<std::uintptr_t>(
+        reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
+        reinterpret_cast<std::uintptr_t>(image));
+    const auto mp_flag = role();
+    if (!gate_da4650(mp_flag, ret_rva, rec, maps)) {
+        orig_da4650(rec, maps);
+        return;
+    }
+
+    const auto sim_flag = market_delta_fast::load_pod<std::int32_t>(rec + kTradeRecSimFlagOff);
+    const auto* good = market_delta_fast::load_pod<const unsigned char*>(rec + kTradeRecGoodOff);
+    if (sim_flag != 1 || good == nullptr) {
+        orig_da4650(rec, maps);
+        return;
+    }
+
+    void* const state = fn_735760(rec + kTradeRecStateHandleOff);
+    if (state == nullptr) {
+        orig_da4650(rec, maps);
+        return;
+    }
+
+    const auto is_import = market_delta_fast::load_pod<std::uint8_t>(rec + kTradeRecIsImportOff);
+    const auto delta = market_delta_fast::load_pod<std::int64_t>(rec + kTradeRecDeltaOff);
+    const auto good_id = (delta != 0 && is_import <= 1)
+        ? market_delta_fast::load_pod<std::int32_t>(good + kGoodIdOff)
+        : std::int32_t{0};
+
+    std::int64_t tmp = 0;
+    {
+        P1RestoreGuard guard;
+        const P1Status status = p1_try_apply(maps, good_id, is_import, delta, guard);
+        if (status != P1Status::applied && status != P1Status::noop) {
+            orig_da4650(rec, maps);
+            return;
+        }
+        fn_c8c210(&tmp, state, good, is_import, maps);
+        fn_dafb90(static_cast<unsigned char*>(state) + kStateP18Off, &tmp, good, is_import, tmp);
+    }
+
+    market_delta_fast::store_pod(rec + kTradeRecOutVolumeOff, tmp);
+    market_delta_fast::store_pod(rec + kTradeRecOutScoreOff,
+                                 market_delta_fast::fixed_mul_100k(tmp, delta));
+}
+
+void prepare_p1(unsigned char* base) noexcept {
+    char opt[8]{};
+    const DWORD n = GetEnvironmentVariableA("V3PERF_STATE_TRADES_P1", opt, sizeof(opt));
+    if (n > 0 && n < sizeof(opt) && !p1_enabled_from_env(opt)) return;
+
+    if (!matches(base, kRvaEvalTradeSim,
+                 "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x56\x57\x41\x56\x48\x81\xec\xb0\x02\x00\x00\x48\x8b\xea") ||
+        !matches(base, kRvaCalcTradeBase,
+                 "\x48\x89\x5c\x24\x20\x48\x89\x54\x24\x10\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x83\xec") ||
+        !matches(base, kRvaAdjustTrade,
+                 "\x40\x53\x56\x57\x41\x56\x48\x83\xec\x38\x49\x0f\xbf\x40\x44\x4c\x8b\xf2\x4c\x89\x64\x24\x70\x45") ||
+        !matches(base, kRvaResolveState,
+                 "\x48\x83\xec\x58\x48\x8b\x05\x25\xa3\x50\x05\x8b\x11\x48\x85\xc0\x75\x67\x83\xfa\xff\x0f\x84\x8b") ||
+        !matches(base, 0xda4622u,
+                 "\xe8\x29\x00\x00\x00\x49\x8b\xd7\x49\x8b\xce")) {
+        return;
+    }
+
+    fn_735760 = reinterpret_cast<ResolveStateFn>(base + kRvaResolveState);
+    fn_c8c210 = reinterpret_cast<CalcTradeBaseFn>(base + kRvaCalcTradeBase);
+    fn_dafb90 = reinterpret_cast<AdjustTradeFn>(base + kRvaAdjustTrade);
+    if (MH_CreateHook(base + kRvaEvalTradeSim, reinterpret_cast<void*>(on_da4650),
+                      reinterpret_cast<void**>(&orig_da4650)) != MH_OK) {
+        orig_da4650 = nullptr;
+        fn_735760 = nullptr;
+        fn_c8c210 = nullptr;
+        fn_dafb90 = nullptr;
+        return;
+    }
+#ifdef V3_PROFILE
+    g_p1_hooked = true;
+#endif
 }
 
 #ifdef V3_PROFILE
@@ -329,6 +425,22 @@ std::size_t review_summary(char* buf, std::size_t cap) {
     }
     return pos;
 }
+
+void p1_stats(P1Stats* out) {
+    if (!out) return;
+    *out = P1Stats{};
+}
+
+std::size_t p1_summary(char* buf, std::size_t cap) {
+    if (!buf || !cap) return 0;
+    const int n = std::snprintf(buf, cap, "[state_trades_p1] enabled=%u\n",
+                                g_p1_hooked ? 1u : 0u);
+    if (n < 0 || static_cast<std::size_t>(n) >= cap) {
+        buf[0] = '\0';
+        return 0;
+    }
+    return static_cast<std::size_t>(n);
+}
 #endif
 
 bool prepare(unsigned char* base, bool enable_cache) {
@@ -379,6 +491,11 @@ bool prepare(unsigned char* base, bool enable_cache) {
             return false;
         }
     }
+    // Optional P1 hook: any signature/env/hook miss skips 0xda4650 without failing the 3 core hooks.
+#ifdef V3_PROFILE
+    if (review_hz.load(std::memory_order_relaxed) == 0)
+#endif
+    prepare_p1(base);
     return true;
 }
 

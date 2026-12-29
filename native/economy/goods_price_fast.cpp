@@ -2,7 +2,9 @@
 #define NOMINMAX
 #include <windows.h>
 #include <MinHook.h>
+#ifdef V3_PROFILE
 #include <atomic>
+#endif
 #include <cstdint>
 #include <cstring>
 #include "goods_price_fast.hpp"
@@ -27,7 +29,9 @@ constexpr std::uintptr_t kRvaFn1489980 = 0x1489980u;
 constexpr std::uintptr_t kRvaFn7d0400 = 0x7d0400u;
 constexpr std::uintptr_t kRvaFn9761c0 = 0x9761c0u;
 constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
+#ifdef V3_PROFILE
 constexpr std::uint64_t kHitFlushMask = 63u;
+#endif
 
 FnGoodsMapOp orig_148b030 = nullptr;
 FnGoodsMapOp orig_148b170 = nullptr;
@@ -36,6 +40,7 @@ FnAccumGood orig_148a570 = nullptr;
 GetGoodsMgrFn fn_7d0400 = nullptr;
 unsigned char* image = nullptr;
 
+#ifdef V3_PROFILE
 alignas(64) std::atomic<unsigned long long> g_fast_add{0};
 alignas(64) std::atomic<unsigned long long> g_fast_sub{0};
 alignas(64) std::atomic<unsigned long long> g_fast_ratio{0};
@@ -45,18 +50,21 @@ thread_local std::uint64_t tl_pending_add = 0;
 thread_local std::uint64_t tl_pending_sub = 0;
 thread_local std::uint64_t tl_pending_ratio = 0;
 thread_local std::uint64_t tl_pending_accum = 0;
+#endif
 
 template <std::size_t N>
 bool matches(const unsigned char* base, std::size_t rva, const char (&bytes)[N]) noexcept {
     return std::memcmp(base + rva, bytes, N - 1) == 0;
 }
 
+#ifdef V3_PROFILE
 inline void record_hit(std::atomic<unsigned long long>& global, std::uint64_t& pending) noexcept {
     if ((++pending & kHitFlushMask) == 0) {
         global.fetch_add(kHitFlushMask + 1, std::memory_order_relaxed);
         pending = 0;
     }
 }
+#endif
 
 inline const unsigned char* goods_manager() noexcept {
     unsigned char** const slot = fn_7d0400();
@@ -66,7 +74,9 @@ inline const unsigned char* goods_manager() noexcept {
 unsigned char* WINAPI on_148b030(unsigned char* dst, const unsigned char* src) {
     const std::uint8_t role = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
     if (role <= 2 && apply_goods_map_fast<false>(dst, src, goods_manager())) {
+#ifdef V3_PROFILE
         record_hit(g_fast_add, tl_pending_add);
+#endif
         return dst;
     }
     return orig_148b030(dst, src);
@@ -75,7 +85,9 @@ unsigned char* WINAPI on_148b030(unsigned char* dst, const unsigned char* src) {
 unsigned char* WINAPI on_148b170(unsigned char* dst, const unsigned char* src) {
     const std::uint8_t role = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
     if (role <= 2 && apply_goods_map_fast<true>(dst, src, goods_manager())) {
+#ifdef V3_PROFILE
         record_hit(g_fast_sub, tl_pending_sub);
+#endif
         return dst;
     }
     return orig_148b170(dst, src);
@@ -86,7 +98,9 @@ std::int64_t* WINAPI on_148a380(const unsigned char* map,
                                 std::uint8_t filter_type) {
     const std::uint8_t role = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
     if (role <= 2 && eval_148a380_fast(map, out, filter_type, goods_manager())) {
+#ifdef V3_PROFILE
         record_hit(g_fast_ratio, tl_pending_ratio);
+#endif
         return out;
     }
     return orig_148a380(map, out, filter_type);
@@ -95,7 +109,9 @@ std::int64_t* WINAPI on_148a380(const unsigned char* map,
 void WINAPI on_148a570(const PriceAccumCtx* ctx, std::int32_t good_idx) {
     const std::uint8_t role = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
     if (role <= 2 && eval_148a570_fast(ctx, good_idx, goods_manager())) {
+#ifdef V3_PROFILE
         record_hit(g_fast_accum, tl_pending_accum);
+#endif
         return;
     }
     orig_148a570(ctx, good_idx);
@@ -169,11 +185,15 @@ bool prepare(unsigned char* base, bool enabled) {
 
 void stats(unsigned long long* out) noexcept {
     if (!out) return;
+#ifdef V3_PROFILE
     if (!image) { out[0] = out[1] = out[2] = out[3] = 0; return; }
     out[0] = g_fast_add.load(std::memory_order_relaxed) + tl_pending_add;
     out[1] = g_fast_sub.load(std::memory_order_relaxed) + tl_pending_sub;
     out[2] = g_fast_ratio.load(std::memory_order_relaxed) + tl_pending_ratio;
     out[3] = g_fast_accum.load(std::memory_order_relaxed) + tl_pending_accum;
+#else
+    out[0] = out[1] = out[2] = out[3] = 0;
+#endif
 }
 
 } // namespace v3::goods_price_fast

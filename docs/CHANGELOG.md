@@ -6,6 +6,24 @@
 
 ## [Unreleased]
 
+## [v0.5.0] - 2026-12-29
+
+适用于 Steam Windows x64 的《维多利亚 3》1.15.3，**同时支持单机与多人联机**。**单份标准发布包已内置链式转发**：若 `binaries\` 已有第三方 `version.dll`，将其改名为 `version_orig.dll`（或在 `V3Performance\chain_dll.txt` 写入单行自定义 `.dll` 文件名）后放入本包即可共存；无链式候选且未激活时零线程零日志返回。
+
+### Added
+- **3 日联机 OOS 校验无锁加速（`oos_checksum_fast`）**：`0x3e4b180` 跳过全局读写锁直读启动期不可变 `max_token` 并内联 2B Fletcher-16，`0x3de69f0` 针对小包（`<= 8 B`）展开并配 `4096 B` 无除法分块折叠（精确保留 `0xffff`）；双钩均为零栈帧叶函数（`push=0/sub rsp=0/call=0/emutls=0/lock=0`），与 `formation_trace` 无冲突组合，可用 `V3PERF_OOS_CHECKSUM_FAST=0` 或 `V3PERF_OOS_FLETCHER=0` 独立开关；同时惠及二进制存档序列化。
+- **Wave 3 自治投资优先级并行预计算（`invest_priority_fast`）**：以纯 MinHook 拦截 `0x166b2d0`（随 `queue_eval_fast` 启用，自动避让 `wall_profile`），对 `64–512` 州大国使用常驻轻量工作池克隆 `cand` 并行预计算、以非阻塞 `g_wave3_busy` 防重入，并将 `0x166d010` 内联 PRNG 拆回调用线程按原序严格串行提交；可用 `V3PERF_WAVE3=0`、`V3PERF_WAVE3_MIN_STATES` 与 `V3PERF_WAVE3_SHADOW=1` 控制。
+- **联机安全空闲 GUI / 渲染墙钟节流（`pace` / `gui_update_fast`）**：仅对 `mp_role == 1 || 2` 五速空闲启用纯墙钟 `50 ms`（20 Hz）渲染与 `0x38cfe00` 跳遍历（不触碰 `on_poll`/`on_sleep`，不使用单机 `4 tick` 逻辑），叠加 `MsgWaitForMultipleObjects(..., QS_ALLINPUT)`、`150 ms` 前台输入窗及 `tt_cnt`/`cmd_epoch`/`dirty_150`/`focus_same` 实现 `<1 ms` 即时唤醒；可用 `V3PERF_MP_PACE_MS=0` 关闭或在 `[25, 100]` ms 调节。
+- **`UpdateStateTrades` (`0xda4650`) 原地零拷贝快照**：`simulate_flag==1` 路径跳过每次 8 张堆上 `GoodsMap` 深拷贝释放，改为 32B 栈快照与 RAII 原地修改还原（84% 命中，删零及空表安全回退）；可用 `V3PERF_STATE_TRADES_P1=0` 关闭。
+
+### Fixed
+- **修复《维多利亚 3》1.15.3 原版引擎 `CTickTask_UpdateStateInfrastructure` (`0xdde080`) 联机多核竞态 OOS（`infra_sync_fix`）**：原版并行分块跨过 `PAVED_ROAD_MIN_INFRASTRUCTURE` 时无锁并发写共享旅行边 `[edge+4]` 与 `[world+0x4958]`，导致不同核数（如 8C/16T 房主 vs 14C/20T 客机）在同刻触发 `4:Counters` (`travel_connection`) 假 OOS；仅在联机（`mp_role == 1 || 2`）将 `0xdde080` 标志位切为确定性单遍串行位 `2`（零速度损耗、单机完全透传、可用 `V3PERF_INFRA_SERIAL=0` 关闭），根除 `4:Counters` OOS。
+- **清除热路径 MinGW `emutls` 与诊断锁开销**：移除 `goods_price_fast` Release 无效 `thread_local` 统计计数器，以及 `oos_checksum_fast` / `state_trades_p1` 热路径逐次 TLS 与原子计数。
+
+### Verified
+- **单机 VC 1878**：60 天由 `v0.4.2` `55.259 s (1.086 d/s)` 降至 **`51.173 s (1.173 d/s)`**（较原版 `156.5 s` **`3.06×`**）；Wave 3 影子 `11,158/11,158` 零偏差，265 MB 存档逐字节一致。
+- **异构双机 VC 1878 20 分钟加长耐力实测**：笔记本客机连跑 **`951.75` 天（2.6 年）达 `0.7205 d/s`**（较初始基线 `0.253 d/s` **`2.85×`**，较 `v0.4.4` `0.469 d/s` **`+53.6% / 1.54×`**，`check6_ms` `589.4 → 136.4 ms` **`4.32×`**，`phase=42` `2,027.6 ms/周`），台式机房主连跑 **`1,452.5` 天（近 4 年）达 `1.1328 d/s`**（较初始基线 `0.579 d/s` **`1.96×`**，较 `v0.4.4` `0.808 d/s` **`+40.2% / 1.40×`**，`check6_ms` `223.6 → 67.8 ms` **`3.30×`**，主跑至 `uptime_s=1500.5` `oos=0`，随客机 `tick=3324` 后期分叉后记 `oos=1/1534.8s`）。客机连续零失步纪录由 `1,038` 刻提升 **`3.2×`** 至 **`3,323/3,323` 刻（831 天 / 19.4 分钟）**，`4:Counters` 彻底清零；第 21.6 分钟 `tick=3324 / 1881.1.10` 出现一次后期 `[0:RANDOM_COUNT]` 分叉，如实记录待后续继续排查。
+
 ## [v0.4.4] - 2026-12-29
 
 适用于 Steam Windows x64 的《维多利亚 3》1.15.3。**单份标准发布包已内置链式转发**，不再提供独立链式双包与 DPAPI 安装器。
