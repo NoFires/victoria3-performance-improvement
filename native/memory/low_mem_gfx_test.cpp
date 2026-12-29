@@ -92,6 +92,14 @@ static void test_tex_stream_override_guard() {
 
 static void test_trim_edge_tracker() {
     lm::TrimEdgeTracker tr;
+    constexpr auto mib = 1ULL << 20;
+    assert(!tr.commit_pressure(2049 * mib));
+    assert(tr.commit_pressure(2048 * mib));
+    assert(!tr.commit_pressure(0));
+    assert(!tr.commit_pressure(3071 * mib));
+    assert(!tr.commit_pressure(2047 * mib));
+    assert(!tr.commit_pressure(3072 * mib));
+    assert(tr.commit_pressure(0));
     // First observation only baselines state (never trims during startup frame).
     assert(!tr.update(/*iconic=*/false, /*paused=*/false, 1000, 1));
     assert(!tr.update(false, false, 2000, 1));

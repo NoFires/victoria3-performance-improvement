@@ -4,7 +4,7 @@
 
 ## Wave 1, Wave 2 and 16 GB memory tests
 
-These measurements predate the supply pathfinding cache allocation fallback fix. The fix has only been tested offline.
+The VC 1878 and 16 GB laptop tests predate the supply pathfinding cache fix. The 1894 replay below includes the fix. Only offline tests forced allocation failures.
 
 ### VC 1878 single-player and multiplayer
 
@@ -45,6 +45,12 @@ The 6P+8E laptop used the default `auto` mode with no environment overrides and 
 During a compressed autosave, `priv` peaked at 17,155.4 MiB and `pf` at 17,276.0 MiB. The latter remained 1.12 GiB below the earlier steady-state `peak_pf`. The 50,451,669 B `autosave.v3` returned `testzip=null`. After exit, `pdx_settings.json` still held `quality="medium"` and `texture_streaming=false`.
 
 **Allocator settings.** Keep `MIMALLOC_ABANDONED_PAGE_DECOMMIT=1` and the page and segment delays (`MIMALLOC_DECOMMIT_DELAY`, `MIMALLOC_SEGMENT_DECOMMIT_DELAY`) at `(10,100)`. Tests ruled out `(0,0)` after an OOM crash (`0xCA5437`), a crash on exit, 4.1× as many page faults and a 2% slowdown. With `(5,25)`, peak `miCommit` rose by 84 MiB and elapsed time increased by 0.51 s.
+
+### Low-memory mode and autosave peaks
+
+The 1894 naval campaign ran on a 32 GB PC with DX11 and eight mounted DLC directories. The patched runs forced low-memory mode. The 120-day benchmark used uncompressed saves and ran once per configuration. Peak process commit reached 17,072.6 MiB with the patch disabled, 14,394.3 MiB on development build `72e7a42` and 14,155.3 MiB after the changes. Compared with that development build, median Private Bytes rose 14.7 MiB and elapsed time rose from 16.994 to 17.179 seconds. Simulation and save digests matched, with no changes in the error counts.
+
+In a separate monthly compressed save test, peak commit fell from 14,201 to 14,163 MiB. Both archives passed CRC checks. Only the minute of the save timestamp differed in the decompressed game state. With the patch disabled, both new save formats loaded and advanced 16 ticks. These single runs cannot establish a reduction in long-session crash rates on 16 GB systems.
 
 ## v0.5.0 Single-player and multiplayer highlights
 

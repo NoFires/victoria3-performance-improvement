@@ -5,13 +5,25 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 #include <thread>
 #include <vector>
 
 using v3::astar_fast::EpochStatePassCache;
 using v3::astar_fast::Seg80;
 using namespace v3::supply_astar_fast;
+
+static std::size_t alloc_limit = SIZE_MAX;
+__attribute__((noinline)) void* operator new(std::size_t n) {
+    if (n <= alloc_limit) {
+        if (auto* p = std::malloc(n ? n : 1)) return p;
+    }
+    throw std::bad_alloc{};
+}
+__attribute__((noinline)) void operator delete(void* p) noexcept { std::free(p); }
+__attribute__((noinline)) void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -61,6 +73,35 @@ static_assert(offsetof(FakeNode, prov) == 6 && offsetof(FakeNode, meta) == 8 &&
 } // namespace
 
 int main() {
+    // Both A* paths must be able to retry after partial allocation or heap growth failure.
+    {
+        using v3::astar_fast::Node40;
+        using v3::astar_fast::SearchScratch;
+        using v3::astar_fast::heap_push;
+        const Node40 start{7, 0, nullptr, 0, 4, 0, {}};
+        SearchScratch scratch;
+        assert(!scratch.begin(7, start));
+        for (auto limit : {0u, 256u, 512u}) {
+            scratch = {};
+            alloc_limit = limit;
+            assert(!scratch.begin(64, start));
+            assert(scratch.mark.empty() && scratch.g_score.empty() && scratch.came_from.empty());
+            alloc_limit = SIZE_MAX;
+            assert(scratch.begin(64, start));
+            assert(scratch.heap.size() == 1 && scratch.heap.front().id == 7);
+            assert(scratch.mark.size() == 64 && scratch.g_score.size() == 64 &&
+                   scratch.came_from.size() == 64);
+        }
+        scratch.heap.resize(scratch.heap.capacity());
+        alloc_limit = 0;
+        assert(!heap_push(scratch.heap, start));
+        assert(scratch.heap.size() == scratch.heap.capacity());
+        scratch.generation = 0xfffffffau;
+        scratch.mark[1] = 2;
+        assert(scratch.begin(64, start));
+        assert(scratch.generation == 2 && scratch.mark[1] == 0 && scratch.heap.size() == 1);
+        alloc_limit = SIZE_MAX;
+    }
 #ifdef V3_PROFILE
     assert(ai_elapsed_us(20, 70, 10000000, 1, 1) == 5);
     assert(ai_elapsed_us(20, 20, 10000000, 1, 1) == 0);
@@ -275,7 +316,9 @@ int main() {
 
     // 5. SupplyRouteCache positive + negative caching, exact 64B header + Seg80 replay, epoch reset.
     {
+        alloc_limit = 0;
         SupplyRouteCache cache;
+        alloc_limit = SIZE_MAX;
         int ctry = 1;
         unsigned char from[0x20]{}, to[0x20]{};
         store_u<std::uint64_t>(from, 100);
@@ -301,8 +344,13 @@ int main() {
         segs[1].edge_cost = 789;
         segs[1].edge_meta_dist = 1011;
 
-        assert(cache.insert(1, k_pos, true, hdr_pos, segs, 2, 912, 1467));
         assert(cache.insert(1, k_neg, false, hdr_neg, nullptr, 0, 0, 0));
+        alloc_limit = 0;
+        assert(!cache.insert(1, k_pos, true, hdr_pos, segs, 2, 912, 1467));
+        alloc_limit = SIZE_MAX;
+        assert(cache.entry_count() == 1 && cache.arena_size() == 0);
+        assert(!cache.lookup(1, k_pos) && cache.lookup(1, k_neg));
+        assert(cache.insert(1, k_pos, true, hdr_pos, segs, 2, 912, 1467));
         assert(!cache.insert(0, k_pos, true, hdr_pos, segs, 2, 912, 1467));
         assert(!cache.lookup(0, k_pos) && !cache.lookup(0, k_neg));
 
@@ -338,6 +386,34 @@ int main() {
         cache.begin_epoch(2);
         assert(!cache.lookup(2, k_pos) && cache.arena_size() == 0);
         assert(cache.insert(2, k_pos, true, hdr_pos, segs, 2, 912, 1467));
+
+        // Fill a wraparound probe chain, then reuse its dense rows in another epoch.
+        SupplyRouteKey key{};
+        unsigned collisions = 0;
+        while (collisions <= SupplyRouteCache::kMaxProbe) {
+            ++key.from_lo;
+            if ((key.hash() & SupplyRouteCache::kMask) != SupplyRouteCache::kMask) continue;
+            const bool fits = collisions++ < SupplyRouteCache::kMaxProbe;
+            assert(cache.insert(3, key, false, hdr_neg, nullptr, 0, 0, 0) == fits);
+            assert((cache.lookup(3, key) != nullptr) == fits);
+        }
+        assert(cache.insert(4, key, false, hdr_neg, nullptr, 0, 0, 0));
+        for (unsigned i = 0; i < SupplyRouteCache::kMaxEntries; ++i) {
+            ++key.from_lo;
+            assert(cache.insert(4, key, false, hdr_neg, nullptr, 0, 0, 0) ==
+                   (i + 1 < SupplyRouteCache::kMaxEntries));
+        }
+        assert(cache.entry_count() == SupplyRouteCache::kMaxEntries);
+
+        // A final growth from 75% must fit the segment budget without overshooting it.
+        constexpr auto limit = SupplyRouteCache::kMaxArenaSegs;
+        std::vector<Seg80> route(3 * limit / 4);
+        assert(cache.insert(5, k_pos, true, hdr_pos, route.data(), route.size(), 0, 0));
+        alloc_limit = limit * sizeof(Seg80);
+        assert(cache.insert(5, k_neg, true, hdr_pos, route.data(), limit / 4, 0, 0));
+        alloc_limit = SIZE_MAX;
+        assert(cache.arena_size() == limit);
+        assert(!cache.insert(5, key, true, hdr_pos, segs, 1, 0, 0));
     }
 
     // 6. 8-thread independent TLS cache stress test.

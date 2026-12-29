@@ -1,6 +1,7 @@
 """Compare two completed Victoria 3 runs, including the actual mod load and binding errors."""
 
 import argparse
+from itertools import combinations
 import json
 from pathlib import Path
 import re
@@ -33,7 +34,7 @@ def conditions(meta):
             plan, meta.get('visible', False))
 
 
-def engine_proof(meta, records):
+def engine_proof(meta, records, *, text_save_bytes=()):
     mode = meta.get('task_mode', 0)
     custom = meta.get('custom_save') is True
     if not records or not records[0] or int(records[0][0]) != meta['pid']:
@@ -107,9 +108,13 @@ def engine_proof(meta, records):
         if mode & 2097152 and not mode & 3:
             count, old, new = map(int, last[9:12])
             if not ((count == old == new == 0) or (count > 0 and old > new > 0)):
-                raise ValueError('Invalid ZIP buffer counters')
+                raise ValueError('Invalid save buffer counters')
             if count and '-debug_mode' in meta.get('command', []):
-                raise ValueError('Unexpected buffer change on a text save')
+                # Either half-yearly save can reuse the previous allocation without growing it.
+                caps = [(n + (4 << 20) + 4095) & ~4095 for n in text_save_bytes if n > 0]
+                if (mode != TASK_MODE or count > len(caps) or
+                        not any(sum(group) == new for group in combinations(caps, count))):
+                    raise ValueError('Text save size does not match the reserved buffer')
             out.update(save_compactions=count, buffer_bytes_avoided=old-new)
         if mode & 32768:
             out['modifier_changes'] = int(last[24])
@@ -396,7 +401,8 @@ def inspect_run(folder, meta=None):
         stats['simulation_sha256'] = state_digest(folder / 'save games/autosave.v3', checkpoint, war_check=True)
     if meta['allocator']:
         records = [row.split(',') for row in (folder / 'engine.csv').read_text().splitlines()]
-        stats.update(engine_proof(meta, records))
+        saves = (folder / 'save games' / name for name in ('autosave.v3', 'autosave_1.v3'))
+        stats.update(engine_proof(meta, records, text_save_bytes=[s.stat().st_size for s in saves if s.is_file()]))
     return stats, errors
 
 

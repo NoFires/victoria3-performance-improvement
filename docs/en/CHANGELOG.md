@@ -2,7 +2,21 @@
 
 [简体中文](../CHANGELOG.md) | **English** · [Home](../../README.en.md)
 
-The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.5.0.
+The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.5.1.
+
+## v0.5.1 · 2026-12-29
+
+For Steam Victoria 3 1.15.3 on Windows x64. **Low-memory mode turns on automatically on 16 GB systems.**
+
+- On systems with up to 17 GiB of RAM, the patch temporarily enables a 2048 MiB texture streaming cache if streaming was off. It asks DX11 to release unused resources when available commit drops to 2 GiB. Low-memory mode sizes uncompressed single-player save buffers to fit the data. Compressed single-player saves release segments as compression consumes them on all systems.
+- Single-player investment evaluation skips ineligible branches and combines goods pricing calculations while preserving the order of random draws. The scheduler favors performance cores, splits state trade tasks into smaller batches and starts longer AI updates first.
+- Each worker uses a smaller supply route cache. If pathfinding cannot allocate its temporary arrays, it discards the partial state and falls back to the original routine. If the multiplayer infrastructure fix fails its signature check, the entire batch of hooks stays disabled.
+
+### Verified
+
+In a 120-day replay of an 1894 save on a 32 GB PC with low-memory mode forced on, peak process commit fell by **2.85 GiB** versus the disabled patch. Save state, simulation state and error counts matched. Compared with development build `72e7a42`, which already included low-memory mode, peak commit fell by **239 MiB** in the uncompressed test and **38 MiB** in the compressed test. Each was measured once. Both saves loaded with the patch disabled and advanced another 16 ticks.
+
+An earlier two-PC test saw no further `4:Counters` mismatches. Other desyncs remain possible. Long-term crash rates for this build on 16 GB hardware have yet to be measured.
 
 ## v0.5.0 · 2026-12-29
 

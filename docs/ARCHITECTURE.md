@@ -2,7 +2,7 @@
 
 **简体中文** | [English](en/ARCHITECTURE.md)
 
-本文档面向外部贡献者与二次开发者，说明 **V3Performance（v0.5.0）** 的完整模块加载链、原有 27 个特性位和按角色启用的优化、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
+本文档面向外部贡献者与二次开发者，说明 **V3Performance（v0.5.1）** 的完整模块加载链、原有 27 个特性位和按角色启用的优化、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
 
 > 目标版本：《维多利亚 3》Steam Windows x64 `1.15.3`（映像校验与底层 RVA 细节见 [ENGINE_RE_NOTES.md](ENGINE_RE_NOTES.md)，后续开发蓝图见 [ROADMAP_SPECS.md](ROADMAP_SPECS.md)）。
 >
@@ -121,8 +121,10 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 
 ### 16 GB 机器的内存峰值控制
 
-- **纹理流送与 DX11 回收**。`low_mem_gfx` 的 `V3PERF_LOW_MEM=auto` 在检测到物理内存总量大于零且不超过 17 GiB 时生效。`0x3c5da70` 仅在原配置未开启流送时临时设置 `texture_streaming=true` 和 2048 MiB 缓存，返回时还原，不写 `pdx_settings.json`。渲染线程核对 Clausewitz DX11 后端 `[base + 0x5c71208]`，仅在进入最小化、连续暂停满 30 秒或读档换代时触发一次 `IDXGIDevice3::Trim()`，随即释放接口。
-- **流式存档**。`stream_save` 默认跟随 `compact_save`，独立于内存容量。仅在单机格式 2/3 的 `0x3686130` 保存流程内，于 `0x1473594` 校验分段并预分配 32 KiB 回读环缓，成功后才接管分段。原生 ZIP 函数 `0x3ba8dd0` 从只读虚拟 `IFile` 消费数据，按段调用 `0x14a4c40` 释放。接管前失败可走原版，接管后若 ZIP 输入校验失败则清理并报错。从 `0x14735b0` 起的 25 字节保留给 `save_capacity`。
+- **纹理流送与 DX11 回收**。`low_mem_gfx` 的 `V3PERF_LOW_MEM=auto` 在检测到物理内存总量大于零且不超过 17 GiB 时生效。`0x3c5da70` 仅在原配置未开启流送时临时设置 `texture_streaming=true` 和 2048 MiB 缓存，返回时还原，不写 `pdx_settings.json`。渲染线程核对 Clausewitz DX11 后端 `[base + 0x5c71208]`，进入最小化、连续暂停满 30 秒或读档换代时请求一次 `IDXGIDevice3::Trim()`，随即释放接口。低内存模式还每秒最多检查一次进程可用提交量 `ullAvailPageFile`。当余量 ≤2 GiB 时请求一次回收，恢复到 ≥3 GiB 后才允许再次触发。同帧触发只调用一次。
+- **未压缩存档**。低内存模式下，单机格式 0/1 可复用输出缓冲。仅在全部 78 段已写完、所有权和原生扩容请求通过校验后，按剩余长度推算最终容量。若总长度加 4 MiB 并按 4 KiB 向上对齐后仍小于原计划，直接预留该容量。后续存档能放下就复用，超出时重新计算。
+- **流式存档**。`stream_save` 默认跟随 `compact_save`，独立于内存容量。单机格式 2/3 在进入 `0x3686130` 时先申请 32 KiB 回读环缓，在 `0x1473594` 校验成功后才接管分段。原生 ZIP 函数 `0x3ba8dd0` 从只读虚拟 `IFile` 消费数据，按段调用 `0x14a4c40` 释放。接管前失败可走原版，接管后若 ZIP 输入校验失败则清理并报错。从 `0x14735b0` 起的 25 字节保留给 `save_capacity`。
+- **寻路缓存**。补给路线保留 4096 个索引桶和 2048 条记录上限，按需分配，每个线程最多缓存 65,536 段。写入失败时保留原生计算结果。两条 A* 路径各自持有临时数组。分配失败时整组释放并回退原版，搜索中途失败还要还原访问计数，避免重试时沿用半初始化状态。
 - **ZIP 挂钩归属**。Release 由 `stream_save` 挂钩。`-DV3_PROFILE` 下保留 `stream_hook_zip = (mode & feature::mp_join_fast) == 0`，仅启用 `mp_join_fast` 时才由 `join_deflate` 挂钩并把本地保存调用转发至 `stream_save::dispatch_zip`。普通单机 `-TaskTiming` 仍须挂钩 ZIP。
 - **TLS 与 `.rdata`**。A*、补给寻路、州贸易与队列评估的大缓存改为每线程首次使用时分配，避免把大块 TLS 初始化模板嵌入 `V3TaskQueue.dll`。队列评估的热钩子只访问可平凡析构的线程局部状态，析构注册留在独立的分配函数中。补给寻路的 512 KiB 跨查询缓存分配失败时，`tls_epoch_pass_cache()` 返回空指针，跳过换代清表，改用本次搜索的缓存。若后者也分配失败，直接调用原生通行性查询。
 

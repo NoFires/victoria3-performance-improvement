@@ -126,13 +126,22 @@ struct TexStreamOverrideGuard {
 };
 
 // Render-thread edge detector for IDXGIDevice3::Trim():
-// fires once on minimize edge, once per >=30 s pause, and once per post-load gen change.
+// Coalesce minimize, long pause, post-load and low commit headroom events.
 struct TrimEdgeTracker {
     bool initialized = false;
     bool was_iconic = false;
     bool pause_trimmed = false;
     std::uint64_t pause_start_ms = 0;
     std::uint64_t last_gen = 0;
+    bool under_pressure = false;
+
+    // Allow for a ~1.5 GiB autosave spike. Re-arm only after another GiB is available.
+    bool commit_pressure(std::uint64_t available) noexcept {
+        if (available >= (3ULL << 30)) under_pressure = false;
+        if (under_pressure || available > (2ULL << 30)) return false;
+        under_pressure = true;
+        return true;
+    }
 
     bool update(bool iconic, bool paused, std::uint64_t now_ms,
                 std::uint64_t session_gen) noexcept {
@@ -193,6 +202,7 @@ inline bool format_tasks_ready_event_name(unsigned long pid, wchar_t* out,
 }
 
 bool prepare(unsigned char* base, bool enabled) noexcept;
+bool active() noexcept;
 void maybe_trim_on_render_thread(bool paused, std::uint64_t now_ms,
                                  std::uint64_t session_gen) noexcept;
 std::size_t format_summary(char* buf, std::size_t cap) noexcept;

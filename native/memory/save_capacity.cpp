@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include "save_capacity.hpp"
+#include "low_mem_gfx.hpp"
 #include "../scheduling/features.hpp"
 
 namespace {
@@ -60,8 +61,8 @@ int plan(void* array, int request, uintptr_t r) {
     ++stats[file_ok];
     const unsigned format = at(0x670);
     stats[format_seen] = format;
-    // Play only combines the temporary ZIP buffer. Leave reusable output unchanged.
-    if (early_only && format != 3) return request;
+    const bool compact_reusable = reused && format < 2 && v3::low_mem_gfx::active();
+    if (early_only && format != 3 && !compact_reusable) return request;
     if (format > 3 || reused != (format < 2) ||
         static_cast<unsigned>(at(file + 0x10)) != 1 - (format & 1) ||
         (reused ? at(0x7d8) != address + 0x19 : address != r + 0x4f8) ||
@@ -118,9 +119,9 @@ int plan(void* array, int request, uintptr_t r) {
     stats[largest_id] = id;
     ++stats[valid];
     Projection projection{};
-    const int proposed = capacity(dst, request, first, lengths, reused,
-                                  format == 3 && expected_cap == dst.capacity ? &projection : nullptr);
-    if (proposed == request || (early_only && !projection.skipped)) return request;
+    const bool merge = compact_reusable || (format == 3 && expected_cap == dst.capacity);
+    const int proposed = capacity(dst, request, first, lengths, reused, merge ? &projection : nullptr);
+    if (proposed == request || (early_only && !compact_reusable && !projection.skipped)) return request;
     if (projection.skipped) {
         ++stats[early_count];
         stats[before_cap] = dst.capacity;

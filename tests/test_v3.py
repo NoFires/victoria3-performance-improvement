@@ -705,6 +705,20 @@ class MeasureTest(unittest.TestCase):
                           proof75_qev['qev_owner_scans'], proof75_qev['qev_dda_memo_hits'],
                           proof75_qev['qev_1867_hits'], proof75_qev['qev_valid_flips']),
                          (3816307413915568132, 500000, 14000, 12000, 480000, 95))
+        text_run = meta | dict(command=['-debug_mode'])
+        saved = row75_qev.copy()
+        saved[9:12] = ['1', '229339008', '158040064']
+        sizes = (153843521 + (6 << 20), 153843521)
+        for files in (sizes, sizes[1:]):
+            proof = compare.engine_proof(text_run, [saved], text_save_bytes=files)
+            self.assertEqual(proof['buffer_bytes_avoided'], 71298944)
+        for files in ((), sizes[:1], (153843521 - 4096,)):
+            with self.assertRaises(ValueError):
+                compare.engine_proof(text_run, [saved], text_save_bytes=files)
+        saved[9:12] = ['2', '458678016', str(2 * 158040064 + (6 << 20))]
+        compare.engine_proof(text_run, [saved], text_save_bytes=sizes)
+        with self.assertRaises(ValueError):
+            compare.engine_proof(text_run, [saved], text_save_bytes=sizes[1:])
         with self.assertRaises(ValueError):
             compare.engine_proof(meta, [row70_player[:8] + [str(v3.TASK_MODE)] + row70_player[9:]])
         bad75_qev = row75_qev.copy()

@@ -103,7 +103,7 @@ int main() {
                 n.f = static_cast<int64_t>(rng() % 4) * 10;
                 n.flag = static_cast<uint8_t>(rng() & 1u);
                 n.g = step;
-                heap_push(fast_h, n);
+                assert(heap_push(fast_h, n));
                 ref_push(ref_h, n);
             } else {
                 const Node40 a = heap_pop(fast_h);

@@ -39,6 +39,7 @@ std::atomic<unsigned long long> g_trim_calls{0};
 
 // Owned exclusively by the main/render thread (pace.cpp::on_graphics).
 TrimEdgeTracker g_trim_tracker{};
+std::uint64_t g_next_commit_check_ms = 0;
 HWND g_main_hwnd = nullptr;
 std::uint64_t g_last_hwnd_scan_ms = 0;
 
@@ -224,6 +225,8 @@ bool prepare(unsigned char* base, bool enabled) noexcept {
     return true;
 }
 
+bool active() noexcept { return g_low_mem_active; }
+
 void maybe_trim_on_render_thread(bool paused, std::uint64_t now_ms,
                                  std::uint64_t session_gen) noexcept {
     if (!g_trim_enabled.load(std::memory_order_relaxed)) return;
@@ -231,9 +234,15 @@ void maybe_trim_on_render_thread(bool paused, std::uint64_t now_ms,
     if (!backend) return;
     const HWND hwnd = find_main_window(now_ms);
     const bool iconic = hwnd != nullptr && IsIconic(hwnd) != FALSE;
-    if (g_trim_tracker.update(iconic, paused, now_ms, session_gen)) {
-        invoke_dxgi_trim(backend);
+    bool trim = g_trim_tracker.update(iconic, paused, now_ms, session_gen);
+    if (g_low_mem_active && now_ms >= g_next_commit_check_ms) {
+        g_next_commit_check_ms = now_ms + 1000;
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms) && g_trim_tracker.commit_pressure(ms.ullAvailPageFile))
+            trim = true;
     }
+    if (trim) invoke_dxgi_trim(backend);
 }
 
 std::size_t format_summary(char* buf, std::size_t cap) noexcept {

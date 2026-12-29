@@ -311,13 +311,6 @@ extern "C" std::uint8_t stream_save_capture(std::int32_t count, Section* parts,
         heap_ptrs = false;
     }
 
-    // Pre-allocate the 32 KiB history ring BEFORE detaching segments so OOM falls back cleanly.
-    auto* ring = static_cast<std::uint8_t*>(std::malloc(kRingCap));
-    if (!ring) {
-        cleanup_temp();
-        return 0u;
-    }
-
     // Point of no return: detach all segment buffers so 0x14735f0 skips them as nullptr.
     for (std::uint32_t i = 0; i < ucount; ++i) {
         parts[i].buf = nullptr;
@@ -329,7 +322,6 @@ extern "C" std::uint8_t stream_save_capture(std::int32_t count, Section* parts,
     ctx->total_size = total;
     ctx->seg_count = ucount;
     ctx->segs = segs;
-    ctx->ring = ring;
     ctx->captured = true;
     return 1u;
 }
@@ -403,6 +395,12 @@ bool WINAPI on_save_write(void* out, std::uint8_t format, const void* meta,
         return g_orig_save_write(out, format, meta, method, level, arg6, ctx_arg);
     }
     cap->reset();
+    // Reserve before the writers fill their buffers. A late failure would require a full merge.
+    cap->ring = static_cast<std::uint8_t*>(std::malloc(kRingCap));
+    if (!cap->ring) {
+        g_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return g_orig_save_write(out, format, meta, method, level, arg6, ctx_arg);
+    }
     cap->active = true;
     cap->format = format;
     cap->save_frame_sp = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
