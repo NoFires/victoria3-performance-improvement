@@ -12,3 +12,4 @@ __pycache__/
 *.a
 *.exe
 *.dll
+dist-mac/

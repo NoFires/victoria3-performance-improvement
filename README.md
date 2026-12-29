@@ -20,6 +20,8 @@
 
 V3 Performance 加快建造、投资、贸易和人口计算，缩短后期大存档每周结算的等待时间。补丁通过 MinHook 在运行时优化线程调度、五速渲染和联机校验，**单机和多人联机都能用**。
 
+**Apple Silicon Mac**：本 fork 在 [mac/](mac/README.md) 提供原生 arm64 移植，仅限单机，功能少于 Windows 版。以下内容均针对 Windows。
+
 **首次安装请先看[安装指南](#安装与使用)**。如果 `binaries` 里已有 `version.dll`，请保留原件。安装后用 `V3Performance\Play.exe` 启动游戏。
 
 ## 实测性能提升
