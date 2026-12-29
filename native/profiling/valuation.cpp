@@ -4,6 +4,7 @@
 #include <MinHook.h>
 #include <cstring>
 #include "valuation.hpp"
+#include "wave3.hpp"
 
 namespace v3::valuation {
 namespace {
@@ -73,7 +74,9 @@ template<class T> bool hook(unsigned rva, T callback, T& original) {
 
 bool prepare(Byte* base, int start, int end, long long qpf) {
     if (!base || start <= 0 || end <= start || end - start > int(capacity * 6) ||
-        (end - start) % 6 || qpf <= 0) return false;
+        (end - start) % 6 || qpf <= 0 ||
+        GetEnvironmentVariableW(L"V3PERF_WAVE3_MIN_STATES", nullptr, 0) ||
+        GetEnvironmentVariableW(L"V3PERF_WAVE3_SHADOW", nullptr, 0)) return false;
     // Include both dispatch sites and the no-breakdown call, in addition
     // to the three function signatures. Never infer mode from job policy.
     if (std::memcmp(base + 0x167f6b0, "\x48\x89\x5c\x24\x08\x48\x89\x6c\x24\x10\x56\x57\x41\x56\x48\x83\xec\x30\x49\x8b\xf8\x4c\x8b\xf2", 24) ||
@@ -93,8 +96,9 @@ bool prepare(Byte* base, int start, int end, long long qpf) {
 }
 
 bool write(FILE* out) {
-    if (!trace.ready() || std::fprintf(out, "valuation,2,%lu,%lld,%d,%d\n",
-        GetCurrentProcessId(), frequency, start_hour, end_hour) < 0) return false;
+    if (!trace.ready() || !wave3::ready() ||
+        std::fprintf(out, "valuation,3,%lu,%lld,%d,%d,%u\n", GetCurrentProcessId(),
+                     frequency, start_hour, end_hour, unsigned(wave3::enabled())) < 0) return false;
     const unsigned n = trace.next.load();
     if (n > max_lanes) return false;
     for (int i = 0; i < (end_hour - start_hour) / 6; ++i) {
@@ -105,9 +109,16 @@ bool write(FILE* out) {
             workers += row.candidates != 0;
             sum.add(row);
         }
-        if (std::fprintf(out, "%d,%u,%llu,%llu,%llu,%llu,%u,0,%llu\n",
+        Counts helpers, matched;
+        helper_totals(i, helpers, matched);
+        sum.add(matched);
+        if (std::fprintf(out, "%d,%u,%llu,%llu,%llu,%llu,%u,0,%llu",
                 start_hour + i * 6, trace.passes[i], sum.evals, sum.kind1,
-                sum.estimates, sum.ticks, workers, sum.candidates) < 0)
+                sum.estimates, sum.ticks, workers, sum.candidates) < 0 ||
+            !wave3::write(out, i) ||
+            std::fprintf(out, ",%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+                         helpers.evals, helpers.kind1, helpers.estimates, helpers.ticks,
+                         matched.evals, matched.kind1, matched.estimates, matched.ticks) < 0)
             return false;
     }
     return true;

@@ -34,7 +34,7 @@ $traceSource = @()
 # -WeekTiming is a compatibility spelling. Both switches select the same build.
 if ($TaskTiming -or $WeekTiming) {
     $traceFlags = @('-DV3_PROFILE')
-    foreach ($unit in 'weekly_trace', 'valuation') {
+    foreach ($unit in 'weekly_trace', 'valuation', 'wave3') {
         Build-Target "native/profiling/${unit}_test.cpp" @traceFlags -o ".local/${unit}_test.exe"
         & ".local/${unit}_test.exe"
         if ($LASTEXITCODE -ne 0) { throw "$unit test failed" }

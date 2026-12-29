@@ -23,7 +23,7 @@ from benchmark_errors import ErrorHistory
 from benchmark_install import resolve_exe, verify_install
 from benchmark_save import custom_window, read_date
 from benchmark_threads import THREAD_FIELDS, parse_taskthreads, thread_args, thread_evidence, thread_plan
-from v3 import ALLOCATOR, EXE_HASH, LOCAL, TASK_MODE, check_game, digest, launch
+from v3 import ALLOCATOR, EXE_HASH, LOCAL, TASK_MODE, WAVE3_MODES, check_game, digest, launch, wave3_mode
 
 INPUT_HASH = 'd2f452420f2614053acde7f2a2fd8181d83923050d000a1b78e6f1ec807aee39'
 START = dt.datetime(1894, 2, 1)
@@ -445,13 +445,14 @@ def prepare_custom(save, user_dir, folder):
 
 def replay(profile, navy_copy=False, *, taskthreads=None, vulkan=False, late=False, war=None, year=None,
            game_dir=None, save=None, user_dir=None, visible=False, week_timing=False,
-           investment_timing=False, task_timing=False):
+           investment_timing=False, task_timing=False, wave3=None):
     if any(type(flag) is not bool for flag in (week_timing, investment_timing, task_timing)):
         raise ValueError('无效的诊断选项')
     # Fine-grained reports share the same tick boundaries and archive checks.
     week_timing = week_timing or investment_timing or task_timing
     if week_timing and profile != 'tuned':
         raise ValueError('--week-timing、--task-timing 和 --investment-timing 仅适用于 tuned')
+    wave3 = wave3_mode(wave3, investment_timing)
     preparing = profile == 'seed1914'
     tuned = profile not in ('base', 'seed1914')
     if save is not None and (navy_copy or late or war is not None or year is not None or preparing):
@@ -476,6 +477,8 @@ def replay(profile, navy_copy=False, *, taskthreads=None, vulkan=False, late=Fal
             unified = b'V3FlushDiagnostics\0' in data
             if week_timing and not unified:
                 raise ValueError(f'{name} 缺少统一诊断入口，请完整构建并部署新版 -TaskTiming 诊断版')
+            if investment_timing and name == 'V3TaskQueue.dll' and b'valuation,3,' not in data:
+                raise ValueError('V3TaskQueue.dll 缺少 Wave 3 估价诊断，请重新构建并部署 -TaskTiming 诊断版')
             if not week_timing and (unified or b'V3FlushWeekly\0' in data or b'V3FlushProfile\0' in data):
                 raise ValueError(f'{name} 为诊断版，请恢复正式构建后测速，或用统一诊断版和 tuned --week-timing 采集')
     folder = LOCAL / (profile + dt.datetime.now().strftime('_%Y%m%d_%H%M%S_%f'))
@@ -495,6 +498,8 @@ def replay(profile, navy_copy=False, *, taskthreads=None, vulkan=False, late=Fal
                 settings_sha256=digest(folder / 'pdx_settings.json'))
     if week_timing:
         meta.update(week_timing=True, investment_timing=investment_timing, task_timing=task_timing)
+    if investment_timing:
+        meta['wave3'] = wave3
     with exclusive_run():
         return run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing)
 
@@ -580,6 +585,8 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
     if meta.get('week_timing'):
         timing = dict(week_window=week_window(meta['year'], meta['month'], custom_save=meta.get('custom_save', False)),
                       investment_timing=meta['investment_timing'], task_timing=meta['task_timing'])
+        if meta['investment_timing']:
+            timing['wave3'] = meta['wave3']
     args = ['-userdir=' + folder.as_posix(), '-debug_mode', '-handsoff', '-run_until=' + until,
             '-loadsave=input', '-no_notifications', '-no_crash_reporter', '-only_log_asserts',
             '-noaudio', '-nofilewatcher']
@@ -646,9 +653,15 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             capture_observations(folder, meta)
         if timing:
             try:
-                meta['week_files'] = week_file_hashes(folder, meta['investment_timing'], meta['task_timing'])
+                files = week_file_hashes(folder, meta['investment_timing'], meta['task_timing'])
+                if meta['investment_timing']:
+                    from investment_report import check_header
+                    first, last = timing['week_window']
+                    with (folder / 'engine.csv.weekly.valuation').open(encoding='ascii') as stream:
+                        check_header(stream.readline(), pid=meta['pid'], start=first, end=last, wave3=meta['wave3'])
+                meta['week_files'] = files
             except ValueError as exc:
-                raise RuntimeError('诊断计时文件缺失或混入未启用的诊断，请检查构建和启动参数') from exc
+                raise RuntimeError(f'诊断计时文件缺失或与本轮配置不符，请检查构建和启动参数。{exc}') from exc
         # Only seal a successful run once all post-run checks have passed.
         record_exit(folder, meta, history, exit_code)
     except BaseException as error:
@@ -698,6 +711,7 @@ if __name__ == '__main__':
     timing.add_argument('--week-timing', action='store_true', help='按 Tick 汇总任务耗时并比较每周慢日')
     timing.add_argument('--task-timing', action='store_true', help='同时记录每次外层任务调用的起止时间')
     timing.add_argument('--investment-timing', action='store_true', help='同时统计自治投资估价的工作量和耗时')
+    timing.add_argument('--wave3', choices=WAVE3_MODES, help='仅用于 --investment-timing，开关自治投资并行预计算（默认 on）')
     parser.add_argument('--game-dir', type=Path, help='游戏根目录、binaries 目录或 victoria3.exe')
     parser.add_argument('--visible', action='store_true', help='显示自动基准游戏窗口，两组须使用相同选项')
     parser.add_argument('--taskthreads', type=parse_taskthreads, metavar='auto|N',

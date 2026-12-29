@@ -309,7 +309,7 @@ def report(folder, meta, offset=None, *, details=False):
     from benchmark_config import REPORT_FIELDS
     from benchmark_threads import THREAD_FIELDS
     from compare import inspect_run
-    from v3 import ALLOCATOR, EXE_HASH, TASK_MODE
+    from v3 import ALLOCATOR, EXE_HASH, TASK_MODE, WAVE3_MODES
 
     folder = Path(folder)
     if not isinstance(meta, dict):
@@ -319,6 +319,7 @@ def report(folder, meta, offset=None, *, details=False):
     custom = meta.get('custom_save', False)
     if (meta.get('week_timing') is not True or type(investment) is not bool
             or type(task_timing) is not bool or type(custom) is not bool
+            or ('wave3' in meta and (not investment or meta['wave3'] not in WAVE3_MODES))
             or meta.get('profile') != 'tuned' or meta.get('exe_sha256') != EXE_HASH
             or type(meta.get('exit_code')) is not int or meta['exit_code'] != 0 or 'failure' in meta
             or meta.get('task_mode') != TASK_MODE or meta.get('allocator') != ALLOCATOR
@@ -358,7 +359,10 @@ def report(folder, meta, offset=None, *, details=False):
         # The investment recorder covers [start - 6, end - 6) in native clock hours.
         if trace['shift'] != -6:
             raise ValueError('Expected weekly trace with investment shift -6')
-        result['valuation'] = read_valuations(folder / 'engine.csv.weekly.valuation', trace=trace, **args)
+        wave3 = meta.get('wave3')  # Only archived v2 data can omit the requested mode.
+        result['valuation'] = read_valuations(folder / 'engine.csv.weekly.valuation', trace=trace, wave3=wave3, **args)
+        if wave3 is not None:
+            result['wave3'] = wave3
     return result
 
 

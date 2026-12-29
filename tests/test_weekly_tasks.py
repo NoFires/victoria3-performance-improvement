@@ -195,7 +195,7 @@ class WeeklyTasksTest(unittest.TestCase):
         for bad in (dict(pid=14), dict(week_timing=False), dict(exit_code=1), dict(failure='failed'),
                     dict(task_mode=0), dict(allocator={}), dict(files_verified={}), dict(profile='base'),
                     dict(investment_timing=True), dict(investment_timing=1), dict(investment_timing=None),
-                    dict(task_timing=True), dict(task_timing=1), dict(task_timing=None)):
+                    dict(task_timing=True), dict(task_timing=1), dict(task_timing=None), dict(wave3='on')):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 report(folder, meta | bad)
         for name in list(meta['week_files']):
@@ -244,6 +244,30 @@ class WeeklyTasksTest(unittest.TestCase):
             folder, meta = self.archive(investment=True, offset=offset)
             with self.assertRaisesRegex(ValueError, 'shift'):
                 report(folder, meta)
+
+    @patch('compare.inspect_run', return_value=({}, {}))
+    def test_parallel_investment_setting_is_bound_to_native_evidence(self, inspect):
+        from investment_report import WAVE3_COUNTERS
+
+        folder, meta = self.archive(investment=True, offset=0)
+        self.assertNotIn('wave3', report(folder, meta))
+        for bad in ('on', 'off', None, True):
+            with self.assertRaises(ValueError):
+                report(folder, meta | dict(wave3=bad))
+
+        path = folder / 'engine.csv.weekly.valuation'
+        header, *rows = path.read_text().splitlines()
+        header = header.replace('valuation,2,', 'valuation,3,')
+        rows = [line + ',0' * len(WAVE3_COUNTERS) for line in rows]
+        for mode, other in (('off', 'on'), ('on', 'off')):
+            path.write_text('\n'.join([f'{header},{int(mode == "on")}', *rows]))
+            meta['week_files'][path.name] = v3.digest(path)
+            result = report(folder, meta | dict(wave3=mode))
+            self.assertEqual(result['wave3'], mode)
+            self.assertIs(result['valuation']['totals']['wave3']['enabled'], mode == 'on')
+            for override in ({}, dict(wave3=other), dict(wave3=None), dict(wave3='auto')):
+                with self.assertRaises(ValueError):
+                    report(folder, meta | override)
 
     @patch('compare.inspect_run', return_value=({}, {}))
     def test_combined_archive(self, inspect):

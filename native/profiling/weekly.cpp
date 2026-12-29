@@ -11,6 +11,7 @@
 #include "weekly_trace.hpp"
 #include "weekly_cost.hpp"
 #include "valuation.hpp"
+#include "wave3.hpp"
 
 namespace v3::weekly {
 namespace {
@@ -109,12 +110,16 @@ void WINAPI tick(Byte* self) {
     f.hour = h;
     current = &f;
     f.begin = now();
+    const bool observe = with_valuations && h < window.end - 6;
+    if (observe) wave3::begin(count);
     try {
         original_tick(self);
     } catch (...) {
+        if (observe) wave3::end();
         failed.store(true);
         throw;
     }
+    if (observe) wave3::end();
     f.end = now();
     current = nullptr;
     f.after = hour();

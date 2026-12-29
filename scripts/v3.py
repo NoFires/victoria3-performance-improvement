@@ -12,6 +12,7 @@ LOCAL = ROOT / '.local'
 EXE = Path(r'C:\Program Files (x86)\Steam\steamapps\common\Victoria 3\binaries\victoria3.exe')
 EXE_HASH = 'e7fe351a1428a6fc402c3c3369e682671a3483c76cebc1969df50c84e8056a25'
 STEAM_APP_ID = '529340'  # native/play_launch.hpp::kSteamAppId
+WAVE3_MODES = ('on', 'off')
 TASK_MODE = (4 | 2048 | 32768 | 2097152 | 268435456 | 2147483648 |
              (1 << 32) | (1 << 33) | (1 << 34) | (1 << 35) | (1 << 36) |
              (1 << 38) | (1 << 40) | (1 << 41) | (1 << 42) |
@@ -38,10 +39,17 @@ def check_game(exe):
         raise RuntimeError('已有 V3 进程，未启动或修改任何游戏。')
 
 
+def wave3_mode(value, investment_timing):
+    if value is not None and (not investment_timing or value not in WAVE3_MODES):
+        raise ValueError('--wave3 on|off 仅适用于 tuned --investment-timing')
+    return 'on' if investment_timing and value is None else value
+
+
 def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False,
-           week_window=None, investment_timing=False, task_timing=False):
+           week_window=None, investment_timing=False, task_timing=False, wave3=None):
     if type(task_timing) is not bool or type(investment_timing) is not bool:
         raise ValueError('无效的诊断选项')
+    wave3 = wave3_mode(wave3, investment_timing)
     if (investment_timing or task_timing) and week_window is None:
         raise ValueError('诊断明细需要共享的周计时窗口')
     if week_window is not None:
@@ -82,6 +90,7 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False,
                     env['V3PERF_TASK_TIMING'] = '1'
                 if investment_timing:
                     env['V3PERF_INVESTMENT_TIMING'] = '1'
+                    env['V3PERF_WAVE3'] = '1' if wave3 == 'on' else '0'
         if not visible:
             info.dwFlags = subprocess.STARTF_USESHOWWINDOW
             info.wShowWindow = 0

@@ -352,7 +352,7 @@ def inspect_run(folder, meta=None, *, weekly=False):
                 or not isinstance(meta.get('error_log_sha256'), list)):
             raise ValueError('Incomplete weekly timing evidence')
     # Legacy probes can produce .timings with an explicit, non-default mask.
-    elif (any(key in meta for key in ('week_timing', 'investment_timing', 'task_timing', 'week_files'))
+    elif (any(key in meta for key in ('week_timing', 'investment_timing', 'task_timing', 'week_files', 'wave3'))
           or (folder / 'week-clock.txt').exists() or (folder / 'weekly.json').exists()
           or any(folder.glob('engine.csv.weekly*'))
           or (meta.get('task_mode') in (None, 0, TASK_MODE) and any(folder.glob('engine.csv.timings*')))):

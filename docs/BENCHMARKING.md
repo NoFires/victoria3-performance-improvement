@@ -120,9 +120,29 @@ python -B scripts/weekly_tasks.py ".local/<run>" --offset 4 --details
 - 从计时首日算起，每七天一组，`--offset` 取 0 至 6。默认按**全天平均耗时**选出最慢的一组，再用该组的 **00 时**与其余六组的 00 时比较。`tasks[].extra_ms` 是两者的平均耗时差。跨轮核对时固定同一偏移，并检查其他时段，避免漏掉非午夜瓶颈。
 - `task_timing.tasks` 按单次峰值 `max_ms` 排序。结合次数 `calls` 和均值 `mean_ms` 判断是否为偶发峰值。`max_tick` 从窗口首个 Tick 的 0 开始，`max_sequence` 从原始时间线的 1 开始。时间线包含前后共三个边界帧，报告仅统计对齐后的窗口。明细和汇总按任务逐帧核对次数和原始计数差，越界、重叠、溢出、缺行均使本轮无效。
 - 自治投资的 `mode2_ms` 已包含在 `score_ms` 内。`valuation.rows` 按相同的 Tick 顺序列出评分批次、候选、评估、估价和工作线程数。即使 `passes` 相同，`estimates` 也可能相差数倍。结合 `us_per_estimate` 区分工作量增加和单次变慢。`estimate_ms` 累计多个线程的耗时，可能超过推进线程的实际耗时，不能与之相加或相减。
-- v0.5.0 增加了 Wave 3 并行预计算。评估和估价探针只统计当前线程已进入目标候选的调用。助手线程没有继承该候选上下文时，其计算耗时仍包含在等待它完成的外层任务中，但不会计入该候选的评估和估价次数。跨版本比较应先核对采集范围，不能只凭次数下降判断工作量减少。
 - 离线复查需要保留本机完整归档。脚本会复核运行记录和文件哈希，用原生计数器对齐日志中的 Tick 边界。对齐不唯一、时差或漂移超过 80 毫秒、记录截断或估价批次与任务次数不符时，停止分析。估价要求 `shift = -6`，即原生入口比日志日期早 6 个游戏小时。旧版实验格式不能混用，遇到问题应重新采集。
 - 探针有额外开销，诊断构建下造船等路径也与正式版存在差异。诊断只输出带 `diagnostic_only` 的 `weekly.json`，`compare.py` 会拒绝该轮。要衡量提速，请恢复正式构建，按上文另跑成对基准。对外只分享脱敏汇总。
+
+### 核对 Wave 3 并行预计算
+
+用同一份新版 `-TaskTiming` 构建，在 `tuned --investment-timing` 下显式选择 `--wave3 on` 或 `--wave3 off`。省略时开启。两轮使用相同的输入和工作线程设置，可同时加上 `--task-timing`。启动脚本会清除外部实验变量，保持默认的 64 至 512 州条件，禁用影子计算。开关只传给本轮子进程。
+
+```powershell
+$common = @('--game-dir', $gameDir, '--save', $save, '--taskthreads', 'auto', '--investment-timing', '--task-timing')
+python -B scripts/benchmark.py tuned @common --wave3 on
+python -B scripts/benchmark.py tuned @common --wave3 off
+```
+
+先看 `weekly.json` 的 `valuation.totals.wave3`，再回到 `valuation.rows[i].wave3` 查具体时段。汇总百分比由整窗计数计算，分母为零时返回 `null`。
+
+| 要核对的内容 | 读法 |
+|---|---|
+| 是否真的分派给助手 | `enabled` 表示已安装入口。挂钩期间 `calls` 包含回退，`parallel_calls` 只计分派了助手的批次。两者之比为 `hit_pct`。关闭时没有入口记录，计数均为零。 |
+| 工作落在哪个线程 | `caller_states + helper_states = states`，只统计分派批次中的首次处理。`helper_state_pct` 是助手份额，`helpers` 是实际领取州的助手人次，`retries` 为调用线程额外补算的州次。分派后助手可能没有领到工作。 |
+| 慢在计算、等待还是提交 | `parallel_ms` 覆盖整批预计算和补算，已含调用线程领完工作后等待汇合的 `wait_ms`。`wait_pct` 为该等待占比。`commit_ms` 单独计串行提交循环，`commit_states` 计提交的州次。 |
+| 哪些估价属于目标候选 | `helper_evals`、`helper_estimates` 等统计全部助手工作。只有提交任务时已进入目标候选的部分计入 `attributed_*`，也已计入原有候选总数。不能把这部分再加一次。`workers` 仍统计直接进入候选的线程数。 |
+
+新版估价文件使用 v3 格式，核对实际启用状态、进程、逻辑时间窗、州数、归属和计时上下界。缺少 `wave3` 元数据的历史 v2 归档可离线读取，其助手分工未知。比较两个版本时，不能只凭估价次数变化推断工作量增减。
 
 ## 单项优化实验
 

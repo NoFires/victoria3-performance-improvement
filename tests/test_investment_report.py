@@ -4,11 +4,18 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from investment_report import read_valuations
+from investment_report import check_header, read_valuations
 from weekly_tasks import read_week
 
 
 class InvestmentReportTest(unittest.TestCase):
+    # Keep the fixture's field order independent of the parser.
+    batch = dict(calls=3, parallel_calls=1, states=64, caller_states=16, helper_states=48,
+                 retries=21, helpers=3, wait_ticks=7, commit_ticks=10, parallel_ticks=20,
+                 commit_states=40, helper_evals=9, helper_kind1=5, helper_estimates=11,
+                 helper_estimate_ticks=26, attributed_evals=4, attributed_kind1=2,
+                 attributed_estimates=2, attributed_estimate_ticks=9)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -40,6 +47,120 @@ class InvestmentReportTest(unittest.TestCase):
     def read(self, rows=None):
         self.write(self.rows if rows is None else rows)
         return read_valuations(self.path, **self.args)
+
+    def wave3_fixture(self, days=60, enabled=True):
+        self.fixture(days)
+        self.args['wave3'] = 'on' if enabled else 'off'
+        self.rows[0] = self.rows[0].replace('valuation,2,', 'valuation,3,') + f',{int(enabled)}'
+        self.rows[1:] = [r + ',0' * 19 for r in self.rows[1:]]
+
+    def wave3_row(self, index, **values):
+        fields = dict.fromkeys(self.batch, 0)
+        fields.update(values)
+        return ','.join([*self.rows[index + 1].split(',')[:9], *map(str, fields.values())])
+
+    def test_wave3_join_and_weighted_metrics(self):
+        for days in (60, 120):
+            self.wave3_fixture(days)
+            self.rows[1] = self.wave3_row(0, **self.batch)
+            # Dispatch can succeed even if the caller claims all available work.
+            self.rows[2] = self.wave3_row(1, calls=2, parallel_calls=2, states=256,
+                                          caller_states=256, wait_ticks=9, parallel_ticks=19)
+            self.rows[3] = self.wave3_row(2, calls=1)
+            # Helpers can work outside the selected investment candidate scope.
+            self.rows[4] = self.wave3_row(3, calls=2, parallel_calls=1, states=512, helpers=2,
+                                          helper_states=512, parallel_ticks=21, commit_ticks=4,
+                                          helper_evals=8, helper_kind1=2, helper_estimates=8,
+                                          helper_estimate_ticks=7, commit_states=7)
+            result = self.read()
+            row = result['rows'][0]['wave3']
+            self.assertTrue(row['enabled'])
+            self.assertEqual(row['nonparallel_calls'], 2)
+            self.assertAlmostEqual(row['hit_pct'], 100 / 3)
+            self.assertEqual(row['helper_state_pct'], 75)
+            self.assertEqual(row['wait_pct'], 35)
+            self.assertEqual(row['helper_estimate_ms'], 26)
+            self.assertEqual(row['attributed_estimate_ms'], 9)
+            self.assertEqual(result['rows'][1]['wave3']['helper_state_pct'], 0)
+            self.assertEqual(result['rows'][2]['wave3']['hit_pct'], 0)
+            self.assertIsNone(result['rows'][2]['wave3']['wait_pct'])
+            self.assertEqual(result['rows'][3]['estimates'], 0)
+            totals = result['totals']
+            self.assertEqual(totals['estimates'], 5)  # Never add attributed helpers a second time.
+            self.assertEqual(totals['estimate_ticks'], 18)
+            wave = totals['wave3']
+            self.assertEqual(wave['hit_pct'], 50)
+            self.assertEqual(wave['nonparallel_calls'], 4)
+            self.assertEqual(wave['helpers'], 5)
+            self.assertEqual(wave['parallel_ms'], 60)
+            self.assertEqual(wave['commit_ms'], 14)
+            self.assertEqual(wave['wait_ms'], 16)
+            self.assertAlmostEqual(wave['wait_pct'], 1600 / 60)
+            self.assertAlmostEqual(wave['helper_state_pct'], 56000 / 832)
+            self.assertEqual(wave['helper_estimates'], 19)
+            self.assertEqual(wave['attributed_estimates'], 2)
+
+    def test_no_wave3_evidence_is_not_a_measured_zero(self):
+        self.fixture()
+        self.assertNotIn('wave3', self.read()['totals'])
+        for enabled in (False, True):
+            self.wave3_fixture(enabled=enabled)
+            wave = self.read()['totals']['wave3']
+            self.assertIs(wave['enabled'], enabled)
+            self.assertIsNone(wave['hit_pct'])
+            self.assertIsNone(wave['helper_state_pct'])
+            self.assertIsNone(wave['wait_pct'])
+        self.wave3_fixture(enabled=False)
+        self.rows[1] = self.wave3_row(0, calls=1)
+        with self.assertRaisesRegex(ValueError, 'Wave 3'):
+            self.read()
+
+    def test_wave3_version_and_configuration_binding(self):
+        self.fixture()
+        old = self.rows
+        self.wave3_fixture()
+        args = {k: v for k, v in self.args.items() if k != 'trace'}
+        self.assertEqual(check_header(self.rows[0] + '\r\n', **args), 1000)
+        for update in (dict(pid=False), dict(start=0), dict(end=24), dict(wave3='off'),
+                       dict(wave3=True), dict(wave3=''), dict(wave3=None)):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                check_header(self.rows[0], **(args | update))
+        for i, value in enumerate(('not-valuation', '2', '12', '0', '1', '2', '2')):
+            fields = self.rows[0].split(',')
+            fields[i] = value
+            with self.subTest(i=i), self.assertRaises(ValueError):
+                self.read([','.join(fields), *self.rows[1:]])
+        for rows in (old, [self.rows[0], *old[1:]], [*self.rows, self.rows[-1]],
+                     self.rows[:-1], [self.rows[0], self.rows[1] + ',0', *self.rows[2:]]):
+            with self.assertRaises(ValueError):
+                self.read(rows)
+        self.args.pop('wave3')
+        with self.assertRaises(ValueError):
+            self.read()
+
+    def test_wave3_inconsistent_work_or_attribution(self):
+        self.wave3_fixture()
+        for changes in (
+                dict(calls=0), dict(calls=2**32), dict(parallel_calls=0), dict(helpers=0), dict(helpers=7),
+                dict(helper_states=1, caller_states=63), dict(caller_states=17),
+                dict(states=63, caller_states=15), dict(states=513, caller_states=465),
+                dict(caller_states=64, helper_states=0, helpers=0),
+                dict(retries=65), dict(commit_states=65), dict(wait_ticks=21),
+                dict(commit_ticks=11), dict(wait_ticks=0, parallel_ticks=0),
+                dict(helper_evals=-1), dict(helper_estimate_ticks=2**64),
+                dict(helper_kind1=10), dict(attributed_evals=8), dict(attributed_kind1=4),
+                dict(attributed_estimates=5), dict(attributed_estimate_ticks=16),
+                dict(attributed_kind1=0), dict(attributed_estimate_ticks=0),
+                dict(attributed_estimates=4), dict(attributed_evals=7),
+                dict(helper_kind1=2), dict(helper_estimate_ticks=9), dict(helper_estimate_ticks=61),
+                dict(helper_evals=4)):
+            line = self.wave3_row(0, **(self.batch | changes))
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.read([self.rows[0], line, *self.rows[2:]])
+        for update in (dict(helpers=1), dict(wait_ticks=1), dict(commit_ticks=1),
+                       dict(parallel_ticks=2), dict(helper_evals=1)):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                self.read([self.rows[0], self.wave3_row(0, **update), *self.rows[2:]])
 
     def test_valuation_join_and_weighted_cost(self):
         for days in (60, 120):

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include "../economy/invest_priority_fast.hpp"
 
 namespace v3::valuation {
 constexpr unsigned capacity = 480, max_lanes = 256;
@@ -83,6 +84,52 @@ struct Context {
     bool kind1{}, estimating{};
 };
 inline thread_local Context context;
+
+// Only the submitting thread knows whether a job belongs to the selected
+// candidate. A concurrent pass alone is not evidence of ownership. Never
+// hand a pointer to a caller's lane to a helper.
+inline bool capture_candidate() noexcept { return context.row != nullptr; }
+
+struct alignas(64) HelperLane {
+    Counts matched[capacity]{}, other[capacity]{};
+};
+inline HelperLane helper_lanes[invest_priority_fast::kMaxHelpers];
+
+// Wave 3 uses a fixed pool of persistent workers. Keep each worker's
+// counters private until the job has joined and the window is sealed.
+struct HelperScope {
+    bool active{};
+    Context saved{};
+    HelperScope(bool enabled, unsigned index, bool matched, unsigned tid) noexcept {
+        if (!enabled) return;
+        if (index >= capacity || !tid || tid > invest_priority_fast::kMaxHelpers || context.row) {
+            trace.failed.store(true);
+            return;
+        }
+        if (matched) {
+            const auto id = trace.token.load();
+            if (!id || uint32_t(id) != index) {
+                trace.failed.store(true);
+                return;
+            }
+        }
+        auto& h = helper_lanes[tid - 1];
+        saved = context;
+        context = {matched ? &h.matched[index] : &h.other[index]};
+        active = true;
+    }
+    ~HelperScope() { if (active) context = saved; }
+    HelperScope(const HelperScope&) = delete;
+};
+
+inline void helper_totals(unsigned i, Counts& all, Counts& matched) noexcept {
+    for (const auto& lane : helper_lanes) {
+        matched.add(lane.matched[i]);
+        all.add(lane.other[i]);
+    }
+    all.add(matched);
+}
+
 struct Evaluation {
     bool saved = context.kind1;
     explicit Evaluation(uint32_t kind) noexcept {
