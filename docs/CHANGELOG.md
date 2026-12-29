@@ -8,7 +8,7 @@
 
 ## [v0.5.0] - 2026-12-29
 
-适用于 Steam Windows x64 的《维多利亚 3》1.15.3，**同时支持单机与多人联机**。**单份标准发布包已内置链式转发**：若 `binaries\` 已有第三方 `version.dll`，将其改名为 `version_orig.dll`（或在 `V3Performance\chain_dll.txt` 写入单行自定义 `.dll` 文件名）后放入本包即可共存；无链式候选且未激活时零线程零日志返回。
+适用于 Steam 版《维多利亚 3》1.15.3（Windows x64），**支持单机与多人联机**。标准包内置链式转发。若已有第三方 `version.dll`，请先查看[安装指南](../README.md#安装与使用)，确认原组件允许改名和稍后加载。无链式候选且未激活时，不创建线程或写入日志。
 
 ### Added
 - **3 日联机 OOS 校验无锁加速（`oos_checksum_fast`）**：`0x3e4b180` 跳过全局读写锁直读启动期不可变 `max_token` 并内联 2B Fletcher-16，`0x3de69f0` 针对小包（`<= 8 B`）展开并配 `4096 B` 无除法分块折叠（精确保留 `0xffff`）；双钩均为零栈帧叶函数（`push=0/sub rsp=0/call=0/emutls=0/lock=0`），与 `formation_trace` 无冲突组合，可用 `V3PERF_OOS_CHECKSUM_FAST=0` 或 `V3PERF_OOS_FLETCHER=0` 独立开关；同时惠及二进制存档序列化。
@@ -17,13 +17,26 @@
 - **`UpdateStateTrades` (`0xda4650`) 原地零拷贝快照**：`simulate_flag==1` 路径跳过每次 8 张堆上 `GoodsMap` 深拷贝释放，改为 32B 栈快照与 RAII 原地修改还原（84% 命中，删零及空表安全回退）；可用 `V3PERF_STATE_TRADES_P1=0` 关闭。
 
 ### Fixed
-- **修复《维多利亚 3》1.15.3 原版引擎 `CTickTask_UpdateStateInfrastructure` (`0xdde080`) 联机多核竞态 OOS（`infra_sync_fix`）**：原版并行分块跨过 `PAVED_ROAD_MIN_INFRASTRUCTURE` 时无锁并发写共享旅行边 `[edge+4]` 与 `[world+0x4958]`，导致不同核数（如 8C/16T 房主 vs 14C/20T 客机）在同刻触发 `4:Counters` (`travel_connection`) 假 OOS；仅在联机（`mp_role == 1 || 2`）将 `0xdde080` 标志位切为确定性单遍串行位 `2`（零速度损耗、单机完全透传、可用 `V3PERF_INFRA_SERIAL=0` 关闭），根除 `4:Counters` OOS。
+- **修复《维多利亚 3》1.15.3 原版引擎 `CTickTask_UpdateStateInfrastructure` (`0xdde080`) 联机多核竞态 OOS（`infra_sync_fix`）**：原版并行分块跨过 `PAVED_ROAD_MIN_INFRASTRUCTURE` 时无锁并发写共享旅行边 `[edge+4]` 与 `[world+0x4958]`，导致不同核数（如 8C/16T 房主 vs 14C/20T 客机）在同刻触发 `4:Counters` (`travel_connection`) 假 OOS；仅在联机（`mp_role == 1 || 2`）将 `0xdde080` 标志位切为确定性单遍串行位 `2`。单机保持原路径，联机可用 `V3PERF_INFRA_SERIAL=0` 关闭。
 - **清除热路径 MinGW `emutls` 与诊断锁开销**：移除 `goods_price_fast` Release 无效 `thread_local` 统计计数器，以及 `oos_checksum_fast` / `state_trades_p1` 热路径逐次 TLS 与原子计数。
 
 ### Verified
-- **单机 120 天 Release `v0.5.0` 复测（原基线不变）**：`1894` 轻量档 `26.782 → 17.224 s`（**`1.55×`**，`-23.6%` CPU，`same_save_state=TRUE`）、`1902` 多线战争档 `34.263 → 21.702 s`（**`1.58×`**，`-29.9%` CPU，`same_sim=TRUE`）、`1920` 工业与财富 `50.985 → 35.600 s`（**`1.43×`**，`-22.9%` CPU，`same_sim=TRUE`），均较 `v0.4.1` 再快 `2.4%–5.3%`；`1878`（Steam 在线引入 `player_manager` 槽 `14={ country=95 }`）与 `2009`（工坊自动升至 `v0.3.3`）暂保留 `v0.4.1` 同基线配对并已在 [RESULTS.md](RESULTS.md#五组-120-天实测) 记录 `v0.5.0` 独立观测。
-- **单机 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) 1878**：60 天由 `v0.4.2` `55.259 s (1.086 d/s)` 降至 **`51.173 s (1.173 d/s)`**（较原版 `156.5 s` **`3.06×`**）；Wave 3 影子 `11,158/11,158` 零偏差，265 MB 存档逐字节一致。
-- **异构双机 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) 1878 20 分钟加长耐力实测**：笔记本客机连跑 **`951.75` 天（2.6 年）达 `0.7205 d/s`**（较初始基线 `0.253 d/s` **`2.85×`**，较 `v0.4.4` `0.469 d/s` **`+53.6% / 1.54×`**，`check6_ms` `589.4 → 136.4 ms` **`4.32×`**，`phase=42` `2,027.6 ms/周`），台式机房主连跑 **`1,452.5` 天（近 4 年）达 `1.1328 d/s`**（较初始基线 `0.579 d/s` **`1.96×`**，较 `v0.4.4` `0.808 d/s` **`+40.2% / 1.40×`**，`check6_ms` `223.6 → 67.8 ms` **`3.30×`**，主跑至 `uptime_s=1500.5` `oos=0`，随客机 `tick=3324` 后期分叉后记 `oos=1/1534.8s`）。客机连续零失步纪录由 `1,038` 刻提升 **`3.2×`** 至 **`3,323/3,323` 刻（831 天 / 19.4 分钟）**，`4:Counters` 彻底清零；第 21.6 分钟 `tick=3324 / 1881.1.10` 出现一次后期 `[0:RANDOM_COUNT]` 分叉，如实记录待后续继续排查。
+
+五组单机存档均在五速下计时 120 天，沿用原版基线。[完整数据与测试条件](RESULTS.md#五组-120-天实测)
+
+| 存档与 Mod | 原版 → `v0.5.0`（秒） | 加速比 | 推进速度（天/秒） | 常规日均（秒） | 周结算日均（秒） | 周结算日峰值（秒） | CPU 周期变化 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1894 · 大不列颠<br>[海军条约拓展](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) 和 [铁与蒸汽：海军大修](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174) | 26.782 → 17.224 | **1.55×** | 4.48 → 6.97 | 0.177 → 0.107 | 0.483 → 0.350 | 0.568 → 0.437 | -23.6% |
+| 1902 · 多线战争<br>[海军条约拓展](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) 和 [铁与蒸汽：海军大修](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174) | 34.263 → 21.702 | **1.58×** | 3.50 → 5.53 | 0.234 → 0.142 | 0.598 → 0.418 | 0.653 → 0.467 | -29.9% |
+| 1920 · [工业与财富](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737) | 50.985 → 35.600 | **1.43×** | 2.35 → 3.37 | 0.318 → 0.215 | 1.070 → 0.790 | 1.405 → 0.962 | -22.9% |
+| 1878 · [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) | 258.408 → 100.428 | **2.57×** | 0.46 → 1.19 | 1.698 → 0.668 | 4.912 → 1.858 | 6.928 → 3.365 | -49.6% |
+| 2009 · [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030) | 297.052 → 59.777 | **4.97×** | 0.40 → 2.01 | 0.556 → 0.290 | 14.102 → 1.762 | 109.960 → 2.602 | -61.2% |
+
+2009 年存档的周结算日均耗时从 14.102 秒降到 1.762 秒，峰值从 109.960 秒降到 2.602 秒。
+
+- **1878 单机短测**。60 天耗时从 156.525 秒降至 51.173 秒（**3.06×**）。Wave 3 的 11,158 次影子校验全部一致。排除 66 处海战提示标记后，存档逐字节一致。
+- **1878 双人联机**。客机从 0.253 提高到 0.7205 天/秒（**2.85×**），房主从 0.579 提高到 1.1328 天/秒（**1.96×**）。原版平均速度取自早期 50.25 个游戏日，补丁版取自约 20 分钟的测试。
+- **同步情况**。本轮未复现 `4:Counters` 失步。前 3,323 刻保持同步，第 3,324 刻出现 `RANDOM_COUNT` 失步。[双机计时与同步记录](RESULTS.md#v050-联机与单机实测)
 
 ## [v0.4.4] - 2026-12-29
 

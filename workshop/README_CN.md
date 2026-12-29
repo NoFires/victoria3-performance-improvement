@@ -13,16 +13,23 @@
 
 ## 能省多少时间？
 
-- **单机五速**　[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) 1878 年存档，跑完 60 天从 **2 分 37 秒缩短到 51 秒**，推进速度达到原版的 **3.06 倍**（v0.5.0）。
-- **Mod 存档 120 天（v0.5.0）**　1894 大不列颠 26.78 → 17.22 秒（**1.55×**）；1902 多线战争 34.26 → 21.70 秒（**1.58×**）；1920 工业与财富 50.99 → 35.60 秒（**1.43×**）。
-- **Mod 存档 120 天（v0.4.1 原同基线，待补测）**　1878 Victorian Century 258.41 → 115.45 秒（**2.24×**）；2009 Cold War Project 297.05 → 105.92 秒（**2.80×**）。
-- **纯净原版 8 年（v0.4.3）**　1836 年开局 458.64 → 314.30 秒（**1.46×**）。
-- **后期过周**　[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030) 2009 年存档，周结算日平均耗时从 **14.10 秒降到 3.87 秒**，最慢的一次从 110 秒缩短到 16 秒（v0.4.1）。
-- **双人联机**　[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) 实测，笔记本客机的平均推进速度达到原版的 **2.85 倍**，台式机房主达到 **1.96 倍**（v0.5.0）。
+**单机五速，五个存档各跑 120 天。** 用 v0.5.0 后，推进速度达到原版的 **1.43 到 4.97 倍**。下面是同一台电脑上跑完 120 天的用时。
 
-联机对比使用同一份存档。原版取早期 50.25 个游戏日的平均速度，补丁版取约 20 分钟的平均速度。实际效果因电脑、存档和 Mod 而异。[查看完整实测](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/RESULTS.md)
+- **1894** · 大不列颠　26.78 → 17.22 秒（**1.55×**）
+- **1902** · 多线战争　34.26 → 21.70 秒（**1.58×**）
+- **1920** · [工业与财富](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737)　50.99 → 35.60 秒（**1.43×**）
+- **1878** · [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)　258.41 → 100.43 秒（**2.57×**）
+- **2009** · [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)　297.05 → 59.78 秒（**4.97×**）
 
-其他实测 Mod　[工业与财富](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737) · [海军条约拓展](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) · [铁与蒸汽：海军大修](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174)
+1894 和 1902 年的存档都用了 [海军条约拓展](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) 和 [铁与蒸汽：海军大修](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174)。1878 年的联机存档用单机回放计时。
+
+**过周还要等多久？** 2009 年存档里，周结算日平均从 **14.10 秒缩短到 1.76 秒**，最慢的一次从 109.96 秒缩短到 2.60 秒。
+
+**双人联机**用的是同一份 1878 年存档。笔记本客机的平均推进速度达到原版的 **2.85 倍**，台式机房主达到 **1.96 倍**。原版取早期 50.25 个游戏日的平均速度，补丁版取约 20 分钟的平均速度。
+
+**其他单机实测**　1878 年存档推进 60 天从 2 分 37 秒缩短到 51 秒（**3.06×**，v0.5.0）。1836 年无 Mod 开局跑 8 年，从 458.64 秒缩短到 314.30 秒（**1.46×**，v0.4.3）。
+
+实际效果因电脑、存档和 Mod 而异。[查看完整实测和测试条件](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/RESULTS.md)
 
 ## ⚙️ 我们是如何优化游戏的？
 

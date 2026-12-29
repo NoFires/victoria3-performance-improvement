@@ -27,7 +27,7 @@ Run `python -B -m unittest tests.test_benchmark_save tests.test_benchmark_instal
 
 ## Scenarios and inputs
 
-The README reports **five 120-day tests of v0.4.1 under DX11**. The repository includes the test code and summarized results. See [benchmark saves](../save/README.md) for availability and on-demand Git LFS downloads. Game files, mods and raw run directories are not distributed. You can run the offline unit tests from a fresh checkout. Reproducing historical runs requires additional inputs.
+The [five 120-day runs](RESULTS.md#five-120-day-scenarios) compare the original unpatched baselines with `v0.5.0` under DX11. The repository includes the test code and summarized results. See [benchmark saves](../save/README.md) for availability and on-demand Git LFS downloads. Game files, mods and raw run directories are not distributed. You can run the offline unit tests from a fresh checkout. Reproducing historical runs requires additional inputs.
 
 The table lists the options currently supported by [scripts/benchmark.py](../../scripts/benchmark.py). Use the same options for both `base` and `tuned`. Selecting a year still requires the matching files.
 
@@ -37,9 +37,11 @@ The table lists the options currently supported by [scripts/benchmark.py](../../
 | 1902 · Multi-front war | `--war 1` | 120 days | January war save, matching run manifest, and copies of [Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) and [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174). The July save is a separate scenario. |
 | 1920 · Late game with a major mod | `--year 1920` | 120 days | Save, manifest, and matching [Industry & Wealth](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737) files under `iw1920`. |
 | 1878 · Multiplayer save | `--year 1878` | **60 days** | Requires the save, manifest, and [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) files under `vc1878`. This command cannot reproduce the 120-day window in the README. |
-| 2009 · Modern-day scenario | No CLI option | N/A | [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030). Historical results only. |
+| 2009 · Modern-day scenario | No CLI option | N/A | [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030). See the results table for measurements. |
 
-Paths are relative to the local `.local/` directory. All scenarios require `warm/pdx_settings.json` and a populated `warm/shadercache`. Naval scenarios also require `warm/content_load.json` and matching copies under `navy/`. See `fixture_save()` and `replay()` for input validation. The current script saves every six months. The historical 1878 and 2009 runs used monthly autosaves.
+Paths are relative to the local `.local/` directory. All scenarios require `warm/pdx_settings.json` and a populated `warm/shadercache`. Naval scenarios also require `warm/content_load.json` and matching copies under `navy/`. See `fixture_save()` and `replay()` for input validation. The current script saves every six months. The 120-day runs for 1878 and 2009 used monthly autosaves.
+
+When repeating a test on another day, keep the Steam login state the same and check player slots, mod files and load order. Workshop updates can change the input files. If you reuse a baseline, record any changes and the last checkpoint at which the saves matched.
 
 ## Run a comparison
 

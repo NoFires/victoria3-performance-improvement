@@ -11,16 +11,23 @@ This patch cuts weekly stalls by speeding up construction, investment, trade and
 
 ## How much time can you save?
 
-- **Speed 5 in single-player.** On an 1878 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) save, 60 days took **51 seconds instead of 2 minutes 37 seconds**. That's **3.06×** the unpatched speed with v0.5.0.
-- **Modded 120-day SP runs (v0.5.0).** 1894 Great Britain 26.78 → 17.22 s (**1.55×**); 1902 War on multiple fronts 34.26 → 21.70 s (**1.58×**); 1920 Industry & Wealth 50.99 → 35.60 s (**1.43×**).
-- **Modded 120-day SP runs (v0.4.1, same baseline, pending re-test).** 1878 Victorian Century 258.41 → 115.45 s (**2.24×**); 2009 Cold War Project 297.05 → 105.92 s (**2.80×**).
-- **Vanilla 8-year SP run (v0.4.3).** 1836 start 458.64 → 314.30 s (**1.46×**).
-- **Late-game weekly updates.** On a 2009 [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030) save, days with a weekly update went from **14.10 to 3.87 seconds** on average. The slowest dropped from 110 seconds to 16 with v0.4.1.
-- **Two-player campaign.** In [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) with v0.5.0, the laptop client averaged **2.85×** its unpatched speed and the desktop host averaged **1.96×**.
+**Five saves, 120 days each at Speed 5.** In single-player, v0.5.0 reached **1.43× to 4.97×** the unpatched speed. Each line shows elapsed time on the same PC, before and after installing the patch.
 
-Both multiplayer runs used the same save. We compared averages from an earlier unpatched run of 50.25 in-game days and a patched run of about 20 minutes. Results vary with your hardware, save and mods. [See the full benchmarks](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/en/RESULTS.md)
+- **1894** · Great Britain — 26.78 → 17.22 s (**1.55×**)
+- **1902** · Multi-front war — 34.26 → 21.70 s (**1.58×**)
+- **1920** · [Industry & Wealth](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737) — 50.99 → 35.60 s (**1.43×**)
+- **1878** · [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) — 258.41 → 100.43 s (**2.57×**)
+- **2009** · [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030) — 297.05 → 59.78 s (**4.97×**)
 
-Other mods tested · [Industry & Wealth](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737) · [Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) · [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174)
+The 1894 and 1902 saves both used [Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) and [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174). The 1878 save came from a multiplayer campaign and was replayed in single-player.
+
+**How long does a weekly update take?** In the 2009 save, days with a weekly update took **1.76 seconds on average, down from 14.10**. The slowest took 2.60 seconds, down from 109.96.
+
+**In a two-player game** using the same 1878 save, the laptop client averaged **2.85×** its unpatched speed and the desktop host averaged **1.96×**. The unpatched average covers an earlier run of 50.25 game days. The patched average covers about 20 minutes.
+
+**Other single-player tests.** In a 60-day run on the 1878 save, v0.5.0 cut the time from 2 minutes 37 seconds to 51 seconds (**3.06×**). In an unmodded 1836 campaign, eight years took 314.30 seconds with v0.4.3, down from 458.64 (**1.46×**).
+
+Results vary with your hardware, save and mods. [See the full benchmarks and test conditions](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/en/RESULTS.md)
 
 ## ⚙️ How does the patch work?
 
