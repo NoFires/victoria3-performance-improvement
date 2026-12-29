@@ -253,10 +253,6 @@ int main() {
         assert(module_basename_utf8(L"version.dll") == "version.dll");
         assert(module_basename_utf8(nullptr).empty());
 
-        const BuildCheck missing = check_build(L"Z:\\nonexistent_v3perf_dir\\victoria3.exe");
-        assert(!missing.ok);
-        assert(std::strcmp(missing.reason, "exe_not_found") == 0);
-
         wchar_t tmp[MAX_PATH]{};
         const DWORD n = GetTempPathW(MAX_PATH, tmp);
         assert(n > 0 && n < MAX_PATH);
@@ -264,6 +260,11 @@ int main() {
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
         std::filesystem::create_directories(dir);
+
+        // A fixed drive letter can be a network share or an inaccessible volume.
+        const BuildCheck missing = check_build((dir / L"victoria3.exe").c_str());
+        assert(!missing.ok);
+        assert(std::strcmp(missing.reason, "exe_not_found") == 0);
 
         const auto empty_exe = dir / L"empty.exe";
         {
