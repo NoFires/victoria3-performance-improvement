@@ -21,10 +21,33 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 - `--save` 支持含有效日期的 `SAV0100` 文本存档和 `SAV0103` 二进制存档。脚本在独立目录内复制存档、设置和播放集，直接读取已安装的 Mod。工作区与输入目录应分开。两组按顺序运行，复用独立着色器缓存。准备输入及启动前会检查安装文件和 `.launch_armed`，发现待用凭证就中止并保留凭证。工作区锁不约束 `Play.exe`，测试期间请勿同时启动游戏。自选档两组都须保留 `run.json` 的 `error_log_sha256` 清单及对应日志。
 - 从存档日期的下月 1 日起计时 120 个游戏日，每年 365 天。测量结束后继续运行至下一个半年自动存档日的次日，以便校验状态。比如 1843 年 1 月档从 2 月 1 日计到 6 月 1 日，比较 7 月 1 日的存档。
 - 固定档和自选档都核对 DLC 清单与实际挂载。固定档还须逐项匹配实际加载的全部 Mod 名称和顺序，多载、漏载或乱序均拒绝比较。每轮调试日志中应有且仅有一段由 `DLC:` 开始、到 `Mod:` 结束的清单。两行紧邻表示明确的空清单。缺失、重复、截断或混入非法行都会使比较失败。`dlc` 列出清单中的描述文件，`mounted_dlc` 只记录游戏目录下由 `Mounted Data` 确认的 DLC 子目录。缺少游戏挂载证据、出现商店查询错误或两轮挂载不同，均不能据此报告提速。
-- 排查清单与挂载不一致时，先看同一轮的 `debug*.log`。1.15.3 的单机回放中，18 个描述文件可以只对应 2 个实际挂载。关闭所有 Mod 也不能替代这一步。更换启动环境后应重新核对各轮，不要修改存档或放宽模拟校验。
+- 排查清单与挂载不一致时，先看同一轮的 `debug*.log` 和归档的启动片段。1.15.3 的单机回放中，18 个描述文件可以只对应 2 个实际挂载。关闭所有 Mod 也不能替代这一步。更换启动环境后应重新核对各轮，不要修改存档或放宽模拟校验。
 - 比较时使用两轮打印的目录，核对输入哈希、Mod、DLC、工作线程、渲染后端、窗口和引擎记录。自选档不会套用同年份历史档的海战令牌特例。个别优化可能没有触发，零命中不能证明其有效。原始存档、设置副本、绝对 Mod 路径和日志只留在本机 `.local/`，分享结果前请脱敏。
 
-离线验证可运行 `python -B -m unittest tests.test_benchmark_save tests.test_benchmark_install tests.test_benchmark_custom tests.test_compare_custom`。这些测试使用合成数据，不启动游戏。
+### 控制并核对工作线程
+
+单机 `base` 和 `tuned` 均沿用游戏默认线程数。新单机归档的 `taskthreads_requested` 和 `taskthreads` 均为 `null`。联机脚本的 `--taskthreads` 仍可用。复查旧归档时，按当时记录的请求、实际命令和日志核对。
+
+比较两轮 `run.json` 和对应报告中的 `cpus`、`worker_counts`。前者取 Windows `GetNativeSystemInfo` 的逻辑处理器数，后者取启动日志中普通和较低优先级线程池的两条 `Spawning` 记录。例如，Windows 报告 16 个逻辑处理器时，默认应为 12 和 6 个线程。即使 Python 的 CPU 计数被覆盖为 8，仍按 16 核验。日志缺项、冲突或偏离预期均使本轮无效。
+
+采集器只归档已轮转的完整启动日志。若已观察到的日志在读完前被淘汰，本轮作废，避免漏掉末尾的 DLC 错误或线程冲突。归档中的 `debug-startup/` 保留已淘汰的启动片段，`run.json` 的 `startup_log_sha256` 按顺序记录摘要。离线复查将片段与现存 `debug.log` 和数字轮转日志（如 `debug.1.log`）一起核对线程、渲染后端、DLC 和 Mod。缺失、额外或被改写的片段均不接受。正常退出记录仍须出现在现存日志中。
+
+游戏在创建线程池前先输出上述计数。v0.5.1 的 `multicore_boost` 可能随后调整两类线程的分配，保持 `normal + below_normal` 总数不变。另查同一进程的 `[multicore_boost]` 摘要中 `pool_hook`、`pool_late` 和 `pool_cfg`。例如 `pool_cfg=12,5->13,4` 表示计划将一个低优先级线程转入普通池，不能据此改写 `worker_counts` 或证明所有线程都已创建。
+
+### 核对调度和渲染环境
+
+在比较日期或任务前，先核对 `run.json` 和对应报告的以下字段。离线复查从该轮归档重新读取证据，不查询复查电脑的 CPU 或当前游戏设置。
+
+| 字段 | 来源与判读 |
+|---|---|
+| `scheduler_requested`、`task_mode` | 基线关闭补丁调度器（`off`），优化组使用默认策略（`default`）。优化组以 `engine.csv` 第九列核对任务掩码。 |
+| `scheduler_samples`、`scheduler_active_samples`、`max_ideal_cores` | 优化组整份引擎追踪的总采样数、第四列非零的采样数、单次收到理想处理器提示的线程数峰值。首次采样为零正常，全零则无法确认调度。提示覆盖进程内活跃线程，不能用来推算核心占用率或提速。 |
+| `visible`、`vulkan_requested`、`renderer` | 前两项记录窗口显示请求和是否显式指定 Vulkan。实际后端来自调试日志中同一行的渲染模块与设备选择消息。缺少后端证据或同时出现两种后端时，不能用于比较。 |
+| `display_mode`、`fps_cap`、`vsync` | 来自启动前的 `input_settings.json`，复查时核对摘要。未指定或不识别的值记为 `null`，与显式关闭的 `"off"`、`false` 区分。帧率上限仅表示设置值。 |
+
+诊断报告只转录复核过的配置和统计，不包含显卡名称或完整设置。启动片段可能包含个人路径，应与原始日志一同保留在本机。
+
+离线验证可运行 `python -B -m unittest tests.test_benchmark_save tests.test_benchmark_install tests.test_benchmark_custom tests.test_compare_custom tests.test_benchmark_threads tests.test_benchmark_config`。这些测试使用合成数据，不启动游戏。
 
 ## 场景与输入
 
@@ -61,6 +84,60 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 **核对任务计时覆盖率**。在 `-TaskTiming` 构建中启用 `wall_profile`（bit 46）。核对窗口还需设置 `V3PERF_WALL_WIN`，否则只有全程明细。采样结束后，先看 `engine.csv.timings.wall_profile` 文件头的 `task_ovf`。零键会跳过明细且不计溢出。全程和窗口共用一张按任务注册对象分组的表，溢出值是全程未记入明细的调用次数。同一任务可多次漏记。逐段核对 `[window.tasks]` 的调用次数之和与 `[window.stages]` 中的 `task_sum_1480100`，两者的累计毫秒只应有逐行舍入差，不能相加。若有溢出或次数不符，不能把明细当作完整分布。
 
 1.15.3 的一个 120 天单机样本有 267 个任务键。旧表只能记录 256 个，文件头报告 58 次溢出，统计窗口内漏记 38 次。扩至 512 后，原 256 项次数不变，新增 11 项，窗口明细和总计均为 30,853 次。换存档或版本后仍须检查。
+
+## 定位每周慢 Tick 与自治投资开销
+
+先用 `-TaskTiming` 构建并部署诊断版，再照常运行 `tuned`。脚本按构建自动选择输出。正式版生成 `results.json`，诊断版在场景原有的 60 或 120 天窗口内同时采集下表三项，生成 `weekly.json`。诊断版仅用于 `tuned`，无需额外参数或环境设置。
+
+沿用上文自选档准备步骤，退出游戏，按[贡献指南](CONTRIBUTING.md)用匹配的旧构建卸载已有安装。以下示例使用标准入口。构建会覆盖 `dist/`，切回正式版前也要先用本次构建卸载。
+
+```powershell
+$gameDir = '<Victoria 3>\binaries'
+$save = '<path-to-save.v3>'
+./build.ps1 -TaskTiming
+python -B -m unittest tests.bootstrap tests.test_benchmark_timing tests.test_weekly_tasks tests.test_investment_report
+./deploy.ps1 -GameDir $gameDir
+python -B scripts/benchmark.py tuned --game-dir "$gameDir" --save "$save"
+```
+
+在复制输入前，脚本核对 `V3Performance.dll` 和 `V3TaskQueue.dll` 的 `V3FlushDiagnostics` 接口是否配套，并检查任务模块的估价格式。需要分别选择采集项的旧诊断版即使接口同名，也会在启动前被拒绝，请整套重新构建和部署。
+
+| 文件 | 用途 |
+|---|---|
+| `engine.csv.weekly` | 按 Tick 汇总任务，定位慢日和慢 Tick |
+| `engine.csv.timings` | 列出外层任务逐次调用的起止计数，区分偶发长调用和频繁短调用 |
+| `engine.csv.weekly.valuation` | 按 Tick 统计自治投资候选、评估和估价 |
+
+任务汇总和逐次明细共用一对计时读数。封存时先检查整组追踪，若任务、估价或 Wave 3 记录已失效，直接停止写出。临时文件错误可从首个未发布的文件重试。最后发布的 `engine.csv.weekly` 标记整组写出完成，仅有明细不能用于验收。
+
+如需按指定周期复查，将占位符替换为本轮目录。以下命令向标准输出写入 JSON，保留原报告。
+
+```powershell
+python -B scripts/weekly_tasks.py ".local/<run>" --offset 4 --details
+```
+
+- `days` 按游戏日期给出 00、06、12、18 时四段耗时。`hours` 按时段汇总任务，`--details` 还会展开 `days[i].hours[j].tasks`。同一个 Tick 的 `span_ms` 由外层任务 `task_ms`、未归属执行时间 `unattributed_exec_ms` 和两次执行之间的 `gap_ms` 组成。嵌套调用只计入外层。间隔可能包含等待、调度及其他工作，不能直接判为 CPU 空闲。
+- 从计时首日算起，每七天一组，`--offset` 取 0 至 6。默认按**全天平均耗时**选出最慢的一组，再用该组的 **00 时**与其余六组的 00 时比较。`tasks[].extra_ms` 是两者的平均耗时差。跨轮核对时固定同一偏移，并检查其他时段，避免漏掉非午夜瓶颈。
+- `task_timing.tasks` 按单次峰值 `max_ms` 排序。结合次数 `calls` 和均值 `mean_ms` 判断是否为偶发峰值。`max_tick` 从窗口首个 Tick 的 0 开始，`max_sequence` 从原始时间线的 1 开始。时间线包含前后共三个边界帧，报告仅统计对齐后的窗口。明细和汇总按任务逐帧核对次数和原始计数差，越界、重叠、溢出、缺行均使本轮无效。
+- 自治投资的 `mode2_ms` 已包含在 `score_ms` 内。若 `score_calls` 与 `mode2_calls` 相同，原始累计计时也必须相同，写出和离线解析都会核对。`valuation.rows` 按相同的 Tick 顺序列出评分批次、候选、评估、估价和工作线程数。即使 `passes` 相同，`estimates` 也可能相差数倍。结合 `us_per_estimate` 区分工作量增加和单次变慢。`estimate_ms` 累计多个线程的耗时，可能超过推进线程的实际耗时，不能与之相加或相减。
+- 扣除已归属的助手耗时后，直接估价累计耗时不得超过模式 2 耗时乘以直接线程数和直接估价次数中的较小值。全窗无估价时仍保留任务统计，`estimate_ms` 和 `us_per_estimate` 为 `null`，该窗口不能用于估价性能对照。
+- 离线复查需要保留本机完整归档。脚本会复核运行记录和文件哈希，用原生计数器对齐日志中的 Tick 边界。对齐不唯一、时差或漂移超过 80 毫秒、记录截断或估价批次与任务次数不符时，停止分析。估价要求 `shift = -6`，即原生入口比日志日期早 6 个游戏小时。旧版实验格式不能混用，遇到问题应重新采集。
+- 探针有额外开销，诊断构建下造船等路径也与正式版存在差异。诊断只输出带 `diagnostic_only` 的 `weekly.json`，`compare.py` 会拒绝该轮。要衡量提速，请恢复正式构建，按上文另跑成对基准。对外只分享脱敏汇总。
+
+### 核对 Wave 3 并行预计算
+
+诊断回放沿用默认并行预计算策略，清除继承的实验变量，保留 64 至 512 州的批次范围，关闭影子计算。v0.5.1 会跳过随机数阈值已排除的模式，仍按原序抽取随机数。估价函数内部另有商品循环优化。跨版本的评估数可能不同，耗时对照应固定构建和输入。
+
+先看 `weekly.json` 的 `valuation.totals.wave3`，再回到 `valuation.rows[i].wave3` 查具体时段。汇总百分比由整窗计数计算，分母为零时返回 `null`。
+
+| 要核对的内容 | 读法 |
+|---|---|
+| 是否真的分派给助手 | `enabled` 表示已安装入口。挂钩期间 `calls` 包含回退，`parallel_calls` 只计分派了助手的批次。两者之比为 `hit_pct`。历史归档中关闭入口时计数均为零。 |
+| 工作落在哪个线程 | `caller_states + helper_states = states`，只统计分派批次中的首次处理。`helper_state_pct` 是助手份额，`helpers` 是实际领取州的助手人次，`retries` 为调用线程额外补算的州次。分派后助手可能没有领到工作。 |
+| 慢在计算、等待还是提交 | `parallel_ms` 覆盖整批预计算和补算，已含调用线程领完工作后等待汇合的 `wait_ms`。`wait_pct` 为该等待占比。`commit_ms` 单独计串行提交循环，`commit_states` 计提交的州次。即使没有州进入提交，仍有遍历开销。统计模式分支的额外扫描在提交计时结束后进行。 |
+| 哪些估价属于目标候选 | `helper_evals`、`helper_estimates` 等统计全部助手工作。只有提交任务时已进入目标候选的部分计入 `attributed_*`，也已计入原有候选总数。不能把这部分再加一次。`workers` 仍统计直接进入候选的线程数。 |
+
+新版估价文件使用 v3 格式，核对实际启用状态、进程、逻辑时间窗、州数、归属和计时上下界。离线复查按旧归档实际采集的项目核对。历史 v3 可保留 `wave3=off` 的对照数据，缺少 `wave3` 元数据的历史 v2 归档无法还原助手分工。比较两个版本时，不能只凭估价次数变化推断工作量增减。
 
 ## 单项优化实验
 
@@ -115,7 +192,7 @@ python -B scripts/mp_compare.py <房主本轮目录> <客户端本轮目录>
 - **共享着色器缓存与显示模式**：`scripts/mp_run.py` 提供 `--shadercache <dir>` / `--no-shared-shadercache`，默认通过 Windows NTFS 目录联结复用共享 `shadercache`，在保持独立 `-userdir` 隔离的同时免去每次约 3 分钟的冷启着色器编译（如 VC 1878 房主冷启加读档建房缩至约 51 秒）。`--display-mode` 支持 `borderless_fullscreen`、`windowed`、`fullscreen`（默认 `borderless_fullscreen`），避免 1080p 窗口化标题栏裁切底部 `Start` 按钮。
 - **优雅退出踩坑**：若游戏仍未暂停就直接向联机客机窗口发送 `WM_CLOSE`，原生日志会记录 `Quit: Quit event from OS`，并在随后数秒触发尾段 `[3:Misc]` 假性分歧。验收零失步时应先在发送关闭前抓取实时 `[diag_sync]` 快照（或先暂停对局再退出）。
 
-示例为 bit 32、62。改跑存档时，以 `--save <存档.v3>` 替换房主的 `--new-game`，两端仅按相同顺序添加所需的 `--mod <目录>`。指定非零掩码须装带联机快照的 `-TaskTiming` 版本。选择 `--mode 0` 时仍要求安装完整的本项目代理和四个性能模块，清除子进程实验变量并设 `V3PERF_ACTIVE=0`，每 10 秒只核对这些 DLL 的进程占用，结合激活日志和引擎追踪判断是否停用。
+示例为 bit 32、62。改跑存档时，以 `--save <存档.v3>` 替换房主的 `--new-game`，两端仅按相同顺序添加所需的 `--mod <目录>`。启动前同样检查核心和任务模块的诊断接口是否配套。指定非零掩码还须安装带联机快照的 `-TaskTiming` 版本，仅有 `mp_snapshot` 标记无法通过新旧混装检查。选择 `--mode 0` 时仍要求安装完整的本项目代理和四个性能模块，清除子进程实验变量并设 `V3PERF_ACTIVE=0`，每 10 秒只核对这些 DLL 的进程占用，结合激活日志和引擎追踪判断是否停用。
 
 **造船判重离线复核。** `./build.ps1` 自动覆盖哈希冲突、16 位代次回绕和预算计算后队列换址。队列若在预算计算后增长至 4,097 项，须在同一事务内线性判重，重启会重复执行已有副作用。构建后可另跑 `./.local/ship_queue_batch_fast_test.exe --stress`，以固定种子 `0x604d` 生成 50,000 组队列，逐项与独立线性参考比较。检查完整 32 位编号、首次计算顺序、剩余预算、每项输出的两个值和停止位置。重复项应追加一对零值且不扣预算。失败时按报告的用例号和行号复现。该测试只覆盖判重算法和模拟回调顺序，实机状态、报错和双端同步仍需单独验证。
 

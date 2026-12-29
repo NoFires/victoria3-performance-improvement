@@ -34,6 +34,32 @@ class BootstrapTest(unittest.TestCase):
         self.assertNotIn(b'CryptUnprotectData', entry_bytes)
         self.assertNotIn(b'GLOBALROOT', entry_bytes)
 
+    def test_unified_timing(self):
+        core = ROOT / 'dist' / CORE
+        queue = (core / 'V3TaskQueue.dll').read_bytes()
+        engine = (core / 'V3Performance.dll').read_bytes()
+        diagnostic = b'V3FlushProfile\0' in queue
+        for module in (queue, engine):
+            self.assertEqual(b'V3FlushDiagnostics\0' in module, diagnostic)
+        self.assertEqual(b'valuation,3,' in queue, diagnostic)
+        self.assertNotIn('V3PERF_INVESTMENT_TIMING\0'.encode('utf-16le'), queue)
+        if not diagnostic:
+            return
+        self.assertIn(b'mp_snapshot', engine)
+        from weekly_tasks import read_week
+        fixture = LOCAL / 'weekly_trace_test.exe'
+        with tempfile.TemporaryDirectory(dir=LOCAL) as tmp:
+            week = Path(tmp) / 'engine.csv.weekly'
+            timeline = Path(tmp) / 'engine.csv.timings'
+            for path, option in ((week, '--week'), (timeline, '--tasks')):
+                path.write_bytes(subprocess.check_output([fixture, option], timeout=15))
+            data = read_week(week, pid=17, start=24, end=1464, origin=1.0,
+                             times=[i / 5 for i in range(241)], task_path=timeline)
+            self.assertEqual(data['task_timing']['calls'], 480)
+            peak, = data['task_timing']['tasks']
+            self.assertEqual((peak['key'], peak['max_tick'], peak['max_sequence']), ('0x1af', 239, 479))
+            self.assertAlmostEqual(peak['max_ms'], 3.239)
+
     def run_case(self, mode, active, *, env=None, age=None, consumed=False,
                  host='victoria3.exe', missing_core=False):
         with tempfile.TemporaryDirectory(dir=LOCAL, prefix='entry test ') as tmp:

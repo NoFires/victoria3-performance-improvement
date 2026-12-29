@@ -9,6 +9,7 @@
 #include <type_traits>
 #include "queue_eval_fast.hpp"
 #ifdef V3_PROFILE
+#include "../profiling/weekly_cost.hpp"
 #include "../profiling/wall_profile.hpp"
 #endif
 
@@ -228,6 +229,9 @@ void WINAPI on_0918e00(void* country) {
         tl_scope.bump_queue_epoch();
         tl_scope.bump_foreign_epoch();
     }
+#ifdef V3_PROFILE
+    v3::weekly::Child cost;
+#endif
     const std::uint64_t t0 = qpc_now();
 #ifdef V3_PROFILE
     const std::uint64_t evicts_before = tl_scope.evictions();
@@ -245,6 +249,9 @@ void WINAPI on_0918e00(void* country) {
                prev_max, dt, std::memory_order_relaxed, std::memory_order_relaxed)) {
     }
     if (!tl_scope.active()) {
+#ifdef V3_PROFILE
+        cost.queue(dt);
+#endif
         flush_pending(g_diag_mp_bypass, tl_scope.pending_mp_bypass);
         flush_pending(g_diag_tooltip_bypass, tl_scope.pending_tooltip_bypass);
     }

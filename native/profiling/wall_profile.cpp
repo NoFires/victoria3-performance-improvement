@@ -24,6 +24,7 @@
 #include "../diag/seed_trace.hpp"
 #include "../ai/updateai_commit_probe.hpp"
 #include "wall_profile.hpp"
+#include "timing_hooks.hpp"
 #include "schedule_trace.hpp"
 
 namespace v3::wall_profile {
@@ -2101,29 +2102,20 @@ void record_map_exit(long long t0) noexcept {
     }
 }
 
-static bool install_task_hook() {
-    return hook_fn(0x1480100, hook_task_exec, orig_task_exec);
-}
-
-static bool task_signature(const unsigned char* base) noexcept {
-    return matches(base, 0x1480100, "\x40\x55\x53\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\xac\x24\xe8\xfc\xff\xff\x48\x81\xec") &&
-           matches(base, 0x1486d68, "\xe8\x93\x93\xff\xff");
-}
-
 bool prepare(unsigned char* base, bool enabled, bool hook_inner_stages, uint64_t active_mode) {
     mp_gui_diag::week_task.image_size = 0;
     if (!enabled) {
         active.store(false, std::memory_order_release);
         if (schedule_trace::enabled) {
             image = base;
-            return base && task_signature(base) && install_task_hook();
+            return base && profiling::task_signature(base) && profiling::install_task(base, hook_task_exec, orig_task_exec);
         }
         if (!mp_gui_diag::week_tasks_enabled(active_mode)) return true;
         MODULEINFO info{};
         image = base;
-        if (!base || !task_signature(base) ||
+        if (!base || !profiling::task_signature(base) ||
             !K32GetModuleInformation(GetCurrentProcess(), reinterpret_cast<HMODULE>(base), &info, sizeof(info)) ||
-            !info.SizeOfImage || !install_task_hook()) return false;
+            !info.SizeOfImage || !profiling::install_task(base, hook_task_exec, orig_task_exec)) return false;
         mp_gui_diag::week_task.image_size = info.SizeOfImage;
         return updateai_commit_probe::prepare_phases(base, info.SizeOfImage, active_mode);
     }
@@ -2140,14 +2132,14 @@ bool prepare(unsigned char* base, bool enabled, bool hook_inner_stages, uint64_t
         matches(base, 0x239d620, "\x48\x8b\xc4\x48\x89\x48\x08\x55\x53\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\xa8\x18\xff") &&
         matches(base, 0x293f1b0, "\x48\x89\x5c\x24\x10\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\x6c\x24\xd9\x48\x81\xec") &&
         matches(base, 0x2522b70, "\x48\x89\x4c\x24\x08\x55\x53\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\xac\x24\x98\xef\xff") &&
-        matches(base, 0x0cb3dd0, "\x40\x55\x53\x56\x57\x41\x54\x41\x56\x41\x57\x48\x8d\x6c\x24\xd9\x48\x81\xec\xf0\x00\x00\x00\x83") &&
+        profiling::tick_signature(base) &&
         matches(base, 0x147bcd0, "\x48\x83\xec\x28\x80\x39\x00\x48\x89\x5c\x24\x38\x48\x8b\xd9\x0f\x84\xdb\x00\x00\x00\x48\x8b\x41") &&
         matches(base, 0x23dc8fd, "\xe8\x3e\x2f\x2d\x01") &&
         matches(base, 0x23dc943, "\xe8\x08\x30\x2d\x01") &&
         matches(base, 0x23dc934, "\xff\x50\x10") &&
         matches(base, 0x282ae7a, "\xe8\x31\x43\x11\x00") &&
         matches(base, 0x239e89f, "\xe8\xcc\x42\x18\x00") &&
-        task_signature(base);
+        profiling::task_signature(base);
     if (!core_sigs) return false;
 
     const bool core_hooks =
@@ -2156,8 +2148,8 @@ bool prepare(unsigned char* base, bool enabled, bool hook_inner_stages, uint64_t
         hook_fn(0x239d620, hook_update_ui, orig_update_ui) &&
         hook_fn(0x293f1b0, hook_cities, orig_cities) &&
         hook_fn(0x2522b70, hook_markers, orig_markers) &&
-        hook_fn(0x0cb3dd0, hook_on_execute, orig_on_execute) &&
-        install_task_hook() &&
+        profiling::install_tick(base, hook_on_execute, orig_on_execute) &&
+        profiling::install_task(base, hook_task_exec, orig_task_exec) &&
         hook_fn(0x147bcd0, hook_yield_dtor, orig_yield_dtor);
     if (!core_hooks) return false;
     if (!install_ui_hooks(base, active_mode)) return false;

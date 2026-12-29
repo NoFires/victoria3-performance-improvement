@@ -8,8 +8,10 @@ import re
 
 if __package__:
     from . import formation_compare
+    from .benchmark_threads import expected_workers
 else:
     import formation_compare
+    from benchmark_threads import expected_workers
 
 DLLS = ('V3Performance.dll', 'V3Memory.dll', 'V3Scheduler.dll', 'V3TaskQueue.dll')
 
@@ -426,13 +428,8 @@ def endpoint(folder, role):
             info['workers'] = workers.get('observed')
     if not info['workers']:
         info['issues'].append('missing_workers')
-    elif meta.get('cpus'):
-        cpus = max(4, meta['cpus'])
-        basis = min(cpus, meta.get('taskthreads') or cpus - 1)
-        normal = min(64, cpus, max(4, (4 * basis + 4) // 5))
-        below = min(64, cpus, max(4, 2 * basis // 5))
-        if info['workers'] != dict(normal=normal, below_normal=below):
-            info['issues'].append('worker_mismatch')
+    elif meta.get('cpus') and info['workers'] != expected_workers(meta['cpus'], meta.get('taskthreads')):
+        info['issues'].append('worker_mismatch')
     ticks, times = timeline(folder, meta, role, info)
     raw = read(folder / 'diagnostics.log')
     parts = [s for s in raw.split('===== V3Performance ') if f"\npid={meta['pid']}\n" in s]

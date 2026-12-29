@@ -100,22 +100,35 @@ class CustomRun(unittest.TestCase):
             def fake_collect(game, folder, history, *, timeout):
                 self.assertEqual(timeout, 900)
                 (folder / 'logs').mkdir()
+                (folder / 'logs/debug.log').write_text(
+                    '[12:00:00][gfx_dx11_master_context.cpp:149]: Selected adapter: private device\n'
+                    '[12:00:00][pdx_task.cpp:87]: Spawning 19 normal worker threads\n'
+                    '[12:00:00][pdx_task.cpp:88]: Spawning 9 below normal worker threads\n')
                 (folder / 'logs/error.1.log').write_text('early\n')
                 history.poll()
                 (folder / 'logs/error.log').write_text('late\n')
 
             local = root / 'workspace'
             with (patch.object(benchmark, 'LOCAL', local), patch('benchmark.check_game'),
+                  patch('benchmark_threads.native_cpu_count', return_value=24),
                   patch('benchmark.launch', side_effect=fake_launch), patch('benchmark.collect', side_effect=fake_collect),
                   patch('builtins.print')):
                 run = benchmark.replay('base', save=source, user_dir=user, game_dir=exe)
                 meta = json.loads((run / 'run.json').read_text())
                 self.assertFalse(meta['session_active'])
+                self.assertEqual(meta['worker_counts'], dict(normal=19, below_normal=9))
+                self.assertIsNone(meta['taskthreads_requested'])
+                self.assertIsNone(meta['taskthreads'])
+                self.assertEqual(meta['renderer'], 'DX11')
+                self.assertEqual(meta['scheduler_requested'], 'off')
+                self.assertIsNone(meta['vsync'])
                 self.assertEqual(meta['exit_code'], 0)
                 self.assertEqual(compare.read_errors(run, meta['error_log_sha256']), {'early': 1, 'late': 1})
                 self.assertEqual(meta['command'][:2], ['victoria3.exe', '-userdir=<isolated>'])
                 self.assertNotIn('private', json.dumps(meta))
                 self.assertTrue((local / 'custom-cache/shadercache').is_dir())
+                # The next mock launch may have the same Windows clock timestamp.
+                run.rename(local / 'completed')
                 with patch('benchmark.launch', side_effect=RuntimeError('interrupted')):
                     with self.assertRaisesRegex(RuntimeError, 'interrupted'):
                         benchmark.replay('base', save=source, user_dir=user, game_dir=exe)

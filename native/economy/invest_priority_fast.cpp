@@ -12,6 +12,10 @@
 #include "invest_priority_fast.hpp"
 #include "../population/cnpm_fast.hpp"
 #include "../scheduling/topology.hpp"
+#ifdef V3_PROFILE
+#include "../profiling/valuation.hpp"
+#include "../profiling/wave3.hpp"
+#endif
 
 namespace v3::invest_priority_fast {
 namespace {
@@ -85,6 +89,13 @@ std::atomic<unsigned> g_cached_budget{1};
 std::atomic<ULONGLONG> g_budget_refresh_at{0};
 
 #ifdef V3_PROFILE
+static_assert(kMaxHelpers == wave3::max_helpers && valuation::capacity == wave3::capacity);
+long long wave_clock() noexcept {
+    LARGE_INTEGER t{};
+    if (!QueryPerformanceCounter(&t)) wave3::trace.failed.store(true);
+    return t.QuadPart;
+}
+
 std::atomic<unsigned long long> g_calls{0};
 std::atomic<unsigned long long> g_par_calls{0};
 std::atomic<unsigned long long> g_par_states{0};
@@ -594,6 +605,9 @@ struct Job {
     std::atomic<std::int32_t> next_idx{0};
     std::atomic<unsigned> remaining{0};
     std::uint32_t generation = 0;
+#ifdef V3_PROFILE
+    wave3::Batch* sample = nullptr;
+#endif
 };
 
 class Wave3Pool {
@@ -617,7 +631,11 @@ public:
     void run_parallel(const PriorityCtx* ctx, const unsigned char* orig_cand,
                       unsigned char* country, const std::uint32_t* state_ids,
                       std::int32_t count, EvalSlot* slots,
-                      const cnpm_fast::TlsContext& tls_snap, unsigned total_workers) noexcept {
+                      const cnpm_fast::TlsContext& tls_snap, unsigned total_workers
+#ifdef V3_PROFILE
+                      , wave3::Batch* sample = nullptr
+#endif
+                      ) noexcept {
         for (std::int32_t i = 0; i < count; ++i) slots[i].computed = 0;
         const unsigned w = std::min(total_workers, num_helpers_ + 1u);
         if (w <= 1u || num_helpers_ == 0u) {
@@ -627,7 +645,16 @@ public:
             return;
         }
 
+#ifdef V3_PROFILE
+        if (sample) {
+            sample->states = static_cast<unsigned>(count);
+            sample->candidate = valuation::capture_candidate();
+        }
+#endif
         AcquireSRWLockExclusive(&lock_);
+#ifdef V3_PROFILE
+        job_.sample = sample;
+#endif
         job_.ctx = ctx;
         job_.orig_cand = orig_cand;
         job_.country = country;
@@ -644,15 +671,25 @@ public:
 
         exec_loop(false);
 
+#ifdef V3_PROFILE
+        if (sample) sample->wait_begin = wave_clock();
+#endif
         AcquireSRWLockExclusive(&lock_);
         while (job_.remaining.load(std::memory_order_acquire) != 0u) {
             SleepConditionVariableSRW(&done_cv_, &lock_, INFINITE, 0);
         }
         ReleaseSRWLockExclusive(&lock_);
 
+#ifdef V3_PROFILE
+        if (sample) sample->wait_end = wave_clock();
+        job_.sample = nullptr;
+#endif
         // Retry any slot skipped by a helper whose game TLS block wasn't ready.
         for (std::int32_t i = 0; i < count; ++i) {
             if (slots[i].computed == 0u) {
+#ifdef V3_PROFILE
+                if (sample) ++sample->retries;
+#endif
                 eval_one_state(ctx, orig_cand, country, state_ids[i], slots[i]);
             }
         }
@@ -665,21 +702,37 @@ private:
         std::uint32_t generation = 0;
     };
 
+#ifdef V3_PROFILE
+    void exec_loop(bool bind_tls, unsigned tid = 0) noexcept {
+#else
     void exec_loop(bool bind_tls) noexcept {
+#endif
         unsigned char* const tls = bind_tls ? game_tls_block() : nullptr;
         if (bind_tls && (!tls || tls[cnpm_fast::tls_off_dyn_init] == 0u)) return;
         cnpm_fast::TlsBindGuard guard(tls, job_.tls_snap);
 
+#ifdef V3_PROFILE
+        auto* const sample = bind_tls ? job_.sample : nullptr;
+        valuation::HelperScope scope(sample != nullptr, sample ? sample->index : 0,
+                                     sample && sample->candidate, tid);
+        unsigned processed = 0;
+#endif
         const std::int32_t count = job_.count;
         for (;;) {
             const std::int32_t lo = job_.next_idx.fetch_add(kChunkStates, std::memory_order_relaxed);
             if (lo >= count) break;
             const std::int32_t hi = std::min(lo + kChunkStates, count);
+#ifdef V3_PROFILE
+            processed += static_cast<unsigned>(hi - lo);
+#endif
             for (std::int32_t i = lo; i < hi; ++i) {
                 eval_one_state(job_.ctx, job_.orig_cand, job_.country,
                                job_.state_ids[i], job_.slots[i]);
             }
         }
+#ifdef V3_PROFILE
+        if (sample) sample->helper[tid - 1] = processed;
+#endif
     }
 
     static DWORD WINAPI worker_entry(LPVOID param) noexcept {
@@ -696,7 +749,11 @@ private:
             ReleaseSRWLockExclusive(&self->lock_);
 
             if (assigned) {
+#ifdef V3_PROFILE
+                self->exec_loop(true, arg->tid);
+#else
                 self->exec_loop(true);
+#endif
                 if (self->job_.remaining.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
                     AcquireSRWLockExclusive(&self->lock_);
                     WakeAllConditionVariable(&self->done_cv_);
@@ -721,6 +778,9 @@ Wave3Pool* pool() noexcept {
 }
 
 void WINAPI on_166b2d0(PriorityCtx* ctx, unsigned char* country) {
+#ifdef V3_PROFILE
+    const wave3::Call call;
+#endif
     const auto ret_rva = static_cast<std::uintptr_t>(
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) - g_image_base);
     const bool valid_caller = (ret_rva == kRvaRetA || ret_rva == kRvaRetB);
@@ -807,17 +867,34 @@ void WINAPI on_166b2d0(PriorityCtx* ctx, unsigned char* country) {
     }
     g_par_calls.fetch_add(1u, std::memory_order_relaxed);
     g_par_states.fetch_add(static_cast<unsigned long long>(state_count), std::memory_order_relaxed);
-#endif
 
+    wave3::Batch sample{};
+    sample.index = call.index;
+    const bool observe = call.index < wave3::capacity;
+    if (observe) sample.start = wave_clock();
+    p->run_parallel(ctx, ctx->cand, country, state_ids, state_count, g_par_slots, tls_snap, budget,
+                    observe ? &sample : nullptr);
+    if (sample.states) sample.commit = wave_clock();
+#else
     p->run_parallel(ctx, ctx->cand, country, state_ids, state_count, g_par_slots, tls_snap, budget);
-#ifdef V3_PROFILE
-    record_batch_branch_stats(g_par_slots, state_count);
 #endif
     for (std::int32_t i = 0; i < state_count; ++i) {
         if (g_par_slots[i].ready != 0u) {
+#ifdef V3_PROFILE
+            ++sample.committed;
+#endif
             commit_one_state(ctx, country, g_par_slots[i]);
         }
     }
+#ifdef V3_PROFILE
+    if (sample.states) {
+        sample.finish = wave_clock();
+        if (!wave3::trace.rows[call.index].add(sample)) wave3::trace.failed.store(true);
+    }
+    // The branch census scans every slot, even when none were committed.
+    // Keep it outside both timings and inside the busy guard owning the slots.
+    record_batch_branch_stats(g_par_slots, state_count);
+#endif
 }
 
 bool verify_signatures(const unsigned char* base) noexcept {
@@ -943,6 +1020,9 @@ bool prepare(unsigned char* base, bool enable) {
     }
 
     g_enabled = true;
+#ifdef V3_PROFILE
+    wave3::hooked.store(true);
+#endif
     return true;
 }
 

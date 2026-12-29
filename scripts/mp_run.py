@@ -16,6 +16,10 @@ if __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import v3
 from benchmark import mod_digest
+from benchmark_config import DISPLAY_MODES, FPS_CAPS
+from benchmark_install import diagnostic_build
+from benchmark_threads import (native_cpu_count, parse_cpu_sets_hybrid_taskthreads, parse_taskthreads, query_cpu_sets_raw,
+                               recommended_hybrid_taskthreads, resolve_hybrid_taskthreads, worker_counts)
 if __package__:
     from .mp_compare import DLLS, region_counters, valid_pop_trace, valid_witness
 else:
@@ -30,89 +34,6 @@ FULL = v3.TASK_MODE | THREE
 QUICK = (FULL ^ 4) | (1 << 14)
 MODES = (0, RESET, RESET | PACE, JOIN, THREE, THREE | (1 << 60), QUEUE_RESET, QUEUE_RESET | PACE,
          QUEUE_RESET | THREE, v3.TASK_MODE | RESET, FULL, QUICK)
-WORKERS = re.compile(rb'(?m)^\[\d\d:\d\d:\d\d\]\[[\w.]+:\d+\]: Spawning (\d+) (normal|below normal) worker threads\r?$')
-
-
-def recommended_hybrid_taskthreads(phys_p, phys_e):
-    """Match native/scheduling/topology.hpp hybrid P+E core sizing (0 = keep default)."""
-    if phys_p < 4 or phys_e < 4:
-        return 0
-    return min(phys_p + phys_e - 1, ((phys_p + phys_e // 2) * 5 - 1) // 4)
-
-
-def parse_cpu_sets_hybrid_taskthreads(raw):
-    """Parse SYSTEM_CPU_SET_INFORMATION bytes into a hybrid P+E taskthreads recommendation."""
-    if not raw:
-        return None
-    cores = {}
-    offset = 0
-    while offset + 8 <= len(raw):
-        rec_size = int.from_bytes(raw[offset:offset + 4], 'little')
-        rec_type = int.from_bytes(raw[offset + 4:offset + 8], 'little')
-        if rec_size < 8 or offset + rec_size > len(raw):
-            return None
-        if rec_type == 0 and rec_size >= 20:
-            group = int.from_bytes(raw[offset + 12:offset + 14], 'little')
-            core_idx = raw[offset + 15]
-            eff = raw[offset + 18]
-            flags = raw[offset + 19]
-            # Do not exclude Parked (flags & 0x1): Win11 parks idle cores dynamically and wakes them under load.
-            allocated = bool(flags & 0x2)
-            allocated_to_me = bool(flags & 0x4)
-            if not allocated or allocated_to_me:
-                key = (group, core_idx)
-                prev = cores.get(key)
-                if prev is None or eff > prev:
-                    cores[key] = eff
-        offset += rec_size
-    if len(set(cores.values())) < 2:
-        return None
-    top = max(cores.values())
-    phys_p = sum(1 for eff in cores.values() if eff == top)
-    phys_e = sum(1 for eff in cores.values() if eff < top)
-    rec = recommended_hybrid_taskthreads(phys_p, phys_e)
-    return rec or None
-
-
-def query_cpu_sets_raw():
-    """Query SYSTEM_CPU_SET_INFORMATION bytes for the current process on Windows."""
-    if os.name != 'nt':
-        return None
-    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
-    get_cpu_sets = getattr(k32, 'GetSystemCpuSetInformation', None)
-    if get_cpu_sets is None:
-        return None
-    k32.GetCurrentProcess.argtypes = []
-    k32.GetCurrentProcess.restype = wintypes.HANDLE
-    get_cpu_sets.argtypes = [ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG),
-                             wintypes.HANDLE, wintypes.ULONG]
-    get_cpu_sets.restype = wintypes.BOOL
-    proc = k32.GetCurrentProcess()
-    size = wintypes.ULONG(0)
-    get_cpu_sets(None, 0, ctypes.byref(size), proc, 0)
-    if not size.value:
-        return None
-    buf = ctypes.create_string_buffer(size.value)
-    if not get_cpu_sets(buf, size.value, ctypes.byref(size), proc, 0):
-        return None
-    return buf.raw[:size.value]
-
-
-def resolve_hybrid_taskthreads():
-    """Return recommended worker count on hybrid P+E CPUs, or None to keep game default."""
-    return parse_cpu_sets_hybrid_taskthreads(query_cpu_sets_raw())
-
-
-def parse_taskthreads(raw):
-    if raw == 'auto':
-        return 'auto'
-    try:
-        val = int(raw)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError('expected "auto" or integer >= 4') from exc
-    if not 4 <= val <= 2147483647:
-        raise argparse.ArgumentTypeError('explicit taskthreads must be at least 4')
-    return val
 
 
 def parse(argv=None):
@@ -136,7 +57,7 @@ def parse(argv=None):
                        help='Set Graphics.vsync=true in pdx_settings.json')
     vsync.add_argument('--no-vsync', dest='vsync', action='store_const', const=False,
                        help='Set Graphics.vsync=false in pdx_settings.json')
-    p.add_argument('--fps-cap', choices=('off', '30', '60', '90', '120', '144', '165'),
+    p.add_argument('--fps-cap', choices=FPS_CAPS,
                    help='Set verified Graphics.setting_framerate_cap enum in pdx_settings.json')
     p.add_argument('--scheduler', action='store_true', help='Enable the experimental ideal-core hints')
     p.add_argument('--mp-unlock', choices=('32', '64', '96'), help='32 ships, 64 host combat rebuild, 96 both in VC or FULL mode')
@@ -148,7 +69,7 @@ def parse(argv=None):
     cache = p.add_mutually_exclusive_group()
     cache.add_argument('--shadercache', type=Path, help='Shared shadercache directory to junction into userdir')
     cache.add_argument('--no-shared-shadercache', action='store_true', help='Disable shared shadercache junction')
-    p.add_argument('--display-mode', choices=('borderless_fullscreen', 'windowed', 'fullscreen'),
+    p.add_argument('--display-mode', choices=DISPLAY_MODES,
                    default='borderless_fullscreen',
                    help='Display mode written to pdx_settings.json (default borderless_fullscreen)')
     p.add_argument('--start', action='store_true', help='Actually launch and wait for natural exit (Windows, pywin32)')
@@ -318,7 +239,7 @@ def prepare(a, run):
         graphics['setting_framerate_cap'] = a.fps_cap
     save_json(run / 'pdx_settings.json', {'game': {'autosave': 'never', 'save_on_exit': False},
                                          'Graphics': graphics})
-    meta = dict(role=a.role, mode=a.mode, test_scheduler=int(a.scheduler), taskthreads=a.taskthreads, cpus=os.cpu_count(),
+    meta = dict(role=a.role, mode=a.mode, test_scheduler=int(a.scheduler), taskthreads=a.taskthreads, cpus=native_cpu_count(),
                 vsync=a.vsync, fps_cap=a.fps_cap,
                 formation_trace=a.formation_trace, region_order=int(a.region_order), pop_object_trace=a.pop_object_trace,
                 new_game=a.new_game, mp_unlock=a.mp_unlock, check_resync=a.check_resync, pop_witness=a.pop_witness,
@@ -340,17 +261,6 @@ def region_order_evidence(raw, meta):
 def has_batch_order(task):
     return (b'[diag_formation] enabled=' in task and b'[diag_region_order] enabled=' in task and
             b'failed=%u ticks=%u batches=%u blocked=%u busy=%u' in task)
-
-
-def worker_counts(logs):
-    found = {}
-    for path in logs.glob('debug*.log'):
-        if re.fullmatch(r'debug(?:\.\d+)?\.log', path.name):
-            with path.open('rb') as f:
-                for n, label in WORKERS.findall(f.read(65536)):
-                    if found.setdefault(label.decode().replace(' ', '_'), int(n)) != int(n):
-                        return None
-    return found if len(found) == 2 else None
 
 
 # Read-only Restart Manager resource checks restricted to this installation of the mod.
@@ -384,23 +294,14 @@ def in_use(paths, pid):
         rm.RmEndSession(session)
 
 
-def start(a, run):
-    import pywintypes
-    import win32con
-    import win32event
-    import win32process
-    import win32service
-
-    a.exe = a.exe.resolve(strict=True)
-    v3.check_game(a.exe)
+def check_modules(a):
     mod = a.exe.parent / 'V3Performance'
     if (mod / '.launch_armed').exists():
         raise ValueError('Unconsumed launch token, no test started')
     paths = [a.exe.parent / 'version.dll', *(mod / name for name in DLLS)]
     if not all(p.is_file() for p in paths):
         raise ValueError('Expected a complete five-DLL installation, including proxy-only runs')
-    if a.mode and b'mp_snapshot' not in paths[1].read_bytes():
-        raise ValueError('A matching TaskTiming installation with MP snapshots is required')
+    diagnostic_build(a.exe, require_snapshot=bool(a.mode))
     if a.region_order or a.pop_object_trace:
         task = (mod / 'V3TaskQueue.dll').read_bytes()
         if a.region_order and not has_batch_order(task):
@@ -411,6 +312,20 @@ def start(a, run):
                 (a.pop_object_trace and a.pop_object_trace.count(',')==3)):
             if '%04u-%04u.bin'.encode('utf-16le') not in task:
                 raise ValueError('TaskTiming with three-block population diagnostics required')
+    return paths
+
+
+def start(a, run):
+    import pywintypes
+    import win32con
+    import win32event
+    import win32process
+    import win32service
+
+    a.exe = a.exe.resolve(strict=True)
+    v3.check_game(a.exe)
+    mod = a.exe.parent / 'V3Performance'
+    paths = check_modules(a)
     meta = prepare(a, run)
     meta['active'] = int(bool(a.mode))
     meta['modules'] = {p.name: v3.digest(p) for p in paths if p.is_file()}

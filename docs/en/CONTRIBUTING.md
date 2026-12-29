@@ -34,7 +34,7 @@ Use Windows x64, PowerShell, MSYS2 UCRT64 with GCC 13+ (C++20) and Python 3.11+ 
 
 Run commands from the repository root. `python -B -m unittest` discovers `tests/test_*.py`. To run one module, use a command such as `python -B -m unittest tests.test_mp`. The deployment test uses temporary files. Run `tests/bootstrap.py` separately after each build because it checks the compiled files.
 
-**Fresh installation or reinstall.** Both builds write to `dist`. Build the profiling version first and production last. Stop if a step fails.
+**Fresh installation or reinstall.** Both builds write to `dist`. Build the [unified profiling version](BENCHMARKING.md#diagnose-slow-ticks-and-autonomous-investment) first and production last. Stop if a step fails.
 
 ```powershell
 $gameDir = '<Victoria 3>\binaries'  # Replace with the actual path

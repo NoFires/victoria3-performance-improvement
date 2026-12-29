@@ -33,6 +33,11 @@ $traceFlags = @()
 $traceSource = @()
 if ($TaskTiming) {
     $traceFlags = @('-DV3_PROFILE')
+    foreach ($unit in 'weekly_trace', 'valuation', 'wave3') {
+        Build-Target "native/profiling/${unit}_test.cpp" @traceFlags -o ".local/${unit}_test.exe"
+        & ".local/${unit}_test.exe"
+        if ($LASTEXITCODE -ne 0) { throw "$unit test failed" }
+    }
     Build-Target native/profiling/predictions_test.cpp -o .local/predictions_test.exe
     & .local\predictions_test.exe
     if ($LASTEXITCODE -ne 0) { throw "Prediction test failed" }
@@ -60,7 +65,8 @@ if ($TaskTiming) {
     } finally {
         $env:V3PERF_FORMATION_TRACE = $originalTrace
     }
-    $traceSource = @('native/profiling/tasks.cpp', 'native/profiling/handoffs.cpp',
+    $traceSource = @('native/profiling/weekly.cpp', 'native/profiling/valuation.cpp',
+                     'native/profiling/tasks.cpp', 'native/profiling/handoffs.cpp',
                      'native/profiling/dispatch.cpp', 'native/profiling/search.cpp',
                      'native/profiling/calls.cpp', 'native/profiling/stages.cpp',
                      'native/profiling/ai.cpp', 'native/profiling/opt_probe.cpp',

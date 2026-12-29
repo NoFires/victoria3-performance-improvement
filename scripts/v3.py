@@ -42,7 +42,15 @@ def check_game(exe):
         raise RuntimeError('已有 V3 进程，未启动或修改任何游戏。')
 
 
-def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False):
+def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, week_window=None):
+    if week_window is not None:
+        if not (tuned and test_args and trace):
+            raise ValueError('周任务计时仅支持带追踪的优化组回放')
+        # The last guard frame can advance the native clock to end + 12.
+        if (not isinstance(week_window, tuple) or len(week_window) != 2 or
+                not all(type(h) is int and 0 < h <= (1 << 31) - 1 - 12 and h % 24 == 0 for h in week_window) or
+                week_window[1] - week_window[0] not in (60 * 24, 120 * 24)):
+            raise ValueError('周任务计时需要完整的逻辑小时窗口')
     check_game(exe)
     cmd = [str(exe), *test_args]
     env = os.environ.copy()
@@ -66,6 +74,9 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False):
         env['TMP'] = env['TEMP'] = str(LOCAL)
         if tuned and trace:
             env['V3PERF_TEST_TRACE'] = str(trace)
+            if week_window is not None:
+                # Keep the default mask. Legacy experiment bits can claim the same hooks.
+                env['V3PERF_WEEK_WINDOW'] = ','.join(map(str, week_window))
         if not visible:
             info.dwFlags = subprocess.STARTF_USESHOWWINDOW
             info.wShowWindow = 0

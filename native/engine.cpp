@@ -10,7 +10,7 @@
 #include <cwchar>
 #include <string>
 #ifdef V3_PROFILE
-extern "C" __declspec(dllimport) void WINAPI V3FlushProfile(const wchar_t*);
+extern "C" __declspec(dllimport) void WINAPI V3FlushDiagnostics(const wchar_t*, uint64_t);
 #endif
 
 extern "C" __declspec(dllimport) unsigned WINAPI V3ScheduleSample();
@@ -123,9 +123,6 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
         wchar_t opt[2]{};
         run_scheduler = GetEnvironmentVariableW(L"V3PERF_TEST_SCHEDULER", opt, 2) == 1 && opt[0] == L'1';
     }
-#ifdef V3_PROFILE
-    const auto profile = std::wstring(trace) + L".timings";
-#endif
     bool logged_session = false;
     bool logged_mem_warn = false;
     bool logged_zero_cores = false;
@@ -222,8 +219,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
 #ifdef V3_PROFILE
             if ((mode & v3::feature::mp_resync_guard) && sample_tick % 60u == 0u)
                 v3::diag::runtime::log_diag_snapshot("mp_snapshot", FALSE);
-            if (mode & (v3::feature::timing | v3::feature::opt_probe | v3::feature::wall_profile))
-                V3FlushProfile(profile.c_str());
+            V3FlushDiagnostics(trace, mode);
 #endif
             int values[3]{};
             const BOOL ready = V3MemorySnapshot(values);

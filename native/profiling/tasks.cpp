@@ -2,12 +2,19 @@
 // remainders for each task before aggregating its built-in timing table.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <MinHook.h>
+#include "timing_hooks.hpp"
+#include "task_trace.hpp"
+#include "../scheduling/features.hpp"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include "../diag/seed_trace.hpp"
+
+namespace v3::weekly {
+bool active() noexcept;
+void flush(const wchar_t*);
+}
 
 bool prepare_handoffs(unsigned char*, unsigned);
 void flush_handoffs(const wchar_t*);
@@ -25,8 +32,7 @@ using Execute = void (WINAPI*)(void*, const unsigned char*);
 Execute execute;
 uintptr_t image;
 struct Row {
-    long long begin, end;
-    uintptr_t key;
+    v3::profiling::TaskSpan span;
     unsigned sequence;
 };
 constexpr unsigned capacity = 8192;
@@ -52,22 +58,16 @@ void WINAPI timed(void* logic, const unsigned char* task) {
     ++sequence;
     const unsigned pos = head.load(std::memory_order_relaxed);
     if (pos - tail.load(std::memory_order_acquire) == capacity) return;
-    data[pos % capacity] = {a.QuadPart, b.QuadPart, key - image, sequence};
+    data[pos % capacity] = {{a.QuadPart, b.QuadPart, key - image}, sequence};
     head.store(pos + 1, std::memory_order_release);
 }
 } // namespace
 
 bool prepare_profile(unsigned char* base, unsigned mode) {
-    const unsigned char signature[] = {0x40,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55,
-        0x41,0x56,0x41,0x57,0x48,0x8d,0xac,0x24,0xe8,0xfc,0xff,0xff,0x48,0x81,0xec};
-    const unsigned char site[] = {0x49,0x8b,0xd7,0x49,0x8b,0xcd,0xe8,0x93,0x93,0xff,0xff};
     image = reinterpret_cast<uintptr_t>(base);
-    return prepare_handoffs(base, mode) && prepare_dispatch(base, mode) &&
-           prepare_calls(base, mode) &&
-           !std::memcmp(base + 0x1480100, signature, sizeof(signature)) &&
-           !std::memcmp(base + 0x1486d62, site, sizeof(site)) &&
-           MH_CreateHook(base + 0x1480100, reinterpret_cast<void*>(timed),
-                         reinterpret_cast<void**>(&execute)) == MH_OK;
+    return v3::profiling::task_signature(base) &&
+           prepare_handoffs(base, mode) && prepare_dispatch(base, mode) &&
+           prepare_calls(base, mode) && v3::profiling::install_task(base, timed, execute);
 }
 
 // Only the controller touches disk. A sequence gap invalidates a timing report.
@@ -88,9 +88,18 @@ extern "C" __declspec(dllexport) void WINAPI V3FlushProfile(const wchar_t* path)
     QueryPerformanceFrequency(&frequency);
     while (pos != limit) {
         const auto& row = data[pos++ % capacity];
-        std::fprintf(f, "%u,%llx,%lld,%lld,%lld\n", row.sequence, row.key,
-                     row.begin, row.end, frequency.QuadPart);
+        row.span.write(f, row.sequence, frequency.QuadPart);
     }
     std::fclose(f);
     tail.store(pos, std::memory_order_release);
+}
+
+// Keep the existing continuous profiler ABI and file formats for explicit
+// experiments. A single-player window owns its own complete, bounded trace.
+extern "C" __declspec(dllexport) void WINAPI V3FlushDiagnostics(const wchar_t* path, uint64_t mode) {
+    if (v3::weekly::active()) {
+        v3::weekly::flush(path);
+    } else if (mode & (v3::feature::timing | v3::feature::opt_probe | v3::feature::wall_profile)) {
+        V3FlushProfile((std::wstring(path) + L".timings").c_str());
+    }
 }
