@@ -1,15 +1,19 @@
 # Engine Performance Optimization
 
-**See your favorite campaign through to 1936.**
+This patch cuts weekly stalls by speeding up construction, investment, trade and population calculations.
 
-In 1836, a month flies by at Speed 5. A few decades later, you're staring at the same date while the world settles its accounts for the week.
+## How it works
 
-This patch cuts weekly stalls by speeding up construction, investment, trade and population calculations. **Keep playing your current save in single-player or multiplayer**, with the same rules and visual detail.
+The patch helps the engine share work across CPU cores and avoid repeating calculations while keeping the original simulation rules.
 
-[Download the latest patch](https://github.com/NoFires/victoria3-performance-improvement/releases/latest) · Victoria 3 1.15.3 · Steam · 64-bit Windows
-**Manual installation required. Subscribing alone won't activate the patch.**
+- **Parallel processing.** The engine breaks long construction queues and market updates across states into smaller jobs. Cores that finish early can pick up more work.
+- **Memory reuse and caching.** During a trade update, the engine reuses treaty and goods cost lookups and avoids copying entire tables of goods when simulating trades.
+- **Markets and pops.** The engine reuses earlier calculations for goods that haven't changed, processes migration in batches and speeds up employment updates.
+- **Weekly updates.** An index lets the engine look up project counts without scanning entire construction queues. Multiple cores calculate investment priorities in parallel, then the game processes the results in the original order.
+- **Rendering at Speed 5.** While you're idle, the game draws fewer frames and skips redundant interface updates, leaving more CPU time for the simulation.
+- **Multiplayer.** Threads spend less time waiting on each other during sync checks. This speeds up the checks that run every three in-game days and helps the engine write save data faster. The patch also fixes a multicore issue that could put players out of sync.
 
-## How much time can you save?
+## How much faster is the game?
 
 **Five saves, 120 days each at Speed 5.** In single-player, v0.5.0 reached **1.43× to 4.97×** the unpatched speed. Each line shows elapsed time on the same PC, before and after installing the patch.
 
@@ -23,22 +27,16 @@ The 1894 and 1902 saves both used [Naval Treaty Expanded](https://steamcommunity
 
 **How long does a weekly update take?** In the 2009 save, days with a weekly update took **1.76 seconds on average, down from 14.10**. The slowest took 2.60 seconds, down from 109.96.
 
-**In a two-player game** using the same 1878 save, the laptop client averaged **2.85×** its unpatched speed and the desktop host averaged **1.96×**. The unpatched average covers an earlier run of 50.25 game days. The patched average covers about 20 minutes.
+**Multiplayer.** Both computers ran the same 1878 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) save with v0.5.0.
+
+- **Intel Core i7-12700H (laptop)**　**2.85×** its unpatched speed
+- **AMD Ryzen 7 9700X (desktop)**　**1.96×** its unpatched speed
+
+The unpatched average covers an earlier run of 50.25 game days. The patched average covers about 20 minutes.
 
 **Other single-player tests.** In a 60-day run on the 1878 save, v0.5.0 cut the time from 2 minutes 37 seconds to 51 seconds (**3.06×**). In an unmodded 1836 campaign, eight years took 314.30 seconds with v0.4.3, down from 458.64 (**1.46×**).
 
 Results vary with your hardware, save and mods. [See the full benchmarks and test conditions](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/en/RESULTS.md)
-
-## ⚙️ How does the patch work?
-
-The patch helps the engine share work across CPU cores and avoid repeating calculations while keeping the original simulation rules.
-
-- **Parallel processing.** The engine breaks long construction queues and market updates across states into smaller jobs. Cores that finish early can pick up more work.
-- **Memory reuse and caching.** During a trade update, the engine reuses treaty and goods cost lookups and avoids copying entire tables of goods when simulating trades.
-- **Markets and pops.** The engine reuses earlier calculations for goods that haven't changed, processes migration in batches and speeds up employment updates.
-- **Weekly updates.** An index lets the engine look up project counts without scanning entire construction queues. Multiple cores calculate investment priorities in parallel, then the game processes the results in the original order.
-- **Rendering at Speed 5.** While you're idle, the game draws fewer frames and skips redundant interface updates, leaving more CPU time for the simulation.
-- **Multiplayer.** Threads spend less time waiting on each other during sync checks. This speeds up the checks that run every three in-game days and helps the engine write save data faster. The patch also fixes a multicore issue that could put players out of sync.
 
 ## How to install
 
@@ -46,6 +44,8 @@ The patch helps the engine share work across CPU cores and avoid repeating calcu
 2. Close the game and launcher. In your Steam Library, right-click Victoria 3, choose Manage → Browse local files and open `binaries`.
 3. **Already have version.dll or an older patch?** Check the [installation and upgrade guide](https://github.com/NoFires/victoria3-performance-improvement/blob/main/README.en.md#installation) before replacing or renaming anything. For a clean install, extract `version.dll` and the entire `V3Performance` folder into `binaries`.
 4. Keep Steam running and start the game through `binaries\V3Performance\Play.exe` each time you play.
+
+[Download the latest patch](https://github.com/NoFires/victoria3-performance-improvement/releases/latest) · [Check activation and troubleshoot](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/en/TROUBLESHOOTING.md) · [Report an issue](https://github.com/NoFires/victoria3-performance-improvement/issues)
 
 ## Before you play
 
@@ -55,4 +55,9 @@ The patch helps the engine share work across CPU cores and avoid repeating calcu
 
 **How do I uninstall it?** Close the game and launcher. Remove only the six files from the ZIP. If you renamed a third-party DLL, follow the guide to restore it. Unsubscribing leaves the patch installed.
 
-[Download the latest patch](https://github.com/NoFires/victoria3-performance-improvement/releases/latest) · [Check activation and troubleshoot](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/en/TROUBLESHOOTING.md) · [Report an issue](https://github.com/NoFires/victoria3-performance-improvement/issues)
+## Compatibility and download
+
+**Keep playing your current save in single-player or multiplayer**, with the same rules and visual detail.
+
+[Download the latest patch](https://github.com/NoFires/victoria3-performance-improvement/releases/latest) · Victoria 3 1.15.3 · Steam · 64-bit Windows
+**Manual installation required. Subscribing alone won't activate the patch.**
