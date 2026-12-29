@@ -27,7 +27,7 @@ def _metrics(row, qpf):
     # averages or counts here, never subtract the sum from mode 2 wall time.
     count = row['estimates']
     elapsed = row['estimate_ticks'] / qpf
-    row['estimate_ms'] = elapsed * 1000
+    row['estimate_ms'] = elapsed * 1000 if count else None
     row['us_per_estimate'] = elapsed * 1_000_000 / count if count else None
 
 
@@ -51,10 +51,11 @@ def _work_valid(evals, kind1, estimates, ticks):
             and (kind1 or not estimates) and bool(estimates) == bool(ticks))
 
 
-def _check_wave3(wave, row, enabled, i, frame_ticks):
+def _check_wave3(wave, row, enabled, i, frame_ticks, mode_ticks):
     parallel = wave['parallel_calls']
     states = wave['states']
     helpers = wave['helpers']
+    lanes = min(helpers, 6)
     helper_states = wave['helper_states']
     if ((not enabled and any(wave.values()))
             or not parallel <= wave['calls'] < 2**32
@@ -65,7 +66,8 @@ def _check_wave3(wave, row, enabled, i, frame_ticks):
             or max(parallel, wave['wait_ticks']) > wave['parallel_ticks']
             or (not parallel and (wave['parallel_ticks'] or wave['commit_ticks']))
             or (not helper_states and wave['helper_evals'])
-            or wave['helper_estimate_ticks'] > min(helpers, 6) * wave['parallel_ticks']
+            or wave['helper_estimate_ticks'] > min(lanes, wave['helper_estimates']) * wave['parallel_ticks']
+            or wave['attributed_estimate_ticks'] > min(lanes, wave['attributed_estimates']) * mode_ticks
             # The single Wave 3 busy guard serializes batches even across callers.
             or wave['parallel_ticks'] + wave['commit_ticks'] > frame_ticks):
         raise ValueError(f'Inconsistent Wave 3 work at tick {i}')
@@ -111,18 +113,22 @@ def read_valuations(path, *, trace, pid, start, end, wave3=None):
                     or (not passes and candidates) or (not workers and (candidates or evals))):
                 raise ValueError(f'Inconsistent valuation counters at tick {i}')
             row = dict(zip(COUNTERS, values[:len(COUNTERS)], strict=True))
+            mode_ticks = round(seconds * qpf)
             if wave3 is not None:
                 wave = dict(zip(WAVE3_COUNTERS, extra, strict=True))
-                _check_wave3(wave, row, wave3 == 'on', i, round(frame['execution'] * qpf))
+                _check_wave3(wave, row, wave3 == 'on', i, round(frame['execution'] * qpf), mode_ticks)
+                # Attributed helpers contribute to the totals but not to workers.
+                estimates -= wave['attributed_estimates']
+                ticks -= wave['attributed_estimate_ticks']
                 _wave3_metrics(wave, wave3 == 'on', qpf)
                 row['wave3'] = wave
+            if ticks > min(workers, estimates) * mode_ticks:
+                raise ValueError(f'Investment estimates exceed mode 2 worker time at tick {i}')
             row['mode2_ms'] = seconds * 1000
             _metrics(row, qpf)
             rows.append(row)
 
     totals = {key: sum(r[key] for r in rows) for key in COUNTERS if key not in ('hour', 'workers')}
-    if not totals['estimates']:
-        raise ValueError('No investment estimates in window')
     totals['mode2_ms'] = sum(r['mode2_ms'] for r in rows)
     totals['worker_samples'] = sum(r['workers'] for r in rows)
     totals['max_workers'] = max(r['workers'] for r in rows)

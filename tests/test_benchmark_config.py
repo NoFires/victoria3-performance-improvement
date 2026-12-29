@@ -60,7 +60,9 @@ class BenchmarkConfigTests(unittest.TestCase):
         history = BenchmarkHistory(self.folder)
         history.poll()
         history.poll()
-        active.unlink()
+        active.rename(logs / 'debug.1.log')
+        history.poll()
+        (logs / 'debug.1.log').unlink()
         (logs / 'debug.4.log').unlink()
         active.write_text('Quit: Quit from inside game\n')
         history.seal_startup(self.meta)
@@ -88,6 +90,36 @@ class BenchmarkConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'startup log history'):
             compare.inspect_run(self.folder, self.meta)
 
+    def test_startup_tail_cannot_disappear_between_polls(self):
+        logs = self.folder / 'logs'
+        active, closed = logs / 'debug.log', logs / 'debug.1.log'
+        prefix = active.read_bytes()
+        for tail, error in (
+                (b'[12:00:15][dlc.cpp:12]: Could not find item in store backend.\n', 'DLC store'),
+                (b'[12:00:15][pdx_task.cpp:87]: Spawning 8 normal worker threads\n', 'onflicting')):
+            for mode in ('retained', 'archived', 'lost'):
+                with self.subTest(tail=tail, mode=mode):
+                    closed.unlink(missing_ok=True)
+                    for path in (self.folder / 'debug-startup').glob('*.log'):
+                        path.unlink()
+                    active.write_bytes(prefix)
+                    history = BenchmarkHistory(self.folder)
+                    history.poll()
+                    active.write_bytes(prefix + tail)
+                    active.rename(closed)
+                    active.write_text('Quit: Quit from inside game\n')
+                    if mode == 'archived':
+                        history.poll()
+                    if mode != 'retained':
+                        closed.unlink()
+                    if mode == 'lost':
+                        with self.assertRaisesRegex(ValueError, 'Incomplete startup'):
+                            history.seal_startup(self.meta)
+                    else:
+                        history.seal_startup(self.meta)
+                        with self.assertRaisesRegex(ValueError, error):
+                            compare.inspect_run(self.folder, self.meta)
+
     def test_renamed_or_extended_startup_is_read_once(self):
         logs = self.folder / 'logs'
         history = BenchmarkHistory(self.folder)
@@ -97,6 +129,19 @@ class BenchmarkConfigTests(unittest.TestCase):
         active.rename(logs / 'debug.1.log')
         history.seal_startup(self.meta)
         self.assertEqual(self.meta['startup_log_sha256'], [])
+        compare.inspect_run(self.folder, self.meta)
+
+    def test_unreadable_rotation_must_be_retried_or_retained(self):
+        closed = self.folder / 'logs/debug.4.log'
+        missed, retried = BenchmarkHistory(self.folder), BenchmarkHistory(self.folder)
+        with patch('benchmark_startup._read_segment', side_effect=PermissionError):
+            missed.poll()
+            retried.poll()
+        retried.poll()
+        closed.unlink()
+        with self.assertRaisesRegex(ValueError, 'Incomplete startup'):
+            missed.seal_startup(self.meta)
+        retried.seal_startup(self.meta)
         compare.inspect_run(self.folder, self.meta)
 
     def test_active_reads_stop_after_startup_but_rotation_refreshes_the_segment(self):

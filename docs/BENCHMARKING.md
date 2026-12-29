@@ -30,7 +30,7 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 比较两轮 `run.json` 和对应报告中的 `cpus`、`worker_counts`。前者取 Windows `GetNativeSystemInfo` 的逻辑处理器数，后者取启动日志中普通和较低优先级线程池的两条 `Spawning` 记录。例如，Windows 报告 16 个逻辑处理器时，默认应为 12 和 6 个线程。即使 Python 的 CPU 计数被覆盖为 8，仍按 16 核验。日志缺项、冲突或偏离预期均使本轮无效。
 
-采集器在回放期间保留启动证据。若日志轮转已淘汰对应内容，归档中的 `debug-startup/` 会保留片段，`run.json` 的 `startup_log_sha256` 按顺序记录摘要。离线复查将片段与现存 `debug.log` 和数字轮转日志（如 `debug.1.log`）一起核对线程、渲染后端、DLC 和 Mod。缺失、额外或被改写的片段均不接受。正常退出记录仍须出现在现存日志中。
+采集器只归档已轮转的完整启动日志。若已观察到的日志在读完前被淘汰，本轮作废，避免漏掉末尾的 DLC 错误或线程冲突。归档中的 `debug-startup/` 保留已淘汰的启动片段，`run.json` 的 `startup_log_sha256` 按顺序记录摘要。离线复查将片段与现存 `debug.log` 和数字轮转日志（如 `debug.1.log`）一起核对线程、渲染后端、DLC 和 Mod。缺失、额外或被改写的片段均不接受。正常退出记录仍须出现在现存日志中。
 
 游戏在创建线程池前先输出上述计数。v0.5.1 的 `multicore_boost` 可能随后调整两类线程的分配，保持 `normal + below_normal` 总数不变。另查同一进程的 `[multicore_boost]` 摘要中 `pool_hook`、`pool_late` 和 `pool_cfg`。例如 `pool_cfg=12,5->13,4` 表示计划将一个低优先级线程转入普通池，不能据此改写 `worker_counts` 或证明所有线程都已创建。
 
@@ -120,6 +120,7 @@ python -B scripts/weekly_tasks.py ".local/<run>" --offset 4 --details
 - 从计时首日算起，每七天一组，`--offset` 取 0 至 6。默认按**全天平均耗时**选出最慢的一组，再用该组的 **00 时**与其余六组的 00 时比较。`tasks[].extra_ms` 是两者的平均耗时差。跨轮核对时固定同一偏移，并检查其他时段，避免漏掉非午夜瓶颈。
 - `task_timing.tasks` 按单次峰值 `max_ms` 排序。结合次数 `calls` 和均值 `mean_ms` 判断是否为偶发峰值。`max_tick` 从窗口首个 Tick 的 0 开始，`max_sequence` 从原始时间线的 1 开始。时间线包含前后共三个边界帧，报告仅统计对齐后的窗口。明细和汇总按任务逐帧核对次数和原始计数差，越界、重叠、溢出、缺行均使本轮无效。
 - 自治投资的 `mode2_ms` 已包含在 `score_ms` 内。若 `score_calls` 与 `mode2_calls` 相同，原始累计计时也必须相同，写出和离线解析都会核对。`valuation.rows` 按相同的 Tick 顺序列出评分批次、候选、评估、估价和工作线程数。即使 `passes` 相同，`estimates` 也可能相差数倍。结合 `us_per_estimate` 区分工作量增加和单次变慢。`estimate_ms` 累计多个线程的耗时，可能超过推进线程的实际耗时，不能与之相加或相减。
+- 扣除已归属的助手耗时后，直接估价累计耗时不得超过模式 2 耗时乘以直接线程数和直接估价次数中的较小值。全窗无估价时仍保留任务统计，`estimate_ms` 和 `us_per_estimate` 为 `null`，该窗口不能用于估价性能对照。
 - 离线复查需要保留本机完整归档。脚本会复核运行记录和文件哈希，用原生计数器对齐日志中的 Tick 边界。对齐不唯一、时差或漂移超过 80 毫秒、记录截断或估价批次与任务次数不符时，停止分析。估价要求 `shift = -6`，即原生入口比日志日期早 6 个游戏小时。旧版实验格式不能混用，遇到问题应重新采集。
 - 探针有额外开销，诊断构建下造船等路径也与正式版存在差异。诊断只输出带 `diagnostic_only` 的 `weekly.json`，`compare.py` 会拒绝该轮。要衡量提速，请恢复正式构建，按上文另跑成对基准。对外只分享脱敏汇总。
 

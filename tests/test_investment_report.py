@@ -181,6 +181,30 @@ class InvestmentReportTest(unittest.TestCase):
             self.assertEqual(totals['worker_samples'], 4)
             self.assertAlmostEqual(totals['us_per_estimate'], 3600)
 
+    def test_estimate_time_bounded_by_workers_and_calls(self):
+        self.fixture()
+        for estimates, workers, ticks in ((1, 1, 6000), (1, 3, 7), (4, 3, 19)):
+            self.rows[1] = f"{self.args['start']},2,7,3,{estimates},{ticks},{workers},0,5"
+            with self.subTest(ticks=ticks), self.assertRaisesRegex(ValueError, 'tick 0'):
+                self.read()
+        # Recover six QPC ticks even though (6 / 10000) * 10000 rounds down.
+        self.rows[0] = self.rows[0].replace(',1000,', ',10000,')
+        self.args['trace']['qpf'] = 10000
+        self.args['trace']['frames'][0]['mode2'][0x5C73650] = (2, 6 / 10000)
+        self.rows[1] = f"{self.args['start']},2,7,3,4,18,3,0,5"
+        self.assertEqual(self.read()['rows'][0]['estimate_ticks'], 18)
+
+    def test_wave3_estimate_time_separates_attributed_helpers(self):
+        self.wave3_fixture()
+        self.rows[1] = self.rows[1].replace(',15,3,0,5', ',15,1,0,5')
+        self.rows[1] = self.wave3_row(0, **self.batch)
+        # One direct worker used all six ticks. Two helpers contributed nine more.
+        self.assertEqual(self.read()['rows'][0]['estimate_ticks'], 15)
+        for attributed in (8, 13):
+            self.rows[1] = self.wave3_row(0, **(self.batch | dict(attributed_estimate_ticks=attributed)))
+            with self.subTest(attributed=attributed), self.assertRaisesRegex(ValueError, 'tick 0'):
+                self.read()
+
     def test_valuation_window_and_trace(self):
         self.fixture()
         self.args['trace']['shift'] = 0
@@ -209,10 +233,16 @@ class InvestmentReportTest(unittest.TestCase):
                        '2,7,0,0,0,0,0,0', '2,0,0,0,0,0,0,1', f'2,7,3,4,{2**64},3,0,5'):
             with self.subTest(counts=counts), self.assertRaises(ValueError):
                 self.read([self.rows[0], f"{self.args['start']},{counts}", *self.rows[2:]])
+
+    def test_complete_window_without_estimates_keeps_passes(self):
+        self.fixture()
         self.rows[1] = f"{self.args['start']},2,0,0,0,0,0,0,0"
         self.rows[2] = f"{self.args['start']+6},1,0,0,0,0,0,0,0"
-        with self.assertRaisesRegex(ValueError, 'No investment estimates'):
-            self.read()
+        totals = self.read()['totals']
+        self.assertEqual(totals['passes'], 4)
+        self.assertEqual(totals['estimates'], 0)
+        self.assertIsNone(totals['estimate_ms'])
+        self.assertIsNone(totals['us_per_estimate'])
 
     def test_native_pass_counter_width(self):
         self.fixture()
