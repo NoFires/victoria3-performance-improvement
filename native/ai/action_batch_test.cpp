@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "action_batch.hpp"
 #include "region_batch.hpp"
 #include <cassert>
@@ -43,6 +46,8 @@ static void test_snapshot_lifetime() {
 int main() {
     test_snapshot_lifetime();
     static_assert(ordinary[0x34]==100 && ordinary[0x37]==30);
+    static_assert(alternate(0x16)==1 && alternate(0x26)==1);
+    static_assert(alternate(0x19)==4 && alternate(0x1a)==30);
     assert(eligible(0,0x165be55,false,1) && eligible(0,0x165c565,false,2));
     assert(!eligible(1,0x165be55,false,1) && !eligible(2,0x165c565,false,2));
     assert(!eligible(0,0x165be54,false,1) && !eligible(0,0x165be55,true,1));
