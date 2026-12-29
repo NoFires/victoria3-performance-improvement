@@ -88,6 +88,7 @@ def _trace(path, pid, start, end, count):
                 score_calls, score_ticks, mode2_calls, mode2_ticks = values[6:]
                 if (queue_ticks + score_ticks > ticks or (not score_calls and score_ticks)
                         or mode2_calls > score_calls or mode2_ticks > score_ticks
+                        or (mode2_calls == score_calls and mode2_ticks != score_ticks)
                         or (not mode2_calls and mode2_ticks)):
                     raise ValueError(f'Invalid weekly scoring counters on line {number}')
                 tasks[key] = tuple(values[2:])
@@ -309,7 +310,7 @@ def report(folder, meta, offset=None, *, details=False):
     from benchmark_config import REPORT_FIELDS
     from benchmark_threads import THREAD_FIELDS
     from compare import inspect_run
-    from v3 import ALLOCATOR, EXE_HASH, LEGACY_ALLOCATOR, TASK_MODE, WAVE3_MODES
+    from v3 import ALLOCATOR, EXE_HASH, LEGACY_ALLOCATOR, TASK_MODE
 
     folder = Path(folder)
     if not isinstance(meta, dict):
@@ -319,7 +320,7 @@ def report(folder, meta, offset=None, *, details=False):
     custom = meta.get('custom_save', False)
     if (meta.get('week_timing') is not True or type(investment) is not bool
             or type(task_timing) is not bool or type(custom) is not bool
-            or ('wave3' in meta and (not investment or meta['wave3'] not in WAVE3_MODES))
+            or ('wave3' in meta and (not investment or meta['wave3'] not in ('on', 'off')))
             or meta.get('profile') != 'tuned' or meta.get('exe_sha256') != EXE_HASH
             or type(meta.get('exit_code')) is not int or meta['exit_code'] != 0 or 'failure' in meta
             or meta.get('task_mode') != TASK_MODE or meta.get('allocator') not in (LEGACY_ALLOCATOR, ALLOCATOR)

@@ -21,6 +21,32 @@ class MPTests(unittest.TestCase):
         self.base = Path(tmp.name)
         self.host, self.client = self.base / 'host', self.base / 'client'
 
+    def test_module_pair_before_mp_preparation(self):
+        mod = self.base / 'V3Performance'
+        mod.mkdir()
+        (self.base / 'version.dll').write_bytes(b'proxy')
+        for name in run.DLLS:
+            (mod / name).write_bytes(b'production')
+        a = run.parse(['client', '--mode', '0'])
+        a.exe = self.base / 'victoria3.exe'
+        self.assertEqual(len(run.check_modules(a)), 5)
+        core, queue = mod / 'V3Performance.dll', mod / 'V3TaskQueue.dll'
+        entry = b'V3FlushDiagnostics\0'
+        for mode in (0, run.RESET):
+            a.mode = mode
+            for old, new in ((b'production', entry), (b'V3FlushProfile\0', entry),
+                             (entry, b'V3FlushProfile\0'), (entry, b'production')):
+                core.write_bytes(b'mp_snapshot\0' + old)
+                queue.write_bytes(new + b'valuation,3,')
+                with self.subTest(mode=mode, core=old, queue=new), self.assertRaisesRegex(ValueError, '接口'):
+                    run.check_modules(a)
+        queue.write_bytes(entry + b'valuation,3,')
+        core.write_bytes(entry)
+        with self.assertRaisesRegex(ValueError, 'MP snapshots'):
+            run.check_modules(a)
+        core.write_bytes(entry + b'mp_snapshot\0')
+        self.assertEqual(len(run.check_modules(a)), 5)
+
     def test_args(self):
         a = run.parse(['host', '--room', 'Test Room', '--save', 'example.v3',
                        '--mode', str(run.QUICK), '--taskthreads', '15', '--scheduler'])

@@ -34,10 +34,11 @@ void batches() {
     // A dispatch can complete entirely on the calling thread.
     b = sample();
     b.wait_end = b.wait_begin;
+    b.committed = 0;
     b.finish = b.commit;
     assert(r.add(b));
     assert(r.parallel == 2 && r.states == 128 && r.helper_states == 12 && r.helpers == 3);
-    assert(r.wait_ticks == 8 && r.commit_ticks == 3);
+    assert(r.wait_ticks == 8 && r.commit_ticks == 3 && r.committed == 17);
     b.helper[0] = 65;
     assert(!r.add(b));
     b = sample();

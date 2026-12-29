@@ -124,6 +124,17 @@ void score_spans() {
     r.queue_ticks = r.score_ticks = r.mode2_ticks = 0;
     assert(f.valid());
 
+    Frame mismatch;
+    mismatch.begin = 1;
+    mismatch.end = 16;
+    auto& single = *mismatch.add(16, 15);
+    single.score_calls = single.mode2_calls = 1;
+    single.score_ticks = 15;
+    single.mode2_ticks = 1;
+    assert(!mismatch.valid());
+    single.mode2_ticks = 15;
+    assert(mismatch.valid());
+
     Frame empty;
     empty.begin = 1;
     empty.end = 2;
@@ -171,6 +182,43 @@ void timeline_bounds() {
     assert(!overlap.append({111, 115, 0}));
 }
 
+void publication() {
+    constexpr v3::weekly::Window window{24, 1464};
+    constexpr int ticks = 240, n = ticks + 3;
+    auto frames = std::make_unique<Frame[]>(n);
+    for (int i = 0; i < n; ++i) {
+        frames[i].begin = 1;
+        frames[i].end = 2;
+    }
+    for (int i = 0; i < ticks; ++i) {
+        v3::wave3::begin(i);
+        v3::wave3::end();
+    }
+    v3::profiling::TaskTrace timeline;
+    assert(timeline.reserve(1) && timeline.append({1, 2, 16}));
+    int tasks{}, values{}, summaries{};
+    const auto flush = [&](v3::weekly::Publication& output) {
+        output.flush(window, frames.get(), n, timeline,
+            [&] { ++tasks; return true; },
+            [&] { return ++values > 1; }, // First valuation file open fails.
+            [&] { ++summaries; return true; });
+    };
+    for (auto* failure : {&v3::valuation::trace.failed, &v3::wave3::trace.failed}) {
+        v3::weekly::Publication invalid;
+        failure->store(true);
+        flush(invalid);
+        flush(invalid);
+        assert(invalid.stopped && !tasks && !values && !summaries);
+        failure->store(false);
+    }
+    v3::weekly::Publication output;
+    flush(output);
+    assert(!output.stopped && tasks == 1 && values == 1 && !summaries);
+    flush(output);
+    flush(output);
+    assert(output.stopped && tasks == 1 && values == 2 && summaries == 1);
+}
+
 // Feed both native serializers to the offline Python reader in tests.bootstrap.
 bool fixture(bool tasks) {
     constexpr int n = 60 * 4 + 3;
@@ -195,6 +243,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && !std::strcmp(argv[1], "--tasks")) return fixture(true) ? 0 : 1;
     if (argc == 2 && !std::strcmp(argv[1], "--week")) return fixture(false) ? 0 : 1;
     timeline_bounds();
+    publication();
     using v3::weekly::read_window;
     v3::weekly::Window window;
     assert(read_window(L"24,2904", window) && window.start == 24 && window.end == 2904);

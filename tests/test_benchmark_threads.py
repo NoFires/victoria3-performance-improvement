@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -20,10 +21,30 @@ NORMAL = '[12:00:00][pdx_task.cpp:87]: Spawning 12 normal worker threads\n'
 BELOW = '[12:00:00][pdx_task.cpp:88]: Spawning 5 below normal worker threads\n'
 
 
+class NativeCpuCount(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'GetNativeSystemInfo is Windows-specific')
+    def test_python_cpu_override_does_not_change_expected_game_pools(self):
+        with (patch('os.cpu_count', return_value=8), patch('ctypes.WinDLL') as dll):
+            def system_info(ptr):
+                ptr._obj.dwNumberOfProcessors = 16
+
+            dll.return_value.GetNativeSystemInfo.side_effect = system_info
+            meta = dict(command=['game'], **threads.thread_plan(None))
+            self.assertEqual(meta['cpus'], 16)
+        logs = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log = logs / 'debug.log'
+        log.write_text(NORMAL + BELOW.replace('5 below', '6 below'))
+        threads.thread_evidence(meta, logs, capture=True)
+        self.assertEqual(meta['worker_counts'], dict(normal=12, below_normal=6))
+        log.write_text(NORMAL.replace('12 normal', '6 normal') + BELOW.replace('5 below', '4 below'))
+        with self.assertRaisesRegex(ValueError, 'Unexpected worker counts'):
+            threads.thread_evidence(meta, logs, capture=True)
+
+
 class SinglePlayerThreads(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.enterContext(patch('os.cpu_count', return_value=24))
+        self.enterContext(patch.object(threads, 'native_cpu_count', return_value=24))
 
     def test_default_auto_and_explicit_basis(self):
         with patch.object(threads, 'resolve_hybrid_taskthreads', return_value=14) as detect:
@@ -41,15 +62,13 @@ class SinglePlayerThreads(unittest.TestCase):
 
     def test_validation_before_launch(self):
         for token in ('auto', '4', '2147483647'):
-            self.assertEqual(benchmark.parse_taskthreads(token), 'auto' if token == 'auto' else int(token))
+            self.assertEqual(threads.parse_taskthreads(token), 'auto' if token == 'auto' else int(token))
         for token in ('3', '0', '-4', '2147483648', '1.5', 'default'):
             with self.subTest(token=token), self.assertRaises(argparse.ArgumentTypeError):
-                benchmark.parse_taskthreads(token)
-        with patch('benchmark.check_game') as check:
-            for request in (True, 0, -1, 3, 14.0, '14', 'wrong', 2147483648):
-                with self.subTest(request=request), self.assertRaises(ValueError):
-                    benchmark.replay('base', taskthreads=request)
-            check.assert_not_called()
+                threads.parse_taskthreads(token)
+        for request in (True, 0, -1, 3, 14.0, '14', 'wrong', 2147483648):
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                threads.thread_plan(request)
 
     def test_pinned_plan(self):
         def prepare(folder, *_):
@@ -60,9 +79,9 @@ class SinglePlayerThreads(unittest.TestCase):
         with (patch.object(benchmark, 'LOCAL', self.root), patch('benchmark.check_game'),
               patch('benchmark.verify_install', return_value={}), patch('benchmark.prepare_fixture', side_effect=prepare),
               patch('benchmark.run_game') as run):
-            benchmark.replay('base', year=1878, taskthreads=14)
+            benchmark.replay('base', year=1878)
         folder, meta = run.call_args.args[0], run.call_args.args[4]
-        self.assertEqual(meta['taskthreads'], 14)
+        self.assertIsNone(meta['taskthreads'])
         self.assertIs(meta['vsync'], False)
         (folder / 'pdx_settings.json').write_text('{}')
         self.assertEqual(v3.digest(folder / 'input_settings.json'), meta['settings_sha256'])
@@ -113,11 +132,12 @@ class SinglePlayerThreads(unittest.TestCase):
             (folder / 'pdx_settings.json').write_bytes((folder / 'input_settings.json').read_bytes())
             log = folder / 'logs/debug.log'
             log.write_text(log.read_text().replace('Spawning 4 simulation worker threads', ''))
-            (folder / 'logs/debug.5.log').write_bytes((NORMAL + BELOW).replace('\n', '\r\n').encode())
+            counts = NORMAL.replace('12 normal', '19 normal') + BELOW.replace('5 below', '9 below')
+            (folder / 'logs/debug.5.log').write_bytes(counts.replace('\n', '\r\n').encode())
             return meta, {}
 
         def launch(path, *, tuned, test_args, **kwargs):
-            self.assertEqual([a for a in test_args if 'taskthreads' in a], ['-taskthreads=14'])
+            self.assertFalse(any('taskthreads' in a for a in test_args))
             process = Mock(pid=17 if tuned else 13, args=[str(path), *test_args])
             process.cmdline.return_value = process.args
             process.wait.return_value = process.poll.return_value = 0
@@ -127,20 +147,20 @@ class SinglePlayerThreads(unittest.TestCase):
               patch('benchmark.verify_install', return_value=files), patch('benchmark.mod_digest', return_value='b'*64),
               patch('benchmark.prepare_custom', side_effect=prepare), patch('benchmark.launch', side_effect=launch),
               patch('benchmark.collect'), patch('builtins.print'),
-              patch.object(threads, 'resolve_hybrid_taskthreads', return_value=14)):
+              patch.object(threads, 'resolve_hybrid_taskthreads', side_effect=AssertionError)):
             for profile in ('base', 'tuned'):
                 benchmark.run_and_measure(argparse.Namespace(profile=profile, save=Path('test.v3'),
-                                                             game_dir=exe, taskthreads='auto'))
+                                                             game_dir=exe))
         with (patch.object(compare, 'EXE_HASH', v3.digest(exe)),
-              patch.object(threads, 'resolve_hybrid_taskthreads', side_effect=AssertionError)):
+              patch.object(threads, 'native_cpu_count', side_effect=AssertionError)):
             result = compare.compare(*runs)
         for folder, side in zip(runs, ('baseline', 'tuned'), strict=True):
             reports = [json.loads((folder / name).read_text()) for name in ('run.json', 'results.json')]
             for report in [result[side], *reports]:
-                self.assertEqual(report['taskthreads_requested'], 'auto')
-                self.assertEqual(report['taskthreads'], 14)
+                self.assertIsNone(report['taskthreads_requested'])
+                self.assertIsNone(report['taskthreads'])
                 self.assertEqual(report['cpus'], 24)
-                self.assertEqual(report['worker_counts'], dict(normal=12, below_normal=5))
+                self.assertEqual(report['worker_counts'], dict(normal=19, below_normal=9))
                 self.assertEqual(report['renderer'], 'DX11')
                 self.assertEqual(report['scheduler_requested'], 'off' if side == 'baseline' else 'default')
                 if side == 'tuned':

@@ -1,4 +1,4 @@
-param([switch]$TaskTiming, [string]$Toolchain = $env:V3_TOOLCHAIN, [switch]$WeekTiming)
+param([switch]$TaskTiming, [string]$Toolchain = $env:V3_TOOLCHAIN)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 if (-not $Toolchain -and (Test-Path -LiteralPath '.local\toolchain.txt')) {
@@ -31,8 +31,7 @@ foreach ($source in 'buffer', 'hook', 'trampoline', 'hde\hde64') {
 }
 $traceFlags = @()
 $traceSource = @()
-# -WeekTiming is a compatibility spelling. Both switches select the same build.
-if ($TaskTiming -or $WeekTiming) {
+if ($TaskTiming) {
     $traceFlags = @('-DV3_PROFILE')
     foreach ($unit in 'weekly_trace', 'valuation', 'wave3') {
         Build-Target "native/profiling/${unit}_test.cpp" @traceFlags -o ".local/${unit}_test.exe"

@@ -12,7 +12,8 @@ from benchmark_config import scheduler_metrics, selected_renderer, verify_config
 from benchmark_errors import read_errors
 from benchmark_install import LEGACY_NOTICE, MODULES
 from benchmark_save import read_date
-from benchmark_threads import debug_logs, thread_evidence
+from benchmark_startup import debug_logs, startup_logs
+from benchmark_threads import thread_evidence
 from v3 import ALLOCATOR, EXE_HASH, LEGACY_ALLOCATOR, TASK_MODE, digest
 
 
@@ -358,7 +359,7 @@ def inspect_run(folder, meta=None, *, weekly=False):
           or (folder / 'week-clock.txt').exists() or (folder / 'weekly.json').exists()
           or any(folder.glob('engine.csv.weekly*'))
           or (meta.get('task_mode') in (None, 0, TASK_MODE) and any(folder.glob('engine.csv.timings*')))):
-        raise ValueError('Timing data is diagnostic only. Use the production build without timing flags to compare speed.')
+        raise ValueError('Timing data is diagnostic only. Use the production build to compare speed.')
     custom = meta.get('custom_save') is True
     if type(meta.get('exit_code')) is not int or meta['exit_code'] != 0:
         raise ValueError('Game did not exit cleanly')
@@ -381,7 +382,9 @@ def inspect_run(folder, meta=None, *, weekly=False):
             f'-run_until={until}' not in meta['command']):
         raise ValueError('Unexpected game build or input')
     # Do not stitch a partial DLC section to a Mod heading from another file.
-    debug = '\n\n'.join(p.read_text('utf8', errors='replace') for p in debug_logs(folder / 'logs'))
+    retained = '\n\n'.join(p.read_text('utf8', errors='replace') for p in debug_logs(folder / 'logs'))
+    startup = [p.read_text('utf8', errors='replace') for p in startup_logs(folder, meta)]
+    debug = '\n\n'.join([*startup, retained])
     inventory, mounted, mods = loaded_content(debug)
     if custom:
         verify_custom_mods(folder, mods)
@@ -390,7 +393,7 @@ def inspect_run(folder, meta=None, *, weekly=False):
             year, ['Naval Treaty Expanded', 'Iron & Steam: Naval Overhaul'])
         if [name for name, _ in mods] != expected_mods:
             raise ValueError('Unexpected Mod list or order for fixed benchmark')
-    if 'Quit: Quit from inside game' not in debug:
+    if 'Quit: Quit from inside game' not in retained:
         raise ValueError('Incomplete run')
     manifest = meta.get('error_log_sha256')
     if (custom or 'error_log_sha256' in meta) and not isinstance(manifest, list):

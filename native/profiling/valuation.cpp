@@ -96,7 +96,7 @@ bool prepare(Byte* base, int start, int end, long long qpf) {
 }
 
 bool write(FILE* out) {
-    if (!trace.ready() || !wave3::ready() ||
+    if (!ready((end_hour - start_hour) / 6) ||
         std::fprintf(out, "valuation,3,%lu,%lld,%d,%d,%u\n", GetCurrentProcessId(),
                      frequency, start_hour, end_hour, unsigned(wave3::enabled())) < 0) return false;
     const unsigned n = trace.next.load();

@@ -19,11 +19,11 @@ import time
 import psutil
 
 from benchmark_config import REPORT_FIELDS, capture_observations, input_config
-from benchmark_errors import ErrorHistory
-from benchmark_install import resolve_exe, verify_install
+from benchmark_install import diagnostic_build, resolve_exe, verify_install
 from benchmark_save import custom_window, read_date
-from benchmark_threads import THREAD_FIELDS, parse_taskthreads, thread_args, thread_evidence, thread_plan
-from v3 import ALLOCATOR, EXE_HASH, LOCAL, TASK_MODE, WAVE3_MODES, check_game, digest, launch, wave3_mode
+from benchmark_startup import BenchmarkHistory
+from benchmark_threads import THREAD_FIELDS, thread_evidence, thread_plan
+from v3 import ALLOCATOR, EXE_HASH, LOCAL, TASK_MODE, check_game, digest, launch
 
 INPUT_HASH = 'd2f452420f2614053acde7f2a2fd8181d83923050d000a1b78e6f1ec807aee39'
 START = dt.datetime(1894, 2, 1)
@@ -443,16 +443,8 @@ def prepare_custom(save, user_dir, folder):
     return info, content
 
 
-def replay(profile, navy_copy=False, *, taskthreads=None, vulkan=False, late=False, war=None, year=None,
-           game_dir=None, save=None, user_dir=None, visible=False, week_timing=False,
-           investment_timing=False, task_timing=False, wave3=None):
-    if any(type(flag) is not bool for flag in (week_timing, investment_timing, task_timing)):
-        raise ValueError('无效的诊断选项')
-    # Fine-grained reports share the same tick boundaries and archive checks.
-    week_timing = week_timing or investment_timing or task_timing
-    if week_timing and profile != 'tuned':
-        raise ValueError('--week-timing、--task-timing 和 --investment-timing 仅适用于 tuned')
-    wave3 = wave3_mode(wave3, investment_timing)
+def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year=None,
+           game_dir=None, save=None, user_dir=None, visible=False):
     preparing = profile == 'seed1914'
     tuned = profile not in ('base', 'seed1914')
     if save is not None and (navy_copy or late or war is not None or year is not None or preparing):
@@ -465,22 +457,13 @@ def replay(profile, navy_copy=False, *, taskthreads=None, vulkan=False, late=Fal
         raise ValueError('不能同时设置多个基准存档')
     if preparing and (not navy_copy or vulkan or late):
         raise ValueError('生成 1914 年基准必须使用固定海军副本和默认后端')
-    plan = thread_plan(taskthreads)
     exe = resolve_exe(game_dir)
     check_game(exe)
     install = verify_install(exe, tuned=tuned)
-    if tuned or install:
-        # Check both sides of the import/export pair without loading either DLL.
-        # Older single-purpose builds lack the shared diagnostics interface.
-        for name in ('V3TaskQueue.dll', 'V3Performance.dll'):
-            data = (exe.parent / 'V3Performance' / name).read_bytes()
-            unified = b'V3FlushDiagnostics\0' in data
-            if week_timing and not unified:
-                raise ValueError(f'{name} 缺少统一诊断入口，请完整构建并部署新版 -TaskTiming 诊断版')
-            if investment_timing and name == 'V3TaskQueue.dll' and b'valuation,3,' not in data:
-                raise ValueError('V3TaskQueue.dll 缺少 Wave 3 估价诊断，请重新构建并部署 -TaskTiming 诊断版')
-            if not week_timing and (unified or b'V3FlushWeekly\0' in data or b'V3FlushProfile\0' in data):
-                raise ValueError(f'{name} 为诊断版，请恢复正式构建后测速，或用统一诊断版和 tuned --week-timing 采集')
+    diagnostic = bool(install) and diagnostic_build(exe)
+    if diagnostic and profile != 'tuned':
+        raise ValueError('诊断版仅支持 tuned 回放，请恢复正式构建后测速')
+    plan = thread_plan(None)
     folder = LOCAL / (profile + dt.datetime.now().strftime('_%Y%m%d_%H%M%S_%f'))
     if save is not None:
         meta, content = prepare_custom(save, user_dir, folder)
@@ -496,10 +479,9 @@ def replay(profile, navy_copy=False, *, taskthreads=None, vulkan=False, late=Fal
         meta['mods_sha256'] = mod_digest(content)
     meta.update(files_verified=install, profile=profile, visible=visible,
                 settings_sha256=digest(folder / 'pdx_settings.json'))
-    if week_timing:
-        meta.update(week_timing=True, investment_timing=investment_timing, task_timing=task_timing)
-    if investment_timing:
-        meta['wave3'] = wave3
+    if diagnostic:
+        # Keep the archive schema shared with older, partial captures.
+        meta.update(week_timing=True, investment_timing=True, task_timing=True, wave3='on')
     with exclusive_run():
         return run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing)
 
@@ -581,26 +563,22 @@ def session_evidence(snapshot, pid):
 
 def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
     until = meta['until']
-    timing = {}
+    hours = None
     if meta.get('week_timing'):
-        timing = dict(week_window=week_window(meta['year'], meta['month'], custom_save=meta.get('custom_save', False)),
-                      investment_timing=meta['investment_timing'], task_timing=meta['task_timing'])
-        if meta['investment_timing']:
-            timing['wave3'] = meta['wave3']
+        hours = week_window(meta['year'], meta['month'], custom_save=meta.get('custom_save', False))
     args = ['-userdir=' + folder.as_posix(), '-debug_mode', '-handsoff', '-run_until=' + until,
             '-loadsave=input', '-no_notifications', '-no_crash_reporter', '-only_log_asserts',
             '-noaudio', '-nofilewatcher']
     cache = fixture / ('shadercache-vulkan' if vulkan else 'shadercache')
     if vulkan:
         args.append('-vulkan')
-    args.extend(thread_args(meta.get('taskthreads')))
     if cache.resolve() != cache.absolute():
         raise ValueError('着色器缓存不能指向其他目录')
     if vulkan or meta.get('custom_save'):
         cache.mkdir(exist_ok=True)
     logs = [exe.parent / 'V3Performance/v3perf_error.log', LOCAL / 'v3perf_error.log']
     snapshot = session_log_snapshot(logs)
-    history = ErrorHistory(folder)
+    history = BenchmarkHistory(folder)
     cache.rename(folder / 'shadercache')
     game = None
     try:
@@ -608,7 +586,7 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
         if meta['files_verified'] != verify_install(exe, tuned=tuned):
             raise RuntimeError('准备期间安装文件有变动')
         game = launch(exe, tuned=tuned, test_args=args, trace=folder / 'engine.csv',
-                      visible=meta['visible'], **timing)
+                      visible=meta['visible'], week_window=hours)
         meta.update(pid=game.pid, exit_code=None, error_log_sha256=[])
         print(folder, game.pid, flush=True)
         command = game.cmdline()
@@ -623,7 +601,7 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
                         queue_sha256=meta['files_verified'][str(Path('V3Performance/V3TaskQueue.dll'))])
         (folder / 'run.json').write_text(json.dumps(meta, indent=2))
         try:
-            capture = {'week_timing': True} if timing else {}
+            capture = {'week_timing': True} if hours else {}
             if preparing:
                 capture['timeout'] = 5400
             elif meta.get('custom_save') or meta['year'] == 1878:
@@ -639,6 +617,7 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             # Preserve the exit code even if the session log cannot be read.
             record_exit(folder, meta, history, exit_code)
         meta['session_active'] = session_evidence(snapshot, game.pid)
+        history.seal_startup(meta)
         thread_evidence(meta, folder / 'logs', capture=True)
         if meta['mods_sha256'] != mod_digest(content):
             (folder / 'mods-changed.txt').write_text('Content changed during measurement.')
@@ -651,14 +630,12 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             raise RuntimeError('游戏没有生成原生调度记录')
         if 'scheduler_requested' in meta:
             capture_observations(folder, meta)
-        if timing:
+        if hours:
+            from investment_report import check_header
             try:
-                files = week_file_hashes(folder, meta['investment_timing'], meta['task_timing'])
-                if meta['investment_timing']:
-                    from investment_report import check_header
-                    first, last = timing['week_window']
-                    with (folder / 'engine.csv.weekly.valuation').open(encoding='ascii') as stream:
-                        check_header(stream.readline(), pid=meta['pid'], start=first, end=last, wave3=meta['wave3'])
+                files = week_file_hashes(folder, investment_timing=True, task_timing=True)
+                with (folder / 'engine.csv.weekly.valuation').open(encoding='ascii') as stream:
+                    check_header(stream.readline(), pid=meta['pid'], start=hours[0], end=hours[1], wave3='on')
                 meta['week_files'] = files
             except ValueError as exc:
                 raise RuntimeError(f'诊断计时文件缺失或与本轮配置不符，请检查构建和启动参数。{exc}') from exc
@@ -707,15 +684,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('profile', choices=['base', 'tuned'])
     parser.add_argument('--navy-copy', action='store_true')
-    timing = parser.add_argument_group('单机诊断', '仅限 tuned 和新版 -TaskTiming 构建，任一选项均采集共享周窗口，可组合使用')
-    timing.add_argument('--week-timing', action='store_true', help='按 Tick 汇总任务耗时并比较每周慢日')
-    timing.add_argument('--task-timing', action='store_true', help='同时记录每次外层任务调用的起止时间')
-    timing.add_argument('--investment-timing', action='store_true', help='同时统计自治投资估价的工作量和耗时')
-    timing.add_argument('--wave3', choices=WAVE3_MODES, help='仅用于 --investment-timing，开关自治投资并行预计算（默认 on）')
     parser.add_argument('--game-dir', type=Path, help='游戏根目录、binaries 目录或 victoria3.exe')
     parser.add_argument('--visible', action='store_true', help='显示自动基准游戏窗口，两组须使用相同选项')
-    parser.add_argument('--taskthreads', type=parse_taskthreads, metavar='auto|N',
-                        help='两组使用相同线程参数。省略沿用游戏默认值，auto 按混合核推荐，整数至少为 4')
     parser.add_argument('--user-dir', type=Path, help='提供设置与 Mod 列表的只读来源，默认使用文档中的 Victoria 3')
     fixture = parser.add_mutually_exclusive_group()
     fixture.add_argument('--save', type=Path, help='自选 .v3 存档，只操作隔离副本')

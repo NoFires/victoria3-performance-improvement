@@ -17,7 +17,8 @@ if __package__:
 import v3
 from benchmark import mod_digest
 from benchmark_config import DISPLAY_MODES, FPS_CAPS
-from benchmark_threads import (parse_cpu_sets_hybrid_taskthreads, parse_taskthreads, query_cpu_sets_raw,
+from benchmark_install import diagnostic_build
+from benchmark_threads import (native_cpu_count, parse_cpu_sets_hybrid_taskthreads, parse_taskthreads, query_cpu_sets_raw,
                                recommended_hybrid_taskthreads, resolve_hybrid_taskthreads, worker_counts)
 if __package__:
     from .mp_compare import DLLS, region_counters, valid_pop_trace, valid_witness
@@ -238,7 +239,7 @@ def prepare(a, run):
         graphics['setting_framerate_cap'] = a.fps_cap
     save_json(run / 'pdx_settings.json', {'game': {'autosave': 'never', 'save_on_exit': False},
                                          'Graphics': graphics})
-    meta = dict(role=a.role, mode=a.mode, test_scheduler=int(a.scheduler), taskthreads=a.taskthreads, cpus=os.cpu_count(),
+    meta = dict(role=a.role, mode=a.mode, test_scheduler=int(a.scheduler), taskthreads=a.taskthreads, cpus=native_cpu_count(),
                 vsync=a.vsync, fps_cap=a.fps_cap,
                 formation_trace=a.formation_trace, region_order=int(a.region_order), pop_object_trace=a.pop_object_trace,
                 new_game=a.new_game, mp_unlock=a.mp_unlock, check_resync=a.check_resync, pop_witness=a.pop_witness,
@@ -293,23 +294,14 @@ def in_use(paths, pid):
         rm.RmEndSession(session)
 
 
-def start(a, run):
-    import pywintypes
-    import win32con
-    import win32event
-    import win32process
-    import win32service
-
-    a.exe = a.exe.resolve(strict=True)
-    v3.check_game(a.exe)
+def check_modules(a):
     mod = a.exe.parent / 'V3Performance'
     if (mod / '.launch_armed').exists():
         raise ValueError('Unconsumed launch token, no test started')
     paths = [a.exe.parent / 'version.dll', *(mod / name for name in DLLS)]
     if not all(p.is_file() for p in paths):
         raise ValueError('Expected a complete five-DLL installation, including proxy-only runs')
-    if a.mode and b'mp_snapshot' not in paths[1].read_bytes():
-        raise ValueError('A matching TaskTiming installation with MP snapshots is required')
+    diagnostic_build(a.exe, require_snapshot=bool(a.mode))
     if a.region_order or a.pop_object_trace:
         task = (mod / 'V3TaskQueue.dll').read_bytes()
         if a.region_order and not has_batch_order(task):
@@ -320,6 +312,20 @@ def start(a, run):
                 (a.pop_object_trace and a.pop_object_trace.count(',')==3)):
             if '%04u-%04u.bin'.encode('utf-16le') not in task:
                 raise ValueError('TaskTiming with three-block population diagnostics required')
+    return paths
+
+
+def start(a, run):
+    import pywintypes
+    import win32con
+    import win32event
+    import win32process
+    import win32service
+
+    a.exe = a.exe.resolve(strict=True)
+    v3.check_game(a.exe)
+    mod = a.exe.parent / 'V3Performance'
+    paths = check_modules(a)
     meta = prepare(a, run)
     meta['active'] = int(bool(a.mode))
     meta['modules'] = {p.name: v3.digest(p) for p in paths if p.is_file()}

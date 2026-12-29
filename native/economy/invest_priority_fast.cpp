@@ -875,7 +875,6 @@ void WINAPI on_166b2d0(PriorityCtx* ctx, unsigned char* country) {
     p->run_parallel(ctx, ctx->cand, country, state_ids, state_count, g_par_slots, tls_snap, budget,
                     observe ? &sample : nullptr);
     if (sample.states) sample.commit = wave_clock();
-    record_batch_branch_stats(g_par_slots, state_count);
 #else
     p->run_parallel(ctx, ctx->cand, country, state_ids, state_count, g_par_slots, tls_snap, budget);
 #endif
@@ -892,6 +891,9 @@ void WINAPI on_166b2d0(PriorityCtx* ctx, unsigned char* country) {
         sample.finish = wave_clock();
         if (!wave3::trace.rows[call.index].add(sample)) wave3::trace.failed.store(true);
     }
+    // The branch census scans every slot, even when none were committed.
+    // Keep it outside both timings and inside the busy guard owning the slots.
+    record_batch_branch_stats(g_par_slots, state_count);
 #endif
 }
 

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include "task_trace.hpp"
+#include "valuation.hpp"
 
 namespace v3::weekly {
 
@@ -89,7 +90,8 @@ struct Frame {
             // Queue and score spans are disjoint. Mode 2 is included in score.
             const auto budget = static_cast<std::uint64_t>(row.ticks);
             if (row.queue_ticks > budget || row.score_ticks > budget - row.queue_ticks ||
-                row.mode2_ticks > row.score_ticks || row.mode2_calls > row.score_calls)
+                row.mode2_ticks > row.score_ticks || row.mode2_calls > row.score_calls ||
+                (row.mode2_calls == row.score_calls && row.mode2_ticks != row.score_ticks))
                 return false;
             remaining -= row.ticks;
         }
@@ -100,6 +102,35 @@ private:
     Row* reject() noexcept {
         if (lost != UINT32_MAX) ++lost;
         return nullptr;
+    }
+};
+
+// Only the controller publishes a sealed window. Invalid observations cannot
+// recover. For an I/O failure, resume at the first unpublished file.
+struct Publication {
+    bool timings{}, valuations{}, stopped{};
+
+    template<class Tasks, class Values, class Summary>
+    void flush(Window window, const Frame* frames, int count, const profiling::TaskTrace& timeline,
+               Tasks write_tasks, Values write_values, Summary write_summary) {
+        if (stopped) return;
+        const auto ticks = (window.end - window.start) / 6;
+        if (!frames || count != ticks + 3 || !timeline.ready() || !valuation::ready(ticks)) {
+            stopped = true;
+            return;
+        }
+        for (int i = 0; i < count; ++i) {
+            if (!frames[i].valid()) {
+                stopped = true;
+                return;
+            }
+        }
+        if (!timings) timings = write_tasks();
+        if (!timings) return;
+        if (!valuations) valuations = write_values();
+        if (!valuations) return;
+        // The summary is the completion marker for the whole group.
+        stopped = write_summary();
     }
 };
 

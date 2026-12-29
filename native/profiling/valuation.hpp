@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include "../economy/invest_priority_fast.hpp"
+#include "wave3.hpp"
 
 namespace v3::valuation {
 constexpr unsigned capacity = 480, max_lanes = 256;
@@ -63,6 +64,17 @@ struct Trace {
     }
 };
 inline Trace trace;
+inline bool ready(unsigned ticks) noexcept {
+    if (!ticks || ticks > capacity || ticks > wave3::capacity || !trace.ready() ||
+        trace.next.load() > max_lanes || !wave3::ready() || wave3::trace.sealed.load() != ticks)
+        return false;
+    for (unsigned i = 0; i < ticks; ++i) {
+        const auto& row = wave3::trace.rows[i];
+        if (row.parallel > row.calls) return false;
+    }
+    return true;
+}
+
 inline thread_local int selected = -1;
 struct Target {
     int saved = selected;

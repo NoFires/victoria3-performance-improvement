@@ -27,7 +27,6 @@ int capacity{};
 std::unique_ptr<Frame[]> frames;
 profiling::TaskTrace timeline;
 int count{};
-bool with_valuations{};
 long long frequency{};
 std::atomic<bool> busy{}, failed{}, sealed{};
 thread_local Frame* current{};
@@ -63,7 +62,7 @@ void WINAPI task(void* logic, const Byte* item) {
     }
     const auto key = item ? read<uintptr_t>(item + 8) - reinterpret_cast<uintptr_t>(image) : 0;
     Detail detail;
-    const bool target = with_valuations && key == 0x5c73650 && frame->hour < window.end - 6;
+    const bool target = key == 0x5c73650 && frame->hour < window.end - 6;
     valuation::Target selected(target ? count : -1);
     active_detail = &detail;
     inside = true;
@@ -113,7 +112,7 @@ void WINAPI tick(Byte* self) {
     f.hour = h;
     current = &f;
     f.begin = now();
-    const bool observe = with_valuations && h < window.end - 6;
+    const bool observe = h < window.end - 6;
     if (observe) wave3::begin(count);
     try {
         original_tick(self);
@@ -140,16 +139,7 @@ bool active() noexcept { return image != nullptr; }
 bool prepare(Byte* base, uint64_t mode) {
     wchar_t value[24]{};
     const auto n = GetEnvironmentVariableW(L"V3PERF_WEEK_WINDOW", value, 24);
-    const auto flag = [](const wchar_t* name, bool& enabled) {
-        wchar_t text[2]{};
-        const auto size = GetEnvironmentVariableW(name, text, 2);
-        enabled = size != 0;
-        return !enabled || (size == 1 && text[0] == L'1');
-    };
-    bool with_tasks{};
-    if (!flag(L"V3PERF_TASK_TIMING", with_tasks) ||
-        !flag(L"V3PERF_INVESTMENT_TIMING", with_valuations)) return false;
-    if (!n) return !with_tasks && !with_valuations;
+    if (!n) return true;
     LARGE_INTEGER freq{};
     if (!base || n >= 24 || mode != feature::player ||
         GetEnvironmentVariableW(L"V3PERF_TASK_TEST", nullptr, 0) ||
@@ -159,18 +149,17 @@ bool prepare(Byte* base, uint64_t mode) {
     if (!profiling::tick_signature(base) || !profiling::task_signature(base)) return false;
     capacity = (window.end - window.start) / 6 + 3;
     frames.reset(new (std::nothrow) Frame[capacity]);
-    if (!frames || (with_tasks && !timeline.reserve(capacity * Frame::capacity))) return false;
+    if (!frames || !timeline.reserve(capacity * Frame::capacity)) return false;
     frequency = freq.QuadPart;
     image = base;
-    if (with_valuations && !valuation::prepare(base, window.start, window.end, frequency))
-        return false;
+    if (!valuation::prepare(base, window.start, window.end, frequency)) return false;
     return profiling::install_tick(base, tick, original_tick) &&
            profiling::install_task(base, task, original_task);
 }
 
 void flush(const wchar_t* path) {
-    static bool done{};
-    if (done || !sealed.load(std::memory_order_acquire) || failed.load()) return;
+    static Publication publication;
+    if (!sealed.load(std::memory_order_acquire) || failed.load()) return;
     const auto publish = [](const std::wstring& name, bool (*writer)(FILE*)) {
         const auto tmp = name + L".tmp";
         auto* f = _wfopen(tmp.c_str(), L"w");
@@ -179,11 +168,10 @@ void flush(const wchar_t* path) {
         return !std::fclose(f) && ok &&
                MoveFileExW(tmp.c_str(), name.c_str(), MOVEFILE_REPLACE_EXISTING);
     };
-    const std::wstring trace(path);
     const auto write_tasks = [](FILE* f) { return timeline.write(f, frequency); };
-    if (timeline.enabled() && !publish(trace + L".timings", write_tasks)) return;
-    if (with_valuations && !publish(trace + L".weekly.valuation", valuation::write)) return;
-    // The mandatory summary is the completion marker for all requested files.
-    done = publish(trace + L".weekly", write);
+    publication.flush(window, frames.get(), count, timeline,
+        [&] { return publish(std::wstring(path) + L".timings", write_tasks); },
+        [&] { return publish(std::wstring(path) + L".weekly.valuation", valuation::write); },
+        [&] { return publish(std::wstring(path) + L".weekly", write); });
 }
 } // namespace v3::weekly

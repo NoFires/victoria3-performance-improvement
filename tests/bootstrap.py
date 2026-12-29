@@ -41,8 +41,11 @@ class BootstrapTest(unittest.TestCase):
         diagnostic = b'V3FlushProfile\0' in queue
         for module in (queue, engine):
             self.assertEqual(b'V3FlushDiagnostics\0' in module, diagnostic)
+        self.assertEqual(b'valuation,3,' in queue, diagnostic)
+        self.assertNotIn('V3PERF_INVESTMENT_TIMING\0'.encode('utf-16le'), queue)
         if not diagnostic:
             return
+        self.assertIn(b'mp_snapshot', engine)
         from weekly_tasks import read_week
         fixture = LOCAL / 'weekly_trace_test.exe'
         with tempfile.TemporaryDirectory(dir=LOCAL) as tmp:

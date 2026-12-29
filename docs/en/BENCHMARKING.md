@@ -25,17 +25,11 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 ### Set and verify worker threads
 
-Both local saves and pinned scenarios support `--taskthreads`. Append the same option to the `base` and `tuned` commands, for example `--taskthreads 14`. Omit it from both to keep the game default.
+Single-player `base` and `tuned` runs use the game defaults. New runs record `null` for both `taskthreads_requested` and `taskthreads`. The multiplayer runner still accepts `--taskthreads`. Older archives retain their recorded requests and command checks.
 
-| Option | Argument passed to the game |
-|---|---|
-| Omitted | No `-taskthreads` argument |
-| `--taskthreads auto` | The runner detects hybrid cores and passes the recommended value. It omits the argument on homogeneous CPUs or when no recommendation is available. |
-| `--taskthreads N` | Pass `-taskthreads=N` with an integer from 4 through 2147483647 |
+Check `cpus` and `worker_counts` in `run.json` and the corresponding reports. The runner reads the logical processor count with Windows `GetNativeSystemInfo` and checks both `Spawning` lines from the game. A system reporting 16 logical processors should log 12 normal and 6 below-normal workers even when Python reports 8. Missing or conflicting counts fail verification.
 
-Tracing in the tuned run disables automatic thread selection in the DLL. The runner's `auto` option applies the same recommendation rule to both runs. Verify automatic selection during a normal `Play.exe` launch separately.
-
-`run.json`, `results.json`, diagnostic `weekly.json` and the comparison report show the request in `taskthreads_requested` (`null`, `"auto"` or an integer), the argument in `taskthreads` (`null` or an integer), the logical CPU count in `cpus` and the game's startup counts in `worker_counts`. New runs require both `Spawning` lines in `debug.log` or numbered rotations such as `debug.1.log`. The requested policy, resolved argument and logged counts must match across runs. Older archives retain their original checks.
+The single-player runner preserves startup evidence during long replays. If rotation drops a startup segment, keep the copy under `debug-startup/` and its ordered `startup_log_sha256` manifest in `run.json`. Offline checks verify the segments against the manifest and use them alongside `debug.log` and its numbered rotations to check workers, the renderer, DLC and mods. Retained logs must still confirm a normal exit. Keep these files private.
 
 The game logs both counts before creating the pools. Since v0.5.1, `multicore_boost` can redistribute workers while keeping the same total. Inspect `pool_hook`, `pool_late` and `pool_cfg` in the same process's summary. A planned redistribution such as `12,5->13,4` does not establish the final counts.
 
@@ -96,21 +90,23 @@ $save = '<path-to-save.v3>'
 ./build.ps1 -TaskTiming
 python -B -m unittest tests.bootstrap tests.test_benchmark_timing tests.test_weekly_tasks tests.test_investment_report
 ./deploy.ps1 -GameDir $gameDir
-python -B scripts/benchmark.py tuned --game-dir "$gameDir" --save "$save" --taskthreads auto --week-timing --task-timing --investment-timing
+python -B scripts/benchmark.py tuned --game-dir "$gameDir" --save "$save"
 python -B scripts/weekly_tasks.py ".local/<run>" --offset 4 --details
 ```
 
-One `-TaskTiming` build supports every combination. The old `-WeekTiming` switch selects the same build, including when both are supplied. Rebuild older diagnostic binaries. The launcher checks the task and engine modules before copying inputs.
+Use the same `tuned` command with either build. The production build writes `results.json`. A `-TaskTiming` build automatically captures all three traces over the scenario's usual 60 or 120 days and writes `weekly.json`. Only `tuned` accepts a diagnostic installation. The last command rechecks the archive and prints per-tick details.
 
-All three run options require `tuned`. Each activates the scenario's 60- or 120-day window and produces `weekly.json`. Use `--week-timing` alone for per-tick totals. Add `--task-timing` for individual outer task intervals in `engine.csv.timings` and `--investment-timing` for valuation counters in `engine.csv.weekly.valuation`. The last two together include the weekly summary automatically. Keep explicit `V3PERF_TASK_TEST` and `V3PERF_SCHEDULE` experiments separate. The final command rechecks the captured directory and prints per-tick details.
+Before copying inputs, the runner checks the matching `V3FlushDiagnostics` interface in the engine and task DLLs and the task DLL's valuation format. Rebuild and deploy both modules together. The runner rejects older builds with individually selectable traces even when the interface name matches. The multiplayer runner also checks the interface pair before launch and requires snapshot support for nonzero modes.
+
+A complete capture contains individual task intervals in `engine.csv.timings`, investment counters in `engine.csv.weekly.valuation` and per-tick totals in `engine.csv.weekly`. Invalid traces stop publication before any file is opened. A temporary file error allows a retry from the first unpublished file. The weekly summary is published last.
 
 - In `weekly.json`, `days` breaks each day into four ticks and `hours` groups tasks by time of day. Elapsed time includes outer tasks, unattributed execution and the gap before the next tick. Nested calls are included in their parents.
 - `--offset` counts days from the start modulo seven. By default the report selects the slowest group by **mean full-day duration**, then compares its midnight ticks with the other six groups. Use the same offset across runs.
 - `task_timing.tasks` lists peak and mean duration per call. Use the zero-based `max_tick` for the selected window and the one-based `max_sequence` for the source row. The timeline shares timestamps with task totals. Counts and elapsed counter units must match for every task in every tick, including the three guards. Guards are excluded from the report.
-- Check `valuation.rows` for candidates, evaluations and estimates per tick. Equal scoring pass counts can hide different workloads. Mode 2 is part of scoring. Concurrent worker times in `estimate_ms` overlap. Use `us_per_estimate` to examine cost per call and keep worker totals separate from wall time.
-- For `tuned --investment-timing`, use `--wave3 on` (default) and `--wave3 off` on identical inputs with the same diagnostic build. The v3 valuation trace checks the hook state against this request. Legacy v2 archives remain readable without helper statistics.
-- In v0.5.1, `--wave3 off` disables parallel state evaluation. The inner goods loop remains optimized. With parallel evaluation enabled, impossible outcomes are pruned while the original draw order is preserved.
-- Compare `valuation.totals.wave3` with each tick's `valuation.rows[i].wave3`. The dispatch rate `hit_pct` includes fallbacks in its denominator. Check `helper_state_pct` for actual work and `helpers` for the sum of active helpers across dispatches. Disabled hooks yield zero counts and undefined ratios are null. `parallel_ms` includes the caller's join time `wait_ms` and retries. The serial commit loop is timed separately in `commit_ms`.
+- Check `valuation.rows` for candidates, evaluations and estimates per tick. Equal scoring pass counts can hide different workloads. Mode 2 is part of scoring. Equal mode 2 and scoring call counts require equal elapsed counter totals. Concurrent worker times in `estimate_ms` overlap. Use `us_per_estimate` to examine cost per call and keep worker totals separate from wall time.
+- The current run uses the default parallel state evaluation policy. Starting with v0.5.1, it skips unreachable outcomes while keeping the original draw order. The inner goods loop has a separate optimization. Keep the same build and inputs when comparing work counts. Offline verification still supports earlier partial captures, v3 archives with parallel evaluation disabled and v2 archives without helper statistics.
+
+- Compare `valuation.totals.wave3` with each tick's `valuation.rows[i].wave3`. The dispatch rate `hit_pct` includes fallbacks in its denominator. Check `helper_state_pct` for actual work and `helpers` for the sum of active helpers across dispatches. Disabled hooks yield zero counts and undefined ratios are null. `parallel_ms` includes the caller's join time `wait_ms` and retries. The serial commit loop is timed separately in `commit_ms`, including iteration when no states are committed. The extra scan for branch statistics runs after both timers stop.
 - The `helper_*` counters cover all helper work. Only work submitted from the measured candidate contributes to `attributed_*`. That subset is already included in the candidate totals. Keep these diagnostic runs separate from performance comparisons.
 - Keep the full run directory locally. Reanalysis verifies file hashes, run evidence and a unique tick alignment within 80 ms. Investment data also requires a −6 game-hour shift and matching mode 2 counts. Recapture incomplete or older traces. Probes add overhead and profiling builds handle some features such as ship queues differently. `compare.py` rejects these diagnostic runs. Use a separate production build and paired benchmarks for speed claims.
 

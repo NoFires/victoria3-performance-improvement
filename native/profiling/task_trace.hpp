@@ -34,6 +34,7 @@ public:
     }
 
     bool enabled() const noexcept { return rows != nullptr; }
+    bool ready() const noexcept { return count != 0; }
 
     bool append(const TaskSpan& span) noexcept {
         if (!rows) return true;
@@ -44,7 +45,7 @@ public:
     }
 
     bool write(FILE* out, long long frequency) const noexcept {
-        if (!count || frequency <= 0) return false;
+        if (!ready() || frequency <= 0) return false;
         for (unsigned i = 0; i < count; ++i)
             if (!rows[i].write(out, i + 1, frequency)) return false;
         return true;

@@ -440,6 +440,14 @@ class WeeklyTasksTest(unittest.TestCase):
             self.assertAlmostEqual(task[prefix + '_extra_ms'], 1)
             self.assertEqual(task[prefix + '_calls'], 1)
 
+    def test_all_scores_in_mode2_must_account_for_the_same_time(self):
+        self.rows[4] = 'task,1,23,1,20,0,0,1,15,1,1'
+        with self.assertRaisesRegex(ValueError, 'scoring counters'):
+            self.read()
+        self.rows[4] = 'task,1,23,1,20,0,0,1,15,1,15'
+        frame = self.read()['frames'][0]
+        self.assertEqual(frame['scores'], frame['mode2'])
+
     def test_score_bounds_and_versions(self):
         v1 = 'task,0,23,3,20,5,12'
         with self.assertRaises(ValueError):

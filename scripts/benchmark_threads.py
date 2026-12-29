@@ -5,6 +5,12 @@ import ctypes
 from ctypes import wintypes
 import os
 import re
+from itertools import chain
+
+if __package__:
+    from .benchmark_startup import debug_logs, startup_logs
+else:
+    from benchmark_startup import debug_logs, startup_logs
 
 WORKERS = re.compile(rb'(?m)^\[\d\d:\d\d:\d\d\]\[[\w.]+:\d+\]: Spawning (\d+) (normal|below normal) worker threads\r?$')
 THREAD_FIELDS = ('taskthreads_requested', 'taskthreads', 'cpus', 'worker_counts')
@@ -107,15 +113,31 @@ def expected_workers(cpus, taskthreads):
     return dict(normal=normal, below_normal=below)
 
 
-def debug_logs(logs):
-    """Exclude manual backups and unrelated debug files from run evidence."""
-    return (p for p in logs.glob('debug*.log') if re.fullmatch(r'debug(?:\.\d+)?\.log', p.name))
+def native_cpu_count():
+    """Match GetNativeSystemInfo in 1.15.3, independent of Python's -X cpu_count."""
+    if os.name != 'nt':
+        return os.sysconf('SC_NPROCESSORS_ONLN')  # Non-Windows test hosts.
+
+    class SystemInfo(ctypes.Structure):
+        _fields_ = [('dwOemId', wintypes.DWORD), ('dwPageSize', wintypes.DWORD),
+                    ('lpMinimumApplicationAddress', ctypes.c_void_p),
+                    ('lpMaximumApplicationAddress', ctypes.c_void_p),
+                    ('dwActiveProcessorMask', ctypes.c_size_t), ('dwNumberOfProcessors', wintypes.DWORD),
+                    ('dwProcessorType', wintypes.DWORD), ('dwAllocationGranularity', wintypes.DWORD),
+                    ('wProcessorLevel', wintypes.WORD), ('wProcessorRevision', wintypes.WORD)]
+
+    query = ctypes.WinDLL('kernel32').GetNativeSystemInfo
+    query.argtypes = [ctypes.POINTER(SystemInfo)]
+    query.restype = None
+    info = SystemInfo()
+    query(ctypes.byref(info))
+    return info.dwNumberOfProcessors
 
 
-def worker_counts(logs, *, limit=65536):
+def worker_counts(logs, *, limit=65536, startup=()):
     """Bound live multiplayer polling. Offline runs can scan complete rotated logs."""
     found = {}
-    for path in debug_logs(logs):
+    for path in chain(startup, debug_logs(logs)):
         with path.open('rb') as f:
             for n, label in WORKERS.findall(f.read(limit)):
                 if found.setdefault(label.decode().replace(' ', '_'), int(n)) != int(n):
@@ -127,8 +149,8 @@ def thread_plan(request):
     """Resolve auto once, before launch. Offline comparisons never probe the current CPU."""
     if request not in (None, 'auto') and not _valid_basis(request):
         raise ValueError('Invalid taskthreads request')
-    cpus = os.cpu_count()
-    if not cpus:
+    cpus = native_cpu_count()
+    if not cpus or cpus < 1:
         raise ValueError('Cannot determine logical CPU count')
     resolved = resolve_hybrid_taskthreads() if request == 'auto' else request
     return dict(taskthreads_requested=request, taskthreads=resolved, cpus=cpus)
@@ -149,7 +171,7 @@ def thread_evidence(meta, logs, *, capture=False):
         if args:
             raise ValueError('Missing taskthreads metadata')
         return {}  # Legacy runs keep their original free-form worker records.
-    observed = worker_counts(logs, limit=-1)
+    observed = worker_counts(logs, limit=-1, startup=startup_logs(logs.parent, meta))
     if capture:
         meta['worker_counts'] = observed
     if not all(key in meta for key in THREAD_FIELDS):

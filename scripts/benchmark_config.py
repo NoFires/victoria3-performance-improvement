@@ -3,7 +3,7 @@
 import json
 import re
 
-from benchmark_threads import debug_logs
+from benchmark_startup import debug_logs, startup_logs
 from v3 import TASK_MODE, digest
 
 
@@ -55,7 +55,8 @@ def scheduler_metrics(records):
 
 
 def capture_observations(folder, meta):
-    debug = '\n'.join(p.read_text('utf8', errors='replace') for p in debug_logs(folder / 'logs'))
+    paths = [*startup_logs(folder, meta), *debug_logs(folder / 'logs')]
+    debug = '\n\n'.join(p.read_text('utf8', errors='replace') for p in paths)
     meta['renderer'] = selected_renderer(debug)
     if not meta['renderer'] or (meta['vulkan_requested'] and meta['renderer'] != 'Vulkan'):
         raise ValueError('Cannot confirm the requested graphics backend')

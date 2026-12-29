@@ -4,8 +4,11 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import benchmark_config as config
+from benchmark_startup import BenchmarkHistory
+from benchmark_threads import thread_evidence
 import compare
 from tests.test_compare_custom import engine_row, make_run
 import v3
@@ -50,6 +53,68 @@ class BenchmarkConfigTests(unittest.TestCase):
         self.engine.write_text(self.engine.read_text().split('\n', 1)[1])
         with self.assertRaisesRegex(ValueError, 'configuration'):
             compare.inspect_run(self.folder, self.meta)
+
+    def test_startup_rotated_away_before_capture_and_offline_validation(self):
+        logs = self.folder / 'logs'
+        active = logs / 'debug.log'
+        history = BenchmarkHistory(self.folder)
+        history.poll()
+        history.poll()
+        active.unlink()
+        (logs / 'debug.4.log').unlink()
+        active.write_text('Quit: Quit from inside game\n')
+        history.seal_startup(self.meta)
+        self.assertEqual(len(self.meta['startup_log_sha256']), 2)
+        del self.meta['renderer'], self.meta['worker_counts']
+        thread_evidence(self.meta, logs, capture=True)
+        config.capture_observations(self.folder, self.meta)
+        stats, _ = compare.inspect_run(self.folder, self.meta)
+        self.assertEqual(stats['renderer'], 'DX11')
+        self.assertEqual(stats['worker_counts'], dict(normal=12, below_normal=5))
+        self.assertEqual(stats['dlc'], ['dlc/one.dlc'])
+        for extra in ('gfx_vk_master_context.cpp Selected device: other\n',
+                      '[12:00:00][pdx_task.cpp:87]: Spawning 8 normal worker threads\n'):
+            active.write_text(extra + 'Quit: Quit from inside game\n')
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, 'onflicting'):
+                compare.inspect_run(self.folder, self.meta)
+        active.write_text('Quit: Quit from inside game\n')
+        with self.assertRaisesRegex(ValueError, 'startup log history'):
+            compare.inspect_run(self.folder, self.meta | dict(startup_log_sha256=[]))
+        archived = self.folder / 'debug-startup/000000.log'
+        archived.write_bytes(archived.read_bytes() + b'\n')
+        with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+            compare.inspect_run(self.folder, self.meta)
+        archived.unlink()
+        with self.assertRaisesRegex(ValueError, 'startup log history'):
+            compare.inspect_run(self.folder, self.meta)
+
+    def test_renamed_or_extended_startup_is_read_once(self):
+        logs = self.folder / 'logs'
+        history = BenchmarkHistory(self.folder)
+        history.poll()
+        active = logs / 'debug.log'
+        active.write_bytes(active.read_bytes() + b'line added before rotation\n')
+        active.rename(logs / 'debug.1.log')
+        history.seal_startup(self.meta)
+        self.assertEqual(self.meta['startup_log_sha256'], [])
+        compare.inspect_run(self.folder, self.meta)
+
+    def test_active_reads_stop_after_startup_but_rotation_refreshes_the_segment(self):
+        logs = self.folder / 'logs'
+        active, workers = logs / 'debug.log', logs / 'debug.4.log'
+        active.write_bytes(workers.read_bytes() + active.read_bytes())
+        workers.unlink()
+        history = BenchmarkHistory(self.folder)
+        history.poll()
+        final = active.read_bytes() + b'line added before rotation\n'
+        active.write_bytes(final)
+        with patch('benchmark_startup._read_segment', side_effect=AssertionError):
+            history.poll()
+        active.rename(logs / 'debug.1.log')
+        history.poll()
+        (logs / 'debug.1.log').unlink()
+        history.seal_startup(self.meta)
+        self.assertEqual((self.folder / 'debug-startup/000000.log').read_bytes(), final)
 
     def test_no_inferred_defaults_or_arbitrary_strings(self):
         self.settings.write_text('{"Graphics":{"vsync":0,"display_mode":"private","setting_framerate_cap":"private"}}')

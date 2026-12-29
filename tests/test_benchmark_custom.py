@@ -110,7 +110,7 @@ class CustomRun(unittest.TestCase):
 
             local = root / 'workspace'
             with (patch.object(benchmark, 'LOCAL', local), patch('benchmark.check_game'),
-                  patch('os.cpu_count', return_value=24),
+                  patch('benchmark_threads.native_cpu_count', return_value=24),
                   patch('benchmark.launch', side_effect=fake_launch), patch('benchmark.collect', side_effect=fake_collect),
                   patch('builtins.print')):
                 run = benchmark.replay('base', save=source, user_dir=user, game_dir=exe)
