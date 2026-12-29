@@ -177,7 +177,7 @@ class WeeklyTasksTest(unittest.TestCase):
                         end=log[-1].split()[-1][:10].replace('.', '-'), days=days)
         return folder, meta
 
-    @patch('compare.inspect_run')
+    @patch('compare.inspect_run', return_value=({}, {}))
     def test_archive(self, inspect):
         folder, meta = self.archive()
         r = report(folder, meta, 4)
@@ -211,7 +211,7 @@ class WeeklyTasksTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'mask'):
                 report(folder, meta)
 
-    @patch('compare.inspect_run')
+    @patch('compare.inspect_run', return_value=({}, {}))
     def test_archive_calendar(self, inspect):
         for year, month, custom, first, days in ((1878, 10, False, '1878-11-01', 60),
                                                  (1878, 10, True, '1878-11-01', 120),
@@ -227,7 +227,7 @@ class WeeklyTasksTest(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             report(folder, meta | bad)
 
-    @patch('compare.inspect_run')
+    @patch('compare.inspect_run', return_value=({}, {}))
     def test_archive_valuation(self, inspect):
         folder, meta = self.archive(investment=True, offset=0)
         result = report(folder, meta, 4)
@@ -245,7 +245,7 @@ class WeeklyTasksTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'shift'):
                 report(folder, meta)
 
-    @patch('compare.inspect_run')
+    @patch('compare.inspect_run', return_value=({}, {}))
     def test_combined_archive(self, inspect):
         folder, meta = self.archive(investment=True, offset=0)
         path = folder / 'engine.csv.timings'
@@ -273,7 +273,7 @@ class WeeklyTasksTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'trailing'):
             report(folder, meta)
 
-    @patch('compare.inspect_run')
+    @patch('compare.inspect_run', return_value=({}, {}))
     def test_unexpected_files(self, inspect):
         folder, meta = self.archive()
         for suffix in ('weekly.tmp', 'weekly.invalid', 'weekly.valuation.tmp', 'weekly.valuation',
@@ -289,14 +289,25 @@ class WeeklyTasksTest(unittest.TestCase):
 
     def test_cli_and_full_custom_archive(self):
         from tests.test_compare_custom import make_run
+        from benchmark_config import capture_observations, input_config
         folder = self.path.parent
         meta = make_run(folder, tuned=True)
+        settings = folder / 'input_settings.json'
+        settings.write_text('{"Graphics":{"vsync":false,"display_mode":"windowed","setting_framerate_cap":"60"}}')
+        meta.update(input_config(folder, tuned=True, vulkan=False), settings_sha256=v3.digest(settings), visible=False)
+        meta.update(taskthreads_requested='auto', taskthreads=14, cpus=24,
+                    worker_counts=dict(normal=12, below_normal=5))
+        meta['command'].append('-taskthreads=14')
+        (folder / 'logs/debug.1.log').write_text(
+            '[12:00:00][pdx_task.cpp:87]: Spawning 12 normal worker threads\n'
+            '[12:00:00][pdx_task.cpp:88]: Spawning 5 below normal worker threads\n')
         start, _ = benchmark.week_window(1902, 1, custom_save=True)
         self.trace(days=120, offset=0, step=125, start=start, pid=meta['pid'])
         (folder / 'week-clock.txt').write_text('101')
         (folder / 'engine.csv.weekly').write_text('\n'.join(self.rows))
         meta.update(week_timing=True, investment_timing=False,
                     week_files={name: v3.digest(folder / name) for name in benchmark.week_file_names()})
+        capture_observations(folder, meta)
         (folder / 'run.json').write_text(json.dumps(meta))
         script = Path(benchmark.__file__).with_name('weekly_tasks.py')
         result = subprocess.run([sys.executable, '-B', script, folder, '--offset', '3', '--details'],
@@ -304,6 +315,19 @@ class WeeklyTasksTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         data = json.loads(result.stdout)
         self.assertEqual(data['offset'], 3)
+        for key in ('taskthreads_requested', 'taskthreads', 'cpus', 'worker_counts'):
+            self.assertEqual(data[key], meta[key])
+        self.assertEqual(data['renderer'], 'DX11')
+        self.assertFalse(data['vulkan_requested'])
+        self.assertIs(data['vsync'], False)
+        self.assertIs(data['visible'], False)
+        self.assertEqual(data['display_mode'], 'windowed')
+        self.assertEqual(data['fps_cap'], '60')
+        self.assertEqual(data['scheduler_requested'], 'default')
+        self.assertEqual(data['scheduler_samples'], 1)
+        self.assertEqual(data['scheduler_active_samples'], 1)
+        self.assertEqual(data['task_mode'], v3.TASK_MODE)
+        self.assertEqual(data['max_ideal_cores'], 2)
         self.assertEqual(data['days'][0]['hours'][0]['tasks'][0]['task_calls'], 3)
         (folder / 'logs/error.log').write_text('changed')
         with self.assertRaises(ValueError):

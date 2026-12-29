@@ -23,7 +23,32 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 - Local saves require one complete DLC list ending at the Mod heading. Adjacent headings explicitly declare an empty list. The comparison checks both the declared files (`dlc`) and the folders mounted under the game’s DLC directory (`mounted_dlc`). Missing or ambiguous evidence, store lookup failures and differences between runs invalidate the comparison.
 - Use the run directories printed by both commands. The comparison checks input hashes, mods, DLC, workers, renderer, dates and engine evidence. Historical naval token exceptions never apply to local saves. A zero counter does not establish that an optimization worked. Keep saves, settings, absolute mod paths and logs private in `.local/`. Redact any identifying details before sharing results.
 
-Run `python -B -m unittest tests.test_benchmark_save tests.test_benchmark_install tests.test_benchmark_custom tests.test_compare_custom` for offline checks with synthetic data and no game launch.
+### Set and verify worker threads
+
+Both local saves and pinned scenarios support `--taskthreads`. Append the same option to the `base` and `tuned` commands, for example `--taskthreads 14`. Omit it from both to keep the game default.
+
+| Option | Argument passed to the game |
+|---|---|
+| Omitted | No `-taskthreads` argument |
+| `--taskthreads auto` | The runner detects hybrid cores and passes the recommended value. It omits the argument on homogeneous CPUs or when no recommendation is available. |
+| `--taskthreads N` | Pass `-taskthreads=N` with an integer from 4 through 2147483647 |
+
+Tracing in the tuned run disables automatic thread selection in the DLL. The runner's `auto` option applies the same recommendation rule to both runs. Verify automatic selection during a normal `Play.exe` launch separately.
+
+`run.json`, `results.json`, diagnostic `weekly.json` and the comparison report show the request in `taskthreads_requested` (`null`, `"auto"` or an integer), the argument in `taskthreads` (`null` or an integer), the logical CPU count in `cpus` and observed pool sizes in `worker_counts`. The game uses the argument to size its pools. Add `normal` and `below_normal` for the actual worker total. New runs require both startup counts in `debug.log` or numbered rotations such as `debug.1.log`. The requested policy, resolved argument and observed counts must match across runs. Older archives retain their original checks.
+
+### Check scheduler and graphics evidence
+
+Before comparing slow ticks, check these fields in the run manifest and its report. Offline verification uses the archived inputs, logs and engine trace.
+
+| Fields | Interpretation |
+|---|---|
+| `scheduler_requested`, `task_mode` | Baselines turn patch scheduling off. Tuned runs request the default scheduler and verify the task mask against column nine of `engine.csv`. |
+| `scheduler_samples`, `scheduler_active_samples`, `max_ideal_cores` | Across the entire tuned trace, these count all samples, samples with positive column four and the peak number of threads given ideal-processor hints per sample. The first sample can be zero. An all-zero trace fails verification. Hints cannot establish CPU utilization or speedup. |
+| `visible`, `vulkan_requested`, `renderer` | The first two fields record launch requests. The observed backend requires a device selection message from the matching renderer on the same log line. Missing or conflicting evidence invalidates the comparison. |
+| `display_mode`, `fps_cap`, `vsync` | Preferences from the verified pre-launch `input_settings.json`. Unspecified or unknown values appear as `null`, distinct from explicit `"off"` or `false`. Measure actual frame rates separately. |
+
+Run `python -B -m unittest tests.test_benchmark_save tests.test_benchmark_install tests.test_benchmark_custom tests.test_compare_custom tests.test_benchmark_threads tests.test_benchmark_config` for offline checks with synthetic data and no game launch.
 
 ## Scenarios and inputs
 
@@ -67,7 +92,7 @@ $save = '<path-to-save.v3>'
 ./build.ps1 -TaskTiming
 python -B -m unittest tests.bootstrap tests.test_benchmark_timing tests.test_weekly_tasks tests.test_investment_report
 ./deploy.ps1 -GameDir $gameDir
-python -B scripts/benchmark.py tuned --game-dir "$gameDir" --save "$save" --week-timing --task-timing --investment-timing
+python -B scripts/benchmark.py tuned --game-dir "$gameDir" --save "$save" --taskthreads auto --week-timing --task-timing --investment-timing
 python -B scripts/weekly_tasks.py ".local/<run>" --offset 4 --details
 ```
 

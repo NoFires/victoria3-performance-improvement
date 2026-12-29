@@ -306,6 +306,8 @@ def summarize(trace, offset=None, *, details=False):
 def report(folder, meta, offset=None, *, details=False):
     """Recheck the benchmark archive before attributing its elapsed time."""
     from benchmark import DAYS, custom_window, tick_times, week_file_hashes, week_window, window, window_days
+    from benchmark_config import REPORT_FIELDS
+    from benchmark_threads import THREAD_FIELDS
     from compare import inspect_run
     from v3 import ALLOCATOR, EXE_HASH, TASK_MODE
 
@@ -341,13 +343,16 @@ def report(folder, meta, offset=None, *, details=False):
     else:
         date, days = window(year, month)[0], window_days(year, month)
     # Reuse the benchmark verifier for module hashes, input, logs, DLC and save evidence.
-    inspect_run(folder, meta, weekly=True)
+    verified, _ = inspect_run(folder, meta, weekly=True)
     times = tick_times(folder, date, days)
     origin = float((folder / 'week-clock.txt').read_text(encoding='ascii'))
     args = dict(pid=meta['pid'], start=start, end=end)
     task_path = folder / 'engine.csv.timings' if task_timing else None
     trace = read_week(folder / 'engine.csv.weekly', times=times, origin=origin, task_path=task_path, **args)
     result = summarize(trace, offset, details=details)
+    for key in (*THREAD_FIELDS, 'workers', *REPORT_FIELDS):
+        if key in verified:
+            result[key] = verified[key]
     if investment:
         from investment_report import read_valuations
         # The investment recorder covers [start - 6, end - 6) in native clock hours.

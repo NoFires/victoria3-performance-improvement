@@ -18,9 +18,11 @@ import time
 
 import psutil
 
+from benchmark_config import REPORT_FIELDS, capture_observations, input_config
 from benchmark_errors import ErrorHistory
 from benchmark_install import resolve_exe, verify_install
 from benchmark_save import custom_window, read_date
+from benchmark_threads import THREAD_FIELDS, parse_taskthreads, thread_args, thread_evidence, thread_plan
 from v3 import ALLOCATOR, EXE_HASH, LOCAL, TASK_MODE, check_game, digest, launch
 
 INPUT_HASH = 'd2f452420f2614053acde7f2a2fd8181d83923050d000a1b78e6f1ec807aee39'
@@ -441,7 +443,7 @@ def prepare_custom(save, user_dir, folder):
     return info, content
 
 
-def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year=None,
+def replay(profile, navy_copy=False, *, taskthreads=None, vulkan=False, late=False, war=None, year=None,
            game_dir=None, save=None, user_dir=None, visible=False, week_timing=False,
            investment_timing=False, task_timing=False):
     if any(type(flag) is not bool for flag in (week_timing, investment_timing, task_timing)):
@@ -462,6 +464,7 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
         raise ValueError('不能同时设置多个基准存档')
     if preparing and (not navy_copy or vulkan or late):
         raise ValueError('生成 1914 年基准必须使用固定海军副本和默认后端')
+    plan = thread_plan(taskthreads)
     exe = resolve_exe(game_dir)
     check_game(exe)
     install = verify_install(exe, tuned=tuned)
@@ -483,6 +486,9 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
     else:
         meta, content = prepare_fixture(folder, preparing, navy_copy, late, war, year)
         fixture = LOCAL / 'warm'
+        shutil.copyfile(folder / 'pdx_settings.json', folder / 'input_settings.json')
+    meta.update(plan)
+    meta.update(input_config(folder, tuned=tuned, vulkan=vulkan))
     if 'mods_sha256' not in meta:
         meta['mods_sha256'] = mod_digest(content)
     meta.update(files_verified=install, profile=profile, visible=visible,
@@ -580,6 +586,7 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
     cache = fixture / ('shadercache-vulkan' if vulkan else 'shadercache')
     if vulkan:
         args.append('-vulkan')
+    args.extend(thread_args(meta.get('taskthreads')))
     if cache.resolve() != cache.absolute():
         raise ValueError('着色器缓存不能指向其他目录')
     if vulkan or meta.get('custom_save'):
@@ -625,6 +632,7 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             # Preserve the exit code even if the session log cannot be read.
             record_exit(folder, meta, history, exit_code)
         meta['session_active'] = session_evidence(snapshot, game.pid)
+        thread_evidence(meta, folder / 'logs', capture=True)
         if meta['mods_sha256'] != mod_digest(content):
             (folder / 'mods-changed.txt').write_text('Content changed during measurement.')
             raise RuntimeError('测试期间 Mod 文件有变动')
@@ -634,6 +642,8 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             raise RuntimeError('测试期间安装文件有变动')
         if tuned and not (folder / 'engine.csv').is_file():
             raise RuntimeError('游戏没有生成原生调度记录')
+        if 'scheduler_requested' in meta:
+            capture_observations(folder, meta)
         if timing:
             try:
                 meta['week_files'] = week_file_hashes(folder, meta['investment_timing'], meta['task_timing'])
@@ -674,6 +684,7 @@ def run_and_measure(options):
         start, checkpoint, _ = window(meta['year'], meta['month'])
         days = window_days(meta['year'], meta['month'])
     stats = measure(directory, start, days=days)
+    stats.update({key: meta[key] for key in (*THREAD_FIELDS, *REPORT_FIELDS) if key in meta})
     stats['state_sha256'] = state_digest(directory / 'save games/autosave.v3', checkpoint)
     (directory / 'results.json').write_text(json.dumps(stats, indent=2))
     print(stats)
@@ -689,6 +700,8 @@ if __name__ == '__main__':
     timing.add_argument('--investment-timing', action='store_true', help='同时统计自治投资估价的工作量和耗时')
     parser.add_argument('--game-dir', type=Path, help='游戏根目录、binaries 目录或 victoria3.exe')
     parser.add_argument('--visible', action='store_true', help='显示自动基准游戏窗口，两组须使用相同选项')
+    parser.add_argument('--taskthreads', type=parse_taskthreads, metavar='auto|N',
+                        help='两组使用相同线程参数。省略沿用游戏默认值，auto 按混合核推荐，整数至少为 4')
     parser.add_argument('--user-dir', type=Path, help='提供设置与 Mod 列表的只读来源，默认使用文档中的 Victoria 3')
     fixture = parser.add_mutually_exclusive_group()
     fixture.add_argument('--save', type=Path, help='自选 .v3 存档，只操作隔离副本')

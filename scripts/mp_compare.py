@@ -6,6 +6,11 @@ import json
 from pathlib import Path
 import re
 
+if __package__:
+    from .benchmark_threads import expected_workers
+else:
+    from benchmark_threads import expected_workers
+
 COUNTERS = {13: 'waits', 34: 'frames', 39: 'yield_skips', 49: 'trade_treaty_hits', 50: 'trade_cap_hits'}
 COUNTERS.update(enumerate(('mc_states', 'mc_fallbacks', 'mc_moves', 'mc_ef070', 'gui_upd_skips', 'gui_upd_runs',
                            'cnpm_calls', 'cnpm_pops', 'market_hits', 'market_fb', 'market_alt_hits', 'market_alt_fb',
@@ -413,13 +418,8 @@ def endpoint(folder, role):
             info['workers'] = workers.get('observed')
     if not info['workers']:
         info['issues'].append('missing_workers')
-    elif meta.get('cpus'):
-        cpus = max(4, meta['cpus'])
-        basis = min(cpus, meta.get('taskthreads') or cpus - 1)
-        normal = min(64, cpus, max(4, (4 * basis + 4) // 5))
-        below = min(64, cpus, max(4, 2 * basis // 5))
-        if info['workers'] != dict(normal=normal, below_normal=below):
-            info['issues'].append('worker_mismatch')
+    elif meta.get('cpus') and info['workers'] != expected_workers(meta['cpus'], meta.get('taskthreads')):
+        info['issues'].append('worker_mismatch')
     ticks, times = timeline(folder, meta, role, info)
     raw = read(folder / 'diagnostics.log')
     parts = [s for s in raw.split('===== V3Performance ') if f"\npid={meta['pid']}\n" in s]

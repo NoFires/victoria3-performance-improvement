@@ -72,14 +72,18 @@ class WeeklyLaunchTests(unittest.TestCase):
         with (patch('benchmark.resolve_exe', return_value=root / 'victoria3.exe'),
               patch('benchmark.check_game'), patch('benchmark.verify_install', return_value={'files': True}),
               patch('benchmark.prepare_fixture', side_effect=prepare), patch('benchmark.LOCAL', root),
-              patch('benchmark.run_game') as run):
+              patch('benchmark.run_game') as run, patch('benchmark.dt') as clock):
+            # Python 3.12 on Windows can return the same timestamp for consecutive mock launches.
+            clock.datetime.now.return_value.strftime.side_effect = [f'_case_{i}' for i in range(8)]
             for week, task, investment in product((False, True), repeat=3):
                 with self.subTest(week=week, task=task, investment=investment):
                     enabled = week or task or investment
                     marker = b'V3FlushDiagnostics\0' if enabled else b'production'
                     for name in ('V3TaskQueue.dll', 'V3Performance.dll'):
                         (folder / name).write_bytes(marker)
-                    benchmark.replay('tuned', week_timing=week, task_timing=task, investment_timing=investment)
+                    benchmark.replay('tuned', week_timing=week, task_timing=task,
+                                     investment_timing=investment, taskthreads=14)
+                    self.assertEqual(run.call_args.args[4]['taskthreads'], 14)
                     meta = run.call_args.args[4]
                     if enabled:
                         self.assertIs(meta['week_timing'], True)

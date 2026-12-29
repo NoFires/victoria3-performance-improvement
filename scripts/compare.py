@@ -7,9 +7,11 @@ import re
 
 from benchmark import (DAYS, IW1920_MOD_NAME, VC1878_MOD_NAME, custom_plan, fixture_save,
                        measure, state_digest, window, window_days)
+from benchmark_config import scheduler_metrics, selected_renderer, verify_config
 from benchmark_errors import read_errors
 from benchmark_install import LEGACY_NOTICE, MODULES
 from benchmark_save import read_date
+from benchmark_threads import debug_logs, thread_evidence
 from v3 import ALLOCATOR, EXE_HASH, TASK_MODE, digest
 
 
@@ -30,7 +32,7 @@ def conditions(meta):
         plan = tuple(meta.get(key) for key in
                      ('save_sha256', 'content_sha256', 'start', 'end', 'days', 'checkpoint', 'until'))
     return ([arg for arg in args if not arg.startswith('-userdir=')], meta.get('settings_sha256'),
-            plan, meta.get('visible', False))
+            plan, meta.get('visible', False), meta.get('taskthreads_requested'), meta.get('cpus'))
 
 
 def engine_proof(meta, records):
@@ -78,10 +80,9 @@ def engine_proof(meta, records):
     if any(len(r) not in valid_sizes or int(r[0]) != meta['pid'] for r in records):
         raise ValueError('Missing engine evidence or PID mismatch')
     last = records[-1]
-    out = dict(max_ideal_cores=max(int(r[3]) for r in records),
-               image_base=records[0][2], memory_readback=last[4:8])
-    if not out['max_ideal_cores'] or out['memory_readback'] != ['1', '0', '10', '100']:
-        raise ValueError('Failed to verify active scheduler or allocator options')
+    out = dict(scheduler_metrics(records), image_base=records[0][2], memory_readback=last[4:8])
+    if out['memory_readback'] != ['1', '0', '10', '100']:
+        raise ValueError('Failed to verify allocator options')
     if mode:
         files = meta.get('files_verified', {})
         expected = {str(name) for name in MODULES}
@@ -379,7 +380,7 @@ def inspect_run(folder, meta=None, *, weekly=False):
         raise ValueError('Unexpected game build or input')
     # Do not stitch a partial DLC section to a Mod heading from another file.
     separator = '\n\n' if custom else '\n'
-    debug = separator.join(p.read_text('utf8', errors='replace') for p in (folder / 'logs').glob('debug*.log'))
+    debug = separator.join(p.read_text('utf8', errors='replace') for p in debug_logs(folder / 'logs'))
     if custom:
         inventory, mounted = custom_dlc(debug)
         mods = custom_mods(folder, debug)
@@ -402,15 +403,18 @@ def inspect_run(folder, meta=None, *, weekly=False):
         raise ValueError('Invalid error log manifest')
     errors = read_errors(folder, manifest)
     stats = measure(folder, start, days=days)
+    stats.update(thread_evidence(meta, folder / 'logs'))
     if custom:
         stats.update(dlc=inventory, mounted_dlc=mounted)
-    if 'gfx_vk_master_context.cpp' in debug and 'Selected device:' in debug:
-        stats['renderer'] = 'Vulkan'
-    elif 'gfx_dx11_master_context.cpp' in debug and 'Selected adapter:' in debug:
-        stats['renderer'] = 'DX11'
+    stats['renderer'] = selected_renderer(debug)
+    if 'worker_counts' in stats:
+        # File rotation order must not change the legacy list representation.
+        counts = stats['worker_counts']
+        workers = [f"{counts['normal']} normal", f"{counts['below_normal']} below normal"]
+    else:
+        workers = re.findall(r'Spawning (\d+(?: [a-zA-Z][a-zA-Z -]*)?) worker threads', debug)
     stats.update(pid=meta['pid'], run=folder.name, year=year, month=month, mods=mods,
-                 mods_sha256=meta.get('mods_sha256'),
-                 workers=re.findall(r'Spawning (\d+(?: [a-zA-Z][a-zA-Z -]*)?) worker threads', debug),
+                 mods_sha256=meta.get('mods_sha256'), workers=workers,
                  state_sha256=state_digest(folder / 'save games/autosave.v3', checkpoint),
                  missing_functions=sum(n for line, n in errors.items() if 'Could not find data system function' in line),
                  assertions=sum(n for line, n in errors.items() if 'Assertion failed:' in line))
@@ -424,13 +428,14 @@ def inspect_run(folder, meta=None, *, weekly=False):
     if meta['allocator']:
         records = [row.split(',') for row in (folder / 'engine.csv').read_text().splitlines()]
         stats.update(engine_proof(meta, records))
+    verify_config(folder, meta, stats)
     return stats, errors
 
 
 def compare(base, candidate):
     left, right = (json.loads((d / 'run.json').read_text()) for d in (base, candidate))
     if conditions(left) != conditions(right):
-        raise ValueError('Different benchmark commands, settings, inputs or windows')
+        raise ValueError('Different benchmark commands, settings, thread policy, inputs or windows')
     # Historical baselines can omit the manifest. A bare baseline records {}.
     installed = left.get('files_verified', {})
     if not isinstance(installed, dict) or (installed and installed != right.get('files_verified')):
@@ -449,7 +454,7 @@ def compare(base, candidate):
         raise ValueError('Different mod contents')
     if left.get('custom_save') and not a['workers']:
         raise ValueError('Missing worker count in custom run')
-    if a['workers'] != b['workers']:
+    if a.get('worker_counts') != b.get('worker_counts') or a['workers'] != b['workers']:
         raise ValueError('Different worker counts')
     return dict(baseline=a, tuned=b, same_save_state=a['state_sha256'] == b['state_sha256'],
                 same_simulation=a['simulation_sha256'] == b['simulation_sha256'],

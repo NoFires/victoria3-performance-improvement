@@ -24,7 +24,34 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 - 排查清单与挂载不一致时，先看同一轮的 `debug*.log`。1.15.3 的单机回放中，18 个描述文件可以只对应 2 个实际挂载。关闭所有 Mod 也不能替代这一步。更换启动环境后应重新核对各轮，不要修改存档或放宽模拟校验。
 - 比较时使用两轮打印的目录，核对输入哈希、Mod、DLC、工作线程、渲染后端、窗口和引擎记录。自选档不会套用同年份历史档的海战令牌特例。个别优化可能没有触发，零命中不能证明其有效。原始存档、设置副本、绝对 Mod 路径和日志只留在本机 `.local/`，分享结果前请脱敏。
 
-离线验证可运行 `python -B -m unittest tests.test_benchmark_save tests.test_benchmark_install tests.test_benchmark_custom tests.test_compare_custom`。这些测试使用合成数据，不启动游戏。
+### 控制并核对工作线程
+
+自选存档和固定场景都支持 `--taskthreads`。给 `base` 和 `tuned` 两条命令追加相同选项，例如 `--taskthreads 14`。要保留游戏默认值，两条命令都省略该选项。
+
+| 选项 | 传给游戏的参数 |
+|---|---|
+| 省略 | 不传 `-taskthreads` |
+| `--taskthreads auto` | 脚本检测混合核并传入推荐值。同构 CPU 或无法取得推荐值时不传参数 |
+| `--taskthreads N` | 固定传入 `-taskthreads=N`，整数范围为 4 至 2147483647 |
+
+优化组启用追踪时，DLL 会跳过自动选线程。脚本的 `auto` 让两组使用同一推荐规则，正常经 `Play.exe` 启动时的自动选择仍需另行验证。
+
+`run.json`、`results.json`、诊断报告 `weekly.json` 和比较报告分别列出请求值 `taskthreads_requested`（`null`、`"auto"` 或整数）、实际传参值 `taskthreads`（`null` 或整数）、逻辑处理器数 `cpus` 和实测线程数 `worker_counts`。游戏用传参值计算线程池大小，实际总数要把 `normal` 和 `below_normal` 相加。新记录须在 `debug.log` 或数字轮转日志（如 `debug.1.log`）中找到两类线程的创建记录。两组的请求策略、传参和实测线程数须一致。旧归档仍按原有证据核对。
+
+### 核对调度和渲染环境
+
+在比较日期或任务前，先核对 `run.json` 和对应报告的以下字段。离线复查从该轮归档重新读取证据，不查询复查电脑的 CPU 或当前游戏设置。
+
+| 字段 | 来源与判读 |
+|---|---|
+| `scheduler_requested`、`task_mode` | 基线关闭补丁调度器（`off`），优化组使用默认策略（`default`）。优化组以 `engine.csv` 第九列核对任务掩码。 |
+| `scheduler_samples`、`scheduler_active_samples`、`max_ideal_cores` | 优化组整份引擎追踪的总采样数、第四列非零的采样数、单次收到理想处理器提示的线程数峰值。首次采样为零正常，全零则无法确认调度。提示覆盖进程内活跃线程，不能用来推算核心占用率或提速。 |
+| `visible`、`vulkan_requested`、`renderer` | 前两项记录窗口显示请求和是否显式指定 Vulkan。实际后端来自调试日志中同一行的渲染模块与设备选择消息。缺少后端证据或同时出现两种后端时，不能用于比较。 |
+| `display_mode`、`fps_cap`、`vsync` | 来自启动前的 `input_settings.json`，复查时核对摘要。未指定或不识别的值记为 `null`，与显式关闭的 `"off"`、`false` 区分。帧率上限仅表示设置值。 |
+
+例如，在 24 个逻辑处理器上指定 `--taskthreads 14`，1.15.3 预期建立两个线程池，分别为 12 和 5 个线程。脚本仍要求日志证实两个数字，缺项、冲突或偏离预期时保留失败记录。诊断报告只转录复核过的配置和统计，不包含显卡名称或完整设置。
+
+离线验证可运行 `python -B -m unittest tests.test_benchmark_save tests.test_benchmark_install tests.test_benchmark_custom tests.test_compare_custom tests.test_benchmark_threads tests.test_benchmark_config`。这些测试使用合成数据，不启动游戏。
 
 ## 场景与输入
 
@@ -70,7 +97,7 @@ $save = '<path-to-save.v3>'
 ./build.ps1 -TaskTiming
 python -B -m unittest tests.bootstrap tests.test_benchmark_timing tests.test_weekly_tasks tests.test_investment_report
 ./deploy.ps1 -GameDir $gameDir
-python -B scripts/benchmark.py tuned --game-dir "$gameDir" --save "$save" --week-timing --task-timing --investment-timing
+python -B scripts/benchmark.py tuned --game-dir "$gameDir" --save "$save" --taskthreads auto --week-timing --task-timing --investment-timing
 ```
 
 三个运行参数都可单独传给 `tuned`，也可任意组合。任一参数都会开启场景对应的 60 或 120 天窗口，生成同一份 `weekly.json`。脚本在复制输入前核对引擎和任务模块的统一诊断标记。旧的独立诊断包须重新构建。
