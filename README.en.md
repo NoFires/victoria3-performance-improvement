@@ -14,11 +14,23 @@
 
 </div>
 
-V3 Performance uses MinHook to optimize thread scheduling, rendering at Speed 5 and simulation work at runtime. It targets late-game slowdowns, especially weekly construction updates in large modded campaigns.
+V3 Performance uses MinHook to optimize thread scheduling, Speed-5 rendering, multiplayer checksums and simulation work at runtime for **both single-player and multiplayer**. It targets late-game slowdowns, especially weekly construction updates in large modded campaigns.
 
-In five saves, Speed 5 ran **40%–180% faster** and used **21%–46% fewer CPU cycles**. In *Cold War Project*, the slowest weekly update took **15.91 seconds**, down from **109.96 seconds**.
+Across five 120-day single-player saves, Speed 5 ran **`1.40×–2.80×`** faster (**`-21%–46%`** CPU cycles; *Cold War Project* weekly peak **`109.96 → 15.91 s` / `6.91×`**), `v0.4.3` unmodded 8-year ran **`1.46×`** (`458.64 → 314.30 s`), and `v0.5.0` *Victorian Century* 1878 SP 60-day reached **`3.06×`** (`156.53 → 51.17 s`). In a 20-minute heterogeneous MP test, the laptop client reached **`2.85×`** (**`1.54×`** vs `v0.4.4`, `check6` **`4.32×`**) and the desktop host reached **`1.96×`** (**`1.40×`** vs `v0.4.4`, `check6` **`3.30×`**), while `infra_sync_fix` eliminated the vanilla `0xdde080` race and extended zero-desync ticks **`3.2×`** to **`3,323/3,323` (`19.4` min)**.
 
 ## Benchmarks
+
+### v0.5.0 Single-player and multiplayer benchmarks
+
+| Scenario / side | Baseline → `v0.5.0` | Speedup | Checks / sync notes |
+|---|---:|---:|---|
+| **1878 · SP 60-day** (*Victorian Century*, with Wave 3) | `156.53 → 51.17 s` (`1.173 d/s`) | **3.06×** (`7.4%` faster than `v0.4.2` `55.26 s`) | `11,158/11,158` zero-diff shadow; byte-identical 265 MB save |
+| **1878 · MP client** (14C/20T laptop, 20 min, `951.75 d`) | `0.253 → 0.7205 d/s` | **2.85×** (**`+53.6% / 1.54×`** vs `v0.4.4` `0.469 d/s`) | `check6` `589.4 → 136.4 ms` (**`4.32×`**); zero-desync `1,038 → 3,323/3,323` ticks (**`3.2×`** / `19.4 min`) |
+| **1878 · MP host** (8C/16T desktop, 20 min, `1,452.50 d`) | `0.579 → 1.1328 d/s` | **1.96×** (**`+40.2% / 1.40×`** vs `v0.4.4` `0.808 d/s`) | `check6` `223.6 → 67.8 ms` (**`3.30×`**); `oos=0` through `1500.5 s` (`oos=1/1534.8s` after client `tick=3324`) |
+
+`infra_sync_fix` eliminates the vanilla `1.15.3` `0xdde080` multiplayer race causing `4:Counters` (`travel_connection`) desyncs; a separate late `[0:RANDOM_COUNT]` divergence appeared at `tick=3324` (`1881.1.10`, `21.6` min) and remains under investigation. See [full results](docs/RESULTS.md#v050-联机与单机实测) and [English summary](docs/en/RESULTS.md).
+
+### v0.4.1 Five 120-day saves
 
 These are **v0.4.1** results on the same machine with DX11 and default settings. Each run measured 120 game days after a month of warm-up. Both builds used the same autosave schedule per save, every six months for the first three rows and monthly for the last two.
 
@@ -67,7 +79,7 @@ The filename alone tells you nothing about plugin support. Check the component's
 
 ### Standard package
 
-1. Get the standard ZIP (for example, `V3Performance-v0.4.4-win64-v3-1.15.3.zip`) and `SHA256SUMS.txt` from the [same release](https://github.com/NoFires/victoria3-performance-improvement/releases). [Verify the ZIP](docs/en/TROUBLESHOOTING.md#verify-the-download-and-installation).
+1. Get the standard ZIP (for example, `V3Performance-v0.5.0-win64-v3-1.15.3.zip`) and `SHA256SUMS.txt` from the [same release](https://github.com/NoFires/victoria3-performance-improvement/releases). [Verify the ZIP](docs/en/TROUBLESHOOTING.md#verify-the-download-and-installation).
 2. Extract the ZIP outside the game folder. Copy `version.dll` and the entire `V3Performance` folder into `binaries`. Cancel if prompted to merge folders or replace files.
 3. Check the layout below and skip to [launch and verification](#launch-and-verification). The archive contains six files. The game already supplies `victoria3.exe`.
 
@@ -135,7 +147,7 @@ See the [full troubleshooting guide](docs/en/TROUBLESHOOTING.md). To [report a p
 
 **Will Speed 5 make the interface less responsive?**
 
-After the first four game days, idle single-player Speed 5 normally renders every 50 ms, up to 150 ms during heavy ticks. Static interface data refreshes once per game day. Input, opening a panel, pausing or returning to speeds 1–4 restores normal refresh behavior.
+After the first four game days, idle single-player Speed 5 normally renders every 50 ms, up to 150 ms during heavy ticks. Static interface data refreshes once per game day. Input, opening a panel, pausing or returning to speeds 1–4 restores normal refresh behavior. In `v0.5.0`, idle Speed-5 multiplayer adds wall-clock `50 ms` (20 Hz) render and UI-walk pacing (`V3PERF_MP_PACE_MS`, `0` disables or `[25, 100]` ms) without touching network polling, waking in `<1 ms` on input or command changes.
 
 | Variable | What it controls | Range | Default |
 |---|---|---|---|
@@ -145,7 +157,7 @@ After the first four game days, idle single-player Speed 5 normally renders ever
 
 **What about mods and multiplayer?**
 
-Tests include Industry & Wealth, Victorian Century and Cold War Project. Mods that change the executable may fail validation. We recommend the same `v0.4.4` package, game version and mod load order for the host and all clients. Fifteen deterministic and local rendering optimizations now run for `role <= 2` (single-player, client, and host), while `migration_direct_lookup` remains single-player only. The latest [VC 1878 8.5-minute run](docs/RESULTS.md#统一-role--2-双机验证full----mp-unlock-96) recorded `1,038/1,038` clean checks before exit (`1,295/1,295` before `WM_CLOSE`).
+Tests include Industry & Wealth, Victorian Century and Cold War Project. Mods that change the executable may fail validation. Both **single-player and multiplayer** are supported; we recommend the same `v0.5.0` package, game version and mod load order for the host and all clients. Fifteen deterministic and local rendering optimizations now run for `role <= 2` (single-player, client, and host), while `migration_direct_lookup` remains single-player only. In the `v0.5.0` 20-minute heterogeneous VC 1878 MP run, the client sustained **`0.7205 d/s`** (`0.253 → 0.7205`, **`2.85×`** vs baseline, **`+53.6% / 1.54×`** vs `v0.4.4` `0.469 d/s`, `check6` **`589.4 → 136.4 ms` / `4.32×`**) over `951.75` days, and the host sustained **`1.1328 d/s`** (`0.579 → 1.1328`, **`1.96×`** vs baseline, **`+40.2% / 1.40×`** vs `v0.4.4` `0.808 d/s`, `check6` **`223.6 → 67.8 ms` / `3.30×`**; `oos=0` through `1500.5 s` before `oos=1/1534.8s` after client `tick=3324`) over `1,452.50` days; `infra_sync_fix` eliminated the vanilla `4:Counters` (`travel_connection`) desync and lifted the zero-desync streak **`3.2×`** to **`3,323/3,323` ticks (`831` days / `19.4` min)**, with a separate late `[0:RANDOM_COUNT]` divergence at `tick=3324` (`1881.1.10`, `21.6` min) remaining under investigation. See [results](docs/en/RESULTS.md).
 
 **Why is memory use similar?**
 
@@ -153,8 +165,13 @@ DX11 driver allocations, terrain and loading buffers still account for much of t
 
 ## Optimizations
 
-There is one `v0.4.4` release package with built-in chain forwarding. Run `Play.exe` as usual. The [original mask](native/scheduling/features.hpp) still selects **27 features**, alongside automatic role-based optimizations and `v0.4.4` hybrid-core, economy, and employment improvements:
+There is one `v0.5.0` release package with built-in chain forwarding. Run `Play.exe` as usual. The [original mask](native/scheduling/features.hpp) still selects **27 features**, alongside automatic role-based optimizations:
 
+- **Lock-free OOS checksum acceleration (`oos_checksum_fast`).** Hooks `0x3e4b180` (skips the global RWLock with inline 2B Fletcher-16) and `0x3de69f0` (`<= 8 B` unrolled path plus `4096 B` chunked folding preserving `0xffff`) as zero-frame leaf functions, cutting client `check6_ms` from `589.4 ms` to **`136.4 ms`** (`4.32×`) and host from `223.6 ms` to **`67.8 ms`** (`3.30×`) while also speeding up binary saves.
+- **Wave 3 autonomous investment parallelism (`invest_priority_fast`).** Hooks `0x166b2d0` (with `queue_eval_fast`, deferred under `wall_profile`) to precompute `64–512`-state countries in parallel and commit PRNG-bearing state serially in original order, cutting single-player VC 1878 60-day runtime from `55.26 s` to **`51.17 s`** (**`3.06×`** vs vanilla).
+- **Multiplayer-safe idle GUI and render pacing.** Applies `50 ms` (20 Hz) wall-clock render and UI-walk pacing on idle Speed-5 `mp_role == 1 || 2` with `<1 ms` wake on input, focus, or command changes (without touching network polling or lockstep).
+- **Zero-copy `UpdateStateTrades` (`0xda4650`) snapshots.** Uses 32B stack snapshots and RAII restoration on `simulate_flag == 1` (`84%` hit rate) to avoid heap `GoodsMap` deep copies, and removes unused Release `emutls` and diagnostic lock overhead from hot paths.
+- **Vanilla `0xdde080` multiplayer race fix (`infra_sync_fix`).** Switches `CTickTask_UpdateStateInfrastructure` to deterministic serial bit `2` in multiplayer only (zero slowdown, single-player unchanged) to eliminate asymmetric-core `4:Counters` (`travel_connection`) desyncs.
 - **Hybrid-core and laptop pacing.** Disables Win11 EcoQoS throttling, retains parked cores during topology discovery, appends a recommended `-taskthreads` automatically on hybrid P+E CPUs without altering pure Steam launches or homogeneous CPUs, and yields periodically inside the frame-limiter spin site (`0x0682060`).
 - **Stateless economy and employment fast paths** (bit-exact, enabled with `market_delta_fast` / `pop_qual_fast` for `role <= 2`): `goods_price_fast` (`0x148b030`, `0x148b170`, `0x148a380`, `0x148a570`) and `employment_commit_fast` (`jobs` `0xa39bd0`, `support` `0xe79b80`, `dependents` `0xe709e0`, portable SSE2 `erase_id` `0x95b640`).
 - **Ship queues.** Single-player games, hosts and clients deduplicate entries per traversal and reuse ship statistics within each refresh.

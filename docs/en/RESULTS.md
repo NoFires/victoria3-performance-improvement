@@ -2,6 +2,16 @@
 
 [简体中文](../RESULTS.md) | **English** · [Home](../../README.en.md) · [Reproduction guide](BENCHMARKING.md)
 
+## v0.5.0 Single-player and multiplayer highlights
+
+`v0.5.0` supports **both single-player and multiplayer** on Steam Victoria 3 `1.15.3` (Windows x64). See the full [Chinese `v0.5.0` section](../RESULTS.md#v050-联机与单机实测) for per-phase breakdowns.
+
+- **Single-player VC 1878 60-day (with Wave 3):** `156.53 → 51.17 s` (**`3.06×`**, `1.173 d/s`, `7.4%` faster than `v0.4.2` `55.26 s`); `11,158/11,158` zero-diff shadow checks and byte-identical 265 MB saves.
+- **Multiplayer VC 1878 20-minute heterogeneous test:**
+  - **Laptop client (14C/20T):** `0.253 → 0.7205 d/s` (**`2.85×`** vs baseline, **`+53.6% / 1.54×`** vs `v0.4.4` `0.469 d/s`) over `951.75` days (`2.6` yr); 3-day checksum `check6` **`589.4 → 136.4 ms` (`4.32×`)**.
+  - **Desktop host (8C/16T):** `0.579 → 1.1328 d/s` (**`1.96×`** vs baseline, **`+40.2% / 1.40×`** vs `v0.4.4` `0.808 d/s`) over `1,452.50` days (nearly `4` yr); `check6` **`223.6 → 67.8 ms` (`3.30×`)**; `oos=0` through `1500.5 s` before logging `oos=1/1534.8s` after the client's late `tick=3324` divergence.
+  - **Sync:** `infra_sync_fix` eliminates the vanilla `1.15.3` `0xdde080` race causing `4:Counters` (`travel_connection`) desyncs and extends the client zero-desync streak **`3.2×`** (`1,038 → 3,323/3,323` ticks, `831` days / `19.4` min); a separate late `[0:RANDOM_COUNT]` divergence appeared at `tick=3324` (`1881.1.10`, `21.6` min) and remains under investigation.
+
 ## Five 120-day scenarios
 
 The [v0.4.1 summary](../../README.en.md#benchmarks) compares Speed 5 on the same Windows x64 machine using DX11. All five scenarios passed the simulation comparison. Two also passed the stricter normalized save-state comparison. These checks cover the measured intervals. Save compatibility requires a separate load, save and reload test.

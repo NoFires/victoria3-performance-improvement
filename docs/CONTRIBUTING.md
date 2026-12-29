@@ -135,6 +135,10 @@ python -B -m unittest tests.bootstrap
 
 发布时在 `docs/CHANGELOG.md` 增加与 `kPatchVersion` 和标签一致的版本段（例如 `## [v0.4.2] - 2026-12-26`）。发布流程从该段生成说明，英文更新摘要可按需整理。
 
+更新[创意工坊条目](https://steamcommunity.com/sharedfiles/filedetails/?id=3865560872)时，`workshop/README_CN.md`、`workshop/README.md` 和 `workshop/NOTICE.txt` 的下载入口统一指向[最新正式版](https://github.com/NoFires/victoria3-performance-improvement/releases/latest)。先运行 `python -B scripts/publish_workshop.py`，核对条目 ID 为 `3865560872`、两版 BBCode 各不超过 8,000 个 UTF-8 字节。若显示 `new item on --publish`，指定 `--workshop-id 3865560872` 避免重复创建。脚本不转换 Markdown 表格，数据对比用列表。更新封面需加 `--sync-preview`。
+
+只改一种语言的正文时，也要同时提交 `workshop/listing.json` 中对应的标题。单独提交 `schinese` 正文会清空中文标题，即使 Steam 返回成功。发布后分别用 `&l=schinese` 和 `&l=english` 检查访客页的标题、排版和下载链接。
+
 两版首页共用 `docs/RESULTS.md` 的五组实测表。在第一列按 `**年份 · 中文名称** / English name（Mod 名称，测试窗口…）` 填写场景。更新数据后运行 `python -B scripts/check_docs.py --sync` 并检查差异。文档检查使用 Python 3.11+，在项目根目录运行以下命令。
 
 ```powershell

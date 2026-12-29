@@ -11,9 +11,13 @@
 #include "session_reset.hpp"
 #include "join_transfer.hpp"
 #include "../diag_log.hpp"
+#include "../diag/infra_sync_fix.hpp"
 #include "../diag/mp_gui_diag.hpp"
+#include "../memory/oos_checksum_fast.hpp"
+#include "../economy/invest_priority_fast.hpp"
 #include "../wait/policy.hpp"
 #ifdef V3_PROFILE
+#include "../diag/formation_trace.hpp"
 #include "../economy/employment_runtime.hpp"
 #include "../profiling/schedule_trace.hpp"
 #endif
@@ -70,6 +74,7 @@ void stats(unsigned long long*);
 #ifdef V3_PROFILE
 bool prepare_review(unsigned char*, std::uint64_t, bool);
 std::size_t review_summary(char*, std::size_t);
+std::size_t p1_summary(char*, std::size_t);
 #endif
 }
 namespace v3::map_opt {
@@ -375,6 +380,10 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_pop_set_fast";
     if (!failed_module && !v3::queue_eval_fast::prepare(image, (mode & feature::queue_eval_fast) != 0))
         failed_module = "prepare_queue_eval_fast";
+    if (!failed_module &&
+        !v3::invest_priority_fast::prepare(
+            image, (mode & feature::queue_eval_fast) != 0 && (mode & feature::wall_profile) == 0))
+        failed_module = "prepare_invest_priority_fast";
     if (!failed_module && policy &&
         (hook_st = MH_CreateHook(entry, reinterpret_cast<void*>(notify_batch),
                                  reinterpret_cast<void**>(&original))) != MH_OK)
@@ -390,6 +399,22 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     }
     // M1 probes are optional unless an experiment depends on their observer slots.
     [[maybe_unused]] const auto mask = v3::mp_gui_diag::prepare(image, mode);
+#ifdef V3_PROFILE
+    const bool formation_hooked_token =
+        v3::formation_trace::enabled.load(std::memory_order_acquire) != 0;
+#else
+    constexpr bool formation_hooked_token = false;
+#endif
+    if (!v3::oos_checksum_fast::prepare(image, true, formation_hooked_token)) {
+        log_task_fail("prepare_oos_checksum_fast", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (!v3::infra_sync_fix::prepare(image, true)) {
+        log_task_fail("prepare_infra_sync_fix", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
 #ifdef V3_PROFILE
     if ((mode & feature::mp_join_fast) && !v3::join_transfer::prepare(image, mask)) {
         log_task_fail("prepare_mp_join_fast", mode);
@@ -510,6 +535,8 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
     n += v3::cnpm_fast::pool_summary(buf + n, cap - n);
     n += v3::employment_runtime::summary(buf + n, cap - n);
     n += v3::state_trades_fast::review_summary(buf + n, cap - n);
+    n += v3::state_trades_fast::p1_summary(buf + n, cap - n);
+    n += v3::invest_priority_fast::summary(buf + n, cap - n);
     n += v3::schedule_trace::format(buf + n, cap - n);
     if (v3::feature::combined_schedule()) {
         unsigned long long search[3]{}, sparse[4]{}, incremental[5]{}, groups[4]{};
@@ -550,6 +577,34 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
             buf[n] = '\0';
         }
         n += v3::updateai_commit_probe::format_summary(buf + n, cap - n);
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::oos_checksum_fast::summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::infra_sync_fix::summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
     }
 #endif
     return n;
