@@ -19,15 +19,14 @@ struct Projection {
     int64_t copied{};
 };
 
-// At this reserve all 78 writers have finished. Only the temporary ZIP
-// destination can combine allocations. Its projected peak must decrease.
+// All 78 writers have finished. Only combine growths if the projected peak decreases.
 constexpr int count = 78;
 constexpr int capacity(const Buffer& dst, int request, int first, const int* lengths, bool reused,
                        Projection* early = nullptr) {
     if (first < 0 || first >= count || !lengths || dst.size < 0 || dst.size > dst.capacity ||
         !dst.data || lengths[first] <= 0 || dst.capacity >= dst.size + int64_t(lengths[first]))
         return request;
-    const bool merge = early && !reused && request >= 1048576 && dst.capacity < 1048576;
+    const bool merge = early && request >= 1048576 && (reused || dst.capacity < 1048576);
     int64_t total = dst.size, cap = dst.capacity;
     Projection p{};
     for (int i = first; i < count; ++i) {

@@ -2,23 +2,88 @@
 
 [简体中文](../RESULTS.md) | **English** · [Home](../../README.en.md) · [Reproduction guide](BENCHMARKING.md)
 
+## Wave 1, Wave 2 and 16 GB memory tests
+
+The VC 1878 and 16 GB laptop tests predate the supply pathfinding cache fix. The 1894 replay below includes the fix. Only offline tests forced allocation failures.
+
+### VC 1878 single-player and multiplayer
+
+The 9700X desktop ran 60 game days with `V3PERF_SPIN_PARK_US=0`. Both comparisons use this series’ `v0.5.0` baseline. The historical Wave 3 figures below come from a separate run.
+
+| Configuration | Time for 60 days | Change vs. baseline | Changes and checks |
+|---|---:|---:|---|
+| `v0.5.0` | 54.877 s | — | Baseline for this series |
+| Wave 1 | 52.240 s | +5.05% throughput | CPU Sets and hybrid-core priorities. `invest_priority_fast` pruned 5,580/5,581 cases (99.98%). All 11,149/11,149 shadow checks matched. |
+| Wave 2 | **52.043 s** (1.153 days/s) | −5.16% elapsed time | All 1,807,655/1,807,655 `invest_eval_fast` shadow checks matched. `multicore_boost` split three `UpdateStateTrades` batches into smaller jobs, scheduled `UpdateAI` longest processing time first (LPT) and rebalanced the N/BN pools. `ABANDONED_PAGE_DECOMMIT=1` was enabled. |
+
+From baseline to Wave 2, effective core use rose from 3.859 to 3.993 (+3.5%) and the working set fell by 207 MiB. All 7/7 saves matched byte for byte (`231cc0ab641f`).
+
+With a 9700X host, the 12700H client (6P+8E, 16 GB) averaged **0.7639 days/s** over 1,235.75 days, **6.0%** above the `v0.5.0` client average of 0.7205 days/s. Both rates cover full client runs. Neither measures the common synchronized interval. The test recorded zero `4:Counters` differences. This finding covers only that desync category.
+
+### 16 GB memory tests
+
+| Measure | Conditions and finding |
+|---|---|
+| `low_mem_gfx` | At ≤17 GiB of physical RAM, `auto` temporarily enables texture streaming with a 2048 MiB budget. Forcing it on the desktop reduced memory use by 3.2 GiB. |
+| `stream_save` | The desktop test used a 32 KiB ring buffer and released 78 segments during compression. The 221,084,399 B compressed `SAV0103` save matched the simulation and reloaded without loss. Peak reductions beyond `save_capacity` were 202.0 MiB for `priv_max`, 122.9 MiB for `peak_pagefile` and 108.2 MiB for `miCommit`. |
+| DX11 memory | The render thread calls `IDXGIDevice3::Trim()` via the backend at `[0x5c71208]` on minimize, after 30 seconds paused or on a new load generation. No isolated savings were reported. |
+| Lazy TLS initialization | Release `V3TaskQueue.dll` shrank from 3,123,712 B to 762,880 B (−75.6%). Its `.rdata` section shrank by 92.3%. |
+| Startup synchronization | With `Local\V3PerfTasksReady_<pid>`, the 9700X logged `pool_cfg=12,6->14,4` and `pool_late=0`. |
+
+### Clean Release on the 16 GB laptop
+
+The 6P+8E laptop used the default `auto` mode with no environment overrides and compressed autosaves. The table compares the complete configuration with the laptop baseline. Desktop savings above are separate.
+
+| Metric | Earlier baseline | Clean Release | Change |
+|---|---:|---:|---:|
+| Steady-state Private Bytes over 60 days | 18,363.9 MiB | **15,609.1 MiB** | −2.70 GiB |
+| Steady-state `peak_pf` over 60 days | 18,419.8 MiB | **15,655.9 MiB** | −2.70 GiB |
+| Peak `miCommit` | 10,244.7 MiB | 9,556.0 MiB | −688.7 MiB |
+| Page faults over 60 days | — | — | −14.4% |
+| Time for 60 days | 80.093 s | 80.281 s | Nearly unchanged |
+
+During a compressed autosave, `priv` peaked at 17,155.4 MiB and `pf` at 17,276.0 MiB. The latter remained 1.12 GiB below the earlier steady-state `peak_pf`. The 50,451,669 B `autosave.v3` returned `testzip=null`. After exit, `pdx_settings.json` still held `quality="medium"` and `texture_streaming=false`.
+
+**Allocator settings.** Keep `MIMALLOC_ABANDONED_PAGE_DECOMMIT=1` and the page and segment delays (`MIMALLOC_DECOMMIT_DELAY`, `MIMALLOC_SEGMENT_DECOMMIT_DELAY`) at `(10,100)`. Tests ruled out `(0,0)` after an OOM crash (`0xCA5437`), a crash on exit, 4.1× as many page faults and a 2% slowdown. With `(5,25)`, peak `miCommit` rose by 84 MiB and elapsed time increased by 0.51 s.
+
+### Low-memory mode and autosave peaks
+
+The 1894 naval campaign ran on a 32 GB PC with DX11 and eight mounted DLC directories. The patched runs forced low-memory mode. The 120-day benchmark used uncompressed saves and ran once per configuration. Peak process commit reached 17,072.6 MiB with the patch disabled, 14,394.3 MiB on development build `72e7a42` and 14,155.3 MiB after the changes. Compared with that development build, median Private Bytes rose 14.7 MiB and elapsed time rose from 16.994 to 17.179 seconds. Simulation and save digests matched, with no changes in the error counts.
+
+In a separate monthly compressed save test, peak commit fell from 14,201 to 14,163 MiB. Both archives passed CRC checks. Only the minute of the save timestamp differed in the decompressed game state. With the patch disabled, both new save formats loaded and advanced 16 ticks. These single runs cannot establish a reduction in long-session crash rates on 16 GB systems.
+
 ## v0.5.0 Single-player and multiplayer highlights
 
 `v0.5.0` supports **both single-player and multiplayer** on Steam Victoria 3 `1.15.3` (Windows x64). See the full [Chinese `v0.5.0` section](../RESULTS.md#v050-联机与单机实测) for per-phase breakdowns.
 
-- **Single-player [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) 1878 60-day (with Wave 3):** `156.53 → 51.17 s` (**`3.06×`**, `1.173 d/s`, `7.4%` faster than `v0.4.2` `55.26 s`); `11,158/11,158` zero-diff shadow checks and byte-identical 265 MB saves.
-- **Multiplayer [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) 1878 20-minute heterogeneous test:**
-  - **Laptop client (14C/20T):** `0.253 → 0.7205 d/s` (**`2.85×`** vs baseline, **`+53.6% / 1.54×`** vs `v0.4.4` `0.469 d/s`) over `951.75` days (`2.6` yr); 3-day checksum `check6` **`589.4 → 136.4 ms` (`4.32×`)**.
-  - **Desktop host (8C/16T):** `0.579 → 1.1328 d/s` (**`1.96×`** vs baseline, **`+40.2% / 1.40×`** vs `v0.4.4` `0.808 d/s`) over `1,452.50` days (nearly `4` yr); `check6` **`223.6 → 67.8 ms` (`3.30×`)**; `oos=0` through `1500.5 s` before logging `oos=1/1534.8s` after the client's late `tick=3324` divergence.
-  - **Sync:** `infra_sync_fix` eliminates the vanilla `1.15.3` `0xdde080` race causing `4:Counters` (`travel_connection`) desyncs and extends the client zero-desync streak **`3.2×`** (`1,038 → 3,323/3,323` ticks, `831` days / `19.4` min); a separate late `[0:RANDOM_COUNT]` divergence appeared at `tick=3324` (`1881.1.10`, `21.6` min) and remains under investigation.
+The 1878 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) save took **51.173 seconds for 60 days** at Speed 5, down from 156.525 seconds unpatched (**3.06×**, 1.173 days/s). That is 7.4% less time than the 55.259 seconds recorded with `v0.4.2`. All 11,158 Wave 3 shadow checks matched. The 265,129,325-byte save matched after excluding 66 naval tooltip tokens.
+
+The two-player test used the same save. The unpatched rate covers 50.25 game days of an earlier run. The full-run `v0.5.0` rates below include time after the first divergence. In the common 830.5 days before it, the client averaged 0.7139 days/s and the host 1.0421 days/s. The last column measures only the checksum operation that runs every three days.
+
+| Machine | Days simulated | Unpatched → `v0.5.0` (days/s) | Speedup | `v0.4.4` → `v0.5.0` (days/s) | `check6` time vs. `v0.4.4` (ms) |
+|---|---:|---:|---:|---:|---:|
+| Laptop client (14C/20T) | 951.75 | 0.253 → 0.7205 | **2.85×** | 0.469 → 0.7205 (1.54×) | 589.4 → 136.4 (4.32×) |
+| Desktop host (8C/16T) | 1,452.50 | 0.579 → 1.1328 | **1.96×** | 0.808 → 1.1328 (1.40×) | 223.6 → 67.8 (3.30×) |
+
+With `infra_sync_fix` enabled, the previous `4:Counters` (`travel_connection`) desync did not recur. The client stayed in sync for 3,323 ticks (about 831 days or 19.4 minutes), up from 1,038 ticks. At tick 3,324 (`1881.1.10`, 21.6 minutes), a `RANDOM_COUNT` divergence appeared. The host logged its first desync at 1,534.8 seconds. At game hour `60277776`, six game hours before the client reported the mismatch, the client had consumed 194 fewer random draws. Command counts still matched. These records do not establish the cause.
 
 ## Five 120-day scenarios
 
-The [five-scenario summary](../../README.en.md#benchmarks) compares Speed 5 on the same Windows x64 machine using DX11 (**`1.43×–2.80×`**, **`-23%–46%`** CPU cycles). The 1894 and 1902 saves use [Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) and [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174). The 1920 save uses [Industry & Wealth](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737). Rows `1894`, `1902`, and `1920` are now updated to **`v0.5.0`** against the unchanged unpatched baselines (`1.55×`, `1.58×`, `1.43×`; `2.4%–5.3%` faster than `v0.4.1`), while `1878` (`2.24×`) and `2009` (`2.80×`) keep their original same-baseline **`v0.4.1`** pairs pending same-branch/same-version retests (Steam online login added `player_manager` slot `14={ country=95 }` on `1878`; Workshop `2941771030` auto-updated from `v0.3.1` to `v0.3.3` on `2009`). All five pairs passed simulation checks, and `1894` / `2009` also passed normalized save-state checks.
+All five [Speed 5 results](../../README.en.md#five-120-day-saves) compare `v0.5.0` with the original unpatched baselines on the same PC using DX11. Simulation ran at **1.43×–4.97×** the original rate and used **22.9%–61.2% fewer CPU cycles**.
 
-The [shared measurements](../RESULTS.md#五组-120-天实测) list scenario, elapsed seconds, seconds per day and days per second, normal-day average, weekly average and peak, CPU cycles, validation, historical `v0.4.1` numbers for the first three scenarios, and standalone `v0.5.0` observations for `1878` (`100.428 s`, byte-identical to same-day unpatched `1878.11.1`) and `2009` (`v0.3.3`, `59.777 s`). A smaller time and a higher days-per-second rate both indicate faster simulation.
+| Save and mods | Unpatched → `v0.5.0` (s) | Speedup | Game days/s | Normal day avg. (s) | Weekly update day avg. (s) | Weekly update day peak (s) | CPU cycle change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1894 · Great Britain<br>[Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) and [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174) | 26.782 → 17.224 | **1.55×** | 4.48 → 6.97 | 0.177 → 0.107 | 0.483 → 0.350 | 0.568 → 0.437 | -23.6% |
+| 1902 · Multi-front war<br>[Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) and [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174) | 34.263 → 21.702 | **1.58×** | 3.50 → 5.53 | 0.234 → 0.142 | 0.598 → 0.418 | 0.653 → 0.467 | -29.9% |
+| 1920 · Late game<br>[Industry & Wealth](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737) | 50.985 → 35.600 | **1.43×** | 2.35 → 3.37 | 0.318 → 0.215 | 1.070 → 0.790 | 1.405 → 0.962 | -22.9% |
+| 1878 · Multiplayer save replayed solo<br>[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) | 258.408 → 100.428 | **2.57×** | 0.46 → 1.19 | 1.698 → 0.668 | 4.912 → 1.858 | 6.928 → 3.365 | -49.6% |
+| 2009 · Modern-day scenario<br>[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030) | 297.052 → 59.777 | **4.97×** | 0.40 → 2.01 | 0.556 → 0.290 | 14.102 → 1.762 | 109.960 → 2.602 | -61.2% |
 
-See [benchmark saves](../save/README.md) for available inputs. Raw local archives are not distributed. The public CLI currently measures 60 days for [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) and has no [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030) option. See [inputs and limits](BENCHMARKING.md).
+In 2009, weekly update days averaged 1.762 seconds, down from 14.102. The slowest fell from 109.960 to 2.602 seconds. These figures describe individual update days within the 120-day run.
+
+All five runs exited normally. The first three simulation checks matched. For 1878, Steam login changed the player assignments, and the same-day unpatched save matched at the first monthly checkpoint. For 2009, the Workshop files had updated. The last two ratios include these changes in test conditions.
+
+See the [full measurements and earlier runs](../RESULTS.md#五组-120-天实测), [available saves](../save/README.md) and [reproduction guide](BENCHMARKING.md). The public CLI measures 60 days for the 1878 save and has no option for the 2009 save. Raw local archives are not distributed.
 
 ## Long-run stability and known differences
 

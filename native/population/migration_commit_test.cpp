@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -910,6 +911,25 @@ void run_differential_scenario(std::uint32_t salt, [[maybe_unused]] bool check_s
     accept_map.put_map38(1, acc_in1);
     accept_map.put_map38(2, acc_in2);
 
+    if (check_skips) {
+        MarketCache mc;
+        mc.begin_market();
+        const CommitEnv env = w.make_env();
+        OwnedMap changed;
+        changed.init(alloc_addr, stride_map38, 8);
+        changed.put_map38(1, acc_in2);
+        assert(!ensure_accept_map_validated(mc, nullptr, alloc_addr));
+        assert(ensure_accept_map_validated(mc, accept_map.bytes, alloc_addr));
+        assert(cached_is_discriminated(env, mc, s1.raw, 4));
+        assert(ensure_accept_map_validated(mc, changed.bytes, alloc_addr));
+        assert(!cached_is_discriminated(env, mc, s1.raw, 4));
+        // A new table can also be installed in the same context.
+        std::memcpy(changed.bytes, accept_map.bytes, sizeof(changed.bytes));
+        assert(ensure_accept_map_validated(mc, changed.bytes, alloc_addr));
+        assert(cached_is_discriminated(env, mc, s1.raw, 4));
+        mc.end_market();
+    }
+
     const unsigned char* dst_list[] = {s5.raw, s4.raw, s3.raw, s2.raw};
     OwnedMap dst_map;
     dst_map.init(alloc_addr, stride_map28, 16);
@@ -944,6 +964,73 @@ void run_differential_scenario(std::uint32_t salt, [[maybe_unused]] bool check_s
 
         NativeVec out_vec{nullptr, 0, 0, &w.alloc};
         CommitEnv env = w.make_env();
+        if (fast && check_skips) {
+            // Exercise native fallback after debits, including failure of the final output allocation.
+            MarketCache mc;
+            mc.begin_market();
+            const auto budgets = budget_map.storage;
+            MigRec32 existing{101, 10, 20, 0, 25, 0, 0};
+            const auto original = existing;
+            MockInlineAlloc output_alloc{&kMockInlineVtbl, &existing, &w.alloc};
+            const NativeVec prior{&existing, 1, 1, &output_alloc};
+            const auto check_failure = [&](CommitEnv fault, NativeVec out) {
+                const auto before = out;
+                std::uint64_t moves = 0, calls = 0;
+                w.local_host.insert_calls = 0;
+                assert(!run_ecae0_fast(fault, mc, s1.raw, ctx, reinterpret_cast<unsigned char*>(&out),
+                                       moves, calls));
+                assert(!moves && !calls && budget_map.storage == budgets);
+                assert(prng[0] == 10u + salt && prng[1] == (0x9e3779b9u ^ salt));
+                assert(!std::memcmp(&out, &before, sizeof(out)) && !std::memcmp(&existing, &original, sizeof(existing)));
+                assert(w.alloc.live_bytes.load() == 0);
+            };
+            CommitEnv fault = env;
+            fault.native_alloc = [](void* alloc, std::size_t bytes, std::size_t align, void* user) -> void* {
+                return alloc == &static_cast<TestWorld*>(user)->alloc ? mock_alloc(alloc, bytes, align) : nullptr;
+            };
+            check_failure(fault, prior);
+            fault.native_alloc = [](void* alloc, std::size_t bytes, std::size_t align, void*) -> void* {
+                return bytes == 2 * sizeof(MoveItem24) ? nullptr : mock_alloc(alloc, bytes, align);
+            };
+            check_failure(fault, out_vec);
+            fault.native_alloc = [](void*, std::size_t, std::size_t, void*) -> void* {
+                throw std::bad_alloc{};
+            };
+            check_failure(fault, prior);
+            fault = env;
+            fault.insert_b1700 = [](unsigned char* map, InsertResult* out, std::uint32_t hash,
+                                    const std::uint32_t* key, const NativeVec* val, void* user) {
+                auto& host = static_cast<TestWorld*>(user)->local_host;
+                if (!host.insert_calls) NativeLocalMapHost::insert(map, out, hash, key, val, &host);
+            };
+            check_failure(fault, prior);
+            fault.insert_b1700 = [](unsigned char*, InsertResult*, std::uint32_t, const std::uint32_t*,
+                                    const NativeVec*, void*) { throw std::bad_alloc{}; };
+            check_failure(fault, prior);
+            fault = env;
+            fault.get_pop_groups = [](const unsigned char*, const unsigned char*, void*) -> const unsigned char* {
+                throw std::bad_alloc{}; // Candidate PRNG draws have already occurred.
+            };
+            check_failure(fault, prior);
+            assert(!mc.active);
+            mc.begin_market();
+            fault = env;
+            fault.dst_culture_mult = [](const unsigned char*, std::uint32_t, void* user) -> std::int64_t {
+                if (static_cast<TestWorld*>(user)->local_host.insert_calls) throw std::bad_alloc{};
+                return 100000;
+            };
+            check_failure(fault, prior);
+            assert(w.local_host.insert_calls > 0 && !mc.active);
+            mc.begin_market();
+            assert(mc.active && mc.dst_score_cache.size == 0);
+            check_failure(env, {nullptr, 1, 0, &w.alloc});
+            check_failure(env, {&existing, INT32_MAX, INT32_MAX, &output_alloc});
+            check_failure(env, {&existing, INT32_MAX - 128, INT32_MAX - 128, &output_alloc});
+            MoveItem24 placeholder{};
+            NativeVec full{&placeholder, INT32_MAX, INT32_MAX, &w.alloc};
+            assert(!append_move_item24(env, &full, placeholder));
+            mc.end_market();
+        }
         w.local_host.insert_calls = 0;
         w.mult_calls = 0;
         w.homeland_calls = 0;
@@ -1124,6 +1211,17 @@ void run_differential_scenario(std::uint32_t salt, [[maybe_unused]] bool check_s
         MarketCache mc;
         mc.begin_market();
         CommitEnv env = w.make_env();
+        if (check_skips) {
+            CommitEnv fault = env;
+            fault.dst_culture_mult = [](const unsigned char*, std::uint32_t, void*) -> std::int64_t {
+                throw std::bad_alloc{};
+            };
+            assert(!run_ef070_fast(fault, mc, cu1.raw, s1.raw, 500,
+                                   reinterpret_cast<const unsigned char*>(&dst_vec), accept_map.bytes,
+                                   &tot, reinterpret_cast<unsigned char*>(&shares_vec)));
+            assert(!mc.active && tot == -1 && shares_vec.data == inline_buf && shares_vec.count == 0);
+            mc.begin_market();
+        }
         assert(run_ef070_fast(env, mc, cu1.raw, s1.raw, 500,
                               reinterpret_cast<const unsigned char*>(&dst_vec),
                               accept_map.bytes, &tot,
@@ -1189,6 +1287,17 @@ void run_differential_scenario(std::uint32_t salt, [[maybe_unused]] bool check_s
 }
 
 void test_fallbacks() {
+    GenFlatMap<std::uint32_t, int> cache;
+    cache.reset();
+    bool inserted = false;
+    cache.get_or_insert(11u, inserted) = 42;
+    try {
+        cache.rehash(cache.table.max_size() + 1);
+        assert(false);
+    } catch (const std::length_error&) {
+        assert(cache.size == 1 && cache.find(11u) && *cache.find(11u) == 42);
+    }
+
     TestWorld w;
     CommitEnv env = w.make_env();
     MarketCache mc;

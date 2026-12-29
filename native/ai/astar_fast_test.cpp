@@ -1,4 +1,4 @@
-#include "astar_fast.hpp"
+#include "astar_fast.cpp"
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
@@ -6,6 +6,16 @@
 #include <limits>
 #include <random>
 #include <vector>
+
+MH_STATUS WINAPI MH_CreateHook(void*, void*, void**) { return MH_ERROR_NOT_INITIALIZED; }
+void v3::mp_gui_diag::on_mp_astar_bypass() noexcept {}
+
+static bool fail_epoch_alloc;
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
+    if (fail_epoch_alloc && n == sizeof(v3::astar_fast::EpochStatePassCache)) return nullptr;
+    try { return ::operator new(n); }
+    catch (...) { return nullptr; }
+}
 
 namespace {
 using v3::astar_fast::Node40;
@@ -67,6 +77,21 @@ int64_t ref_isqrt(int64_t n) {
 } // namespace
 
 int main() {
+    {
+        using v3::astar_fast::tls_epoch_pass_cache;
+        fail_epoch_alloc = true;
+        assert(tls_epoch_pass_cache() == nullptr);
+        ++v3::session_reset::g_session_gen;
+        assert(tls_epoch_pass_cache() == nullptr);
+        fail_epoch_alloc = false;
+        auto* cache = tls_epoch_pass_cache();
+        assert(cache);
+        cache->entries[0].epoch = 42;
+        assert(tls_epoch_pass_cache()->entries[0].epoch == 42);
+        ++v3::session_reset::g_session_gen;
+        assert(tls_epoch_pass_cache()->entries[0].epoch == 0);
+    }
+
     // 1. Heap tie-break & ordering tests.
     {
         std::mt19937 rng(0xC0FFEEu);
@@ -78,7 +103,7 @@ int main() {
                 n.f = static_cast<int64_t>(rng() % 4) * 10;
                 n.flag = static_cast<uint8_t>(rng() & 1u);
                 n.g = step;
-                heap_push(fast_h, n);
+                assert(heap_push(fast_h, n));
                 ref_push(ref_h, n);
             } else {
                 const Node40 a = heap_pop(fast_h);
@@ -165,6 +190,6 @@ int main() {
         assert(!cache.lookup(42, 0, out));
     }
 
-    std::puts("PASS astar_fast heap tie-break, mul_div, isqrt, heuristic, state pass cache");
+    std::puts("PASS astar_fast heap tie-break, mul_div, isqrt, heuristic, state pass cache, epoch allocation failure/retry/reset");
     return 0;
 }

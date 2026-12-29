@@ -58,12 +58,12 @@ static void test_env_and_eligibility() {
     std::memcpy(cand + ip::kCandModeOff, &mode1, sizeof(mode1));
     int dummy = 0;
 
-    for (std::uint8_t r : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{2}}) {
-        assert(ip::eligible(r, cand, 64, &dummy, 64));
-        assert(ip::eligible(r, cand, 512, &dummy, 64));
+    for (unsigned r = 0; r <= 255; ++r) {
+        const auto role = static_cast<std::uint8_t>(r);
+        assert(ip::eligible(role, cand, 64, &dummy, 64) == (r == 0));
+        assert(ip::eligible(role, cand, 512, &dummy, 64) == (r == 0));
+        assert(ip::eligible(role, cand, 8, &dummy, 8) == (r == 0));
     }
-    assert(!ip::eligible(3, cand, 64, &dummy, 64));
-    assert(!ip::eligible(255, cand, 64, &dummy, 64));
     assert(!ip::eligible(0, nullptr, 64, &dummy, 64));
     assert(!ip::eligible(0, cand, 64, nullptr, 64));
     assert(!ip::eligible(0, cand, 63, &dummy, 64));
@@ -152,6 +152,40 @@ static void test_prng_and_clamp_math() {
     const std::int64_t r_ref = static_cast<std::int64_t>((ref_prng_step(r2) & 0x7fffffffu) % 100000u);
     assert(pick2 == (r_ref * 100LL <= mode_thr));
     assert(r1[0] == r2[0]);
+
+    // Single-branch pruning boundaries for `((prng & 0x7fffffff) % 100000) * 100 <= threshold`.
+    assert(ip::classify_mode_prng_branch(INT64_MIN) == ip::ModePrngBranch::only_mode1);
+    assert(ip::classify_mode_prng_branch(-1LL) == ip::ModePrngBranch::only_mode1);
+    assert(ip::classify_mode_prng_branch(0LL) == ip::ModePrngBranch::both); // r == 0 satisfies 0 <= 0!
+    assert(ip::classify_mode_prng_branch(1LL) == ip::ModePrngBranch::both);
+    assert(ip::classify_mode_prng_branch(9999899LL) == ip::ModePrngBranch::both);
+    assert(ip::classify_mode_prng_branch(9999900LL) == ip::ModePrngBranch::only_mode2);
+    assert(ip::classify_mode_prng_branch(INT64_MAX) == ip::ModePrngBranch::only_mode2);
+
+    // Exhaustive PRNG draw check on pruning extremes (verifies PRNG still advances by 1 draw!).
+    for (std::int64_t thr_edge : {INT64_MIN, -1LL, 9999900LL, INT64_MAX}) {
+        const bool expect_mode2 = thr_edge >= 9999900LL;
+        std::uint32_t pa[2] = {12345u, 0xabcdef01u};
+        for (int k = 0; k < 2000; ++k) {
+            const std::uint32_t prev_idx = pa[0];
+            assert(ip::pick_mode_from_prng(pa, thr_edge) == expect_mode2);
+            assert(pa[0] == prev_idx + 1u);
+        }
+    }
+    // Verify threshold == 0 and threshold == 9,999,899 both trigger mode 1 and mode 2 across PRNG samples.
+    {
+        bool saw1_zero = false, saw2_zero = false;
+        bool saw1_hi = false, saw2_hi = false;
+        std::uint32_t pa[2] = {0u, 0x13579bdfu};
+        std::uint32_t pb[2] = {0u, 0x13579bdfu};
+        for (int k = 0; k < 500000 && !(saw1_zero && saw2_zero && saw1_hi && saw2_hi); ++k) {
+            if (ip::pick_mode_from_prng(pa, 0LL)) saw2_zero = true;
+            else saw1_zero = true;
+            if (ip::pick_mode_from_prng(pb, 9999899LL)) saw2_hi = true;
+            else saw1_hi = true;
+        }
+        assert(saw1_zero && saw2_zero && saw1_hi && saw2_hi);
+    }
 
     // Clamp multiplier (0x166bd5d..0x166befb)
     assert(ip::calc_score_clamp_mult(100, 100, 50000, 300000) == 100000);
@@ -310,6 +344,26 @@ static void test_slots_equal_and_parallel_determinism() {
     b.mode_threshold = 123;
     assert(ip::slots_equal(a, b));
 
+    // Pruned mode branches ignore the uncomputed buffer while strictly checking the active one.
+    a.mode_branch = b.mode_branch = static_cast<std::uint8_t>(ip::ModePrngBranch::only_mode1);
+    a.eval_result_alt[0] = 0x11;
+    b.eval_result_alt[0] = 0x99;
+    assert(ip::slots_equal(a, b));
+    b.eval_result[0] = 0x77;
+    assert(!ip::slots_equal(a, b));
+    b.eval_result[0] = a.eval_result[0];
+
+    a.mode_branch = b.mode_branch = static_cast<std::uint8_t>(ip::ModePrngBranch::only_mode2);
+    a.eval_result[0] = 0x22;
+    b.eval_result[0] = 0x88;
+    a.eval_result_alt[0] = b.eval_result_alt[0] = 0xaa;
+    assert(ip::slots_equal(a, b));
+    b.eval_result_alt[0] = 0xbb;
+    assert(!ip::slots_equal(a, b));
+    b.eval_result_alt[0] = a.eval_result_alt[0];
+    b.mode_branch = static_cast<std::uint8_t>(ip::ModePrngBranch::both);
+    assert(!ip::slots_equal(a, b));
+
     // W4: cand_outputs_equal masks only the 11 uninitialized stack padding bytes (0x24..0x27, 0x29..0x2f)
     unsigned char c1[ip::kCandCloneSize]{}, c2[ip::kCandCloneSize]{};
     std::memset(c2 + 0x24, 0xff, 4);
@@ -358,11 +412,11 @@ static void test_slots_equal_and_parallel_determinism() {
 
 static void test_summary_format() {
     char buf[256]{};
-    const std::size_t n = ip::format_summary(buf, sizeof(buf), 1, 1, 10, 8, 1024, 2, 0);
+    const std::size_t n = ip::format_summary(buf, sizeof(buf), 1, 1, 10, 8, 1024, 2, 0, 12, 34, 56);
     assert(n > 0);
     assert(std::string(buf) ==
            "[diag_wave3] enabled=1 shadow=1 calls=10 par_calls=8 par_states=1024 "
-           "shadow_checked=2 shadow_mismatches=0\n");
+           "shadow_checked=2 shadow_mismatches=0 pruned_mode1=12 pruned_mode2=34 both_evals=56\n");
 
     char tiny[12]{};
     assert(ip::format_summary(tiny, sizeof(tiny), 1, 0, 1, 1, 64, 0, 0) == 0);

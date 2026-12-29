@@ -2,18 +2,44 @@
 
 [简体中文](../CHANGELOG.md) | **English** · [Home](../../README.en.md)
 
-The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.5.0.
+The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.5.1.
+
+## v0.5.1 · 2026-12-29
+
+For Steam Victoria 3 1.15.3 on Windows x64. **Low-memory mode turns on automatically on 16 GB systems.**
+
+- On systems with up to 17 GiB of RAM, the patch temporarily enables a 2048 MiB texture streaming cache if streaming was off. It asks DX11 to release unused resources when available commit drops to 2 GiB. Low-memory mode sizes uncompressed single-player save buffers to fit the data. Compressed single-player saves release segments as compression consumes them on all systems.
+- Single-player investment evaluation skips ineligible branches and combines goods pricing calculations while preserving the order of random draws. The scheduler favors performance cores, splits state trade tasks into smaller batches and starts longer AI updates first.
+- Each worker uses a smaller supply route cache. If pathfinding cannot allocate its temporary arrays, it discards the partial state and falls back to the original routine. The updated v0.5.1 package runs state infrastructure updates serially on both host and client to avoid concurrent writes behind one cause of `4:Counters` desyncs. Single-player keeps parallel updates. If this fix cannot be installed, the patch logs `infra_sync_fix_skipped` and keeps other optimizations running. Download the refreshed package and check that all players use the same SHA-256 manifest.
+
+### Verified
+
+In a 120-day replay of an 1894 save on a 32 GB PC with low-memory mode forced on, peak process commit fell by **2.85 GiB** versus the disabled patch. Save state, simulation state and error counts matched. Compared with development build `72e7a42`, which already included low-memory mode, peak commit fell by **239 MiB** in the uncompressed test and **38 MiB** in the compressed test. Each was measured once. Both saves loaded with the patch disabled and advanced another 16 ticks.
+
+An earlier two-PC test saw no further `4:Counters` mismatches. Other desyncs remain possible. Long-term crash rates for this build on 16 GB hardware have yet to be measured.
 
 ## v0.5.0 · 2026-12-29
 
-Supports **both single-player and multiplayer** on Steam Victoria 3 1.15.3 (Windows x64). The single standard archive keeps built-in chain forwarding: rename an existing third-party `version.dll` to `version_orig.dll` (or write a custom single-line `.dll` filename in `V3Performance\chain_dll.txt`) before copying this package.
+Supports **single-player and multiplayer** on Steam Victoria 3 1.15.3 (Windows x64). The standard ZIP includes chain forwarding. If you already have a third-party `version.dll`, read the [installation guide](../../README.en.md#installation) and check whether it supports renaming and deferred loading.
 
 - **Lock-free 3-day OOS checksum acceleration (`oos_checksum_fast`).** Hooks `0x3e4b180` (skips the global RWLock using the immutable startup `max_token` with inline 2B Fletcher-16) and `0x3de69f0` (unrolled `<= 8 B` path plus division-free `4096 B` chunked folding preserving `0xffff`). Both hooks compile to zero-frame leaf functions (`push=0`, `sub rsp=0`, `call=0`, `emutls=0`, `lock=0`), compose cleanly with `formation_trace`, and can be toggled via `V3PERF_OOS_CHECKSUM_FAST=0` / `V3PERF_OOS_FLETCHER=0`. Also accelerates binary save serialization.
 - **Wave 3 autonomous investment parallelism (`invest_priority_fast`).** Intercepts `0x166b2d0` via MinHook (enabled with `queue_eval_fast`, deferred under `wall_profile`), clones `cand` across a persistent worker pool for countries with `64–512` states, guards reentrancy with non-blocking `g_wave3_busy`, and keeps `0x166d010` PRNG consumption strictly serial in original order (`V3PERF_WAVE3=0`, `V3PERF_WAVE3_MIN_STATES`, `V3PERF_WAVE3_SHADOW=1`).
 - **Multiplayer-safe idle GUI and render pacing (`pace` / `gui_update_fast`).** Applies wall-clock `50 ms` (20 Hz) rendering and `0x38cfe00` skip on idle Speed-5 `mp_role == 1 || 2` without touching `on_poll`/`on_sleep` or using the single-player 4-tick rule. Wakes in `<1 ms` via `MsgWaitForMultipleObjects(..., QS_ALLINPUT)`, a `150 ms` foreground input grace window, and `tt_cnt`/`cmd_epoch`/`dirty_150`/`focus_same` (`V3PERF_MP_PACE_MS=0` or `[25, 100]` ms).
 - **Zero-copy `UpdateStateTrades` (`0xda4650`) snapshots and `emutls` cleanup.** Replaces heap `GoodsMap` deep copies on `simulate_flag == 1` with 32B stack snapshots and RAII restoration (`84%` hit rate; `V3PERF_STATE_TRADES_P1=0`), and removes unused Release `thread_local` / per-call atomic counters from `goods_price_fast`, `oos_checksum_fast`, and `state_trades_p1`.
-- **Vanilla 1.15.3 multiplayer race fix (`infra_sync_fix`).** `CTickTask_UpdateStateInfrastructure` (`0xdde080`) mutates shared `[edge+4]` and `[world+0x4958]` without locking across parallel chunks, causing asymmetric-core `4:Counters` (`travel_connection`) desyncs. Switching bit 0 to deterministic serial bit 1 (`2`) in multiplayer only (`mp_role == 1 || 2`, `V3PERF_INFRA_SERIAL=0`) eliminates `4:Counters` with zero throughput regression.
-- **Verified.** Single-player 120-day Release `v0.5.0` retests (unchanged baselines) reached **`1.55×`** on `1894` (`26.782 → 17.224 s`, `-23.6%` CPU, `same_save_state=TRUE`), **`1.58×`** on `1902` (`34.263 → 21.702 s`, `-29.9%` CPU, `same_sim=TRUE`), and **`1.43×`** on `1920` (`50.985 → 35.600 s`, `-22.9%` CPU, `same_sim=TRUE`), each `2.4%–5.3%` faster than `v0.4.1`; `1878` (Steam online slot `14={ country=95 }`) and `2009` (Workshop auto-updated to `v0.3.3`) retain their original `v0.4.1` same-baseline pairs alongside standalone `v0.5.0` observations in [RESULTS.md](../RESULTS.md#五组-120-天实测). Single-player [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) 1878 60-day time dropped from `55.26 s` (`v0.4.2`) to **`51.17 s` (`1.173 d/s`, `3.06×` vs vanilla `156.53 s`)** with `11,158/11,158` zero-diff shadow checks and byte-identical 265 MB saves. In a 20-minute heterogeneous [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) 1878 MP run, the laptop client sustained **`0.7205 d/s`** over `951.75` days (`0.253 → 0.7205`, **`2.85×`** vs baseline, **`+53.6% / 1.54×`** vs `v0.4.4` `0.469 d/s`; `check6_ms` `589.4 → 136.4 ms` / **`4.32×`**), the desktop host sustained **`1.1328 d/s`** over `1,452.5` days (`0.579 → 1.1328`, **`1.96×`** vs baseline, **`+40.2% / 1.40×`** vs `v0.4.4` `0.808 d/s`; `check6_ms` `223.6 → 67.8 ms` / **`3.30×`**, `oos=0` through `uptime_s=1500.5` before recording `oos=1/1534.8s` after the client's late `tick=3324` divergence), and zero-desync streak reached **`3,323/3,323` ticks** (`831` days / `19.4` min, **`3.2×`** vs `v0.4.4`) with `4:Counters` gone; a separate late `[0:RANDOM_COUNT]` divergence appeared at `tick=3324` (`1881.1.10`, `21.6` min) and remains under investigation.
+- **Vanilla 1.15.3 multiplayer race fix (`infra_sync_fix`).** `CTickTask_UpdateStateInfrastructure` (`0xdde080`) mutates shared `[edge+4]` and `[world+0x4958]` without locking across parallel chunks, causing asymmetric-core `4:Counters` (`travel_connection`) desyncs. Switching bit 0 to deterministic serial bit 1 (`2`) in multiplayer only (`mp_role == 1 || 2`, `V3PERF_INFRA_SERIAL=0`) prevents concurrent writes in this task. Single-player keeps its original execution path.
+
+### Verified
+
+The [five 120-day Speed 5 runs](RESULTS.md#five-120-day-scenarios) reached **1.43×–4.97×** the original unpatched speed, with **22.9%–61.2% fewer CPU cycles**.
+
+- **1894 and 1902** used [Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) and [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174). Great Britain took 17.224 seconds (1.55×), and the multi-front war took 21.702 seconds (1.58×).
+- **1920 · [Industry & Wealth](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737)** took 35.600 seconds, down from 50.985 (1.43×).
+- **1878 · [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)** took 100.428 seconds, down from 258.408 (2.57×).
+- **2009 · [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)** took 59.777 seconds, down from 297.052 (4.97×). Weekly update days averaged 1.762 seconds, down from 14.102.
+
+The 1878 save also took 51.173 seconds for 60 days, down from 156.525 (**3.06×**). All 11,158 Wave 3 shadow checks matched. The saves matched after excluding 66 naval tooltip tokens.
+
+In the [two-player test](RESULTS.md#v050-single-player-and-multiplayer-highlights), the laptop client reached **2.85×** the unpatched rate and the desktop host reached **1.96×**. The previous `4:Counters` desync did not recur. Both machines stayed in sync for 3,323 ticks before a `RANDOM_COUNT` desync at tick 3,324.
 
 ## v0.4.3 · 2026-12-27
 

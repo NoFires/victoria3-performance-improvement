@@ -20,9 +20,9 @@ from benchmark_config import DISPLAY_MODES, FPS_CAPS
 from benchmark_threads import (parse_cpu_sets_hybrid_taskthreads, parse_taskthreads, query_cpu_sets_raw,
                                recommended_hybrid_taskthreads, resolve_hybrid_taskthreads, worker_counts)
 if __package__:
-    from .mp_compare import region_counters, valid_pop_trace, valid_witness
+    from .mp_compare import DLLS, region_counters, valid_pop_trace, valid_witness
 else:
-    from mp_compare import region_counters, valid_pop_trace, valid_witness
+    from mp_compare import DLLS, region_counters, valid_pop_trace, valid_witness
 
 RESET = 1 << 62
 JOIN = 3 << 62
@@ -33,7 +33,6 @@ FULL = v3.TASK_MODE | THREE
 QUICK = (FULL ^ 4) | (1 << 14)
 MODES = (0, RESET, RESET | PACE, JOIN, THREE, THREE | (1 << 60), QUEUE_RESET, QUEUE_RESET | PACE,
          QUEUE_RESET | THREE, v3.TASK_MODE | RESET, FULL, QUICK)
-DLLS = ('V3Performance.dll', 'V3Memory.dll', 'V3Scheduler.dll', 'V3TaskQueue.dll')
 
 
 def parse(argv=None):

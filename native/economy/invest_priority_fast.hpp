@@ -114,11 +114,31 @@ struct PriorityCtx {
 };
 static_assert(sizeof(PriorityCtx) == 0x38);
 
+constexpr std::int64_t kModePrngMaxScaled = 99999LL * 100LL; // 9,999,900 (max value of (r % 100000) * 100)
+
+// Exact branch classification for 0x166d1a4..0x166d1c7 (`scaled <= mode_threshold`):
+// - `mode_threshold < 0`: `scaled >= 0 > mode_threshold`, always picks eval_mode 1 (prune mode 2).
+// - `mode_threshold >= 9,999,900`: `scaled <= 9,999,900 <= mode_threshold`, always picks eval_mode 2 (prune mode 1).
+// - `0 <= mode_threshold <= 9,999,899`: both outcomes are reachable (including `== 0`, since `0 <= 0`).
+// Note: Stage 2 must still consume one PRNG step via `pick_mode_from_prng` in all three cases.
+enum class ModePrngBranch : std::uint8_t {
+    both = 0,
+    only_mode1 = 1,
+    only_mode2 = 2,
+};
+
+inline constexpr ModePrngBranch classify_mode_prng_branch(std::int64_t mode_threshold) noexcept {
+    if (mode_threshold < 0LL) return ModePrngBranch::only_mode1;
+    if (mode_threshold >= kModePrngMaxScaled) return ModePrngBranch::only_mode2;
+    return ModePrngBranch::both;
+}
+
 struct EvalSlot {
     std::uint8_t ready = 0;
     std::uint8_t computed = 0;
     std::uint8_t pass_if_b81 = 0;
     std::uint8_t needs_mode_prng = 0;
+    std::uint8_t mode_branch = 0; // ModePrngBranch when needs_mode_prng != 0
     std::int32_t eval_mode = 0;
     std::int64_t mode_threshold = 0;
     unsigned char* state = nullptr;
@@ -134,20 +154,27 @@ inline bool slots_equal(const EvalSlot& a, const EvalSlot& b) noexcept {
     if (a.ready == 0) return true;
     if (a.pass_if_b81 != b.pass_if_b81 ||
         a.needs_mode_prng != b.needs_mode_prng ||
+        a.mode_branch != b.mode_branch ||
         a.eval_mode != b.eval_mode ||
         a.mode_threshold != b.mode_threshold ||
         a.state != b.state ||
         a.building != b.building ||
         a.cand_state_id != b.cand_state_id ||
-        std::memcmp(a.cand_scope, b.cand_scope, kScopeBytes) != 0 ||
-        std::memcmp(a.eval_result, b.eval_result, kEvalResultSize) != 0) {
+        std::memcmp(a.cand_scope, b.cand_scope, kScopeBytes) != 0) {
         return false;
     }
-    if (a.needs_mode_prng != 0 &&
-        std::memcmp(a.eval_result_alt, b.eval_result_alt, kEvalResultSize) != 0) {
-        return false;
+    if (a.needs_mode_prng == 0) {
+        return std::memcmp(a.eval_result, b.eval_result, kEvalResultSize) == 0;
     }
-    return true;
+    const auto branch = static_cast<ModePrngBranch>(a.mode_branch);
+    if (branch == ModePrngBranch::only_mode1) {
+        return std::memcmp(a.eval_result, b.eval_result, kEvalResultSize) == 0;
+    }
+    if (branch == ModePrngBranch::only_mode2) {
+        return std::memcmp(a.eval_result_alt, b.eval_result_alt, kEvalResultSize) == 0;
+    }
+    return std::memcmp(a.eval_result, b.eval_result, kEvalResultSize) == 0 &&
+           std::memcmp(a.eval_result_alt, b.eval_result_alt, kEvalResultSize) == 0;
 }
 
 // Compares all defined bytes of cand[0x00..0x8f], skipping only the 11 uninitialized stack
@@ -187,7 +214,8 @@ inline std::int32_t parse_min_states_env(const char* value) noexcept {
 inline bool eligible(std::uint8_t mp_role, const unsigned char* cand,
                      std::int32_t state_count, const void* state_ids,
                      std::int32_t min_states) noexcept {
-    if (mp_role > 2 || cand == nullptr || state_ids == nullptr) return false;
+    // Keep the engine's RNG-consuming evaluation in multiplayer until both peers pass a full run.
+    if (mp_role != 0 || cand == nullptr || state_ids == nullptr) return false;
     if (state_count < min_states || state_count > kMaxStates) return false;
     const auto mode = market_delta_fast::load_pod<std::int32_t>(cand + kCandModeOff);
     const auto flag_81 = cand[kCandFlag81Off];
@@ -328,13 +356,18 @@ inline std::size_t format_summary(char* buf, std::size_t cap,
                                   unsigned enabled, unsigned shadow,
                                   unsigned long long calls, unsigned long long par_calls,
                                   unsigned long long par_states, unsigned long long shadow_checked,
-                                  unsigned long long shadow_mismatches) noexcept {
+                                  unsigned long long shadow_mismatches,
+                                  unsigned long long pruned_mode1 = 0,
+                                  unsigned long long pruned_mode2 = 0,
+                                  unsigned long long both_evals = 0) noexcept {
     if (!buf || !cap) return 0;
     const int n = std::snprintf(
         buf, cap,
         "[diag_wave3] enabled=%u shadow=%u calls=%llu par_calls=%llu par_states=%llu "
-        "shadow_checked=%llu shadow_mismatches=%llu\n",
-        enabled, shadow, calls, par_calls, par_states, shadow_checked, shadow_mismatches);
+        "shadow_checked=%llu shadow_mismatches=%llu "
+        "pruned_mode1=%llu pruned_mode2=%llu both_evals=%llu\n",
+        enabled, shadow, calls, par_calls, par_states, shadow_checked, shadow_mismatches,
+        pruned_mode1, pruned_mode2, both_evals);
     if (n < 0 || static_cast<std::size_t>(n) >= cap) {
         buf[0] = '\0';
         return 0;

@@ -8,6 +8,7 @@
 #include <string>
 
 #include "../scheduling/features.hpp"
+#include "../diag/seed_trace.hpp"
 #include "weekly_trace.hpp"
 #include "weekly_cost.hpp"
 #include "valuation.hpp"
@@ -51,9 +52,11 @@ long long now() noexcept {
 // Only the simulation thread inside a verified tick owns a frame. Nested
 // task calls contribute to their enclosing task and are never charged twice.
 void WINAPI task(void* logic, const Byte* item) {
-    auto* frame = current;
-    if (!frame || __builtin_return_address(0) != image + 0x1486d6d)
+    if (__builtin_return_address(0) != image + 0x1486d6d)
         return original_task(logic, item);
+    auto seed_guard = seed_trace::make_guard(static_cast<const Byte*>(logic), item);
+    auto* frame = current;
+    if (!frame) return original_task(logic, item);
     if (inside) {
         ++frame->nested;
         return original_task(logic, item);

@@ -9,6 +9,7 @@
 #ifndef V3_PLUGIN_ENTRY
 #include "version_chain.hpp"
 #include "../scheduling/topology.hpp"
+#include "../memory/low_mem_gfx.hpp"
 #endif
 
 namespace {
@@ -43,6 +44,22 @@ void SetEnvIfUnset(const wchar_t* name, const wchar_t* value) noexcept {
     SetEnvironmentVariableW(name, value);
   }
 }
+
+#ifndef V3_PLUGIN_ENTRY
+HANDLE g_tasks_ready_event = nullptr;
+
+void SignalTasksReady() noexcept {
+  if (g_tasks_ready_event) SetEvent(g_tasks_ready_event);
+}
+
+void EnsureTasksReadyEventCreated() noexcept {
+  if (g_tasks_ready_event) return;
+  wchar_t name[64]{};
+  if (v3::low_mem_gfx::format_tasks_ready_event_name(GetCurrentProcessId(), name, 64)) {
+    g_tasks_ready_event = CreateEventW(nullptr, TRUE, FALSE, name);
+  }
+}
+#endif
 
 bool ConsumeValidArmedToken(const wchar_t* token_path,
                             DWORD& out_err,
@@ -142,17 +159,32 @@ DWORD WINAPI StartPerformance(LPVOID param) {
   DWORD n = GetModuleFileNameW(nullptr, short_path, 1024);
   const wchar_t* path_ptr = short_path;
   std::wstring long_path_buf;
-  if (n >= 1024) {
-    long_path_buf.resize(32768);
-    n = GetModuleFileNameW(nullptr, long_path_buf.data(), 32768);
-    if (!n || n >= 32768) return 0;
-    path_ptr = long_path_buf.c_str();
-  } else if (!n) {
-    return 0;
+  if (!n || n >= 1024) {
+    if (n >= 1024) {
+      long_path_buf.resize(32768);
+      n = GetModuleFileNameW(nullptr, long_path_buf.data(), 32768);
+      if (!n || n >= 32768) {
+#ifndef V3_PLUGIN_ENTRY
+        SignalTasksReady();
+#endif
+        return 0;
+      }
+      path_ptr = long_path_buf.c_str();
+    } else {
+#ifndef V3_PLUGIN_ENTRY
+      SignalTasksReady();
+#endif
+      return 0;
+    }
   }
 
   const wchar_t* slash = FindLastSlash(path_ptr, n);
-  if (!slash || !v3::play_launch::is_victoria3_basename(slash + 1)) return 0;
+  if (!slash || !v3::play_launch::is_victoria3_basename(slash + 1)) {
+#ifndef V3_PLUGIN_ENTRY
+    SignalTasksReady();
+#endif
+    return 0;
+  }
   const std::size_t dir_len = static_cast<std::size_t>(slash - path_ptr);
 
   wchar_t stack_token_path[1088]{};
@@ -175,11 +207,15 @@ DWORD WINAPI StartPerformance(LPVOID param) {
       perf_dir += L"\\V3Performance";
       v3::diag::append_error_log(perf_dir, kStage,
                                  "armed_token_invalid_or_expired", tok_err, tok_details);
+#ifndef V3_PLUGIN_ENTRY
+      SignalTasksReady();
+#endif
       return 0;
     }
     SetEnvironmentVariableW(L"V3PERF_ACTIVE", L"1");
     SetEnvironmentVariableW(L"V3PERF_ACTIVATE_VIA", L"token");
     SetEnvIfUnset(L"MIMALLOC_EAGER_COMMIT", L"0");
+    SetEnvIfUnset(L"MIMALLOC_ABANDONED_PAGE_DECOMMIT", L"1");
     SetEnvIfUnset(L"MIMALLOC_DECOMMIT_DELAY", L"10");
     SetEnvIfUnset(L"MIMALLOC_SEGMENT_DECOMMIT_DELAY", L"100");
   } else {
@@ -191,7 +227,12 @@ DWORD WINAPI StartPerformance(LPVOID param) {
 
   HMODULE pinned = nullptr;
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                          reinterpret_cast<LPCWSTR>(&StartPerformance), &pinned)) return 0;
+                          reinterpret_cast<LPCWSTR>(&StartPerformance), &pinned)) {
+#ifndef V3_PLUGIN_ENTRY
+    SignalTasksReady();
+#endif
+    return 0;
+  }
 
   std::wstring perf_dir(path_ptr, dir_len);
   perf_dir += L"\\V3Performance";
@@ -203,6 +244,9 @@ DWORD WINAPI StartPerformance(LPVOID param) {
     std::string details = "exe_name=" + v3::diag::module_basename_utf8(path_ptr) + "\n";
     details += "dll_name=" + v3::diag::module_basename_utf8(dll.c_str()) + "\n";
     v3::diag::append_error_log(perf_dir, kStage, "load_v3performance_failed", err, details);
+#ifndef V3_PLUGIN_ENTRY
+    SignalTasksReady();
+#endif
     return 0;
   }
   using Run = void (WINAPI*)();
@@ -211,6 +255,9 @@ DWORD WINAPI StartPerformance(LPVOID param) {
     const DWORD err = GetLastError();
     std::string details = "dll_name=" + v3::diag::module_basename_utf8(dll.c_str()) + "\n";
     v3::diag::append_error_log(perf_dir, kStage, "missing_v3run_export", err, details);
+#ifndef V3_PLUGIN_ENTRY
+    SignalTasksReady();
+#endif
     return 0;
   }
   run();
@@ -250,16 +297,39 @@ bool IsValidArmedTokenReadOnly(const wchar_t* token_path) noexcept {
 
 unsigned DetectHybridTaskThreads() noexcept {
   using CpuSetFn = BOOL (WINAPI*)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
+  using ProcDefaultSetsFn = BOOL (WINAPI*)(HANDLE, PULONG, ULONG, PULONG);
   HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
   if (!k32) return 0u;
   const auto fn = reinterpret_cast<CpuSetFn>(
       reinterpret_cast<void*>(GetProcAddress(k32, "GetSystemCpuSetInformation")));
   if (!fn) return 0u;
 
+  const HANDLE process = GetCurrentProcess();
+  ULONG default_ids[256]{};
+  ULONG default_count = 0;
+  const auto proc_sets_fn = reinterpret_cast<ProcDefaultSetsFn>(
+      reinterpret_cast<void*>(GetProcAddress(k32, "GetProcessDefaultCpuSets")));
+  if (proc_sets_fn) {
+    ULONG needed_ids = 0;
+    if (!proc_sets_fn(process, nullptr, 0, &needed_ids) && !needed_ids) {
+      return 0u;
+    }
+    if (needed_ids > 0) {
+      if (needed_ids > 256) return 0u;
+      if (!proc_sets_fn(process, default_ids, needed_ids, &default_count)) {
+        return 0u;
+      }
+    }
+  }
+
+  GROUP_AFFINITY proc_affinity{};
+  const bool has_proc_affinity =
+      v3::query_single_group_process_affinity(process, proc_affinity);
+
   alignas(8) unsigned char buf[16384]{};
   ULONG needed = 0;
   if (!fn(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buf), sizeof(buf),
-          &needed, GetCurrentProcess(), 0) ||
+          &needed, process, 0) ||
       needed == 0 || needed > sizeof(buf)) {
     return 0u;
   }
@@ -283,7 +353,26 @@ unsigned DetectHybridTaskThreads() noexcept {
     if (info->Size < sizeof(*info)) return 0u;
     const auto& c = info->CpuSet;
     // Keep Parked cores: Windows 11 dynamically parks idle laptop cores and wakes them under load.
-    if (c.Allocated && !c.AllocatedToTargetProcess) continue;
+    if ((c.Allocated && !c.AllocatedToTargetProcess) ||
+        c.LogicalProcessorIndex >= sizeof(KAFFINITY) * 8) {
+      continue;
+    }
+    if (default_count > 0) {
+      bool allowed_id = false;
+      for (ULONG i = 0; i < default_count; ++i) {
+        if (default_ids[i] == c.Id) {
+          allowed_id = true;
+          break;
+        }
+      }
+      if (!allowed_id) continue;
+    }
+    if (has_proc_affinity) {
+      const KAFFINITY bit = KAFFINITY{1} << c.LogicalProcessorIndex;
+      if (c.Group != proc_affinity.Group || (proc_affinity.Mask & bit) == 0) {
+        continue;
+      }
+    }
     bool seen = false;
     for (std::size_t i = 0; i < n_cores; ++i) {
       if (cores[i].group == c.Group && cores[i].index == c.CoreIndex) {
@@ -344,9 +433,36 @@ BOOL CALLBACK InitAutoTaskThreadsCmdLine(PINIT_ONCE, PVOID, PVOID*) noexcept {
   return TRUE;
 }
 
+void WaitForTasksReadyIfActive() noexcept {
+  if (!g_tasks_ready_event) return;
+  wchar_t active_check[16]{};
+  const DWORD act_len = GetEnvironmentVariableW(L"V3PERF_ACTIVE", active_check, 16);
+  if (act_len == 1 && active_check[0] == L'0') return;
+  if (g_cmdline_mode == kActivateByToken && !(act_len == 1 && active_check[0] == L'1')) {
+    wchar_t exe[1024]{};
+    const DWORD n = GetModuleFileNameW(nullptr, exe, 1024);
+    const wchar_t* slash = (n && n < 1024) ? FindLastSlash(exe, n) : nullptr;
+    wchar_t token_path[1088]{};
+    if (!slash || !BuildPathStack(exe, static_cast<std::size_t>(slash - exe),
+                                  L"\\V3Performance\\.launch_armed", token_path) ||
+        !IsValidArmedTokenReadOnly(token_path)) {
+      return;
+    }
+  }
+  // Bounded wait ensures V3StartTasks has installed 0x3c5da70 (texture_streaming)
+  // and 0x3e1f7d0 (N/BN pool rebalance) before 0x67d0d0 / 0x37a9bf0 execute.
+  WaitForSingleObject(g_tasks_ready_event, 5000u);
+}
+
+BOOL CALLBACK InitCmdLineAndSync(PINIT_ONCE once, PVOID param, PVOID* ctx) noexcept {
+  InitAutoTaskThreadsCmdLine(once, param, ctx);
+  WaitForTasksReadyIfActive();
+  return TRUE;
+}
+
 LPWSTR WINAPI v3_GetCommandLineW() noexcept {
   const DWORD saved = GetLastError();
-  InitOnceExecuteOnce(&g_cmdline_once, &InitAutoTaskThreadsCmdLine, nullptr, nullptr);
+  InitOnceExecuteOnce(&g_cmdline_once, &InitCmdLineAndSync, nullptr, nullptr);
   SetLastError(saved);
   return g_cmdline_result;
 }
@@ -396,8 +512,12 @@ DWORD WINAPI StartChain(LPVOID param) {
       !self) {
     return 0;
   }
-  if (!v3::chain::initialize(self)) return 0;
+  if (!v3::chain::initialize(self)) {
+    SignalTasksReady();
+    return 0;
+  }
   if (mode != 0) return StartPerformance(param);
+  SignalTasksReady();
   return 0;
 }
 #endif
@@ -510,12 +630,16 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
       HasEntryStack(exe_path, dir_len, L"\\V3Performance\\chain_dll.txt", false);
   if (mode == 0 && !has_chain_candidate) return TRUE;
   if (has_chain_candidate && !v3::chain::pin(self)) return TRUE;
-  if (mode != 0) InstallCmdLineIatHook(self, mode);
+  if (mode != 0) {
+    EnsureTasksReadyEventCreated();
+    InstallCmdLineIatHook(self, mode);
+  }
 
   const auto entry = has_chain_candidate ? &StartChain : &StartPerformance;
   HANDLE thread = CreateThread(nullptr, 0, entry,
                                reinterpret_cast<LPVOID>(mode), 0, nullptr);
   if (thread) CloseHandle(thread);
+  else SignalTasksReady();
   return TRUE;
 }
 #else

@@ -1,4 +1,4 @@
-"""CPU selection and observed worker pools for 1.15.3 benchmark launches."""
+"""CPU selection and logged worker counts for 1.15.3 benchmark launches."""
 
 import argparse
 import ctypes
@@ -97,7 +97,9 @@ def parse_taskthreads(raw):
 
 
 def expected_workers(cpus, taskthreads):
-    """1.15.3 sizes its two pools separately. Never use estimates as observations."""
+    """Compute the two counts expected in the game's Spawning messages."""
+    # 0x3e1f7d0 logs both counts before the 0x3e20b40 spawn hooks run.
+    # The optional multicore_boost pool_cfg belongs to a later stage.
     cpus = max(4, cpus)
     basis = min(cpus, taskthreads or cpus - 1)
     normal = min(64, cpus, max(4, (4 * basis + 4) // 5))
@@ -141,7 +143,7 @@ def thread_args(basis):
 
 
 def thread_evidence(meta, logs, *, capture=False):
-    """Verify the request, actual command and both observed pools independently."""
+    """Verify the request, actual command and both logged counts independently."""
     args = [arg for arg in meta['command'][1:] if re.match(r'^[-/]+taskthreads', arg, re.I)]
     if not any(key in meta for key in THREAD_FIELDS):
         if args:

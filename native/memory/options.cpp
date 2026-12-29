@@ -1,12 +1,27 @@
 #include <windows.h>
 #include <cstring>
 
+namespace {
+
+bool set_env_if_unset(const wchar_t* name, const wchar_t* value) noexcept {
+    wchar_t existing[2]{};
+    if (GetEnvironmentVariableW(name, existing, 2) != 0 ||
+        GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
+        return true;
+    }
+    return SetEnvironmentVariableW(name, value) != FALSE;
+}
+
+}  // namespace
+
 // The helper calls this in its own process before creating the game. A DLL
 // initialized after engine startup cannot reliably change allocator defaults.
+// Preserve external overrides (e.g. A/B testing decommit delays).
 extern "C" __declspec(dllexport) BOOL WINAPI V3PrepareMemory() {
-    return SetEnvironmentVariableW(L"MIMALLOC_EAGER_COMMIT", L"0") &&
-           SetEnvironmentVariableW(L"MIMALLOC_DECOMMIT_DELAY", L"10") &&
-           SetEnvironmentVariableW(L"MIMALLOC_SEGMENT_DECOMMIT_DELAY", L"100");
+    return set_env_if_unset(L"MIMALLOC_EAGER_COMMIT", L"0") &&
+           set_env_if_unset(L"MIMALLOC_ABANDONED_PAGE_DECOMMIT", L"1") &&
+           set_env_if_unset(L"MIMALLOC_DECOMMIT_DELAY", L"10") &&
+           set_env_if_unset(L"MIMALLOC_SEGMENT_DECOMMIT_DELAY", L"100");
 }
 
 // Read back only after the host has verified the executable. No allocator writes.

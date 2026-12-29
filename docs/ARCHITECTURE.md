@@ -2,7 +2,7 @@
 
 **简体中文** | [English](en/ARCHITECTURE.md)
 
-本文档面向外部贡献者与二次开发者，说明 **V3Performance（v0.5.0）** 的完整模块加载链、原有 27 个特性位和按角色启用的优化、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
+本文档面向外部贡献者与二次开发者，说明 **V3Performance（v0.5.1）** 的完整模块加载链、原有 27 个特性位和按角色启用的优化、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
 
 > 目标版本：《维多利亚 3》Steam Windows x64 `1.15.3`（映像校验与底层 RVA 细节见 [ENGINE_RE_NOTES.md](ENGINE_RE_NOTES.md)，后续开发蓝图见 [ROADMAP_SPECS.md](ROADMAP_SPECS.md)）。
 >
@@ -68,9 +68,11 @@ flowchart TD
 
 `v0.4.3` 双击 `Play.exe` 默认请求 Steam。`v0.4.2` 默认直接调用 `dowser.exe`。模式标志不区分大小写，只有未加引号的标志才生效，以最后一个为准。`--help` 等其他参数按原顺序传递。
 
-`Play.exe` 在创建游戏或 `dowser.exe` 子进程前设置 `V3PERF_ACTIVE=1` 和三项 `MIMALLOC_*`。只有创建 `dowser.exe` 时才临时补齐缺失的 `SteamAppId`、`SteamGameId`。最多等 5 秒检查其退出码，非零即提供直启，零则再用最多 3 秒确认启动器或游戏存活。若写凭证失败，仍可创建 `dowser.exe`，已运行的启动器可能无法继承这些变量。回退弹窗出现前，`Play.exe` 会尝试清理本次写入的凭证。
+`Play.exe` 在创建游戏或 `dowser.exe` 子进程前设置 `V3PERF_ACTIVE=1` 并补齐缺失的四项 `MIMALLOC_*` 默认值。只有创建 `dowser.exe` 时才临时补齐缺失的 `SteamAppId`、`SteamGameId`。最多等 5 秒检查其退出码，非零即提供直启，零则再用最多 3 秒确认启动器或游戏存活。若写凭证失败，仍可创建 `dowser.exe`，已运行的启动器可能无法继承这些变量。回退弹窗出现前，`Play.exe` 会尝试清理本次写入的凭证。
 
 Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。这条路径依赖一次性凭证，不保证启动器出现或 Steam 服务可用。
+
+标准入口 `version.dll` 在激活时创建手动复位事件 `Local\V3PerfTasksReady_<pid>`。首次截获游戏的 `GetCommandLineW` 时，激活检查通过后最多等 5 秒，让 `V3StartTasks` 赶在渲染后端和原生线程池创建前安装挂钩。初始化失败也会通知等待方。诊断版应核对 `tex_applied`、`tex_stream_late`、`pool_cfg` 和 `pool_late`，不能仅凭收到信号认定挂钩生效。
 
 ### 1.2 各模块关键职责与安全边界
 
@@ -89,7 +91,7 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 
 [调度器](../native/scheduling/worker.cpp)和[人口评估线程池](../native/population/cnpm_fast.cpp)共用 [Windows CPU Sets 拓扑](../native/scheduling/topology.hpp)，各自决定如何使用。两者都限定在目标线程所在的处理器组内，排除被其他进程独占的逻辑处理器（保留 Win11 闲置停放核 `Parked`，游戏负载升高时 OS 会自动唤醒），将同一物理核心的 SMT 线程合并计数。
 
-- **理想处理器提示**影响已有线程的调度偏好。普通启动默认启用，跳过显式选择 CPU Sets 的线程。联机诊断脚本的 `--scheduler` 只开启这项提示。停止调度时按原线程句柄恢复初始提示。
+- **理想处理器提示**影响已有线程的调度偏好。普通启动默认启用，跳过显式选择 CPU Sets 的线程。Wave 1 按进程默认 CPU Sets 筛选，单处理器组再取进程亲和掩码交集。按 `EfficiencyClass` 降序优先分配性能核，线程按优先级分层（普通及以上优先），同层按负载降序分配。联机诊断脚本的 `--scheduler` 只开启这项提示。停止调度时按原线程句柄恢复初始提示。
 - **线程池预算**限制单机组合模式 3 每批可参与的人数，含调用者。按调用线程的组亲和掩码、进程默认集合和线程显式集合取交集，每个调用线程至多每秒刷新一次。查询失败、交集为空或只剩一核时串行。预算收窄只减少当批参与人数，已创建的助手保留。关闭理想处理器提示后仍可计算预算。
 
 [限核测试](../native/scheduling/integration.cpp)只调整测试进程的亲和掩码。先用一名工作线程选出未停驻的处理器，再让两名工作线程从同一提示起步。在 16 个逻辑处理器、8 个物理核心的离线样本中，收窄到一个逻辑处理器再恢复，提示数为 2 → 1 → 2，预算为 8 → 1 → 8，停止后初始提示恢复。若 3 秒内仍无法分配两个核心，应检查停驻状态和线程掩码。跨处理器组与混合核心只做了合成拓扑测试。提示数和预算都不能代替实际参与人数或游戏吞吐。
@@ -108,6 +110,24 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 
 正式包通过 `[diag_mp_unlock] mask=0x60 ship_hook=1` 和 `[diag_region_order] enabled=1` 标明已安装。`[ship_queue_batch]` 和 `[diag_join_combat]` 记录实际调用。正式包不启用 M3A 的 ZIP 压缩与网络传输实验，不输出原始编队样本或实验计时。建议联机双方使用同一份正式包。旧版 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) 1878 双机第 264 次校验报告人口等 7 类差异，当时军事编队记录相同。区域排序不能保证全局同步。
 
+### 当前源码的 Wave 1 / Wave 2
+
+两轮投资优化沿用 `queue_eval_fast`（bit 61），在 `wall_profile` 下跳过，联机时走原版。`v0.5.0` 的 Wave 3 是 `invest_priority_fast` 原有的开关名。
+
+- **Wave 1** 在 `invest_priority_fast` 的并行预计算中，只有阈值能排除一种模式时才剪掉该分支。提交线程仍按原州序复查候选条件，并保留原有随机数抽取顺序。
+- **Wave 2** 的 `invest_eval_fast` 在 `0x0c87400` 合并商品估价循环，复用已校验的商品数量与索引。存在提示框、商品库锁定或输入无效时回退。诊断版设置 `V3PERF_INVEST_EVAL_SHADOW=1` 可对照原生计算，保留参考结果，发现差异后停用快路径。
+- **Wave 2 调度** 由 `multicore_boost` 在 `UpdateStateTrades` 的三批动态任务内细分领取粒度（约为原值的 1/4，最小 4），仅对 `UpdateAI` 白名单中的高耗时分片按历史开销降序派发（LPT，同值按原索引）。不跨 `CTickTask` 重排。启动时将低于普通优先级池（BN）超过 4 的可转移名额分给普通池（N），池已创建则跳过。`V3PERF_SPIN_PARK_US` 默认 `0`。
+- **Wave 2 内存** 默认启用 `MIMALLOC_ABANDONED_PAGE_DECOMMIT=1`，保留 `MIMALLOC_DECOMMIT_DELAY=10` 与 `MIMALLOC_SEGMENT_DECOMMIT_DELAY=100`。
+
+### 16 GB 机器的内存峰值控制
+
+- **纹理流送与 DX11 回收**。`low_mem_gfx` 的 `V3PERF_LOW_MEM=auto` 在检测到物理内存总量大于零且不超过 17 GiB 时生效。`0x3c5da70` 仅在原配置未开启流送时临时设置 `texture_streaming=true` 和 2048 MiB 缓存，返回时还原，不写 `pdx_settings.json`。渲染线程核对 Clausewitz DX11 后端 `[base + 0x5c71208]`，进入最小化、连续暂停满 30 秒或读档换代时请求一次 `IDXGIDevice3::Trim()`，随即释放接口。低内存模式还每秒最多检查一次进程可用提交量 `ullAvailPageFile`。当余量 ≤2 GiB 时请求一次回收，恢复到 ≥3 GiB 后才允许再次触发。同帧触发只调用一次。
+- **未压缩存档**。低内存模式下，单机格式 0/1 可复用输出缓冲。仅在全部 78 段已写完、所有权和原生扩容请求通过校验后，按剩余长度推算最终容量。若总长度加 4 MiB 并按 4 KiB 向上对齐后仍小于原计划，直接预留该容量。后续存档能放下就复用，超出时重新计算。
+- **流式存档**。`stream_save` 默认跟随 `compact_save`，独立于内存容量。单机格式 2/3 在进入 `0x3686130` 时先申请 32 KiB 回读环缓，在 `0x1473594` 校验成功后才接管分段。原生 ZIP 函数 `0x3ba8dd0` 从只读虚拟 `IFile` 消费数据，按段调用 `0x14a4c40` 释放。接管前失败可走原版，接管后若 ZIP 输入校验失败则清理并报错。从 `0x14735b0` 起的 25 字节保留给 `save_capacity`。
+- **寻路缓存**。补给路线保留 4096 个索引桶和 2048 条记录上限，按需分配，每个线程最多缓存 65,536 段。写入失败时保留原生计算结果。两条 A* 路径各自持有临时数组。分配失败时整组释放并回退原版，搜索中途失败还要还原访问计数，避免重试时沿用半初始化状态。
+- **ZIP 挂钩归属**。Release 由 `stream_save` 挂钩。`-DV3_PROFILE` 下保留 `stream_hook_zip = (mode & feature::mp_join_fast) == 0`，仅启用 `mp_join_fast` 时才由 `join_deflate` 挂钩并把本地保存调用转发至 `stream_save::dispatch_zip`。普通单机 `-TaskTiming` 仍须挂钩 ZIP。
+- **TLS 与 `.rdata`**。A*、补给寻路、州贸易与队列评估的大缓存改为每线程首次使用时分配，避免把大块 TLS 初始化模板嵌入 `V3TaskQueue.dll`。队列评估的热钩子只访问可平凡析构的线程局部状态，析构注册留在独立的分配函数中。补给寻路的 512 KiB 跨查询缓存分配失败时，`tls_epoch_pass_cache()` 返回空指针，跳过换代清表，改用本次搜索的缓存。若后者也分配失败，直接调用原生通行性查询。
+
 ### 2.1 原有 27 个生产特性位
 
 | 子系统 | Bit | 常量名 | 对应实现 | 门控（`0x5c9d578`） | 核心机制 |
@@ -122,7 +142,7 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 | **内存与存档** | 21 | `compact_save` | `native/memory/save_capacity.cpp` | **仅单机 (`==0`)** | 优化本地保存时的缓冲预留与扩容行为，减少大档保存时的重复搬移。 |
 | **人口与迁移** | 11 | `copy_slots` | `native/population/migration.cpp` | `<= 2` | 复用迁移查找表缓冲，避免重复分配。 |
 | **人口与迁移** | 45 | `migration_direct_lookup` | `native/population/migration.cpp` | **仅单机 (`==0`)** | 依赖 bit 11；仅在单机只读迁移查询期间直接寻址原表，联机与 `-TaskTiming FULL` 一致走 `copy_slots` + `copy_or_forward`。 |
-| **人口与迁移** | 50 | `migration_commit_fast` | `native/population/migration_commit.cpp` | `<= 2` | 经济迁移提交快路径（`0x15997f0`/`0x14ecae0`/`0x14ef070`），TLS 缓存国家/文化/歧视与目标评分。 |
+| **人口与迁移** | 50 | `migration_commit_fast` | `native/population/migration_commit.cpp` | `<= 2` | 经济迁移提交快路径（`0x15997f0`/`0x14ecae0`/`0x14ef070`）。接纳度表地址或表头变化时，清除国家子表和歧视判断缓存。候选收集或份额计算发生分配异常时，本轮停用缓存。写回前失败，按已登记的迁移量恢复两端预算和入口随机数计数，再交给原版。写回后不重放。 |
 | **人口与迁移** | 44 | `pop_qual_fast` | `native/population/pop_fast.cpp` | `<= 2` | 人口资质计算快路径（`0xE7A330`/`0xE83730`），`v0.4.4` 同位挂载 `employment_commit_fast`（`0xa39bd0`/`0xe79b80`/`0xe709e0`/`0x95b640`）。 |
 | **人口与迁移** | 54 | `cnpm_fast` | `native/population/cnpm_fast.cpp` | `<= 2` | 文化/政治运动生成评估（`0xe5edd0`）并行化与确定性归并（含 TLS 槽位 0 校验）。 |
 | **人口与迁移** | 60 | `pop_set_fast` | `native/population/pop_set_fast.cpp` | `<= 2` | 为利益集团与政治运动的人口集合（`0x0fb4c60/e10`、`0x0e65b10/cd0`）维护 `SRWLOCK` 影子索引，实现 `O(1)` 原位尾交换删改。 |
@@ -132,7 +152,7 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 | **经济与市场** | 34 | `construction_grain` | `native/population/parallel.cpp` | `<= 2` | 建造更新并行块粒度调优。 |
 | **经济与市场** | 49 | `state_trades_fast` | `native/economy/state_trades_fast.cpp` | `<= 2` | `UpdateStateTrades`（`0xde08e0`）作用域内对 `0x941960` 与 `0xdd6260` 建立按代失效的定长 TLS 缓存（跨角色切换毒化）。`v0.5.0` 新增可选 P1（`0xda4650`），改用 32 字节栈快照 + RAII 原地回滚替代拷贝 8 份堆上 `GoodsMap`（`V3PERF_STATE_TRADES_P1=0` 关闭）。 |
 | **经济与市场** | 55 | `market_delta_fast` | `native/economy/market_delta_fast.cpp` | `<= 2` | 市场商品增量评估（`0x10434d0`/`0xc89450`）零堆分配内联快路径，`v0.4.4` 同位挂载 `goods_price_fast`（`0x148b030`/`0x148b170`/`0x148a380`/`0x148a570`）。 |
-| **经济与市场** | 61 | `queue_eval_fast` | `native/economy/queue_eval_fast.cpp` | `<= 2` | `0x0918e00` 作用域内用 7 钩子 TLS `O(1)` 索引替代多国队列计数、单队列扫描（`0x08c60a0`）、跨国投资分桶（`0x09649b0`）与无提示校验（`0x08f72b0`/`0x0dda1c0`/`0x1867ba0`），由 `0x08f78f0` 精确维护翻转增量。`v0.5.0` 同位挂载 Wave 3 `invest_priority_fast`（`0x166b2d0`，`wall_profile` 下跳过）：持久化工作池克隆 `cand` 并行预计算 `64–512` 州国家（非阻塞 `g_wave3_busy` 门控），并在调用线程串行提交内联 `0x166d010` PRNG（开关 `V3PERF_WAVE3=0`、`V3PERF_WAVE3_MIN_STATES`、`V3PERF_WAVE3_SHADOW=1`）。 |
+| **经济与市场** | 61 | `queue_eval_fast` | `native/economy/queue_eval_fast.cpp` | `<= 2` | `0x0918e00` 作用域内用 7 钩子 TLS `O(1)` 索引替代多国队列计数、单队列扫描（`0x08c60a0`）、跨国投资分桶（`0x09649b0`）与无提示校验（`0x08f72b0`/`0x0dda1c0`/`0x1867ba0`），由 `0x08f78f0` 精确维护翻转增量。`v0.5.0` 同位挂载 Wave 3 `invest_priority_fast`（`0x166b2d0`，当前源码仅在单机执行，`wall_profile` 下跳过）：持久化工作池克隆 `cand` 并行预计算 `64–512` 州国家（非阻塞 `g_wave3_busy` 门控），并在调用线程串行提交内联 `0x166d010` PRNG（开关 `V3PERF_WAVE3=0`、`V3PERF_WAVE3_MIN_STATES`、`V3PERF_WAVE3_SHADOW=1`）。 |
 | **AI 与寻路** | 35 | `diplomacy_fast` | `native/ai/fast_paths.cpp` | `<= 2` | AI 外交评分与常用关系查表快路径。 |
 | **AI 与寻路** | 36 | `fast_isqrt` | `native/ai/fast_paths.cpp` | 否 | 逐位精确的定点整数平方根快路径（纯无状态数学）。 |
 | **AI 与寻路** | 43 | `astar_fast` | `native/ai/astar_fast.cpp` | `<= 2` | 陆海战略 A* 寻路（挂钩 `0xCBEE30`，内调通行性辅助 `0x1528450`）零分配 TLS 开放集与通行性缓存。 |
@@ -189,8 +209,8 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 ### 2.4 核心实现踩坑与工程约束（v0.5.0 沉淀）
 
 - **MinGW UCRT64 `thread_local` 会生成 `__emutls_get_address`**：在数百万次调用的热路径（`goods_price_fast`、`oos_checksum_fast`、`state_trades_p1`）上禁用 `thread_local` 计数器与未批处理的原子 `fetch_add`；须通过 `-S` 汇编核验 `emutls=0` 与 `lock=0`（叶函数另需核验无 `push`/`sub rsp`/`call`）。
-- **原版 `1.15.3` `CTickTask_UpdateStateInfrastructure`（`0xdde080`）并发竞态**：按 `workers + 1` 并行分块会在异构核心双机上改变邻州更新顺序，叠加非幂等的 `travel_connection`（`idx=18`）增量与 `[world+0x4958]` 无锁写，诱发 `4:Counters` 失步。联机须在任务入口通过 bit `2` 确定性串行化（`infra_sync_fix`）；仅在汇合后排序 `[world+0x4958]`（`region_order`）为时已晚。
-- **诊断构建摘要**：`-DV3_PROFILE` 构建额外输出 `[diag_oos_fast]`、`[diag_infra_fix]`、`[state_trades_p1]` 与 `[diag_wave3]`；Release 默认剥离热路径遥测。
+- **原版 `1.15.3` 基础设施任务的并发竞态。** `CTickTask_UpdateStateInfrastructure`（`0xdde080`）按 `workers + 1` 分块会在异构双机上改变邻州更新顺序，叠加非幂等的 `travel_connection`（`idx=18`）增量与 `[world+0x4958]` 无锁写，诱发 `4:Counters` 失步。联机须在任务入口切换至串行标志值 `2`（`infra_sync_fix`），仅在汇合后排序为时已晚。核心挂钩启用成功后，再校验并单独启用此项。入口签名不匹配或创建失败时跳过，缺少原函数指针或启用失败时仅移除刚创建的挂钩。日志出现 `infra_sync_fix_skipped` 表示该端仍走原版基础设施更新，其他优化继续运行。
+- **诊断构建摘要**：`-DV3_PROFILE` 构建额外输出 `[diag_oos_fast]`、`[diag_infra_fix]`、`[state_trades_p1]`、`[diag_wave3]`、`[diag_invest_eval]`、`[multicore_boost]`、`[low_mem_gfx]` 与 `[stream_save]`。Release 默认剥离热路径遥测。
 
 ---
 
@@ -229,24 +249,29 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
   - `[diag_mp]` 的 `astar_mp_bypass` 单列联机时主动走原版的 A* 调用。单机快路径回退仍记入 `V3ExtraStats[13]` 并触发原告警。旧版两者合计，联机回退数本身不能证明寻路异常。
   - 读取联机记录遇到锁竞争且无法确认 OOS 时，摘要标记 `oos=unknown`、`snapshot_ok=0`。若已检测到 OOS 或校验值明确不符，但写入详情时未取得锁，后续摘要持续标记 `oos=1`、`snapshot_ok=0`，即使锁已释放也不能采信详情中的零值。只有 `oos=0` 且 `snapshot_ok=1` 的记录可用于零 OOS 复核，仍须核对双端挂钩与观测区间。
 
+### 3.3 任务随机数追踪（`-DV3_PROFILE`）
+
+`seed_trace` 默认关闭。设置 `V3PERF_SEED_TRACE=1` 开启，可用 `V3PERF_SEED_TRACE_WIN=<起始小时>,<结束小时>` 限定逻辑小时闭区间。已有任务计时挂钩时复用其入口，否则单独挂钩 `0x1480100`。4096 槽环缓按会话代、逻辑小时、角色和任务 RVA 记录执行前后的 `RANDOM_COUNT` 与命令计数，重入时跳过。`[diag_seed_trace]` 汇总写入和丢弃情况，`[seed_trace]` 最多列出最近 32 条随机数增量非零的记录。双端比对须先对齐会话和逻辑小时，Release 不采样。
+
 ---
 
 ## 4. 离线单元测试矩阵
 
-每次 `./build.ps1` 构建自动编译并运行全部 C++ 单元测试（Release **40 项**，`-TaskTiming` **46 项**，均含 `auto_resync_test`、`infra_sync_fix_test`、`oos_checksum_fast_test`、`invest_priority_fast_test` 和用诊断选项编译的 `cnpm_pool_test`）。Python 离线测试共 **178 项**，通过 `python -B -m unittest discover -s tests -t . -p "test_*.py"` 独立运行（无需启动游戏）。
+每次 `./build.ps1` 构建自动编译并运行全部 C++ 单元测试（Release **47 项**，`-TaskTiming` **53 项**，均含 `auto_resync_test`、`infra_sync_fix_test`、`oos_checksum_fast_test`、`invest_priority_fast_test` 和用诊断选项编译的 `cnpm_pool_test`）。Python 离线测试通过 `python -B -m unittest discover -s tests -t . -p "test_*.py"` 独立运行（无需启动游戏）。保留 `-t .`，让测试发现过程通过 `tests/__init__.py` 把 `scripts/` 加入模块搜索路径。
 
 | 类别 | 测试目标（`build.ps1` / `unittest`） | 数量 | 覆盖重点 |
 |---|---|---:|---|
-| 启动器与诊断 | `build_id_test`, `mp_gui_diag_test`, `infra_sync_fix_test`, `play_test` | 4 | PE 解析、运行计数格式化、运行时日志快照、`0xdde080` 标志位/角色/开关门控、OOS 读写锁竞争及释放后复核、14 天/Top-8 排除暂停时间、FNV 日志去重与 `\Users\<user>\` 脱敏、8 线程并发、`.launch_armed` 令牌/时钟偏移、默认 Steam 与 `--direct`/`--launcher` 参数解析、`dowser` 回退决策、Smart App Control 错误码 |
-| 调度、等待与节流 | `scheduler_test`, `queue_test`, `pace_test`, `wait_test` | 4 | CPU-Set 排序、`feature::valid()` 互斥与 `player` 位掩码、96h 开局宽限期、联机墙钟空闲节流与校准等待策略 |
+| 启动器与诊断 | `build_id_test`, `mp_gui_diag_test`, `infra_sync_fix_test`, `seed_trace_test`, `auto_resync_test`, `play_test` | 6 | 随机数窗口与环缓、自动重同步、PE 解析、运行计数格式化、运行时日志快照、`0xdde080` 标志位/角色/开关门控、OOS 读写锁竞争及释放后复核、14 天/Top-8 排除暂停时间、FNV 日志去重与 `\Users\<user>\` 脱敏、8 线程并发、`.launch_armed` 令牌/时钟偏移、默认 Steam 与 `--direct`/`--launcher` 参数解析、`dowser` 回退决策、Smart App Control 错误码 |
+| 调度、等待与节流 | `scheduler_test`, `topology_test`, `multicore_boost_test`, `queue_test`, `pace_test`, `wait_test` | 6 | 线程池配额与 LPT、CPU-Set 排序、`feature::valid()` 互斥与 `player` 位掩码、96h 开局宽限期、联机墙钟空闲节流与校准等待策略 |
 | 地图与 GUI | `diorama_opt_test`, `marker_diff_test`, `military_cache_test`, `gui_update_fast_test` | 4 | 近景 0 帧恢复、标记差量、2048 槽 TLS 军事缓存失效、单机 4-tick 与联机墙钟 UI 控件树跳帧及 `0x4bc` 邮戳保护 |
-| AI 与寻路 | `ai_fast_test`, `astar_fast_test`, `supply_astar_fast_test`, `ship_queue_batch_fast_test` | 4 | 造船刷新作用域、跨代失效、重复编号和预算边界、定点 `isqrt` 逐位边界、A* 开放集与回退、补给双生 A* 与 `UpdateAI` 作用域缓存 |
+| AI 与寻路 | `ai_fast_test`, `action_batch_test`, `astar_fast_test`, `supply_astar_fast_test`, `ship_queue_batch_fast_test` | 5 | 造船刷新作用域、跨代失效、重复编号和预算边界、定点 `isqrt` 逐位边界、A* 开放集与回退、补给双生 A* 与 `UpdateAI` 作用域缓存 |
 | 人口与迁移 | `pop_fast_test`, `employment_commit_fast_test`, `pop_set_fast_test`, `cnpm_fast_test`, `cnpm_pool_test`, `growth_test`, `migration_test`, `migration_commit_test`, `population_test`, `pop_test` | 10 | 人口资质与 SSE2 就业提交、IG/运动 `O(1)` 尾交换影子表、CNPM 按需扩容、批内窃取、迟到助手与确定性归并、迁移查找与提交缓存、离线人口模型核验 |
-| 经济与市场 | `state_trades_fast_test`, `employment_candidates_test`, `market_delta_fast_test`, `goods_price_fast_test`, `queue_eval_fast_test`, `invest_priority_fast_test` | 6 | 贸易按代失效 TLS 缓存与 `0xda4650` P1 原地快照恢复、就业候选分桶、市场定点数溢出与裁剪、`goods_price_fast` 映射操作、Robin-Hood 多投资方键隔离与 `QevDiagSnapshot` 契约、Wave 3 `0x166b2d0` 准入/重入/PRNG 分离与影子并行核对 |
-| 内存与存档 | `task_pool_test`, `save_capacity_test`, `oos_checksum_fast_test` | 3 | 任务对象池并发安全、存档缓冲预留策略、Fletcher-16 `0xffff` 分块折叠与无锁 token 读取 |
+| 经济与市场 | `state_trades_fast_test`, `employment_candidates_test`, `market_delta_fast_test`, `goods_price_fast_test`, `queue_eval_fast_test`, `invest_priority_fast_test`, `invest_eval_fast_test` | 7 | 投资剪枝与商品估价、贸易按代失效 TLS 缓存与 `0xda4650` P1 原地快照恢复、就业候选分桶、市场定点数溢出与裁剪、`goods_price_fast` 映射操作、Robin-Hood 多投资方键隔离与 `QevDiagSnapshot` 契约、Wave 3 `0x166b2d0` 准入/重入/PRNG 分离与影子并行核对 |
+| 内存与存档 | `task_pool_test`, `save_capacity_test`, `oos_checksum_fast_test`, `low_mem_gfx_test`, `stream_save_test` | 5 | 纹理配置还原、Trim 触发条件与存档流回读、任务对象池并发安全、存档缓冲预留策略、Fletcher-16 `0xffff` 分块折叠与无锁 token 读取 |
 | 会话重置 | `session_reset_test` | 1 | 入口签名拒绝、部分失败回滚、跨线程换代和异常展开 |
 | 进房与编队 | `combat_join_test`, `region_order_test` | 2 | 战斗单位修正的定点计算、区域成员与排序 |
 | 房主重建（仅 Release） | `join_rebuild_test` | +1 | 房主重建的签名校验、部分失败回滚与异常清理 |
 | 探针与热加入（仅 `-TaskTiming`） | `predictions_test`, `schedule_trace_test`, `dependency_join_test`, `join_deflate_test`, `mp_unlock_test`, `updateai_commit_probe_test`, `formation_trace_test` | +7 | 解锁条件、调度追踪、双组任务汇合、提交边界与失效样本、预测统计、压缩作用域、传输配置和军编采样。评分去重由 `queue_eval_fast_test` 覆盖 |
-| Python 离线单测 | `tests/test_v3.py` (27) + `tests/test_extract_pops.py` (2) | 29 | 版本校验、CSV 32–92 列向后兼容、轮转日志归档与摘要校验、退出码、海战令牌归一化比较、Mod 摘要校验、人口提取校验 |
-| 联机脚本 | `tests/test_mp.py`, `tests/test_formation_compare.py` | 48 | 实验配置与双端证据一致性、编队缓存与并行数据库采样覆盖、区域成员和次序、启动参数、激活证据、共同窗口、慢命令去重、365 日制和旧采样时钟校验 |
+| Python 离线单测 | `tests/test_v3.py` (28) + `tests/test_extract_pops.py` (2) | 30 | 版本校验、CSV 32–92 列向后兼容、轮转日志归档与摘要校验、退出码、海战令牌归一化比较、Mod 摘要校验、人口提取校验 |
+| 联机脚本 | `tests/test_mp.py`, `tests/test_formation_compare.py` | 77 | 实验配置与双端证据一致性、编队缓存与并行数据库采样覆盖、区域成员和次序、启动参数、激活证据、共同窗口、慢命令去重、365 日制和旧采样时钟校验 |
+| 基准脚本 | `tests/test_benchmark_*.py`, `tests/test_compare_custom.py`, `tests/test_pop_delta.py`, `tests/test_tick_timer.py` | 77 | 基准环境准备、存档处理、结果比较、人口差异与计时 |

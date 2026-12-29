@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <type_traits>
 #include "market_delta_fast.hpp"
 #include "market_rows.hpp"
@@ -52,6 +53,17 @@ alignas(64) std::atomic<unsigned long long> g_hits_dd6260{0};
 bool g_p1_hooked = false;
 #endif
 
+template <typename T>
+__attribute__((noinline)) T* alloc_tls_once() noexcept {
+    struct Holder {
+        T* p = nullptr;
+        ~Holder() noexcept { delete p; }
+    };
+    thread_local Holder h{};
+    if (!h.p) h.p = new (std::nothrow) T();
+    return h.p;
+}
+
 template <typename Value, std::size_t Slots>
 struct LocalCache {
     using Base = PairCache<Value, Slots>;
@@ -60,17 +72,19 @@ struct LocalCache {
     Table* table = nullptr;
     std::uint64_t seen = 1;
 
-    Table& get() noexcept {
-        thread_local Table storage{};
-        // Cache the MinGW TLS address only on the owning thread. Stats need no table.
-        if (!table) table = &storage;
+    Table* get() noexcept {
+        // Cold-path allocation owns the destructor so hot TLS stays trivially destructible.
+        if (!table) table = alloc_tls_once<Table>();
+        if (!table) return nullptr;
         if (session_reset::changed(seen)) {
             if constexpr (Slots == kBoolCacheSlots) table->invalidate();
             else for (auto& slot : table->slots) slot.epoch = 0;
         }
-        return *table;
+        return table;
     }
 };
+static_assert(std::is_trivially_destructible_v<LocalCache<std::uint8_t, kBoolCacheSlots>>);
+static_assert(std::is_trivially_destructible_v<LocalCache<std::int64_t, kValueCacheSlots>>);
 
 thread_local LocalCache<std::uint8_t, kBoolCacheSlots> tl_cache_941960{};
 thread_local LocalCache<std::int64_t, kValueCacheSlots> tl_cache_dd6260{};
@@ -106,16 +120,17 @@ __attribute__((noinline))
 inline
 #endif
 std::uint8_t cached_941960(const void* market, const void* good) {
-    auto& cache = tl_cache_941960.get();
+    auto* cache = tl_cache_941960.get();
+    if (!cache) return orig_941960(market, good);
     const std::uint64_t epoch = g_scope.epoch();
     std::uint8_t cached = 0;
-    if (cache.lookup(epoch, market, good, cached)) {
+    if (cache->lookup(epoch, market, good, cached)) {
         record_hit(g_hits_941960, tl_cache_941960.pending);
         return cached;
     }
     const std::uint8_t result = orig_941960(market, good);
     if (can_store(epoch)) {
-        cache.store(epoch, market, good, result);
+        cache->store(epoch, market, good, result);
     }
     return result;
 }
@@ -136,11 +151,12 @@ __attribute__((noinline))
 inline
 #endif
 std::int64_t* cached_dd6260(const void* state, std::int64_t* out, const void* good) {
-    auto& cache = tl_cache_dd6260.get();
+    auto* cache = tl_cache_dd6260.get();
+    if (!cache) return orig_dd6260(state, out, good);
     const std::uint64_t epoch = g_scope.epoch();
 #ifdef V3_PROFILE
     if (epoch && feature::combined_schedule()) {
-        auto& slot = cache.probe(state, good);
+        auto& slot = cache->probe(state, good);
         if (slot.epoch == epoch && slot.a == state && slot.b == good) {
             *out = slot.value;
             record_hit(g_hits_dd6260, tl_cache_dd6260.pending);
@@ -148,19 +164,19 @@ std::int64_t* cached_dd6260(const void* state, std::int64_t* out, const void* go
         }
         auto* res = orig_dd6260(state, out, good);
         if (res && can_store(epoch))
-            cache.refresh(slot, epoch, state, good, *res);
+            cache->refresh(slot, epoch, state, good, *res);
         return res;
     }
 #endif
     std::int64_t cached = 0;
-    if (cache.lookup(epoch, state, good, cached)) {
+    if (cache->lookup(epoch, state, good, cached)) {
         *out = cached;
         record_hit(g_hits_dd6260, tl_cache_dd6260.pending);
         return out;
     }
     std::int64_t* const res = orig_dd6260(state, out, good);
     if (res != nullptr && can_store(epoch)) {
-        cache.store(epoch, state, good, *res);
+        cache->store(epoch, state, good, *res);
     }
     return res;
 }
@@ -331,15 +347,20 @@ auto review_query(QueryStats TradeStats::*path, Cache& cache, const void* a, con
         ++stats.discarded;
         return native;
     }
+    auto* const table = cache.get();
+    if (!table) {
+        ++stats.discarded;
+        return native;
+    }
     Match match;
     if constexpr (cost) {
         if (!native || native != out) {
             ++stats.discarded;
             return native;
         }
-        match = compare(cache.get(), epoch, a, b, *native);
+        match = compare(*table, epoch, a, b, *native);
     } else {
-        match = compare(cache.get(), epoch, a, b, native);
+        match = compare(*table, epoch, a, b, native);
     }
     if (match == Match::cold) ++stats.cold;
     else if (match == Match::equal) ++stats.equal;

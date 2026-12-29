@@ -20,7 +20,11 @@ static void test_merge() {
     assert(result == ((13151200 + 8191) & ~4095) && result > old);
     assert(p.skipped == 3 && p.final == 24302400 && p.previous == 12151200);
     assert(p.copied == 2051200 + 6051200 + 12151200);
-    assert(capacity(dst, old, 0, lengths, true, &p) == old);
+    Projection reusable{};
+    const int reserved = capacity(dst, old, 0, lengths, true, &reusable);
+    assert(reserved == ((13151200 + (4 << 20) + 4095) & ~4095));
+    assert(reusable.skipped == 3 && reusable.final == p.final);
+    assert(capacity(dst, old, 0, lengths, true) == old);
     assert(capacity(dst, old, 0, lengths, false) == old);
     assert(capacity(dst, old - 1, 0, lengths, false, &p) == old - 1);
     lengths[77] = INT32_MAX;
@@ -30,6 +34,15 @@ static void test_merge() {
     lengths[77] = 0;
     dst.capacity = 1 << 20;
     assert(capacity(dst, old, 0, lengths, false, &p) == old);
+    assert(capacity(dst, old, 0, lengths, true, &reusable) == reserved);
+    // Reuse across saves. A later growth must cover all sections, not double the old buffer.
+    constexpr int mib = 1 << 20;
+    Buffer previous{1, 151 * mib, 150 * mib, 1};
+    int next[count]{2 * mib, 3 * mib};
+    assert(capacity(previous, 300 * mib, 0, next, true, &reusable) == 159 * mib);
+    assert(capacity(previous, 300 * mib - 1, 0, next, true, &reusable) == 300 * mib - 1);
+    next[0] = mib;
+    assert(capacity(previous, 300 * mib, 0, next, true, &reusable) == 300 * mib);
     unsigned hits = 0;
     for (int j = 0; j < 10000; ++j) {
         dst.capacity = 1 + rng() % 1048575;
@@ -49,15 +62,16 @@ static void test_merge() {
             }
             size += lengths[i];
         }
-        const int ask = capacity(dst, request, first, lengths, false, &p);
+        const bool reused = j % 2;
+        const int ask = capacity(dst, request, first, lengths, reused, &p);
         if (ask <= request) continue;
         ++hits;
-        assert(ask < cap && ask >= size + 4096 && !(ask & 4095));
+        assert(ask < cap && ask >= size + (reused ? 4 << 20 : 4096) && !(ask & 4095));
         assert(p.final == cap && p.previous == prior && p.skipped == grows - 1);
         assert(p.copied == copied && dst.capacity + int64_t(ask) < prior + cap);
     }
     assert(hits > 9000);
-    std::printf("PASS ZIP merge: %u/10000 smaller peaks and bounded copies\n", hits);
+    std::printf("PASS save merge: %u/10000 smaller peaks and bounded copies\n", hits);
 }
 
 int main() {

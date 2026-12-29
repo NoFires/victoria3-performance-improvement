@@ -20,7 +20,7 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 - 安装补丁后，两组都会对照 `dist/` 逐个校验文件的 SHA-256。新版将许可声明嵌入 `Play.exe`，共校验六个文件。旧版另有 `V3Performance/MinHook-LICENSE.txt`，安装目录与 `dist/` 中的这份文件也必须匹配。`scripts/compare.py` 可读取这两种历史记录。若原版组也安装了补丁，两轮的文件清单和哈希必须一致。
 - `--save` 支持含有效日期的 `SAV0100` 文本存档和 `SAV0103` 二进制存档。脚本在独立目录内复制存档、设置和播放集，直接读取已安装的 Mod。工作区与输入目录应分开。两组按顺序运行，复用独立着色器缓存。准备输入及启动前会检查安装文件和 `.launch_armed`，发现待用凭证就中止并保留凭证。工作区锁不约束 `Play.exe`，测试期间请勿同时启动游戏。自选档两组都须保留 `run.json` 的 `error_log_sha256` 清单及对应日志。
 - 从存档日期的下月 1 日起计时 120 个游戏日，每年 365 天。测量结束后继续运行至下一个半年自动存档日的次日，以便校验状态。比如 1843 年 1 月档从 2 月 1 日计到 6 月 1 日，比较 7 月 1 日的存档。
-- 自选档分别核对 DLC 清单与实际挂载。每轮调试日志中应有且仅有一段由 `DLC:` 开始、到 `Mod:` 结束的清单。两行紧邻表示明确的空清单。缺失、重复、截断或混入非法行都会使比较失败。`dlc` 列出清单中的描述文件，`mounted_dlc` 只记录游戏目录下由 `Mounted Data` 确认的 DLC 子目录。缺少游戏挂载证据、出现商店查询错误或两轮挂载不同，均不能据此报告提速。
+- 固定档和自选档都核对 DLC 清单与实际挂载。固定档还须逐项匹配实际加载的全部 Mod 名称和顺序，多载、漏载或乱序均拒绝比较。每轮调试日志中应有且仅有一段由 `DLC:` 开始、到 `Mod:` 结束的清单。两行紧邻表示明确的空清单。缺失、重复、截断或混入非法行都会使比较失败。`dlc` 列出清单中的描述文件，`mounted_dlc` 只记录游戏目录下由 `Mounted Data` 确认的 DLC 子目录。缺少游戏挂载证据、出现商店查询错误或两轮挂载不同，均不能据此报告提速。
 - 排查清单与挂载不一致时，先看同一轮的 `debug*.log`。1.15.3 的单机回放中，18 个描述文件可以只对应 2 个实际挂载。关闭所有 Mod 也不能替代这一步。更换启动环境后应重新核对各轮，不要修改存档或放宽模拟校验。
 - 比较时使用两轮打印的目录，核对输入哈希、Mod、DLC、工作线程、渲染后端、窗口和引擎记录。自选档不会套用同年份历史档的海战令牌特例。个别优化可能没有触发，零命中不能证明其有效。原始存档、设置副本、绝对 Mod 路径和日志只留在本机 `.local/`，分享结果前请脱敏。
 
@@ -36,7 +36,9 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 优化组启用追踪时，DLL 会跳过自动选线程。脚本的 `auto` 让两组使用同一推荐规则，正常经 `Play.exe` 启动时的自动选择仍需另行验证。
 
-`run.json`、`results.json`、诊断报告 `weekly.json` 和比较报告分别列出请求值 `taskthreads_requested`（`null`、`"auto"` 或整数）、实际传参值 `taskthreads`（`null` 或整数）、逻辑处理器数 `cpus` 和实测线程数 `worker_counts`。游戏用传参值计算线程池大小，实际总数要把 `normal` 和 `below_normal` 相加。新记录须在 `debug.log` 或数字轮转日志（如 `debug.1.log`）中找到两类线程的创建记录。两组的请求策略、传参和实测线程数须一致。旧归档仍按原有证据核对。
+`run.json`、`results.json`、诊断报告 `weekly.json` 和比较报告分别列出请求值 `taskthreads_requested`（`null`、`"auto"` 或整数）、实际传参值 `taskthreads`（`null` 或整数）、逻辑处理器数 `cpus` 和游戏启动日志中的线程数 `worker_counts`。新记录须在 `debug.log` 或数字轮转日志（如 `debug.1.log`）中找到两类 `Spawning` 记录。两组的请求策略、传参和日志计数须一致。旧归档仍按原有证据核对。
+
+游戏在创建线程池前先输出上述计数。v0.5.1 的 `multicore_boost` 可能随后调整两类线程的分配，保持 `normal + below_normal` 总数不变。另查同一进程的 `[multicore_boost]` 摘要中 `pool_hook`、`pool_late` 和 `pool_cfg`。例如 `pool_cfg=12,5->13,4` 表示计划将一个低优先级线程转入普通池，不能据此改写 `worker_counts` 或证明所有线程都已创建。
 
 ### 核对调度和渲染环境
 
@@ -55,7 +57,7 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 ## 场景与输入
 
-首页展示的是 **v0.4.1 在 DX11 下的五组 120 天实测**。[开发测试存档](save/README.md)通过 Git LFS 按需下载。仓库不提供游戏、Mod 副本或原始运行目录。只克隆仓库可以跑离线单测，无法直接重跑全部历史场景。
+首页的[五组 120 天实测](RESULTS.md#五组-120-天实测)对比未优化原版与 `v0.5.0`，均使用 DX11。[开发测试存档](save/README.md)通过 Git LFS 按需下载。仓库不提供游戏、Mod 副本或原始运行目录。只克隆仓库可以跑离线单测，无法直接重跑全部历史场景。
 
 下表列出 [scripts/benchmark.py](../scripts/benchmark.py) 当前支持的参数。每个参数都要分别用于 `base` 和 `tuned`。指定年份不能代替匹配的输入文件。
 
@@ -65,9 +67,11 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 | 1902 · 多线战争档 | `--war 1` | 120 天 | 1 月战争存档、对应运行清单和两份 Mod 副本（[海军条约拓展](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) + [铁与蒸汽：海军大修](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174)）。7 月档是另一场景 |
 | 1920 · 大型 Mod 后期档 | `--year 1920` | 120 天 | `iw1920` 下的存档、清单及匹配的[工业与财富](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737) |
 | 1878 · 多人联机档 | `--year 1878` | **60 天** | 依赖 `vc1878` 存档、清单及 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)。该命令不能复现首页的 120 天窗口 |
-| 2009 · 现代剧本档 | 暂无入口 | 不适用 | [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)，仅有历史结果 |
+| 2009 · 现代剧本档 | 暂无入口 | 不适用 | [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)，结果见实测表 |
 
-路径相对于本地 `.local/`。所有场景均需 `warm/pdx_settings.json` 和预热后的 `warm/shadercache`。海军场景还需 `warm/content_load.json` 和 `navy/` 下的对应副本。具体输入检查见 `fixture_save()` 和 `replay()`。当前脚本设置半年自动保存，历史 1878 和 2009 两组使用每月自动保存。
+路径相对于本地 `.local/`。所有场景均需 `warm/pdx_settings.json` 和预热后的 `warm/shadercache`。海军场景还需 `warm/content_load.json` 和 `navy/` 下的对应副本。具体输入检查见 `fixture_save()` 和 `replay()`。当前脚本设置半年自动保存，120 天实测中的 1878 和 2009 两组使用每月自动保存。
+
+跨日复测时，两轮要保持相同的 Steam 登录状态，并核对玩家槽位、Mod 文件和加载顺序。工坊自动更新可能改变测试内容。沿用早期基线时，在结果页标明变化，并写清存档一致性实际核对到哪个日期。
 
 ## 运行一组对照
 
@@ -125,6 +129,8 @@ python -B scripts/weekly_tasks.py ".local/<run>" --offset 4 --details
 
 ### 核对 Wave 3 并行预计算
 
+从 v0.5.1 起，`--wave3 off` 关闭逐州并行预计算，保留估价函数内部的商品循环优化。开启逐州并行时，随机数阈值已排除的模式会跳过求值，但仍按原序抽取随机数。同一存档跨版本的评估数可能不同，应在同一构建中对照。
+
 用同一份新版 `-TaskTiming` 构建，在 `tuned --investment-timing` 下显式选择 `--wave3 on` 或 `--wave3 off`。省略时开启。两轮使用相同的输入和工作线程设置，可同时加上 `--task-timing`。启动脚本会清除外部实验变量，保持默认的 64 至 512 州条件，禁用影子计算。开关只传给本轮子进程。
 
 ```powershell
@@ -146,7 +152,7 @@ python -B scripts/benchmark.py tuned @common --wave3 off
 
 ## 单项优化实验
 
-普通命令运行默认组合。`scripts/benchmark.py` 启动时清除外部 `V3PERF_*`，`Play.exe` 也会清除实验设置。只在终端设置 `V3PERF_TASK_TEST` 无法完成单项实验。
+普通命令运行默认组合。`scripts/benchmark.py` 启动时清除外部 `V3PERF_*`。`Play.exe` 从继承的 `V3PERF_*` 中只保留玩家设置 `PACE_MS`、`PACE_MAX_MS`、`MP_PACE_MS`、`GUI_TICKS` 和 `AUTO_TASKTHREADS`（均带 `V3PERF_` 前缀），直启游戏或创建 `dowser.exe` 前再设置 `V3PERF_ACTIVE=1`。已运行的 Steam 或启动器仍使用自己的环境。只在终端设置 `V3PERF_TASK_TEST` 无法完成单项实验。
 
 当前公开命令行没有单独选择实验特性的参数。开发测试入口须在启动游戏进程时同时传入 `V3PERF_TEST_TRACE` 和 `V3PERF_TASK_TEST`，并从 `engine.csv` 核对实际模式与预期掩码。未确认模式时，不把默认组合的收益归给单项优化。
 
@@ -207,9 +213,9 @@ python -B scripts/mp_compare.py <房主本轮目录> <客户端本轮目录>
 
 VC 1878 的 10 月 8 日 12 至 18 时落在单机预热月，应从原始时点另算。分别报告双方该时段、同一段完整周结算和对齐窗口的墙钟。若首次同步差异早于目标时段，后续计时只供排查。保留原始存档，检查规范化状态、战争提示令牌外的差异及错误多重集，不忽略版本计数。显式 AI 提交探针会按目标拆分，不能与造船优化混测。
 
-原件保存在各端 `.local/mp/`。[比较器](../scripts/mp_compare.py)按游戏每年 365 天、2 月固定 28 天的规则对齐两端连续六小时时点，使用各端单调时钟计算经过时间。旧采集表的小时偏移可能按公历计算，跨闰年时要对整段核对同一种偏移规则。`raw_common` 与 `raw_intervals` 保留双方原生日志截至离开或失步报告时的共同窗口。若已失步，`common` 与 `intervals` 只取客户端首次比较分歧的逻辑小时之前的时点。即使只见转储完成标记，仍在该行截断原始区间。若缺 `first_diff_hour` 或累计快照的首差时点冲突，保留原始区间，停止计算有效速度和计数增量。`client.first_diff.categories` 仅采用同一快照中与首差刻对齐的首份完整 `oos_diff`，重复快照分类相互矛盾时不输出。`before_window` 是共同窗口与角色快照覆盖区交集内的首个计数，包含读档和此前活动。`mp_delta` 只计算该交集内的实际增量。`status=observed` 只代表有可比观测，`incomplete` 代表证据不完整，`oos` 代表至少一端观察到失步。`oos=null`、`activation=unknown`、缺日期或缺客户端校验均不能作为零失步验收依据。可用 `python -B -m unittest tests.test_mp` 离线复核解析与启动参数。
+原件保存在各端 `.local/mp/`。[比较器](../scripts/mp_compare.py)按游戏每年 365 天、2 月固定 28 天的规则对齐两端连续六小时时点，使用各端单调时钟计算经过时间。旧采集表的小时偏移可能按公历计算，跨闰年时要对整段核对同一种偏移规则。`raw_common` 与 `raw_intervals` 保留双方原生日志截至离开或失步报告时的共同窗口。若已失步，`common` 与 `intervals` 只取客户端首次比较分歧的逻辑小时之前的时点。即使只见转储完成标记，仍在该行截断原始区间。若缺 `first_diff_hour` 或累计快照的首差时点冲突，保留原始区间，停止计算有效速度和计数增量。`client.first_diff.categories` 只采用与首差刻对齐的完整 `oos_diff`。诊断版最多列 96 类，`mis` 记录实际差异数。名单截断、编号重复或快照互相矛盾时不输出分类。`before_window` 是共同窗口与角色快照覆盖区交集内的首个计数，包含读档和此前活动。`mp_delta` 只计算该交集内的实际增量。`status=observed` 只代表有可比观测，`incomplete` 代表证据不完整，`oos` 代表至少一端观察到失步。`oos=null`、`activation=unknown`、缺日期或缺客户端校验均不能作为零失步验收依据。可用 `python -B -m unittest tests.test_mp` 离线复核解析与启动参数。
 
-**双方推进速度。** 若人口校验比原生失步报告更早，给 `scripts/mp_compare.py` 追加 `--before-hour 60259056`（替换为实测首差小时），只收窄共同区间，保留原始区间和失步状态。分别看两端 `pace.days_per_second`、每周 `week_00_06_s` 和跨月 `month_18_06_s`。周段按游戏小时对 168 取余为 48 起算，跨月从月末 18 时到次月 06 时。二者可能重叠。`coalesced` 统计同次采集的零间隔，不能解释为零计算耗时。两机分别使用本机时钟，时长差包含追帧和等待，不能当作网络延迟。
+**双方推进速度。** 发生失步且双端已记录区域排序与编队时，比较器按各端唯一的会话代核对逐刻计数。若计数先分叉，`client.first_diff.earlier_counters` 记录逻辑小时、原生刻和客机减房主的差额，测速窗口提前到该小时之前。原始 `first_diff.hour` 仍是客机回调时间。缺少可用计数时标记 `unverified_tick_counts`。若另有更早的人口校验差异，给 `scripts/mp_compare.py` 追加 `--before-hour 60259056`（替换为实测首差小时），只收窄共同区间，保留原始区间和失步状态。分别看两端 `pace.days_per_second`、每周 `week_00_06_s` 和跨月 `month_18_06_s`。周段按游戏小时对 168 取余为 48 起算，跨月从月末 18 时到次月 06 时。二者可能重叠。`coalesced` 统计同次采集的零间隔，不能解释为零计算耗时。两机分别使用本机时钟，时长差包含追帧和等待，不能当作网络延迟。
 
 **两端任务归因。** `week_totals`、`tasks` 是进程累计值，不随上述时间窗裁剪。只选覆盖同一批周段且处于首差之前的快照。归因前还需核实原始行完整、`sample_lost=0` 和所需计时字段存在，缺项不按零补齐。用 `process_ms / wall_ms` 估计周命令期间整个进程的平均 CPU 核数，用 `owner_ms` 看命令线程本身的 CPU 时间。进程 CPU 时间包含命令线程。没有采集等待事件时，不把墙钟减去 CPU 时间直接算成锁等待。
 
@@ -220,6 +226,10 @@ VC 1878 的 10 月 8 日 12 至 18 时落在单机预热月，应从原始时点
 **每三日校验。** 在启用 `--formation-trace` 时，按 `[diag_check_time]` 的角色及本端代次分别核对人口 6、编队 54。`check*_ms` 是原生调用连同内部观察的耗时，`write*_ms` 是相应诊断文件创建、写入和关闭的耗时，均按各自的 `n6` 或 `n54` 求均值。换角色或换代会重新累计。检查次数包含已超出保存上限的调用，可用帧数另查各文件计数。嵌套或并发调用会剔除相交的计时，`overlap` 和 `lost` 是进程累计，不能相加。任一非零、角色不符或末次报告缺行均不作归因。旧日志没有这些字段时保留缺测。
 
 **核对调度提示。** `max_cores` 是全程最大提示数，可能只在读档时非零。`scheduler_window` 仅统计计数交集内的 `engine.csv` 第四列，核对非零次数、采样数、最大值和最长采样间隔。要求开启但窗内全零时报告 `scheduler_window_inactive`。单独改变客机设置仍保留 `unverified_test_scheduler`。提示数量不能表示实际忙碌核心数，应另取同机首末进程 CPU 秒除以采样覆盖秒数。
+
+**双端构建核对。** 主客机从同一份构建分发五个运行时 DLL。比较器逐项核对两端 `pid.json` 中的 `modules`，清单须恰好包含 `version.dll`、`V3Performance.dll`、`V3Memory.dll`、`V3Scheduler.dll` 和 `V3TaskQueue.dll` 的 SHA-256。版本号相同的不同工具链产物仍可能字节不同。出现 `unverified_modules` 或 `missing_module_hashes` 时，不据此验收联机一致性。
+
+**提前失步时的记录。** 若三块人口见证仅写完首段 39 行就失步，`incomplete_pop_witness` 仍须保留。测速窗口只依赖两端能按会话代、逻辑小时和原生刻对齐的逐刻计数。人口采集缺段不会丢掉已记录的随机数首差，计数相等也不能替代人口见证。
 
 **零性能补丁对照**。两端各用新进程和新用户目录，在游戏子进程中清除继承的 `V3PERF_*` 与 `MIMALLOC_*`，仅设 `V3PERF_ACTIVE=0`。记录 EXE、代理和本项目四个性能 DLL 的实际加载状态。代理可在，四个性能 DLL 必须均未加载。核对无新追踪文件、无本次激活记录。用原生日志检查双方共同到达的日期、OOS 分类、转储、非预期断连和错误。中途断线的样本只保留已完成的测项。禁用时缺少校验统计，不能用空日志证明每次比较均相等。VC 组保留 VC，另开无内容 Mod 的 1836 新局单独验证。
 

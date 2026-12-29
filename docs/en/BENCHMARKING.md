@@ -20,7 +20,7 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 - Both runs check installed files against the SHA-256 hashes in the matching `dist/` build. Current builds embed license notices in `Play.exe` and have six files. Older builds also require a matching `V3Performance/MinHook-LICENSE.txt` in both locations. `scripts/compare.py` accepts archived runs from either layout. If the patch was installed for the baseline, both runs must list the same files and hashes.
 - The runner accepts dated `SAV0100` text and `SAV0103` binary saves. Each run gets a private copy of the save, settings and playset. Installed mod content is read in place. Keep the workspace separate from the inputs. Runs share a dedicated shader cache and must run sequentially. The runner checks the installation and any pending `.launch_armed` token before preparation and again before launch. A pending token stops the run without being consumed. The workspace lock does not cover `Play.exe`. Avoid launching the game in parallel. Keep the `error_log_sha256` manifest in `run.json` and the corresponding logs for both custom runs.
 - Timing starts on the first of the following month and lasts 120 game days on a 365-day calendar. The game continues to the day after the next half-yearly autosave. For example, a January 1843 save measures February 1 to June 1 and compares the July 1 checkpoint.
-- Local saves require one complete DLC list ending at the Mod heading. Adjacent headings explicitly declare an empty list. The comparison checks both the declared files (`dlc`) and the folders mounted under the game’s DLC directory (`mounted_dlc`). Missing or ambiguous evidence, store lookup failures and differences between runs invalidate the comparison.
+- Both preset and local saves require one complete DLC list ending at the Mod heading. Presets must also load exactly the expected mods in order. Adjacent headings explicitly declare an empty list. The comparison checks both the declared files (`dlc`) and the folders mounted under the game’s DLC directory (`mounted_dlc`). Missing or ambiguous evidence, store lookup failures and differences between runs invalidate the comparison.
 - Use the run directories printed by both commands. The comparison checks input hashes, mods, DLC, workers, renderer, dates and engine evidence. Historical naval token exceptions never apply to local saves. A zero counter does not establish that an optimization worked. Keep saves, settings, absolute mod paths and logs private in `.local/`. Redact any identifying details before sharing results.
 
 ### Set and verify worker threads
@@ -35,7 +35,9 @@ Both local saves and pinned scenarios support `--taskthreads`. Append the same o
 
 Tracing in the tuned run disables automatic thread selection in the DLL. The runner's `auto` option applies the same recommendation rule to both runs. Verify automatic selection during a normal `Play.exe` launch separately.
 
-`run.json`, `results.json`, diagnostic `weekly.json` and the comparison report show the request in `taskthreads_requested` (`null`, `"auto"` or an integer), the argument in `taskthreads` (`null` or an integer), the logical CPU count in `cpus` and observed pool sizes in `worker_counts`. The game uses the argument to size its pools. Add `normal` and `below_normal` for the actual worker total. New runs require both startup counts in `debug.log` or numbered rotations such as `debug.1.log`. The requested policy, resolved argument and observed counts must match across runs. Older archives retain their original checks.
+`run.json`, `results.json`, diagnostic `weekly.json` and the comparison report show the request in `taskthreads_requested` (`null`, `"auto"` or an integer), the argument in `taskthreads` (`null` or an integer), the logical CPU count in `cpus` and the game's startup counts in `worker_counts`. New runs require both `Spawning` lines in `debug.log` or numbered rotations such as `debug.1.log`. The requested policy, resolved argument and logged counts must match across runs. Older archives retain their original checks.
+
+The game logs both counts before creating the pools. Since v0.5.1, `multicore_boost` can redistribute workers while keeping the same total. Inspect `pool_hook`, `pool_late` and `pool_cfg` in the same process's summary. A planned redistribution such as `12,5->13,4` does not establish the final counts.
 
 ### Check scheduler and graphics evidence
 
@@ -52,7 +54,7 @@ Run `python -B -m unittest tests.test_benchmark_save tests.test_benchmark_instal
 
 ## Scenarios and inputs
 
-The README reports **five 120-day tests of v0.4.1 under DX11**. The repository includes the test code and summarized results. See [benchmark saves](../save/README.md) for availability and on-demand Git LFS downloads. Game files, mods and raw run directories are not distributed. You can run the offline unit tests from a fresh checkout. Reproducing historical runs requires additional inputs.
+The [five 120-day runs](RESULTS.md#five-120-day-scenarios) compare the original unpatched baselines with `v0.5.0` under DX11. The repository includes the test code and summarized results. See [benchmark saves](../save/README.md) for availability and on-demand Git LFS downloads. Game files, mods and raw run directories are not distributed. You can run the offline unit tests from a fresh checkout. Reproducing historical runs requires additional inputs.
 
 The table lists the options currently supported by [scripts/benchmark.py](../../scripts/benchmark.py). Use the same options for both `base` and `tuned`. Selecting a year still requires the matching files.
 
@@ -62,9 +64,11 @@ The table lists the options currently supported by [scripts/benchmark.py](../../
 | 1902 · Multi-front war | `--war 1` | 120 days | January war save, matching run manifest, and copies of [Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) and [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174). The July save is a separate scenario. |
 | 1920 · Late game with a major mod | `--year 1920` | 120 days | Save, manifest, and matching [Industry & Wealth](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737) files under `iw1920`. |
 | 1878 · Multiplayer save | `--year 1878` | **60 days** | Requires the save, manifest, and [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) files under `vc1878`. This command cannot reproduce the 120-day window in the README. |
-| 2009 · Modern-day scenario | No CLI option | N/A | [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030). Historical results only. |
+| 2009 · Modern-day scenario | No CLI option | N/A | [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030). See the results table for measurements. |
 
-Paths are relative to the local `.local/` directory. All scenarios require `warm/pdx_settings.json` and a populated `warm/shadercache`. Naval scenarios also require `warm/content_load.json` and matching copies under `navy/`. See `fixture_save()` and `replay()` for input validation. The current script saves every six months. The historical 1878 and 2009 runs used monthly autosaves.
+Paths are relative to the local `.local/` directory. All scenarios require `warm/pdx_settings.json` and a populated `warm/shadercache`. Naval scenarios also require `warm/content_load.json` and matching copies under `navy/`. See `fixture_save()` and `replay()` for input validation. The current script saves every six months. The 120-day runs for 1878 and 2009 used monthly autosaves.
+
+When repeating a test on another day, keep the Steam login state the same and check player slots, mod files and load order. Workshop updates can change the input files. If you reuse a baseline, record any changes and the last checkpoint at which the saves matched.
 
 ## Run a comparison
 
@@ -105,13 +109,14 @@ All three run options require `tuned`. Each activates the scenario's 60- or 120-
 - `task_timing.tasks` lists peak and mean duration per call. Use the zero-based `max_tick` for the selected window and the one-based `max_sequence` for the source row. The timeline shares timestamps with task totals. Counts and elapsed counter units must match for every task in every tick, including the three guards. Guards are excluded from the report.
 - Check `valuation.rows` for candidates, evaluations and estimates per tick. Equal scoring pass counts can hide different workloads. Mode 2 is part of scoring. Concurrent worker times in `estimate_ms` overlap. Use `us_per_estimate` to examine cost per call and keep worker totals separate from wall time.
 - For `tuned --investment-timing`, use `--wave3 on` (default) and `--wave3 off` on identical inputs with the same diagnostic build. The v3 valuation trace checks the hook state against this request. Legacy v2 archives remain readable without helper statistics.
+- In v0.5.1, `--wave3 off` disables parallel state evaluation. The inner goods loop remains optimized. With parallel evaluation enabled, impossible outcomes are pruned while the original draw order is preserved.
 - Compare `valuation.totals.wave3` with each tick's `valuation.rows[i].wave3`. The dispatch rate `hit_pct` includes fallbacks in its denominator. Check `helper_state_pct` for actual work and `helpers` for the sum of active helpers across dispatches. Disabled hooks yield zero counts and undefined ratios are null. `parallel_ms` includes the caller's join time `wait_ms` and retries. The serial commit loop is timed separately in `commit_ms`.
 - The `helper_*` counters cover all helper work. Only work submitted from the measured candidate contributes to `attributed_*`. That subset is already included in the candidate totals. Keep these diagnostic runs separate from performance comparisons.
 - Keep the full run directory locally. Reanalysis verifies file hashes, run evidence and a unique tick alignment within 80 ms. Investment data also requires a −6 game-hour shift and matching mode 2 counts. Recapture incomplete or older traces. Probes add overhead and profiling builds handle some features such as ship queues differently. `compare.py` rejects these diagnostic runs. Use a separate production build and paired benchmarks for speed claims.
 
 ## Isolate an optimization
 
-The standard commands run the default feature set. At startup, `scripts/benchmark.py` clears inherited `V3PERF_*` variables. `Play.exe` also clears experimental settings. Setting `V3PERF_TASK_TEST` in the shell alone has no effect.
+The standard commands run the default feature set. At startup, `scripts/benchmark.py` clears inherited `V3PERF_*` variables. `Play.exe` keeps only the `V3PERF_` preferences for `PACE_MS`, `PACE_MAX_MS`, `MP_PACE_MS`, `GUI_TICKS` and `AUTO_TASKTHREADS`. A running Steam or launcher process retains its own environment. Setting `V3PERF_TASK_TEST` in the shell alone has no effect.
 
 The public CLI has no option to select a single experimental feature. A development harness must pass both `V3PERF_TEST_TRACE` and `V3PERF_TASK_TEST` to the game process at launch. Check the recorded mode in column 9 of `engine.csv` (`r[8]` in [scripts/compare.py](../../scripts/compare.py)) against the intended bitmask before attributing any gain to a single optimization.
 

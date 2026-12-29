@@ -11,7 +11,10 @@ using namespace v3::infra_sync_fix;
 namespace {
 
 unsigned g_create_calls = 0;
+unsigned g_enable_calls = 0, g_remove_calls = 0;
 MH_STATUS g_create_status = MH_OK;
+MH_STATUS g_enable_status = MH_OK;
+bool g_missing_original = false;
 LPVOID g_last_target = nullptr;
 std::uint32_t g_orig_set_flag = 1u;
 unsigned g_orig_calls = 0;
@@ -52,31 +55,41 @@ void test_prepare_and_hook() {
     std::vector<unsigned char> base_vec(kMpRoleRva + 16u, 0);
     unsigned char* base = base_vec.data();
 
-    // Disabled / null base / env=0 skip hooking cleanly.
+    // Explicit opt-out skips this hook.
     g_create_calls = 0;
-    assert(prepare(base, false) && g_create_calls == 0 && !g_enabled.load());
-    assert(prepare(nullptr, true) && g_create_calls == 0 && !g_enabled.load());
+    assert(SetEnvironmentVariableW(L"V3PERF_INFRA_SERIAL", L"1"));
+    assert(install(base, false) && g_create_calls == 0 && !g_enabled.load());
+    assert(!install(nullptr, true) && g_create_calls == 0 && !g_enabled.load());
     assert(SetEnvironmentVariableW(L"V3PERF_INFRA_SERIAL", L"0"));
     std::memcpy(base + kInfraTaskSetupRva, kInfraTaskSetupSig, 24);
-    assert(prepare(base, true) && g_create_calls == 0 && !g_enabled.load());
+    assert(install(base, true) && g_create_calls == 0 && !g_enabled.load());
     assert(SetEnvironmentVariableW(L"V3PERF_INFRA_SERIAL", nullptr));
 
-    // Signature mismatch degrades cleanly without failing prepare().
+    // Reject even a mismatch in the last signature byte before creating any hook.
     base[kInfraTaskSetupRva + 23] ^= 1u;
-    assert(prepare(base, true) && g_create_calls == 0 && !g_enabled.load());
+    assert(!install(base, true) && g_create_calls == 0 && !g_enabled.load());
     base[kInfraTaskSetupRva + 23] ^= 1u;
 
     // MH_CreateHook failure returns false and leaves g_enabled false.
     g_create_status = MH_ERROR_UNSUPPORTED_FUNCTION;
-    assert(!prepare(base, true) && g_create_calls == 1 && !g_enabled.load());
+    assert(!install(base, true) && g_create_calls == 1 && !g_enabled.load());
     g_create_status = MH_OK;
+    g_missing_original = true;
+    assert(!install(base, true) && g_create_calls == 2 && !g_enabled.load());
+    g_missing_original = false;
+    assert(g_enable_calls == 0 && g_remove_calls == 1);
 
-    // Valid prepare enables hook on exact RVA.
+    // After the core batch is live, only this target may be enabled or removed.
+    g_enable_status = MH_ERROR_MEMORY_PROTECT;
+    assert(!install(base, true) && !g_enabled.load());
+    assert(g_enable_calls == 1 && g_remove_calls == 2);
+    g_enable_status = MH_OK;
+
+    // Valid install enables hook on exact RVA.
     g_create_calls = 0;
-    assert(prepare(base, true) && g_create_calls == 1 && g_enabled.load());
+    assert(install(base, true) && g_create_calls == 1 && g_enabled.load());
+    assert(g_enable_calls == 2 && g_remove_calls == 2);
     assert(g_last_target == base + kInfraTaskSetupRva);
-
-    orig_setup = fake_orig_setup;
 
     // SP role=0 preserves parallel bit 0.
     base[kMpRoleRva] = 0;
@@ -85,19 +98,19 @@ void test_prepare_and_hook() {
     hook_setup(nullptr, &desc);
     assert(desc == 0x11u && g_orig_calls == 1);
 
-    // MP host role=1 flips bit 0 -> bit 1, preserving bit 4.
+    // MP client role=1 flips bit 0 -> bit 1, preserving bit 4.
     base[kMpRoleRva] = 1;
     desc = 0x10u;
     hook_setup(nullptr, &desc);
     assert(desc == 0x12u && g_orig_calls == 2);
 
-    // MP client role=2 with bit0|bit1 -> bit1 only.
+    // MP host role=2 with bit0|bit1 -> bit1 only.
     base[kMpRoleRva] = 2;
     desc = 0x02u;
     hook_setup(nullptr, &desc);
     assert(desc == 0x02u && g_orig_calls == 3);
 
-    // MP client with bit 0 clear leaves flags untouched.
+    // MP host with bit 0 clear leaves flags untouched.
     desc = 0x04u;
     g_orig_set_flag = 0u;
     hook_setup(nullptr, &desc);
@@ -135,8 +148,20 @@ void test_prepare_and_hook() {
 extern "C" MH_STATUS WINAPI MH_CreateHook(LPVOID target, LPVOID, LPVOID* original) {
     ++g_create_calls;
     g_last_target = target;
-    if (original) *original = reinterpret_cast<LPVOID>(fake_orig_setup);
+    if (original && !g_missing_original) *original = reinterpret_cast<LPVOID>(fake_orig_setup);
     return g_create_status;
+}
+
+extern "C" MH_STATUS WINAPI MH_EnableHook(LPVOID target) {
+    assert(target && target == g_last_target && orig_setup == fake_orig_setup);
+    ++g_enable_calls;
+    return g_enable_status;
+}
+
+extern "C" MH_STATUS WINAPI MH_RemoveHook(LPVOID target) {
+    assert(target && target == g_last_target);
+    ++g_remove_calls;
+    return MH_OK;
 }
 
 int main() {

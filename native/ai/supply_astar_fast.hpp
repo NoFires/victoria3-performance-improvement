@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <vector>
 #include "astar_fast.hpp"
 #ifdef V3_PROFILE
@@ -241,10 +242,11 @@ public:
     static constexpr std::uint32_t kMaxProbe = 32;
     static constexpr std::uint32_t kMaxEntries = 2048;
     static constexpr std::size_t kMaxArenaSegs = 65536;
+    static_assert(kSlots <= UINT16_MAX && kMaxEntries <= UINT16_MAX);
 
     struct Slot {
-        std::uint64_t epoch = 0;
         SupplyRouteKey key{};
+        std::uint16_t bucket = 0;
         bool found = false;
         unsigned char out_hdr[0x40]{};  // exact out[0x00..0x3f] written by 0x0cc14c0
         std::int64_t f58 = 0;
@@ -264,16 +266,17 @@ public:
     void reset_session() noexcept {
         // The session can change before UpdateAI advances its epoch.
         begin_epoch(0);
-        for (auto& slot : slots_) slot.epoch = 0;
+        seg_arena_.clear();
+        seg_arena_.shrink_to_fit();
     }
 
     const Slot* lookup(std::uint64_t epoch, const SupplyRouteKey& key) const noexcept {
         if (epoch == 0 || epoch != cur_epoch_) return nullptr;
         std::uint32_t idx = static_cast<std::uint32_t>(key.hash()) & kMask;
         for (std::uint32_t p = 0; p < kMaxProbe; ++p) {
-            const Slot& s = slots_[idx];
-            if (s.epoch != epoch) return nullptr;
-            if (s.key.equals(key)) return &s;
+            const Slot* s = slot_at(idx);
+            if (!s) return nullptr;
+            if (s->key.equals(key)) return s;
             idx = (idx + 1u) & kMask;
         }
         return nullptr;
@@ -282,7 +285,7 @@ public:
     bool insert(std::uint64_t epoch, const SupplyRouteKey& key, bool found,
                 const unsigned char* out_hdr_64,
                 const v3::astar_fast::Seg80* segs, std::uint32_t seg_count,
-                std::int64_t f58, std::int64_t f60) {
+                std::int64_t f58, std::int64_t f60) noexcept {
         if (epoch == 0) return false;
         begin_epoch(epoch);
         if (entry_count_ >= kMaxEntries) return false;
@@ -291,13 +294,22 @@ public:
         }
         std::uint32_t idx = static_cast<std::uint32_t>(key.hash()) & kMask;
         for (std::uint32_t p = 0; p < kMaxProbe; ++p) {
-            Slot& s = slots_[idx];
-            if (s.epoch != epoch) {
+            const Slot* occupied = slot_at(idx);
+            if (!occupied) {
                 const std::uint32_t off = static_cast<std::uint32_t>(seg_arena_.size());
                 if (found && seg_count > 0) {
-                    seg_arena_.insert(seg_arena_.end(), segs, segs + seg_count);
+                    try {
+                        // libstdc++ would double the live segment count past the arena limit.
+                        if (off > kMaxArenaSegs / 2 && off + seg_count > seg_arena_.capacity())
+                            seg_arena_.reserve(kMaxArenaSegs);
+                        seg_arena_.insert(seg_arena_.end(), segs, segs + seg_count);
+                    } catch (const std::bad_alloc&) {
+                        return false;
+                    }
                 }
-                s.epoch = epoch;
+                Slot& s = slots_[entry_count_];
+                buckets_[idx] = static_cast<std::uint16_t>(entry_count_);
+                s.bucket = static_cast<std::uint16_t>(idx);
                 s.key = key;
                 s.found = found;
                 std::memcpy(s.out_hdr, out_hdr_64, 0x40);
@@ -308,7 +320,7 @@ public:
                 ++entry_count_;
                 return true;
             }
-            if (s.key.equals(key)) return false;
+            if (occupied->key.equals(key)) return false;
             idx = (idx + 1u) & kMask;
         }
         return false;
@@ -319,9 +331,16 @@ public:
     std::size_t arena_size() const noexcept { return seg_arena_.size(); }
 
 private:
+    // A stale bucket cannot match a row reused by a different bucket after an epoch reset.
+    const Slot* slot_at(std::uint32_t idx) const noexcept {
+        const auto row = buckets_[idx];
+        return row < entry_count_ && slots_[row].bucket == idx ? &slots_[row] : nullptr;
+    }
+
     std::uint64_t cur_epoch_ = 0;
     std::uint32_t entry_count_ = 0;
-    std::vector<Slot> slots_ = std::vector<Slot>(kSlots);
+    std::uint16_t buckets_[kSlots]{};
+    Slot slots_[kMaxEntries]{};
     std::vector<v3::astar_fast::Seg80> seg_arena_{};
 };
 

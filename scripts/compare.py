@@ -1,6 +1,7 @@
 """Compare two completed Victoria 3 runs, including the actual mod load and binding errors."""
 
 import argparse
+from itertools import combinations
 import json
 from pathlib import Path
 import re
@@ -12,7 +13,7 @@ from benchmark_errors import read_errors
 from benchmark_install import LEGACY_NOTICE, MODULES
 from benchmark_save import read_date
 from benchmark_threads import debug_logs, thread_evidence
-from v3 import ALLOCATOR, EXE_HASH, TASK_MODE, digest
+from v3 import ALLOCATOR, EXE_HASH, LEGACY_ALLOCATOR, TASK_MODE, digest
 
 
 def valid_hash(value):
@@ -35,7 +36,7 @@ def conditions(meta):
             plan, meta.get('visible', False), meta.get('taskthreads_requested'), meta.get('cpus'))
 
 
-def engine_proof(meta, records):
+def engine_proof(meta, records, *, text_save_bytes=()):
     mode = meta.get('task_mode', 0)
     custom = meta.get('custom_save') is True
     if not records or not records[0] or int(records[0][0]) != meta['pid']:
@@ -108,9 +109,13 @@ def engine_proof(meta, records):
         if mode & 2097152 and not mode & 3:
             count, old, new = map(int, last[9:12])
             if not ((count == old == new == 0) or (count > 0 and old > new > 0)):
-                raise ValueError('Invalid ZIP buffer counters')
+                raise ValueError('Invalid save buffer counters')
             if count and '-debug_mode' in meta.get('command', []):
-                raise ValueError('Unexpected buffer change on a text save')
+                # Either half-yearly save can reuse the previous allocation without growing it.
+                caps = [(n + (4 << 20) + 4095) & ~4095 for n in text_save_bytes if n > 0]
+                if (mode != TASK_MODE or count > len(caps) or
+                        not any(sum(group) == new for group in combinations(caps, count))):
+                    raise ValueError('Text save size does not match the reserved buffer')
             out.update(save_compactions=count, buffer_bytes_avoided=old-new)
         if mode & 32768:
             out['modifier_changes'] = int(last[24])
@@ -272,7 +277,7 @@ def custom_window(folder, meta):
     if (any(args.count(flag) != 1 for flag in ('-debug_mode', '-handsoff', '-loadsave=input'))
             or sum(arg.startswith('-loadsave=') for arg in args) != 1
             or sum(arg.startswith('-run_until=') for arg in args) != 1
-            or meta['allocator'] not in ({}, ALLOCATOR)):
+            or meta['allocator'] not in ({}, LEGACY_ALLOCATOR, ALLOCATOR)):
         raise ValueError('Unexpected custom benchmark command or allocator')
     hash_keys = ('save_sha256', 'content_sha256', 'mods_sha256', 'settings_sha256')
     if (meta.get('profile') != ('tuned' if meta['allocator'] else 'base') or
@@ -283,13 +288,13 @@ def custom_window(folder, meta):
     return date.year, date.month, start, checkpoint, until
 
 
-def custom_dlc(debug):
-    """Keep the declared inventory separate from the VFS mounts in this run."""
+def loaded_content(debug):
+    """Read DLC descriptors, actual VFS mounts and the complete ordered Mod list."""
     # 1.15.3 prefixes the DLC heading with the application log source.
     # Only a directly following Mod heading closes the list, even when empty.
     headers = list(re.finditer(r'^(?:\[\d\d:\d\d:\d\d\]\[jominiapplication\.cpp:\d+\]: )?DLC:[ \t]*$',
                                debug, re.M))
-    ends = list(re.finditer(r'^Mod:[ \t]*$', debug, re.M))
+    ends = list(re.finditer(r'^Mod:[ \t]*\n', debug, re.M))
     if len(headers) != 1 or len(ends) != 1 or headers[0].end() >= ends[0].start():
         raise ValueError('Missing or ambiguous DLC section in debug log')
     inventory = []
@@ -317,10 +322,13 @@ def custom_dlc(debug):
     declared = {path.casefold().split('/')[1] for path in inventory if path.count('/') >= 2}
     if len(set(mounted)) != len(mounted) or not set(mounted) <= declared:
         raise ValueError('Duplicate or undeclared DLC mount')
-    return inventory, sorted(mounted)
+    # Only the lines immediately after Mod: describe mods. DLC uses the same syntax.
+    rows = re.compile(r'(?:[^|\r\n]+\|[^\r\n]+(?:\n|$))*').match(debug, ends[0].end())
+    mods = [tuple(line.split('|', 1)) for line in rows[0].splitlines()]
+    return inventory, sorted(mounted), mods
 
 
-def custom_mods(folder, debug):
+def verify_custom_mods(folder, mods):
     # Compare the archived playset to the one used in the run. Do not consult live
     # mod directories, which can change after collection and may not be available.
     content = json.loads((folder / 'input_content.json').read_text('utf-8-sig'))
@@ -330,15 +338,9 @@ def custom_mods(folder, debug):
     if not isinstance(enabled, list) or any(not isinstance(mod, dict) or not isinstance(mod.get('path'), str)
                                            or not mod['path'] for mod in enabled):
         raise ValueError('Invalid custom mod playset')
-    # The preceding DLC section uses the same Name|path syntax as the Mod list.
-    blocks = re.findall(r'^Mod:\s*?\n((?:[^|\r\n]+\|[^\r\n]+(?:\n|$))*)', debug, re.M)
-    if len(blocks) != 1:
-        raise ValueError('Missing or ambiguous Mod list in debug log')
-    mods = [tuple(line.split('|', 1)) for line in blocks[0].splitlines()]
     if len(mods) != len(enabled) or any(mod.get('name') and mod['name'] != name
                                          for mod, (name, _) in zip(enabled, mods)):
         raise ValueError('Custom mod load not confirmed in debug log')
-    return mods
 
 
 def inspect_run(folder, meta=None, *, weekly=False):
@@ -379,23 +381,15 @@ def inspect_run(folder, meta=None, *, weekly=False):
             f'-run_until={until}' not in meta['command']):
         raise ValueError('Unexpected game build or input')
     # Do not stitch a partial DLC section to a Mod heading from another file.
-    separator = '\n\n' if custom else '\n'
-    debug = separator.join(p.read_text('utf8', errors='replace') for p in debug_logs(folder / 'logs'))
+    debug = '\n\n'.join(p.read_text('utf8', errors='replace') for p in debug_logs(folder / 'logs'))
+    inventory, mounted, mods = loaded_content(debug)
     if custom:
-        inventory, mounted = custom_dlc(debug)
-        mods = custom_mods(folder, debug)
-    elif year == 1878:
-        mods = re.findall(r'^(' + re.escape(VC1878_MOD_NAME) + r')\|(.+)$', debug, re.M)
-        if [m[0] for m in mods] != [VC1878_MOD_NAME]:
-            raise ValueError('Required Victorian Century mod missing or unexpected')
-    elif year == 1920:
-        mods = re.findall(r'^(' + re.escape(IW1920_MOD_NAME) + r')\|(.+)$', debug, re.M)
-        if [m[0] for m in mods] != [IW1920_MOD_NAME]:
-            raise ValueError('Required Industry & Wealth mod missing or unexpected')
+        verify_custom_mods(folder, mods)
     else:
-        mods = re.findall(r'^(Naval Treaty Expanded|Iron & Steam: Naval Overhaul)\|(.+)$', debug, re.M)
-        if [m[0] for m in mods] != ['Naval Treaty Expanded', 'Iron & Steam: Naval Overhaul']:
-            raise ValueError('Required naval mods missing or loaded out of order')
+        expected_mods = {1878: [VC1878_MOD_NAME], 1920: [IW1920_MOD_NAME]}.get(
+            year, ['Naval Treaty Expanded', 'Iron & Steam: Naval Overhaul'])
+        if [name for name, _ in mods] != expected_mods:
+            raise ValueError('Unexpected Mod list or order for fixed benchmark')
     if 'Quit: Quit from inside game' not in debug:
         raise ValueError('Incomplete run')
     manifest = meta.get('error_log_sha256')
@@ -404,8 +398,7 @@ def inspect_run(folder, meta=None, *, weekly=False):
     errors = read_errors(folder, manifest)
     stats = measure(folder, start, days=days)
     stats.update(thread_evidence(meta, folder / 'logs'))
-    if custom:
-        stats.update(dlc=inventory, mounted_dlc=mounted)
+    stats.update(dlc=inventory, mounted_dlc=mounted)
     stats['renderer'] = selected_renderer(debug)
     if 'worker_counts' in stats:
         # File rotation order must not change the legacy list representation.
@@ -427,7 +420,8 @@ def inspect_run(folder, meta=None, *, weekly=False):
         stats['simulation_sha256'] = state_digest(folder / 'save games/autosave.v3', checkpoint, war_check=True)
     if meta['allocator']:
         records = [row.split(',') for row in (folder / 'engine.csv').read_text().splitlines()]
-        stats.update(engine_proof(meta, records))
+        saves = (folder / 'save games' / name for name in ('autosave.v3', 'autosave_1.v3'))
+        stats.update(engine_proof(meta, records, text_save_bytes=[s.stat().st_size for s in saves if s.is_file()]))
     verify_config(folder, meta, stats)
     return stats, errors
 

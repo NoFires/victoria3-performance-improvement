@@ -1,28 +1,8 @@
 # Engine Performance Optimization
 
-**See your favorite campaign through to 1936.**
+This patch cuts weekly stalls by speeding up construction, investment, trade and population calculations.
 
-In 1836, a month flies by at Speed 5. A few decades later, you're staring at the same date while the world settles its accounts for the week.
-
-This patch cuts weekly stalls by speeding up construction, investment, trade and population calculations. **Keep playing your current save in single-player or multiplayer**, with the same rules and visual detail.
-
-[Download the latest patch](https://github.com/NoFires/victoria3-performance-improvement/releases/latest) · Victoria 3 1.15.3 · Steam · 64-bit Windows
-**Manual installation required. Subscribing alone won't activate the patch.**
-
-## How much time can you save?
-
-- **Speed 5 in single-player.** On an 1878 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) save, 60 days took **51 seconds instead of 2 minutes 37 seconds**. That's **3.06×** the unpatched speed with v0.5.0.
-- **Modded 120-day SP runs (v0.5.0).** 1894 Great Britain 26.78 → 17.22 s (**1.55×**); 1902 War on multiple fronts 34.26 → 21.70 s (**1.58×**); 1920 Industry & Wealth 50.99 → 35.60 s (**1.43×**).
-- **Modded 120-day SP runs (v0.4.1, same baseline, pending re-test).** 1878 Victorian Century 258.41 → 115.45 s (**2.24×**); 2009 Cold War Project 297.05 → 105.92 s (**2.80×**).
-- **Vanilla 8-year SP run (v0.4.3).** 1836 start 458.64 → 314.30 s (**1.46×**).
-- **Late-game weekly updates.** On a 2009 [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030) save, days with a weekly update went from **14.10 to 3.87 seconds** on average. The slowest dropped from 110 seconds to 16 with v0.4.1.
-- **Two-player campaign.** In [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) with v0.5.0, the laptop client averaged **2.85×** its unpatched speed and the desktop host averaged **1.96×**.
-
-Both multiplayer runs used the same save. We compared averages from an earlier unpatched run of 50.25 in-game days and a patched run of about 20 minutes. Results vary with your hardware, save and mods. [See the full benchmarks](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/en/RESULTS.md)
-
-Other mods tested · [Industry & Wealth](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737) · [Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) · [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174)
-
-## ⚙️ How does the patch work?
+## How it works
 
 The patch helps the engine share work across CPU cores and avoid repeating calculations while keeping the original simulation rules.
 
@@ -33,12 +13,39 @@ The patch helps the engine share work across CPU cores and avoid repeating calcu
 - **Rendering at Speed 5.** While you're idle, the game draws fewer frames and skips redundant interface updates, leaving more CPU time for the simulation.
 - **Multiplayer.** Threads spend less time waiting on each other during sync checks. This speeds up the checks that run every three in-game days and helps the engine write save data faster. The patch also fixes a multicore issue that could put players out of sync.
 
+## How much faster is the game?
+
+**Five saves, 120 days each at Speed 5.** In single-player, v0.5.0 reached **1.43× to 4.97×** the unpatched speed. Each line shows elapsed time on the same PC, before and after installing the patch.
+
+- **1894** · Great Britain — 26.78 → 17.22 s (**1.55×**)
+- **1902** · Multi-front war — 34.26 → 21.70 s (**1.58×**)
+- **1920** · [Industry & Wealth](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737) — 50.99 → 35.60 s (**1.43×**)
+- **1878** · [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) — 258.41 → 100.43 s (**2.57×**)
+- **2009** · [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030) — 297.05 → 59.78 s (**4.97×**)
+
+The 1894 and 1902 saves both used [Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) and [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174). The 1878 save came from a multiplayer campaign and was replayed in single-player.
+
+**How long does a weekly update take?** In the 2009 save, days with a weekly update took **1.76 seconds on average, down from 14.10**. The slowest took 2.60 seconds, down from 109.96.
+
+**Multiplayer.** Both computers ran the same 1878 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) save with v0.5.0.
+
+- **Intel Core i7-12700H (laptop)**　**2.85×** its unpatched speed
+- **AMD Ryzen 7 9700X (desktop)**　**1.96×** its unpatched speed
+
+The unpatched average covers an earlier run of 50.25 game days. The patched average covers about 20 minutes.
+
+**Other single-player tests.** In a 60-day run on the 1878 save, v0.5.0 cut the time from 2 minutes 37 seconds to 51 seconds (**3.06×**). In an unmodded 1836 campaign, eight years took 314.30 seconds with v0.4.3, down from 458.64 (**1.46×**).
+
+Results vary with your hardware, save and mods. [See the full benchmarks and test conditions](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/en/RESULTS.md)
+
 ## How to install
 
 1. Open the [latest release](https://github.com/NoFires/victoria3-performance-improvement/releases/latest). Under **Assets**, download the ZIP starting with **V3Performance-** and `SHA256SUMS.txt`. Verify the ZIP's SHA-256 and skip both `Source code` archives.
 2. Close the game and launcher. In your Steam Library, right-click Victoria 3, choose Manage → Browse local files and open `binaries`.
 3. **Already have version.dll or an older patch?** Check the [installation and upgrade guide](https://github.com/NoFires/victoria3-performance-improvement/blob/main/README.en.md#installation) before replacing or renaming anything. For a clean install, extract `version.dll` and the entire `V3Performance` folder into `binaries`.
 4. Keep Steam running and start the game through `binaries\V3Performance\Play.exe` each time you play.
+
+[Download the latest patch](https://github.com/NoFires/victoria3-performance-improvement/releases/latest) · [Check activation and troubleshoot](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/en/TROUBLESHOOTING.md) · [Report an issue](https://github.com/NoFires/victoria3-performance-improvement/issues)
 
 ## Before you play
 
@@ -48,4 +55,9 @@ The patch helps the engine share work across CPU cores and avoid repeating calcu
 
 **How do I uninstall it?** Close the game and launcher. Remove only the six files from the ZIP. If you renamed a third-party DLL, follow the guide to restore it. Unsubscribing leaves the patch installed.
 
-[Download the latest patch](https://github.com/NoFires/victoria3-performance-improvement/releases/latest) · [Check activation and troubleshoot](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/en/TROUBLESHOOTING.md) · [Report an issue](https://github.com/NoFires/victoria3-performance-improvement/issues)
+## Compatibility and download
+
+**Keep playing your current save in single-player or multiplayer**, with the same rules and visual detail.
+
+[Download the latest patch](https://github.com/NoFires/victoria3-performance-improvement/releases/latest) · Victoria 3 1.15.3 · Steam · 64-bit Windows
+**Manual installation required. Subscribing alone won't activate the patch.**

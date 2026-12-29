@@ -1,11 +1,15 @@
 v0.5.0
-- Notice-only Workshop page (supports single-player & multiplayer) pointing to GitHub Releases (no DLL, EXE, or game overrides included).
-- Single standard ZIP with built-in version.dll chain forwarding: rename an existing third-party version.dll to version_orig.dll or list its filename on one line in V3Performance\chain_dll.txt.
-- Added lock-free 3-day MP OOS checksum fast path (oos_checksum_fast): cuts client check6 by 4.32x (589.4 -> 136.4 ms) and host check6 by 3.30x (223.6 -> 67.8 ms), while also speeding up binary save serialization.
-- Added Wave 3 parallel autonomous investment priority precompute (invest_priority_fast): cuts SP VC 1878 60-day time from vanilla 156.53 s to 51.17 s (3.06x, 1.173 d/s), with 11,158/11,158 zero-mismatch shadow checks and bit-exact 265 MB save parity; 120-day SP vs unpatched baseline: 1894 1.55x (26.78 -> 17.22 s), 1902 1.58x (34.26 -> 21.70 s), 1920 1.43x (50.99 -> 35.60 s).
-- Added MP-safe idle GUI wall-clock pacing (50 ms at idle Speed 5, <1 ms input wake-up) and in-place zero-copy snapshots for UpdateStateTrades (0xda4650).
-- Fixed vanilla Victoria 3 1.15.3 0xdde080 MP multicore race behind 4:Counters desyncs (SP stays fully parallel with no speed loss).
-- 20-minute heterogeneous 2-PC VC 1878 MP test: client 0.253 -> 0.7205 d/s (2.85x vs baseline over 951.75 days / 2.6 years); host 0.579 -> 1.1328 d/s (1.96x vs baseline over 1,452.5 days / ~4 years; zero desyncs through 1500.5 s before oos=1/1534.8s after client tick 3324). Client ran 3,323/3,323 ticks (831 days / 19.4 min) with zero desyncs and 4:Counters eliminated; one late RANDOM_COUNT divergence occurred at tick 3324 / 21.6 min, tracked for follow-up.
+Supports single-player and multiplayer. The Workshop item contains instructions only. Install the patch manually.
+Download the latest patch at https://github.com/NoFires/victoria3-performance-improvement/releases/latest
+The standard ZIP includes chain forwarding. If you already have version.dll, keep it in place and read the installation guide first.
+
+- Five 120-day single-player saves at Speed 5 reached 1.43× to 4.97× the unpatched speed.
+- 1894 took 26.78 → 17.22 s (1.55×), 1902 took 34.26 → 21.70 s (1.58×), and 1920 took 50.99 → 35.60 s (1.43×).
+- 1878 took 258.41 → 100.43 s (2.57×) and 2009 took 297.05 → 59.78 s (4.97×).
+- Autonomous investment priorities now run in parallel, and state trade simulations copy less data. The 1878 save took 51.17 s for 60 days, down from 156.53 s (3.06×). All 11,158 shadow checks matched.
+- Compared with v0.4.4, three-day sync checks fell from 589.4 to 136.4 ms on the client and from 223.6 to 67.8 ms on the host. The interface refreshes less often at idle Speed 5 and resumes on input.
+- In multiplayer, the client averaged 2.85× its unpatched speed and the host averaged 1.96×. The unpatched average covers 50.25 game days and the patched average covers about 20 minutes.
+- Fixed a desync caused by parallel infrastructure updates. Both machines stayed in sync for 3,323 ticks before a different desync (RANDOM_COUNT) at tick 3,324.
 
 Victorian Century (VC)
 https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272

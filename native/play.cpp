@@ -1,6 +1,6 @@
 #include "build_id.hpp"
 #include "diag_log.hpp"
-#include "play_launch.hpp"
+#include "play_env.hpp"
 #include <tlhelp32.h>
 #include <cstdio>
 #include <cstring>
@@ -9,11 +9,22 @@
 
 namespace {
 
+bool ensure_env_default(const wchar_t* name, const wchar_t* value) noexcept {
+    wchar_t existing[2]{};
+    if (GetEnvironmentVariableW(name, existing, 2) != 0 ||
+        GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
+        return true;
+    }
+    return SetEnvironmentVariableW(name, value) != FALSE;
+}
+
 // Match native/memory/options.cpp verbatim so Play.exe has zero static V3Memory.dll import.
+// Preserve external overrides (e.g. A/B testing decommit delays).
 bool prepare_memory_env() noexcept {
-    return SetEnvironmentVariableW(L"MIMALLOC_EAGER_COMMIT", L"0") &&
-           SetEnvironmentVariableW(L"MIMALLOC_DECOMMIT_DELAY", L"10") &&
-           SetEnvironmentVariableW(L"MIMALLOC_SEGMENT_DECOMMIT_DELAY", L"100");
+    return ensure_env_default(L"MIMALLOC_EAGER_COMMIT", L"0") &&
+           ensure_env_default(L"MIMALLOC_ABANDONED_PAGE_DECOMMIT", L"1") &&
+           ensure_env_default(L"MIMALLOC_DECOMMIT_DELAY", L"10") &&
+           ensure_env_default(L"MIMALLOC_SEGMENT_DECOMMIT_DELAY", L"100");
 }
 
 bool query_file_size(const std::wstring& path, uint64_t& out_size, DWORD& out_err) {
@@ -279,6 +290,7 @@ std::string build_env_context(const v3::play_launch::LaunchPaths& paths,
     d += v3::diag::read_launcher_settings_fields(paths.bin_dir.wstring());
     d += v3::diag::env_line(L"V3PERF_PACE_MS", "env_V3PERF_PACE_MS");
     d += v3::diag::env_line(L"MIMALLOC_EAGER_COMMIT", "env_MIMALLOC_EAGER_COMMIT");
+    d += v3::diag::env_line(L"MIMALLOC_ABANDONED_PAGE_DECOMMIT", "env_MIMALLOC_ABANDONED_PAGE_DECOMMIT");
     d += v3::diag::env_line(L"MIMALLOC_DECOMMIT_DELAY", "env_MIMALLOC_DECOMMIT_DELAY");
     d += v3::diag::env_line(L"MIMALLOC_SEGMENT_DECOMMIT_DELAY", "env_MIMALLOC_SEGMENT_DECOMMIT_DELAY");
     return d;
@@ -506,9 +518,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int show) {
 
     const bool has_test_trace = GetEnvironmentVariableW(L"V3PERF_TEST_TRACE", nullptr, 0) > 0;
 
-    // A play session never inherits a benchmark output path or a probe selection.
-    SetEnvironmentVariableW(L"V3PERF_TEST_TRACE", nullptr);
-    SetEnvironmentVariableW(L"V3PERF_TASK_TEST", nullptr);
+    if (const DWORD err = v3::play_launch::clear_experiment_env()) {
+        report_and_show(paths.play_dir.wstring(), "clear_experiment_env_failed", err, {},
+                        L"无法清除继承的实验环境变量。",
+                        L"Could not clear inherited experiment settings.");
+        return 1;
+    }
 
     const BuildCheck check = check_build(paths.victoria3_exe.c_str());
     if (!check.ok) {

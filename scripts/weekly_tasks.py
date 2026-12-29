@@ -309,7 +309,7 @@ def report(folder, meta, offset=None, *, details=False):
     from benchmark_config import REPORT_FIELDS
     from benchmark_threads import THREAD_FIELDS
     from compare import inspect_run
-    from v3 import ALLOCATOR, EXE_HASH, TASK_MODE, WAVE3_MODES
+    from v3 import ALLOCATOR, EXE_HASH, LEGACY_ALLOCATOR, TASK_MODE, WAVE3_MODES
 
     folder = Path(folder)
     if not isinstance(meta, dict):
@@ -322,7 +322,7 @@ def report(folder, meta, offset=None, *, details=False):
             or ('wave3' in meta and (not investment or meta['wave3'] not in WAVE3_MODES))
             or meta.get('profile') != 'tuned' or meta.get('exe_sha256') != EXE_HASH
             or type(meta.get('exit_code')) is not int or meta['exit_code'] != 0 or 'failure' in meta
-            or meta.get('task_mode') != TASK_MODE or meta.get('allocator') != ALLOCATOR
+            or meta.get('task_mode') != TASK_MODE or meta.get('allocator') not in (LEGACY_ALLOCATOR, ALLOCATOR)
             or not meta.get('files_verified')):
         raise ValueError('Expected a completed isolated weekly timing run')
     if meta.get('week_files') != week_file_hashes(folder, investment, task_timing):

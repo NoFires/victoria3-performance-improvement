@@ -7,45 +7,42 @@
 **《维多利亚 3》`1.15.3` 原生运行时性能优化补丁（Windows x64）**  
 *Native Windows x64 runtime scheduler, smart Speed-5 render pacing, and engine optimizer for Victoria 3 `1.15.3`*
 
-[![Release](https://img.shields.io/github/v/release/NoFires/victoria3-performance-improvement?label=Release&color=blue)](https://github.com/NoFires/victoria3-performance-improvement/releases)
+[![Release](https://img.shields.io/github/v/release/NoFires/victoria3-performance-improvement?label=Release&color=blue)](https://github.com/NoFires/victoria3-performance-improvement/releases/latest)
 [![Build](https://img.shields.io/github/actions/workflow/status/NoFires/victoria3-performance-improvement/release.yml?branch=main&label=Win64%20CI)](https://github.com/NoFires/victoria3-performance-improvement/actions/workflows/release.yml)
 [![Game](https://img.shields.io/badge/Victoria%203-1.15.3%20Steam%20Win64-informational)](#安装与使用)
 [![License](https://img.shields.io/badge/License-MITNC--1.1-orange)](LICENSE)
 
-[实测成绩](#实测性能提升) · [安装与使用](#安装与使用) · [报错排查与日志反馈](#报错排查与日志反馈) · [优化一览](#核心优化一览) · [更新日志](docs/CHANGELOG.md) · [开发者指南](#开发者指南) · [贡献指南](docs/CONTRIBUTING.md)
+[下载最新补丁](https://github.com/NoFires/victoria3-performance-improvement/releases/latest) · [实测成绩](#实测性能提升) · [安装与使用](#安装与使用) · [报错排查与日志反馈](#报错排查与日志反馈) · [优化一览](#核心优化一览) · [更新日志](docs/CHANGELOG.md) · [开发者指南](#开发者指南) · [贡献指南](docs/CONTRIBUTING.md)
 
 </div>
 
 ---
 
-面向 Steam 正版《维多利亚 3》`1.15.3`（Windows x64）的轻量原生性能优化模块，**同时支持单机与多人联机**。通过 MinHook 在游戏运行时优化线程调度、五速渲染、联机校验与模拟计算，减少后期大型 Mod 存档的周结算卡顿。
+V3 Performance 加快建造、投资、贸易和人口计算，缩短后期大存档每周结算的等待时间。补丁通过 MinHook 在运行时优化线程调度、五速渲染和联机校验，**单机和多人联机都能用**。
 
-单机五组存档五速提速 **`1.43×–2.80×`**（CPU 周期 **`-23%–46%`**，*[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)* 周峰值 **`109.96 → 15.91 s` / `6.91×`**），`v0.5.0` *[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)* 1878 单机 60 天达 **`3.06×`**（`156.53 → 51.17 s`）；异构双机联机 20 分钟实测中，笔记本客机达 **`2.85×`**（较 `v0.4.4` **`1.54×`**，`check6` **`4.32×`**），台式机房主达 **`1.96×`**（较 `v0.4.4` **`1.40×`**，`check6` **`3.30×`**），并修复原版 `0xdde080` 联机多核竞态，客机连续零失步提升 **`3.2×`** 至 **`3,323/3,323` 刻（19.4 分钟）**。
+**首次安装请先看[安装指南](#安装与使用)**。如果 `binaries` 里已有 `version.dll`，请保留原件。安装后用 `V3Performance\Play.exe` 启动游戏。
 
 ## 实测性能提升
 
 ### v0.5.0 单机与多人联机实测
 
-| 场景与端 | 基线 → `v0.5.0` | 加速比 | 关键校验 / 同步说明 |
-|---|---:|---:|---|
-| **1878 · 单机 60 天**（*[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)*，含 Wave 3） | `156.53 → 51.17 s`（`1.173 d/s`） | **3.06×**（较 `v0.4.2` `55.26 s` 再快 `7.4%`） | `11,158/11,158` 影子零误差，265 MB 存档逐字节一致 |
-| **1878 · 联机客机**（14C/20T 笔记本，20 分钟，`951.75 d`） | `0.253 → 0.7205 d/s` | **2.85×**（较 `v0.4.4` `0.469 d/s` **`+53.6% / 1.54×`**） | `check6` `589.4 → 136.4 ms`（**`4.32×`**）；连续零失步 `1,038 → 3,323/3,323` 刻（**`3.2×`** / `19.4 min`） |
-| **1878 · 联机房主**（8C/16T 台式机，20 分钟，`1,452.50 d`） | `0.579 → 1.1328 d/s` | **1.96×**（较 `v0.4.4` `0.808 d/s` **`+40.2% / 1.40×`**） | `check6` `223.6 → 67.8 ms`（**`3.30×`**）；主跑至 `1500.5 s` 零失步（随客机 `tick=3324` 后记 `oos=1/1534.8s`） |
+**单机五速**下，五组存档各跑 120 天，推进速度达到原版的 **1.43×–4.97×**，CPU 周期减少 **22.9%–61.2%**。其中 1878 年档的玩家分配、2009 年档的 Mod 版本与基线不同。2009 年存档的周结算日平均耗时从 **14.10 秒降到 1.76 秒**。[查看五组对照](#五组-120-天实测)
 
-`infra_sync_fix` 彻底根除原版 `1.15.3` `0xdde080` 联机多核竞态触发的 `4:Counters` (`travel_connection`) OOS；第 `21.6` 分钟（`tick=3324` / `1881.1.10`）出现一次后期 `[0:RANDOM_COUNT]` 分叉，如实记录待后续排查。[完整数据](docs/RESULTS.md#v050-联机与单机实测)
+下表使用同一份 1878 年的 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) 存档。联机按各端平均推进速度比较，原版取早期 50.25 个游戏日，`v0.5.0` 取各端约 20 分钟的完整窗口，含失步后数据。首次计数分歧前的共同 830.5 天内，客机为 **0.7139 天/秒**，房主为 **1.0421 天/秒**。`check6` 只计每三个游戏日执行一次的同步校验，耗时与 `v0.4.4` 对比。
 
-### v0.4.3 五速实测
+| 场景与测量窗口 | 原版 → `v0.5.0` | 相对原版 | 与早期补丁对比 | 存档校验与联机同步 |
+|---|---:|---:|---|---|
+| **单机五速** · 60 天<br>启用 Wave 3 | 156.53 → 51.17 秒<br>0.383 → 1.173 天/秒 | **3.06×** | `v0.4.2` 用时 55.26 秒<br>耗时再降 **7.4%** | 11,158/11,158 次影子校验一致。排除 66 处海战提示标记后，265 MB 存档逐字节一致 |
+| **笔记本客机**（14 核 20 线程）<br>951.75 天，用时 1,321.00 秒 | 0.253 → 0.7205 天/秒 | **2.85×** | `v0.4.4` 为 0.469 天/秒<br>**1.54×**（+53.6%） | `check6` 由 589.4 降至 136.4 毫秒（**4.32×**）。连续同步从 1,038 刻延长到 3,323 刻（**3.2×**，19.4 分钟） |
+| **台式机房主**（8 核 16 线程）<br>1,452.50 天，用时 1,282.26 秒 | 0.579 → 1.1328 天/秒 | **1.96×** | `v0.4.4` 为 0.808 天/秒<br>**1.40×**（+40.2%） | `check6` 由 223.6 降至 67.8 毫秒（**3.30×**）。运行至 1,500.5 秒时未记录失步，1,534.8 秒时记录首次失步 |
 
-| 存档与 Mod | 总耗时（秒） | 加速比 | 推进速度（天/秒） | 周结算日均耗时（秒） | 周结算日峰值（秒） | CPU 周期变化 |
-|---|---:|---:|---:|---:|---:|---:|
-| **1836 · 纯净原版**<br>无 Mod，8 年 | `458.64 → 314.30` | **1.46×** | `6.37 → 9.29` | `0.286 → 0.227` | `0.818 → 0.718` | — |
-| **1878 · 多人联机档**<br>*[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)*，单机回放 270 天 | `418.52 → 261.36` | **1.60×** | `0.65 → 1.03` | `3.594 → 2.277` | `5.217 → 3.722` | — |
+本轮未再出现 `4:Counters` 失步。双方前 3,323 刻保持同步（约 831 个游戏日），第 3,324 刻出现 `RANDOM_COUNT` 失步。[查看逐项耗时、存档校验和同步记录](docs/RESULTS.md#v050-联机与单机实测)
 
 ### 五组 120 天实测
 
-在同一台电脑上使用 DX11，对比未优化原版基线与默认配置。每个存档跳过首月预热，从次月 1 日起连续测试 **120 个游戏日**（前三组半年自动存档，后两组每月自动存档）。**前三组（`1894`、`1902`、`1920`）为正式 Release `v0.5.0` 实测；后两组（`1878`、`2009`）因跨日环境漂移暂保留原 `v0.4.1` 同基线配对**，待后续同分支/同版本补测。
+同一台电脑、DX11、默认配置。每组跳过首月预热，连续测量 120 个游戏日。前三组每半年自动存档，后两组每月自动存档。表中按 **原版 → `v0.5.0`** 列出数据。
 
-下表按 **原版 → 优化版** 列出数据。1894 年的轻量档来自大不列颠战役。1878 年的多人联机档来自 *[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)* 联机战役，本次测的是单机回放速度。
+1894 年是大不列颠战役。1878 年使用联机存档做单机回放。
 
 <!-- benchmarks:start -->
 
@@ -54,12 +51,19 @@
 | **1894 · 轻量档**<br>*[Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983)* + *[Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174)* | `26.78 → 17.22` | **1.55×** | `4.48 → 6.97` | `0.483 → 0.350` | `0.568 → 0.437` | **-23.6%** |
 | **1902 · 多线战争档**<br>*[Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983)* + *[Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174)* | `34.26 → 21.70` | **1.58×** | `3.50 → 5.53` | `0.598 → 0.418` | `0.653 → 0.467` | **-29.9%** |
 | **1920 · 大型 Mod 后期档**<br>*[工业与财富 / Industry & Wealth](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737)* | `50.99 → 35.60` | **1.43×** | `2.35 → 3.37` | `1.070 → 0.790` | `1.405 → 0.962` | **-22.9%** |
-| **1878 · 多人联机档**<br>*[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)* | `258.41 → 115.45` | **2.24×** | `0.46 → 1.04` | `4.912 → 2.148` | `6.928 → 3.463` | **-45.6%** |
-| **2009 · 现代剧本档**<br>*[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)* | `297.05 → 105.92` | **2.80×** | `0.40 → 1.13` | `14.102 → 3.869` | `109.960 → 15.911` | **-33.1%** |
+| **1878 · 多人联机档**<br>*[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)* | `258.41 → 100.43` | **2.57×** | `0.46 → 1.19` | `4.912 → 1.858` | `6.928 → 3.365` | **-49.6%** |
+| **2009 · 现代剧本档**<br>*[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)* | `297.05 → 59.78` | **4.97×** | `0.40 → 2.01` | `14.102 → 1.762` | `109.960 → 2.602` | **-61.2%** |
 
 <!-- benchmarks:end -->
 
-五组模拟结果均一致，1894 和 2009 两组的存档状态在归一化后也一致。[完整数据与长期测试](docs/RESULTS.md) · [测试方法与复现条件](docs/BENCHMARKING.md)
+五组均沿用原版基线。1878 年的玩家分配和 2009 年的 Mod 内容有变化。[完整数据与校验范围](docs/RESULTS.md#五组-120-天实测) · [复现方法](docs/BENCHMARKING.md) · [百年测试](docs/RESULTS.md#百年稳定性测试与已知差异)
+
+### v0.4.3 五速实测
+
+| 存档与 Mod | 总耗时（秒） | 加速比 | 推进速度（天/秒） | 周结算日均耗时（秒） | 周结算日峰值（秒） | CPU 周期变化 |
+|---|---:|---:|---:|---:|---:|---:|
+| **1836 · 纯净原版**<br>无 Mod，8 年 | `458.64 → 314.30` | **1.46×** | `6.37 → 9.29` | `0.286 → 0.227` | `0.818 → 0.718` | — |
+| **1878 · 多人联机档**<br>*[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)*，单机回放 270 天 | `418.52 → 261.36` | **1.60×** | `0.65 → 1.03` | `3.594 → 2.277` | `5.217 → 3.722` | — |
 
 ## 优化原则
 
@@ -90,7 +94,7 @@
 
 ### 标准版
 
-1. 从 [GitHub Releases](https://github.com/NoFires/victoria3-performance-improvement/releases) 下载标准 ZIP（例如 `V3Performance-v0.5.0-win64-v3-1.15.3.zip`）和同一版本的 `SHA256SUMS.txt`。按[校验说明](docs/TROUBLESHOOTING.md#核对下载与安装)核对 ZIP。
+1. 打开[最新发布页](https://github.com/NoFires/victoria3-performance-improvement/releases/latest)，在 **Assets** 下下载以 `V3Performance-` 开头的 ZIP 和同一版本的 `SHA256SUMS.txt`。跳过两个 `Source code` 源码包，按[校验说明](docs/TROUBLESHOOTING.md#核对下载与安装)核对 ZIP。
 2. 先解压到游戏目录外。把包里的 `version.dll` 和整个 `V3Performance` 文件夹复制到 `binaries`。如果提示替换或合并，取消操作并检查已有文件。
 3. 对照下面的目录。标准包共 6 个文件，`victoria3.exe` 是游戏原有文件。确认无误后直接看[启动与验证](#启动与验证)。
 
@@ -190,27 +194,32 @@ Victoria 3\binaries\
 <details>
 <summary><b>兼容大型 Mod 与多人联机吗？</b></summary>
 
-- **常规 Mod**：已测试 *[工业与财富](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737)*、*[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)*、*[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)*、*[海军条约拓展](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983)* 和 *[铁与蒸汽：海军大修](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174)*。改写游戏 EXE 的 Mod 可能无法通过版本校验。
-- **多人联机**。同时支持单机与多人联机加速；建议房主和所有客户端安装同一份 `v0.5.0` 正式包，并保持游戏版本与 Mod 顺序一致。15 项确定性与本地渲染优化已统一开放 `role <= 2`（单机、客机、房主均生效），`migration_direct_lookup` 仍限单机。`v0.5.0` 异构双机 *[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)* 1878 20 分钟实测中，客机达 **`0.7205 d/s`**（较初始基线 `0.253 d/s` **`2.85×`**，较 `v0.4.4` `0.469 d/s` **`+53.6% / 1.54×`**，`check6` **`589.4 → 136.4 ms` / `4.32×`**），房主达 **`1.1328 d/s`**（较初始基线 `0.579 d/s` **`1.96×`**，较 `v0.4.4` `0.808 d/s` **`+40.2% / 1.40×`**，`check6` **`223.6 → 67.8 ms` / `3.30×`**；主跑至 `1500.5 s` 零失步、随客机 `tick=3324` 后记 `oos=1/1534.8s`）；`infra_sync_fix` 根除原版 `4:Counters` (`travel_connection`) OOS，连续零失步提升 **`3.2×`** 至 **`3,323/3,323` 刻（`831` 天 / `19.4` 分钟）**，第 `21.6` 分钟（`tick=3324` / `1881.1.10`）出现一次后期 `[0:RANDOM_COUNT]` 分叉待排查。详见 [实测结果](docs/RESULTS.md)。
+- **已测试的 Mod** 包括 *[工业与财富](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737)*、*[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)*、*[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)*、*[海军条约拓展](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983)* 和 *[铁与蒸汽：海军大修](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174)*。改写游戏 EXE 的 Mod 可能无法通过版本校验。
+- **多人联机时**，建议房主和所有客户端使用同一份补丁、游戏版本、Mod 和加载顺序。15 项优化对单机、客机和房主均生效，`migration_direct_lookup` 仅限单机。联机仍可能失步，详见[双机实测](#v050-单机与多人联机实测)。
 
 </details>
 
 <details>
 <summary><b>为什么内存占用变化不大？</b></summary>
 
-DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。当前版本保留原有模型和贴图预算，实测内存占用下降约 0.1%～2.0%。
+DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴图预算下，实测内存占用下降约 0.1%～2.0%。低内存模式在 16 GB 笔记本上默认启用纹理流送，60 天稳态专用字节（Private Bytes）减少 2.70 GiB，磁盘上的画质设置不变。
 
 </details>
 
 ## 核心优化一览
 
-`v0.5.0` 只发布一份正式包（已内置链式转发）。照常运行 `Play.exe` 即可。除[原有掩码](native/scheduling/features.hpp)中的 **27 项生产特性** 外，还会按当前角色自动启用下列优化，无需设置环境变量：
+**`v0.5.1` 相对 `v0.5.0` 的变化**（[实测与适用条件](docs/RESULTS.md)）
 
-- **OOS 校验无锁加速（`oos_checksum_fast`）**：`0x3e4b180` 跳过全局读写锁并内联 2B Fletcher-16，`0x3de69f0` 小包展开加 `4096 B` 分块折叠（保留 `0xffff`），双钩均为零栈帧叶函数，客机 `check6_ms` 由 `589.4 ms` 降至 **`136.4 ms`**（`4.32×`），房主 `223.6 → 67.8 ms`（`3.30×`），顺带加速二进制存档序列化。
-- **Wave 3 自治投资并行（`invest_priority_fast`）**：拦截 `0x166b2d0`（随 `queue_eval_fast` 启用，避让 `wall_profile`），`64–512` 州大国并行预计算、按原序严格串行消费 PRNG 并提交；单机 VC 1878 60 天由 `55.26 s` 降至 **`51.17 s`**（较原版 **`3.06×`**）。
+- **Wave 1 / 2**。单机自治投资跳过不可能选中的评估分支（`invest_priority_fast`），加速订单变化计算（`invest_eval_fast`），保留随机数消费顺序。调度器通过 CPU Sets 优先使用性能核，细分三批州贸易任务，让 `UpdateAI` 先处理耗时较长的工作，并调整普通与低优先级线程数。
+- **内存与存档**。物理内存不超过 17 GiB 时自动启用低内存模式。游戏未开启纹理流送时，补丁临时启用 2048 MiB 缓存。最小化、长暂停、切换存档或可用提交量降至 2 GiB 时请求 DX11 回收闲置资源。单机未压缩存档按实际大小预留缓冲，压缩存档逐段释放已读取的数据。详见[内存排查](docs/TROUBLESHOOTING.md#16-gb-机器内存不足存档峰值或-cpu-占用偏高)。
+
+`v0.5.1` 只发布一份正式包（已内置链式转发）。照常运行 `Play.exe` 即可。除[原有掩码](native/scheduling/features.hpp)中的 **27 项生产特性** 外，还会按当前角色自动启用下列优化，无需设置环境变量：
+
+- **OOS 校验无锁加速（`oos_checksum_fast`）**：`0x3e4b180` 跳过全局读写锁并内联 2B Fletcher-16，`0x3de69f0` 小包展开加 `4096 B` 分块折叠（保留 `0xffff`），双钩均为零栈帧叶函数，与 `v0.4.4` 相比，客机 `check6_ms` 由 `589.4 ms` 降至 **`136.4 ms`**（`4.32×`），房主 `223.6 → 67.8 ms`（`3.30×`），顺带加速二进制存档序列化。
+- **Wave 3 自治投资并行（`invest_priority_fast`）**：拦截 `0x166b2d0`（随 `queue_eval_fast` 挂载，避让 `wall_profile`，当前源码仅单机执行），`64–512` 州大国并行预计算、按原序严格串行消费 PRNG 并提交；单机 VC 1878 60 天由 `v0.4.2` 的 `55.26 s` 降至 **`51.17 s`**（较原版 **`3.06×`**）。
 - **联机安全空闲 GUI/渲染墙钟节流**：仅对 `mp_role == 1 || 2` 五速空闲启用 `50 ms`（20 Hz）渲染与界面跳遍历，输入/焦点/命令变更 `<1 ms` 即时唤醒（不影响网络收包与锁步）。
 - **`UpdateStateTrades` (`0xda4650`) 原地零拷贝**：`simulate_flag==1` 路径改用 32B 栈快照与 RAII 还原（84% 命中），消除堆上 `GoodsMap` 深拷贝释放，并清理热路径无效 `emutls` 与诊断锁开销。
-- **原版 `0xdde080` 联机竞态修复（`infra_sync_fix`）**：仅在联机将 `CTickTask_UpdateStateInfrastructure` 切为确定性串行位 `2`（零速度损耗、单机完全透传），根除异构核数下必现的 `4:Counters` (`travel_connection`) OOS。
+- **联机基础设施更新（`infra_sync_fix`）**。联机时将 `CTickTask_UpdateStateInfrastructure`（`0xdde080`）切到串行模式（标志位 `2`），避免多个线程同时写入旅行路线。单机保留原路径。本轮双机实测未再出现 `4:Counters`（`travel_connection`）失步。
 - **混合核与笔记本调度**：自动禁用 Win11 EcoQoS 节流、兼容闲置核心停放，并在混合 P+E 核 CPU 上免配置自动追加推荐 `-taskthreads`（纯原版直启零介入；同构 CPU 不修改）；帧限器 `0x0682060` 高频自旋时定期让核。
 - **经济与就业无状态热路径**（随 `market_delta_fast` / `pop_qual_fast` 启用，100% 逐位等价、单机联机均生效）：`goods_price_fast`（`0x148b030`/`148b170`/`148a380`/`148a570`）与 `employment_commit_fast`（`jobs` `0xa39bd0`、`support` `0xe79b80`、`dependents` `0xe709e0`、便携 SSE2 `erase_id` `0x95b640`）。
 - **造船队列**。单机、房主和客户端均在每次遍历中去重，复用本次刷新的舰船统计。
@@ -221,7 +230,7 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。当前版
 
 | 类别 | 特性标识 | 优化内容 |
 |---|---|---|
-| **建造队列与周结算** | `queue_eval_fast` | 直击中后期及大型 Mod 每周建造队列与投资池校验的 `O(K × Q²)` 重复扫描；用 O(1) 队列计数索引、跨国投资分桶索引与无提示快路径缓存重复合法性查询，大幅压低过周峰值卡顿（如 *[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)* 周峰值 `109.96 s → 15.91 s`），同时 100% 保持原版建造顺序与模拟结果 |
+| **建造队列与周结算** | `queue_eval_fast` | 用计数索引和跨国投资分桶减少队列扫描，复用无提示的合法性检查结果，按原有顺序处理建造项目。启用整套补丁后，*[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)* 存档的周结算日峰值从 `109.96 s` 降到 `2.60 s` |
 | | `construction_grain` | 细分建造队列并行粒度，避免超长建造队列集中在少数工作线程形成长尾，不改变作业数与归并顺序 |
 | **渲染与调度** | `smart_pace`、`adaptive_pace` | 单机无操作五速自适应渲染节流（含重 tick 持续节流与开局 4 天确定性宽限期）、主/会话线程双向事件唤醒，操作/暂停 `< 1 ms` 即时恢复 |
 | | `gui_update_skip` | 无操作五速期间按每日节拍跳过重复 UI 控件树重算（不删任何画面/3D 模型，操作、焦点切换或脏标记变化当帧即刷新） |

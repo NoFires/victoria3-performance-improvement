@@ -45,6 +45,7 @@ When using [built-in chain forwarding](../../README.en.md#chain-forwarding), fin
 | `armed_token_invalid_or_expired` | Close the launcher, run `Play.exe` again and enter the game within 15 minutes. |
 | `write_armed_token_failed` or `steam_uri_launch_failed` | Check that the patch folder is writable and Steam is running. Use the direct-launch option if offered. |
 | `armed_token_cleanup_failed` | A token may remain valid after a failed launch. Close the launcher and wait until more than 15 minutes have passed since token creation before testing with the patch off. |
+| `infra_sync_fix_skipped` | Only the multiplayer infrastructure fix was skipped. Other optimizations remain active. Compare the updated `V3TaskQueue.dll` checksum and startup logs on all PCs. This cause of `4:Counters` desyncs remains possible if any PC skipped the fix. |
 | `prepare_*`, `mh_*` or `v3start_tasks_failed` | Find the first failure for this launch. Check the game version and other DLL plugins. Include the failed module and surrounding log lines in your report. |
 
 ## In-game problems

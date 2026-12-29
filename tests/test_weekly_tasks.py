@@ -190,10 +190,13 @@ class WeeklyTasksTest(unittest.TestCase):
         self.assertAlmostEqual(r['tasks'][0]['window_seconds'], 9.6)
         self.assertAlmostEqual(r['tasks'][0]['queue_window_seconds'], 5.76)
         self.assertEqual(report(folder, meta | dict(investment_timing=False), 4), r)
+        self.assertEqual(report(folder, meta | dict(allocator=v3.LEGACY_ALLOCATOR), 4), r)
+        invalid = v3.ALLOCATOR | {'MIMALLOC_ABANDONED_PAGE_DECOMMIT': '0'}
         with self.assertRaises(ValueError):
             report(folder, [])
         for bad in (dict(pid=14), dict(week_timing=False), dict(exit_code=1), dict(failure='failed'),
-                    dict(task_mode=0), dict(allocator={}), dict(files_verified={}), dict(profile='base'),
+                    dict(task_mode=0), dict(allocator={}), dict(allocator=invalid),
+                    dict(files_verified={}), dict(profile='base'),
                     dict(investment_timing=True), dict(investment_timing=1), dict(investment_timing=None),
                     dict(task_timing=True), dict(task_timing=1), dict(task_timing=None), dict(wave3='on')):
             with self.subTest(bad=bad), self.assertRaises(ValueError):

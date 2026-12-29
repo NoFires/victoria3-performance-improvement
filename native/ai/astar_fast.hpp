@@ -1,10 +1,12 @@
 #pragma once
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <vector>
 
 namespace v3::astar_fast {
@@ -42,9 +44,13 @@ inline bool node_worse(const Node40& a, const Node40& b) noexcept {
     return a.id > b.id;
 }
 
-inline void heap_push(std::vector<Node40>& h, const Node40& v) {
+[[nodiscard]] inline bool heap_push(std::vector<Node40>& h, const Node40& v) noexcept {
     size_t idx = h.size();
-    h.push_back(v);
+    try {
+        h.push_back(v);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
     while (idx > 0) {
         const size_t parent = (idx - 1) >> 1;
         if (!node_worse(h[parent], v)) break;
@@ -52,7 +58,43 @@ inline void heap_push(std::vector<Node40>& h, const Node40& v) {
         idx = parent;
     }
     h[idx] = v;
+    return true;
 }
+
+struct SearchScratch {
+    std::vector<Node40> heap;
+    std::vector<uint32_t> mark;
+    std::vector<int64_t> g_score;
+    std::vector<const unsigned char*> came_from;
+    uint32_t generation = 0;
+
+    bool begin(size_t count, const Node40& start) noexcept {
+        if (start.id < 0 || static_cast<size_t>(start.id) >= count) return false;
+        try {
+            if (mark.size() < count) {
+                mark.assign(count, 0u);
+                g_score.assign(count, 0);
+                came_from.assign(count, nullptr);
+                generation = 0;
+            }
+            heap.clear();
+            heap.reserve(1024);
+            heap.push_back(start);
+        } catch (const std::bad_alloc&) {
+            // Never let a partially grown mark table certify shorter score or edge arrays.
+            *this = {};
+            return false;
+        }
+        generation += 2u;
+        if (generation == 0u || generation >= 0xfffffffcu) {
+            std::fill(mark.begin(), mark.end(), 0u);
+            generation = 2u;
+        }
+        g_score[start.id] = 0;
+        came_from[start.id] = nullptr;
+        return true;
+    }
+};
 
 // Matches MSVC _Pop_heap_hole_by_index: sift-down picks right child on ties.
 inline Node40 heap_pop(std::vector<Node40>& h) noexcept {
@@ -268,6 +310,6 @@ using EpochQueryFn = uint64_t (*)() noexcept;
 void set_updateai_epoch_fn(EpochQueryFn fn) noexcept;
 void enable_epoch_pass_cache(bool enabled) noexcept;
 uint64_t current_updateai_epoch() noexcept;
-EpochStatePassCache& tls_epoch_pass_cache() noexcept;
+EpochStatePassCache* tls_epoch_pass_cache() noexcept;
 
 } // namespace v3::astar_fast

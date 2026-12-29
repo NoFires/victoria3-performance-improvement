@@ -1,0 +1,282 @@
+#include "stream_save.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+using namespace v3::stream_save;
+
+namespace {
+
+struct MockSeg {
+    std::vector<std::uint8_t> bytes;
+    Buffer buf{};
+    int freed = 0;
+};
+
+int g_total_freed = 0;
+int g_double_free = 0;
+
+void mock_release(Buffer** slot) noexcept {
+    if (!slot || !*slot) return;
+    auto* m = reinterpret_cast<MockSeg*>(reinterpret_cast<std::uint8_t*>(*slot) -
+                                         offsetof(MockSeg, buf));
+    if (m->freed != 0) ++g_double_free;
+    ++m->freed;
+    ++g_total_freed;
+    m->buf.data = 0;
+    m->buf.size = 0;
+    m->buf.capacity = 0;
+    // Poison storage to catch any use-after-free reads.
+    std::fill(m->bytes.begin(), m->bytes.end(), std::uint8_t(0xdd));
+    *slot = nullptr;
+}
+
+std::vector<std::uint8_t> make_bytes(std::mt19937& rng, std::size_t n) {
+    std::vector<std::uint8_t> v(n);
+    for (auto& b : v) b = static_cast<std::uint8_t>(rng() & 0xffu);
+    return v;
+}
+
+void build_fixture(std::mt19937& rng, std::size_t meta_n,
+                   const std::vector<std::size_t>& seg_sizes,
+                   std::vector<std::uint8_t>& meta,
+                   std::vector<MockSeg>& mocks,
+                   std::vector<VirtualSaveStream::Seg>& segs,
+                   std::vector<std::uint8_t>& expected) {
+    meta = make_bytes(rng, meta_n);
+    expected = meta;
+    mocks.clear();
+    mocks.resize(seg_sizes.size());
+    segs.clear();
+    segs.reserve(seg_sizes.size());
+    for (std::size_t i = 0; i < seg_sizes.size(); ++i) {
+        mocks[i].bytes = make_bytes(rng, seg_sizes[i]);
+        mocks[i].buf = Buffer{
+            reinterpret_cast<std::uintptr_t>(mocks[i].bytes.empty() ? nullptr : mocks[i].bytes.data()),
+            static_cast<std::int32_t>(seg_sizes[i]),
+            static_cast<std::int32_t>(seg_sizes[i]),
+            0x12345678u,
+        };
+        mocks[i].freed = 0;
+        segs.push_back(VirtualSaveStream::Seg{
+            &mocks[i].buf,
+            mocks[i].bytes.empty() ? nullptr : mocks[i].bytes.data(),
+            static_cast<std::uint32_t>(seg_sizes[i]),
+        });
+        expected.insert(expected.end(), mocks[i].bytes.begin(), mocks[i].bytes.end());
+    }
+}
+
+void test_store_sequential(std::mt19937& rng) {
+    std::vector<std::uint8_t> meta, expected;
+    std::vector<MockSeg> mocks;
+    std::vector<VirtualSaveStream::Seg> segs;
+    build_fixture(rng, 1411, {0, 1, 7, 32768, 0, 1048576, 512, 0, 100000, 0}, meta, mocks, segs, expected);
+    auto meta_copy = meta;
+    std::array<std::uint8_t, kRingCap> ring{};
+    g_total_freed = 0;
+    g_double_free = 0;
+
+    {
+        VirtualSaveStream s(meta.data(), static_cast<std::uint32_t>(meta.size()),
+                            segs.data(), static_cast<std::uint32_t>(segs.size()),
+                            ring.data(), &mock_release);
+        assert(static_cast<std::size_t>(s.get_size()) == expected.size());
+        assert(s.tell() == 0);
+        // Zero-length read is a no-op and preserves state.
+        assert(s.read(nullptr, 0));
+        assert(s.seek(0));
+
+        std::vector<std::uint8_t> got;
+        std::vector<std::uint8_t> chunk(0x100000);
+        std::size_t rem = expected.size();
+        while (rem > 0) {
+            const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::size_t>(rem, 0x100000));
+            assert(s.read(chunk.data(), n));
+            got.insert(got.end(), chunk.data(), chunk.data() + n);
+            rem -= n;
+        }
+        assert(got == expected);
+        assert(s.tell() == static_cast<std::int64_t>(expected.size()));
+        assert(s.get_size() == static_cast<std::int64_t>(expected.size()));
+        // Reading past EOF fails without advancing tell().
+        std::uint8_t one = 0;
+        assert(!s.read(&one, 1));
+        assert(s.tell() == static_cast<std::int64_t>(expected.size()));
+        assert(s.freed_count() == segs.size());
+        assert(s.unfreed_count() == 0);
+        assert(s.seek_fails() == 0);
+    }
+
+    assert(g_double_free == 0);
+    assert(g_total_freed == static_cast<int>(segs.size()));
+    assert(meta == meta_copy);  // meta prefix is never freed/poisoned.
+    for (const auto& m : mocks) assert(m.freed == 1);
+}
+
+void test_deflate_chunk_and_dict_seek(std::mt19937& rng) {
+    // Include segments <32 KiB, ==0, spanning 1 MiB boundaries, and >1 MiB.
+    const std::vector<std::size_t> sizes = {
+        0, 123, 32767, 1, 32768, 0, 500000, 600000, 10000, 1048576, 3333, 0, 1200000, 42, 0
+    };
+    std::vector<std::uint8_t> meta, expected;
+    std::vector<MockSeg> mocks;
+    std::vector<VirtualSaveStream::Seg> segs;
+    build_fixture(rng, 1400, sizes, meta, mocks, segs, expected);
+    auto meta_copy = meta;
+    std::array<std::uint8_t, kRingCap> ring{};
+    g_total_freed = 0;
+    g_double_free = 0;
+
+    {
+        VirtualSaveStream s(meta.data(), static_cast<std::uint32_t>(meta.size()),
+                            segs.data(), static_cast<std::uint32_t>(segs.size()),
+                            ring.data(), &mock_release);
+        const std::size_t total = expected.size();
+        std::vector<std::uint8_t> dict(kRingCap);
+        std::vector<std::uint8_t> chunk(0x100000);
+        std::size_t offset = 0;
+        std::size_t chunk_idx = 0;
+        bool saw_early_free = false;
+        while (offset < total) {
+            if (chunk_idx > 0) {
+                const std::int64_t pos = s.tell();
+                assert(pos == static_cast<std::int64_t>(offset));
+                assert(s.seek(pos - static_cast<std::int64_t>(kRingCap)));
+                assert(s.tell() == static_cast<std::int64_t>(offset - kRingCap));
+                assert(s.read(dict.data(), kRingCap));
+                assert(std::memcmp(dict.data(), expected.data() + offset - kRingCap, kRingCap) == 0);
+                assert(s.tell() == static_cast<std::int64_t>(offset));
+                if (s.freed_count() > 0 && offset < total) saw_early_free = true;
+            }
+            const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::size_t>(total - offset, 0x100000));
+            assert(s.read(chunk.data(), n));
+            assert(std::memcmp(chunk.data(), expected.data() + offset, n) == 0);
+            offset += n;
+            ++chunk_idx;
+        }
+        assert(saw_early_free);  // Segments were freed progressively mid-stream.
+        assert(s.freed_count() == segs.size());
+        assert(s.unfreed_count() == 0);
+        assert(s.seek_fails() == 0);
+    }
+
+    assert(g_double_free == 0);
+    assert(g_total_freed == static_cast<int>(segs.size()));
+    assert(meta == meta_copy);
+}
+
+void test_replay_spanning_forward_and_invalid_seeks(std::mt19937& rng) {
+    std::vector<std::uint8_t> meta, expected;
+    std::vector<MockSeg> mocks;
+    std::vector<VirtualSaveStream::Seg> segs;
+    build_fixture(rng, 20000, {30000, 10000, 50000}, meta, mocks, segs, expected);
+    std::array<std::uint8_t, kRingCap> ring{};
+    g_total_freed = 0;
+    g_double_free = 0;
+
+    {
+        VirtualSaveStream s(meta.data(), static_cast<std::uint32_t>(meta.size()),
+                            segs.data(), static_cast<std::uint32_t>(segs.size()),
+                            ring.data(), &mock_release);
+        std::vector<std::uint8_t> buf(40000);
+        assert(s.read(buf.data(), 40000));
+        assert(std::memcmp(buf.data(), expected.data(), 40000) == 0);
+
+        // Seek back 40000 > ring_filled (32768) must fail cleanly without moving tell().
+        assert(!s.seek(0));
+        assert(!s.seek(-1));
+        assert(!s.seek(static_cast<std::int64_t>(expected.size()) + 1));
+        assert(s.tell() == 40000);
+        assert(s.seek_fails() == 3);
+
+        // Seek back 10000 and read 25000 spanning replay + forward sequential bytes.
+        assert(s.seek(30000));
+        assert(s.tell() == 30000);
+        buf.assign(25000, 0);
+        assert(s.read(buf.data(), 25000));
+        assert(std::memcmp(buf.data(), expected.data() + 30000, 25000) == 0);
+        assert(s.tell() == 55000);
+
+        // Early stop: destructor must release all remaining unconsumed segments cleanly.
+        assert(s.unfreed_count() > 0);
+    }
+
+    assert(g_double_free == 0);
+    assert(g_total_freed == static_cast<int>(segs.size()));
+}
+
+void test_exact_1mib_boundary_and_validation(std::mt19937& rng) {
+    // Exact 1 MiB total -> zero backward seeks. 1 MiB + 1 -> one backward seek.
+    for (std::size_t extra : {std::size_t(0), std::size_t(1)}) {
+        std::vector<std::uint8_t> meta, expected;
+        std::vector<MockSeg> mocks;
+        std::vector<VirtualSaveStream::Seg> segs;
+        build_fixture(rng, 4096, {1048576 - 4096 + extra}, meta, mocks, segs, expected);
+        std::array<std::uint8_t, kRingCap> ring{};
+        g_total_freed = 0;
+        g_double_free = 0;
+        VirtualSaveStream s(meta.data(), static_cast<std::uint32_t>(meta.size()),
+                            segs.data(), static_cast<std::uint32_t>(segs.size()),
+                            ring.data(), &mock_release);
+        std::vector<std::uint8_t> chunk(0x100000), dict(kRingCap);
+        assert(s.read(chunk.data(), 0x100000));
+        assert(std::memcmp(chunk.data(), expected.data(), 0x100000) == 0);
+        if (extra == 1) {
+            assert(s.freed_count() == 0);
+            assert(s.seek(0x100000 - static_cast<std::int64_t>(kRingCap)));
+            assert(s.read(dict.data(), kRingCap));
+            assert(std::memcmp(dict.data(), expected.data() + 0x100000 - kRingCap, kRingCap) == 0);
+            assert(s.read(chunk.data(), 1));
+            assert(chunk[0] == expected[0x100000]);
+        }
+        assert(s.freed_count() == 1);
+        assert(g_double_free == 0 && g_total_freed == 1);
+    }
+
+    // Pure validation helpers: overlap, duplicates, and owner/size invariants.
+    Buffer meta{0x1000, 100, 50, 77};
+    assert(validate_buffer_shape(meta, 77, true));
+    assert(!validate_buffer_shape(meta, 88, true));
+    assert(!validate_buffer_shape(Buffer{0x1000, 40, 50, 77}, 77, true));
+    assert(validate_buffer_shape(Buffer{0, 0, 0, 77}, 77, false));
+    assert(!validate_buffer_shape(Buffer{0, 0, 0, 77}, 77, true));
+    assert(!validate_buffer_shape(Buffer{UINTPTR_MAX - 8, 16, 16, 77}, 77, false));
+    assert(ranges_overlap(100, 50, 149, 10));
+    assert(!ranges_overlap(100, 50, 150, 10));
+    assert(!ranges_overlap(100, 0, 100, 10));
+
+    Buffer b1{0x2000, 64, 64, 77};
+    Buffer b2{0x3000, 64, 64, 77};
+    Buffer b_ov{0x1020, 64, 64, 77};
+    VirtualSaveStream::Seg ok_segs[2] = {
+        {&b1, reinterpret_cast<const std::uint8_t*>(b1.data), 64},
+        {&b2, reinterpret_cast<const std::uint8_t*>(b2.data), 64},
+    };
+    std::uintptr_t scratch[2]{};
+    assert(validate_unique_and_disjoint(meta, ok_segs, 2, scratch));
+    VirtualSaveStream::Seg dup_segs[2] = {ok_segs[0], ok_segs[0]};
+    assert(!validate_unique_and_disjoint(meta, dup_segs, 2, scratch));
+    VirtualSaveStream::Seg ov_segs[2] = {
+        ok_segs[0], {&b_ov, reinterpret_cast<const std::uint8_t*>(b_ov.data), 64}
+    };
+    assert(!validate_unique_and_disjoint(meta, ov_segs, 2, scratch));
+}
+
+}  // namespace
+
+int main() {
+    std::mt19937 rng(0x11535641u);
+    test_store_sequential(rng);
+    test_deflate_chunk_and_dict_seek(rng);
+    test_replay_spanning_forward_and_invalid_seeks(rng);
+    test_exact_1mib_boundary_and_validation(rng);
+    std::puts("stream_save_test: store, deflate 32K dict seek, replay span, boundary, leak/dup/overlap OK");
+    return 0;
+}

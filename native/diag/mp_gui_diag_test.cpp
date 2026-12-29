@@ -244,6 +244,28 @@ void test_oos_write_contention() {
 }
 
 #ifdef V3_PROFILE
+void test_oos_category_bounds() {
+    constexpr int cap = kOosMismatchCap;
+    std::uint32_t local[256]{}, remote[256]{};
+    std::fill_n(remote, 256, 1u);
+    const char* names[] = {"RANDOM_COUNT"};
+    DiagState st{};
+    st.init(1000, 1000, v3::feature::mp_resync_guard);
+    char buf[8192]{};
+    for (const int count : {9, 16, 17, 24, cap, cap + 1}) {
+        assert(st.record_oos_check(0, 3324, local, count, remote, count, names, 1, 2000, 1000));
+        st.format_summary(buf, sizeof(buf), false, 2000, 1000, {});
+        assert(std::strstr(buf, (" mis=" + std::to_string(count) + " ").c_str()));
+        std::string expected = "oos_diff: [0:RANDOM_COUNT]";
+        for (int i = 1; i < std::min(count, cap); ++i)
+            expected += " [" + std::to_string(i) + ":cat_" + std::to_string(i) + "]";
+        assert(std::strstr(buf, (expected + "\n").c_str()));
+    }
+    assert(st.record_oos_check(0, 3325, local, 24, remote, 23, names, 1, 2000, 1000));
+    st.format_summary(buf, sizeof(buf), false, 2000, 1000, {});
+    assert(std::strstr(buf, "oos=1/") && !std::strstr(buf, "oos_diff:"));
+}
+
 void test_network_peak_retention() {
     DiagState st{};
     st.init(1000, 1000, v3::feature::player | v3::feature::mp_resync_guard);
@@ -847,6 +869,7 @@ int main() {
     test_oos_auditor_fix3_guard();
     test_oos_write_contention();
 #ifdef V3_PROFILE
+    test_oos_category_bounds();
     test_network_peak_retention();
     test_week_commands();
     test_week_task_cpu();

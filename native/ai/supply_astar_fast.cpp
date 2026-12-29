@@ -2,11 +2,11 @@
 #define NOMINMAX
 #include <windows.h>
 #include <MinHook.h>
-#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
-#include <vector>
+#include <new>
+#include <type_traits>
 #include "astar_fast.hpp"
 #include "mp_unlock.hpp"
 #include "supply_astar_fast.hpp"
@@ -72,24 +72,27 @@ thread_local std::uint64_t tl_session = 1;
 thread_local bool tl_in_cbe060 = false;
 thread_local bool tl_in_cc14c0 = false;
 
-thread_local StatePassCache tl_local_pass_cache{};
-thread_local std::vector<Node40> tl_heap{};
-thread_local std::vector<std::uint32_t> tl_mark{};
-thread_local std::vector<std::int64_t> tl_g_score{};
-thread_local std::vector<const unsigned char*> tl_came_from{};
-thread_local std::uint32_t tl_search_gen = 0;
+template <typename T, bool InitReset = false>
+__attribute__((noinline)) T* alloc_tls_once() noexcept {
+    struct Holder {
+        T* p = nullptr;
+        ~Holder() noexcept { delete p; }
+    };
+    thread_local Holder h{};
+    if (!h.p) {
+        h.p = new (std::nothrow) T();
+        if constexpr (InitReset) {
+            if (h.p) h.p->reset();
+        }
+    }
+    return h.p;
+}
 
-struct SupplyRouteCacheHolder {
-    SupplyRouteCache* ptr = nullptr;
-    SupplyRouteCache& get() {
-        if (!ptr) ptr = new SupplyRouteCache();
-        return *ptr;
-    }
-    ~SupplyRouteCacheHolder() {
-        delete ptr;
-    }
-};
-thread_local SupplyRouteCacheHolder tl_route_cache{};
+thread_local StatePassCache* tl_local_pass_cache = nullptr;
+static_assert(std::is_trivially_destructible_v<decltype(tl_local_pass_cache)>);
+thread_local v3::astar_fast::SearchScratch tl_search{};
+
+thread_local SupplyRouteCache* tl_route_cache = nullptr;
 
 std::uint64_t active_updateai_epoch() noexcept {
     if (tl_updateai_depth == 0u || !image || tl_session != session_reset::generation()) {
@@ -144,9 +147,12 @@ struct EmaSnapSlot {
     std::int32_t action_id = -1;
     std::uint32_t owner_id = 0;
 };
-thread_local EmaSnapSlot tl_ema_snap[v3::mp_unlock::UpdateAiEmaTracker::kWorkerSnapCap]{};
-thread_local v3::mp_unlock::UpdateAiEmaTracker::ActionSample
-    tl_ema_samples[v3::mp_unlock::UpdateAiEmaTracker::kWorkerSnapCap]{};
+struct EmaTlsBuffers {
+    EmaSnapSlot snap[v3::mp_unlock::UpdateAiEmaTracker::kWorkerSnapCap]{};
+    v3::mp_unlock::UpdateAiEmaTracker::ActionSample
+        samples[v3::mp_unlock::UpdateAiEmaTracker::kWorkerSnapCap]{};
+};
+thread_local EmaTlsBuffers* tl_ema_bufs = nullptr;
 thread_local std::uint64_t tl_qpf = 0ULL;
 #endif
 
@@ -168,8 +174,8 @@ void WINAPI on_165c4c0(void* rcx, void* rdx) {
 }
 
 void WINAPI on_16e1e40(void* rcx, void* rdx, void* r8, void* r9) {
-    if (tl_updateai_depth == 0 && session_reset::changed(tl_session) && tl_route_cache.ptr) {
-        tl_route_cache.ptr->reset_session();
+    if (tl_updateai_depth == 0 && session_reset::changed(tl_session) && tl_route_cache) {
+        tl_route_cache->reset_session();
     }
 #ifdef V3_PROFILE
     const bool capture = tl_updateai_depth == 0u && v3::mp_unlock::probe_enabled();
@@ -178,6 +184,7 @@ void WINAPI on_16e1e40(void* rcx, void* rdx, void* r8, void* r9) {
     std::int32_t count = 0;
     std::size_t snap_n = 0;
     std::uint64_t gen_before = 0ULL;
+    EmaTlsBuffers* ema_bufs = nullptr;
     bool snap_valid = false;
     if (capture) {
         gen_before = session_reset::generation();
@@ -192,31 +199,34 @@ void WINAPI on_16e1e40(void* rcx, void* rdx, void* r8, void* r9) {
                     // Valid empty UpdateAI tick (0 targets); do not count as invalid.
                     snap_valid = true;
                 } else if (targets && count > 0 && start >= 0 && end > start && end <= count) {
-                    const std::size_t span = static_cast<std::size_t>(end - start);
-                    if (span > v3::mp_unlock::UpdateAiEmaTracker::kWorkerSnapCap) {
-                        v3::mp_unlock::ema_tracker().record_overflow();
-                        snap_n = v3::mp_unlock::UpdateAiEmaTracker::kWorkerSnapCap;
-                    } else {
-                        snap_n = span;
-                    }
-                    for (std::size_t i = 0; i < snap_n; ++i) {
-                        const std::int32_t idx = start + static_cast<std::int32_t>(i);
-                        const unsigned char* target = targets[idx];
-                        EmaSnapSlot& s = tl_ema_snap[i];
-                        s.target = target;
-                        s.slot_idx = idx;
-                        if (target) {
-                            s.before_ema = load_u<std::int32_t>(target + 0x08);
-                            s.action_id = load_u<std::int32_t>(target + 0x0c);
-                            const auto* owner = load_u<const unsigned char*>(target + 0x10);
-                            s.owner_id = owner ? load_u<std::uint32_t>(owner + 0x50) : 0u;
+                    ema_bufs = tl_ema_bufs ? tl_ema_bufs : (tl_ema_bufs = alloc_tls_once<EmaTlsBuffers>());
+                    if (ema_bufs) {
+                        const std::size_t span = static_cast<std::size_t>(end - start);
+                        if (span > v3::mp_unlock::UpdateAiEmaTracker::kWorkerSnapCap) {
+                            v3::mp_unlock::ema_tracker().record_overflow();
+                            snap_n = v3::mp_unlock::UpdateAiEmaTracker::kWorkerSnapCap;
                         } else {
-                            s.before_ema = 0;
-                            s.action_id = -1;
-                            s.owner_id = 0u;
+                            snap_n = span;
                         }
+                        for (std::size_t i = 0; i < snap_n; ++i) {
+                            const std::int32_t idx = start + static_cast<std::int32_t>(i);
+                            const unsigned char* target = targets[idx];
+                            EmaSnapSlot& s = ema_bufs->snap[i];
+                            s.target = target;
+                            s.slot_idx = idx;
+                            if (target) {
+                                s.before_ema = load_u<std::int32_t>(target + 0x08);
+                                s.action_id = load_u<std::int32_t>(target + 0x0c);
+                                const auto* owner = load_u<const unsigned char*>(target + 0x10);
+                                s.owner_id = owner ? load_u<std::uint32_t>(owner + 0x50) : 0u;
+                            } else {
+                                s.before_ema = 0;
+                                s.action_id = -1;
+                                s.owner_id = 0u;
+                            }
+                        }
+                        snap_valid = true;
                     }
-                    snap_valid = true;
                 }
             }
         }
@@ -240,21 +250,21 @@ void WINAPI on_16e1e40(void* rcx, void* rdx, void* r8, void* r9) {
     if (capture) {
         const auto worker_us = ai_elapsed_us(wt0, wt1, tl_qpf, gen_before, session_reset::generation());
         auto& tr = v3::mp_unlock::ema_tracker();
-        if (!snap_valid || worker_us < 0 ||
+        if (!snap_valid || (snap_n > 0 && !ema_bufs) || worker_us < 0 ||
             load_u<const unsigned char*>(static_cast<const unsigned char*>(rcx) + 8) != obj ||
             load_u<const unsigned char* const*>(obj + 0x10) != targets ||
             load_u<std::int32_t>(obj + 0x1c) != count) return tr.record_invalid();
         std::size_t emit_n = 0;
         for (std::size_t i = 0; i < snap_n; ++i) {
-            const EmaSnapSlot& s = tl_ema_snap[i];
+            const EmaSnapSlot& s = ema_bufs->snap[i];
             if (!s.target || targets[s.slot_idx] != s.target) continue;
             const std::int32_t after_ema = load_u<std::int32_t>(s.target + 0x08);
-            tl_ema_samples[emit_n++] = v3::mp_unlock::UpdateAiEmaTracker::ActionSample{
+            ema_bufs->samples[emit_n++] = v3::mp_unlock::UpdateAiEmaTracker::ActionSample{
                 s.action_id, s.owner_id,
                 v3::mp_unlock::invert_updateai_ema_us(s.before_ema, after_ema)};
         }
         if (session_reset::generation() != gen_before) return tr.record_invalid();
-        tr.record_worker_batch(worker_us, tl_ema_samples, emit_n);
+        tr.record_worker_batch(worker_us, ema_bufs ? ema_bufs->samples : nullptr, emit_n);
     }
 #endif
 }
@@ -279,11 +289,8 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
 
     thread_local std::uint64_t seen = 1;
     if (session_reset::changed(seen)) {
-        tl_local_pass_cache.reset();
-        tl_heap.clear();
-        tl_mark.clear();
-        tl_g_score.clear();
-        tl_came_from.clear();
+        if (tl_local_pass_cache) tl_local_pass_cache->reset();
+        tl_search = {};
     }
     const std::uint8_t is_sea_raw = load_u<std::uint8_t>(self + 0x2c);
     if (is_sea_raw > 1u) {
@@ -460,21 +467,6 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
     const bool sea_valid = (sea_country == land_country) ? land_valid : call_is_valid(sea_country);
     const bool same_country = (sea_country == land_country);
 
-    // 3. O(1) generation-stamped scratch arrays (replaces 0xcbea40 alloc + memset).
-    if (tl_mark.size() < static_cast<std::size_t>(node_count)) {
-        tl_mark.assign(static_cast<std::size_t>(node_count), 0u);
-        tl_g_score.resize(static_cast<std::size_t>(node_count));
-        tl_came_from.resize(static_cast<std::size_t>(node_count));
-        tl_search_gen = 0u;
-    }
-    tl_search_gen += 2u;
-    if (tl_search_gen == 0u || tl_search_gen >= 0xfffffffcu) {
-        std::fill(tl_mark.begin(), tl_mark.end(), 0u);
-        tl_search_gen = 2u;
-    }
-    const std::uint32_t open_mark = tl_search_gen;
-    const std::uint32_t closed_mark = tl_search_gen + 1u;
-
     const std::int64_t max_cost = load_u<std::int64_t>(self + 0x30);
     const bool wrap = load_u<std::uint8_t>(self_8 + 0x10) != 0u;
     const std::int32_t half_w = load_u<std::int32_t>(self + 0x20);
@@ -490,14 +482,19 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
 
     const std::uint64_t ai_epoch = active_updateai_epoch();
     EpochStatePassCache* ep_cache =
-        (ai_epoch != 0ULL) ? &v3::astar_fast::tls_epoch_pass_cache() : nullptr;
-    if (!ep_cache) tl_local_pass_cache.reset();
+        (ai_epoch != 0ULL) ? v3::astar_fast::tls_epoch_pass_cache() : nullptr;
+    StatePassCache* local_cache = nullptr;
+    if (!ep_cache) {
+        if (!tl_local_pass_cache) {
+            tl_local_pass_cache = alloc_tls_once<StatePassCache, true>();
+        } else {
+            tl_local_pass_cache->reset();
+        }
+        local_cache = tl_local_pass_cache;
+    }
 #ifdef V3_PROFILE
     SearchPassProbe probe{ai_epoch, land_country, sea_country, stat_pass_reuses, role};
 #endif
-
-    if (tl_heap.capacity() < 1024) tl_heap.reserve(1024);
-    tl_heap.clear();
 
     const auto prov_state_id = [&](std::uint16_t prov_id) noexcept -> std::uint32_t {
         const unsigned char* prov = (static_cast<std::int32_t>(prov_id) < prov_count)
@@ -516,7 +513,7 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
             if (ep_cache->lookup(ai_epoch, land_country, sea_country, state_id, sea_key, cached))
                 return cached;
 #endif
-        } else if (tl_local_pass_cache.lookup(state_id, sea_key, cached)) {
+        } else if (local_cache && local_cache->lookup(state_id, sea_key, cached)) {
             return cached;
         }
         const void* st = native_state_get(&state_id);
@@ -524,8 +521,8 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
             native_state_pass(cache_map, war_mgr, sea_edge ? sea_country : land_country, st);
         if (ep_cache) {
             ep_cache->insert(ai_epoch, land_country, sea_country, state_id, sea_key, res);
-        } else {
-            tl_local_pass_cache.insert(state_id, sea_key, res);
+        } else if (local_cache) {
+            local_cache->insert(state_id, sea_key, res);
         }
         return res;
     };
@@ -549,29 +546,34 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
         return true;
     };
 
-    // 4. Single-graph A* search (exact 0x0cbe4a0 semantics).
-    tl_g_score[start_id] = 0;
-    tl_came_from[start_id] = nullptr;
+    // 3. O(1) generation-stamped scratch arrays (replaces 0xcbea40 alloc + memset).
     const std::int64_t h0 = heuristic_exact(load_u<std::int64_t>(start_meta + 0x10),
                                             load_u<std::int64_t>(start_meta + 0x18),
                                             goal_x, goal_y, wrap,
                                             half_w_scaled, neg_half_w_scaled, full_w_scaled);
-    heap_push(tl_heap, Node40{start_id, 0, start_node, 0, h0, 0, {}});
+    if (!tl_search.begin(node_count, Node40{start_id, 0, start_node, 0, h0, 0, {}})) {
+        stat_fb_cbe060.fetch_add(1, std::memory_order_relaxed);
+        return orig_cbe060(self, query);
+    }
+    const std::uint32_t open_mark = tl_search.generation;
+    const std::uint32_t closed_mark = open_mark + 1u;
+    const auto initial_visited = load_u<std::int32_t>(self + 0x28);
 
+    // 4. Single-graph A* search (exact 0x0cbe4a0 semantics).
     bool found = false;
-    while (!tl_heap.empty()) {
-        const Node40 cur = heap_pop(tl_heap);
+    while (!tl_search.heap.empty()) {
+        const Node40 cur = heap_pop(tl_search.heap);
         if (cur.g > max_cost) {
             stat_fast_cbe060.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        if (tl_mark[cur.id] == closed_mark) continue;
+        if (tl_search.mark[cur.id] == closed_mark) continue;
         if (cur.node == goal_node) {
             found = true;
             break;
         }
 
-        tl_mark[cur.id] = closed_mark;
+        tl_search.mark[cur.id] = closed_mark;
         store_u<std::int32_t>(self + 0x28, load_u<std::int32_t>(self + 0x28) + 1);
 
         const auto* const* edges = load_u<const unsigned char* const*>(cur.node + 0x18);
@@ -590,21 +592,26 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
             }
             const std::int32_t nbr_id = load_u<std::int32_t>(nbr);
             if (nbr_id < 0 || nbr_id >= node_count) continue;
-            if (tl_mark[nbr_id] == closed_mark) continue;
+            if (tl_search.mark[nbr_id] == closed_mark) continue;
 
             const std::int64_t new_g = cur.g + load_u<std::int64_t>(edge + 0x20);
-            if (tl_mark[nbr_id] == open_mark && tl_g_score[nbr_id] <= new_g) continue;
+            if (tl_search.mark[nbr_id] == open_mark && tl_search.g_score[nbr_id] <= new_g) continue;
             if (!can_pass_fast(edge, nbr, edge_type)) continue;
 
-            tl_mark[nbr_id] = open_mark;
-            tl_g_score[nbr_id] = new_g;
-            tl_came_from[nbr_id] = edge;
+            tl_search.mark[nbr_id] = open_mark;
+            tl_search.g_score[nbr_id] = new_g;
+            tl_search.came_from[nbr_id] = edge;
             const auto* nbr_meta = load_u<const unsigned char*>(nbr + 8);
             const std::int64_t h = heuristic_exact(load_u<std::int64_t>(nbr_meta + 0x10),
                                                    load_u<std::int64_t>(nbr_meta + 0x18),
                                                    goal_x, goal_y, wrap,
                                                    half_w_scaled, neg_half_w_scaled, full_w_scaled);
-            heap_push(tl_heap, Node40{nbr_id, 0, nbr, new_g, new_g + h, 0, {}});
+            if (!heap_push(tl_search.heap, Node40{nbr_id, 0, nbr, new_g, new_g + h, 0, {}})) {
+                store_u(self + 0x28, initial_visited);
+                tl_search = {};
+                stat_fb_cbe060.fetch_add(1, std::memory_order_relaxed);
+                return orig_cbe060(self, query);
+            }
         }
     }
 
@@ -623,7 +630,7 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
     const unsigned char* walk = goal_node;
     while (walk != start_node) {
         const std::int32_t wid = load_u<std::int32_t>(walk);
-        const unsigned char* e = tl_came_from[wid];
+        const unsigned char* e = tl_search.came_from[wid];
         if (!e) break;
         const unsigned char* prev = edge_other(e, walk);
         if (!prev) break;
@@ -660,7 +667,9 @@ bool WINAPI on_cc14c0(const unsigned char* country, const unsigned char* from,
     } guard;
 
     const SupplyRouteKey key = SupplyRouteKey::make(country, from, to);
-    SupplyRouteCache& cache = tl_route_cache.get();
+    if (!tl_route_cache) tl_route_cache = alloc_tls_once<SupplyRouteCache>();
+    if (!tl_route_cache) return orig_cc14c0(country, from, to, out);
+    SupplyRouteCache& cache = *tl_route_cache;
     cache.begin_epoch(epoch);
 
     if (const SupplyRouteCache::Slot* hit = cache.lookup(epoch, key)) {

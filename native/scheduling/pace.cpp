@@ -11,6 +11,7 @@
 #include "pace.hpp"
 #include "session_reset.hpp"
 #include "../diag/mp_gui_diag.hpp"
+#include "../memory/low_mem_gfx.hpp"
 
 #ifdef V3_PROFILE
 #include "../profiling/wall_profile.hpp"
@@ -456,6 +457,7 @@ void WINAPI on_graphics(unsigned char* p) {
         mp_force_render_next = false;
     }
     if (session_reset::generation() != session) return discard_frame();
+    v3::low_mem_gfx::maybe_trim_on_render_thread(in_game && !sim_running, GetTickCount64(), session);
     v3::mp_gui_diag::on_graphics_sample(done, hz, in_game, sim_running, speed, mp_role,
                                         tick_date, recent_input, active, warmup_done, last_gfx_ticks,
                                         raw_flags);
