@@ -93,21 +93,22 @@ inline void WINAPI hook_setup(void* self, std::uint32_t* desc) {
     }
 }
 
-inline bool prepare(unsigned char* base, bool enabled) noexcept {
+inline bool install(unsigned char* base, bool enabled) noexcept {
     g_enabled.store(false, std::memory_order_release);
 #ifdef V3_PROFILE
     g_serialized.store(0, std::memory_order_relaxed);
 #endif
     if (!enabled || !env_enabled()) return true;
-    // A missing determinism fix must fail the batch before any hooks are enabled.
     if (!base || std::memcmp(base + kInfraTaskSetupRva, kInfraTaskSetupSig, 24) != 0) return false;
+    auto* target = base + kInfraTaskSetupRva;
     void* original = nullptr;
-    if (MH_CreateHook(base + kInfraTaskSetupRva,
-                      reinterpret_cast<void*>(hook_setup), &original) != MH_OK || !original) {
-        return false;
-    }
+    if (MH_CreateHook(target, reinterpret_cast<void*>(hook_setup), &original) != MH_OK) return false;
     orig_setup = reinterpret_cast<SetupFn>(original);
     g_image = base;
+    if (!orig_setup || MH_EnableHook(target) != MH_OK) {
+        MH_RemoveHook(target);
+        return false;
+    }
     g_enabled.store(true, std::memory_order_release);
     return true;
 }

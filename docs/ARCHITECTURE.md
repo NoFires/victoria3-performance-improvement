@@ -209,7 +209,7 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 ### 2.4 核心实现踩坑与工程约束（v0.5.0 沉淀）
 
 - **MinGW UCRT64 `thread_local` 会生成 `__emutls_get_address`**：在数百万次调用的热路径（`goods_price_fast`、`oos_checksum_fast`、`state_trades_p1`）上禁用 `thread_local` 计数器与未批处理的原子 `fetch_add`；须通过 `-S` 汇编核验 `emutls=0` 与 `lock=0`（叶函数另需核验无 `push`/`sub rsp`/`call`）。
-- **原版 `1.15.3` 基础设施任务的并发竞态。** `CTickTask_UpdateStateInfrastructure`（`0xdde080`）按 `workers + 1` 分块会在异构双机上改变邻州更新顺序，叠加非幂等的 `travel_connection`（`idx=18`）增量与 `[world+0x4958]` 无锁写，诱发 `4:Counters` 失步。联机须在任务入口切换至串行标志值 `2`（`infra_sync_fix`），仅在汇合后排序为时已晚。要求启用此修复时，入口签名或原函数指针无效会触发整批任务挂钩回滚。日志出现 `prepare_infra_sync_fix` 时，不能把该端当作已启用同步修复。
+- **原版 `1.15.3` 基础设施任务的并发竞态。** `CTickTask_UpdateStateInfrastructure`（`0xdde080`）按 `workers + 1` 分块会在异构双机上改变邻州更新顺序，叠加非幂等的 `travel_connection`（`idx=18`）增量与 `[world+0x4958]` 无锁写，诱发 `4:Counters` 失步。联机须在任务入口切换至串行标志值 `2`（`infra_sync_fix`），仅在汇合后排序为时已晚。核心挂钩启用成功后，再校验并单独启用此项。入口签名不匹配或创建失败时跳过，缺少原函数指针或启用失败时仅移除刚创建的挂钩。日志出现 `infra_sync_fix_skipped` 表示该端仍走原版基础设施更新，其他优化继续运行。
 - **诊断构建摘要**：`-DV3_PROFILE` 构建额外输出 `[diag_oos_fast]`、`[diag_infra_fix]`、`[state_trades_p1]`、`[diag_wave3]`、`[diag_invest_eval]`、`[multicore_boost]`、`[low_mem_gfx]` 与 `[stream_save]`。Release 默认剥离热路径遥测。
 
 ---

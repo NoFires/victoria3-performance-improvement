@@ -45,6 +45,7 @@
 | `armed_token_invalid_or_expired` | 关闭启动器，重新运行 `Play.exe` 并在 15 分钟内进入游戏。 |
 | `write_armed_token_failed` 或 `steam_uri_launch_failed` | 检查补丁目录是否可写、Steam 是否正在运行。若弹窗提供直启选项，可选择直接进入游戏。 |
 | `armed_token_cleanup_failed` | 启动失败后可能仍有有效凭证。退出启动器，从凭证生成时起等待超过 15 分钟后再测试停用。 |
+| `infra_sync_fix_skipped` | 本次启动仅跳过联机基础设施同步修复。其他优化继续生效。联机各端请核对新版 `V3TaskQueue.dll` 的 SHA-256 和同次启动的日志。若有一端跳过，此类 `4:Counters` 失步仍可能出现。 |
 | `prepare_*`、`mh_*` 或 `v3start_tasks_failed` | 查看同次启动中最早的失败记录，核对游戏版本和其他 DLL 插件。反馈时附上失败模块及其前后的日志。 |
 
 ## 游戏内问题

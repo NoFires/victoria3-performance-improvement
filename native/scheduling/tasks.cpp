@@ -431,11 +431,6 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         MH_Uninitialize();
         return FALSE;
     }
-    if (!v3::infra_sync_fix::prepare(image, true)) {
-        log_task_fail("prepare_infra_sync_fix", mode);
-        MH_Uninitialize();
-        return FALSE;
-    }
 #ifdef V3_PROFILE
     const bool exec_hooked =
         (mode & feature::timing) != 0 || (mode & feature::wall_profile) != 0 ||
@@ -475,6 +470,9 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         log_task_fail("mh_enable_failed", mode, static_cast<int>(enable_st), error, rollback, retry);
         return FALSE;
     }
+    // Install separately so an incompatible infrastructure hook cannot disable the core batch.
+    if (!v3::infra_sync_fix::install(image, true))
+        log_task_fail("infra_sync_fix_skipped", mode);
     active_extensions.store(extensions, std::memory_order_release);
     v3::migration::activate_lookup();
     if (mode & feature::pool) pool_active.store(true, std::memory_order_release);

@@ -10,7 +10,7 @@ For Steam Victoria 3 1.15.3 on Windows x64. **Low-memory mode turns on automatic
 
 - On systems with up to 17 GiB of RAM, the patch temporarily enables a 2048 MiB texture streaming cache if streaming was off. It asks DX11 to release unused resources when available commit drops to 2 GiB. Low-memory mode sizes uncompressed single-player save buffers to fit the data. Compressed single-player saves release segments as compression consumes them on all systems.
 - Single-player investment evaluation skips ineligible branches and combines goods pricing calculations while preserving the order of random draws. The scheduler favors performance cores, splits state trade tasks into smaller batches and starts longer AI updates first.
-- Each worker uses a smaller supply route cache. If pathfinding cannot allocate its temporary arrays, it discards the partial state and falls back to the original routine. If the multiplayer infrastructure fix fails its signature check, the entire batch of hooks stays disabled.
+- Each worker uses a smaller supply route cache. If pathfinding cannot allocate its temporary arrays, it discards the partial state and falls back to the original routine. The updated v0.5.1 package runs state infrastructure updates serially on both host and client to avoid concurrent writes behind one cause of `4:Counters` desyncs. Single-player keeps parallel updates. If this fix cannot be installed, the patch logs `infra_sync_fix_skipped` and keeps other optimizations running. Download the refreshed package and check that all players use the same SHA-256 manifest.
 
 ### Verified
 
