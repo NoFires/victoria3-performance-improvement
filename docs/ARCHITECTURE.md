@@ -257,7 +257,7 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 
 ## 4. 离线单元测试矩阵
 
-每次 `./build.ps1` 构建自动编译并运行全部 C++ 单元测试（Release **47 项**，`-TaskTiming` **53 项**，均含 `auto_resync_test`、`infra_sync_fix_test`、`oos_checksum_fast_test`、`invest_priority_fast_test` 和用诊断选项编译的 `cnpm_pool_test`）。Python 离线测试通过 `python -B -m unittest discover -s tests -t . -p "test_*.py"` 独立运行（无需启动游戏）。保留 `-t .`，让测试发现过程通过 `tests/__init__.py` 把 `scripts/` 加入模块搜索路径。
+每次 `./build.ps1` 构建自动编译并运行全部 C++ 单元测试（Release **48 项**，`-TaskTiming` **57 项**，均含 `auto_resync_test`、`infra_sync_fix_test`、`oos_checksum_fast_test`、`invest_priority_fast_test` 和用诊断选项编译的 `cnpm_pool_test`）。Python 离线测试通过 `python -B -m unittest discover -s tests -t . -p "test_*.py"` 独立运行（无需启动游戏）。保留 `-t .`，让测试发现过程通过 `tests/__init__.py` 把 `scripts/` 加入模块搜索路径。
 
 | 类别 | 测试目标（`build.ps1` / `unittest`） | 数量 | 覆盖重点 |
 |---|---|---:|---|
@@ -266,12 +266,12 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 | 地图与 GUI | `diorama_opt_test`, `marker_diff_test`, `military_cache_test`, `gui_update_fast_test` | 4 | 近景 0 帧恢复、标记差量、2048 槽 TLS 军事缓存失效、单机 4-tick 与联机墙钟 UI 控件树跳帧及 `0x4bc` 邮戳保护 |
 | AI 与寻路 | `ai_fast_test`, `action_batch_test`, `astar_fast_test`, `supply_astar_fast_test`, `ship_queue_batch_fast_test` | 5 | 造船刷新作用域、跨代失效、重复编号和预算边界、定点 `isqrt` 逐位边界、A* 开放集与回退、补给双生 A* 与 `UpdateAI` 作用域缓存 |
 | 人口与迁移 | `pop_fast_test`, `employment_commit_fast_test`, `pop_set_fast_test`, `cnpm_fast_test`, `cnpm_pool_test`, `growth_test`, `migration_test`, `migration_commit_test`, `population_test`, `pop_test` | 10 | 人口资质与 SSE2 就业提交、IG/运动 `O(1)` 尾交换影子表、CNPM 按需扩容、批内窃取、迟到助手与确定性归并、迁移查找与提交缓存、离线人口模型核验 |
-| 经济与市场 | `state_trades_fast_test`, `employment_candidates_test`, `market_delta_fast_test`, `goods_price_fast_test`, `queue_eval_fast_test`, `invest_priority_fast_test`, `invest_eval_fast_test` | 7 | 投资剪枝与商品估价、贸易按代失效 TLS 缓存与 `0xda4650` P1 原地快照恢复、就业候选分桶、市场定点数溢出与裁剪、`goods_price_fast` 映射操作、Robin-Hood 多投资方键隔离与 `QevDiagSnapshot` 契约、Wave 3 `0x166b2d0` 准入/重入/PRNG 分离与影子并行核对 |
+| 经济与市场 | `state_trades_fast_test`, `employment_candidates_test`, `market_delta_fast_test`, `goods_price_fast_test`, `queue_eval_fast_test`, `invest_priority_fast_test`, `invest_eval_fast_test`, `eval_goods_test` | 8 | 估价商品表所有权与内联存储、投资剪枝与商品估价、贸易按代失效 TLS 缓存与 `0xda4650` P1 原地快照恢复、就业候选分桶、市场定点数溢出与裁剪、`goods_price_fast` 映射操作、Robin-Hood 多投资方键隔离与 `QevDiagSnapshot` 契约、Wave 3 `0x166b2d0` 准入/重入/PRNG 分离与影子并行核对 |
 | 内存与存档 | `task_pool_test`, `save_capacity_test`, `oos_checksum_fast_test`, `low_mem_gfx_test`, `stream_save_test` | 5 | 纹理配置还原、Trim 触发条件与存档流回读、任务对象池并发安全、存档缓冲预留策略、Fletcher-16 `0xffff` 分块折叠与无锁 token 读取 |
 | 会话重置 | `session_reset_test` | 1 | 入口签名拒绝、部分失败回滚、跨线程换代和异常展开 |
 | 进房与编队 | `combat_join_test`, `region_order_test` | 2 | 战斗单位修正的定点计算、区域成员与排序 |
 | 房主重建（仅 Release） | `join_rebuild_test` | +1 | 房主重建的签名校验、部分失败回滚与异常清理 |
-| 探针与热加入（仅 `-TaskTiming`） | `predictions_test`, `schedule_trace_test`, `dependency_join_test`, `join_deflate_test`, `mp_unlock_test`, `updateai_commit_probe_test`, `formation_trace_test` | +7 | 解锁条件、调度追踪、双组任务汇合、提交边界与失效样本、预测统计、压缩作用域、传输配置和军编采样。评分去重由 `queue_eval_fast_test` 覆盖 |
+| 探针与热加入（仅 `-TaskTiming`） | `weekly_trace_test`, `valuation_test`, `wave3_test`, `predictions_test`, `schedule_trace_test`, `dependency_join_test`, `join_deflate_test`, `mp_unlock_test`, `updateai_commit_probe_test`, `formation_trace_test` | +10 | 每周追踪、估价计时与 Wave 3、解锁条件、调度追踪、双组任务汇合、提交边界与失效样本、预测统计、压缩作用域、传输配置和军编采样。评分去重由 `queue_eval_fast_test` 覆盖 |
 | Python 离线单测 | `tests/test_v3.py` (28) + `tests/test_extract_pops.py` (2) | 30 | 版本校验、CSV 32–92 列向后兼容、轮转日志归档与摘要校验、退出码、海战令牌归一化比较、Mod 摘要校验、人口提取校验 |
 | 联机脚本 | `tests/test_mp.py`, `tests/test_formation_compare.py` | 77 | 实验配置与双端证据一致性、编队缓存与并行数据库采样覆盖、区域成员和次序、启动参数、激活证据、共同窗口、慢命令去重、365 日制和旧采样时钟校验 |
 | 基准脚本 | `tests/test_benchmark_*.py`, `tests/test_compare_custom.py`, `tests/test_pop_delta.py`, `tests/test_tick_timer.py` | 77 | 基准环境准备、存档处理、结果比较、人口差异与计时 |

@@ -18,6 +18,7 @@
 #include "../memory/stream_save.hpp"
 #include "../economy/invest_priority_fast.hpp"
 #include "../economy/invest_eval_fast.hpp"
+#include "../economy/eval_goods.hpp"
 #include "multicore_boost.hpp"
 #include "../wait/policy.hpp"
 #ifdef V3_PROFILE
@@ -401,6 +402,12 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         !v3::invest_eval_fast::prepare(
             image, (mode & feature::queue_eval_fast) != 0 && (mode & feature::wall_profile) == 0))
         failed_module = "prepare_invest_eval_fast";
+    // Only the single-player release experiment may own 0xc86710. Profiling
+    // builds already use the same entry for attribution.
+    if constexpr (v3::eval_goods::mode != v3::eval_goods::Mode::off) {
+        if (!failed_module && feature::player_paths(mode) && !v3::eval_goods::prepare(image))
+            failed_module = "prepare_eval_goods";
+    }
 #ifdef V3_PROFILE
     const bool mcb_combined = v3::feature::combined_schedule();
     const bool mcb_allow_split = !mcb_combined;
@@ -586,6 +593,8 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
     }
 #ifndef V3_PROFILE
     if (unlock) n += v3::region_order::summary(buf + n, cap - n);
+    if constexpr (v3::eval_goods::mode != v3::eval_goods::Mode::off)
+        n += v3::eval_goods::summary(buf + n, cap - n);
 #else
     n += v3::cnpm_fast::pool_summary(buf + n, cap - n);
     n += v3::employment_runtime::summary(buf + n, cap - n);
