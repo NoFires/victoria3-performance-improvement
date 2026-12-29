@@ -1,92 +1,53 @@
 # 引擎性能优化
 
-**让你的维多利亚时代，真正走向 1936 年。**
+**把最舍不得弃的那一局，玩到 1936 年。**
 
-1836 年开五速，转眼就过了几个月。到了后期，工厂越建越多，贸易遍及全球，日历却总在过周时停住。玩大型 Mod 时，有时一个结算日就要等上近两分钟。
+开局时，五速一眨眼就过了一个月。到了后期，却要盯着同一个日期，等全世界算完这周的账。
 
-这款原生引擎补丁加快《维多利亚 3》的模拟计算，减少过周等待，**同时支持单机与多人联机**，可从现有存档继续玩。
+这款补丁加快建造、投资、贸易和人口计算，缩短每周结算时的等待。**单机和联机都能用，装好就能接着玩旧档。** 游戏规则和画面细节照旧。
 
-**仅订阅不会启用优化。** 工坊只提供说明和封面，补丁需要手动安装。
-适用于 **Steam 版《维多利亚 3》1.15.3 · Windows 64 位 · 单机与多人联机**。
+[下载最新补丁](https://github.com/NoFires/victoria3-performance-improvement/releases/latest) · Steam 版《维多利亚 3》1.15.3 · Windows 64 位
+**需要手动安装，仅订阅不会生效。**
 
-[点击下载最新补丁（GitHub Releases）](https://github.com/NoFires/victoria3-performance-improvement/releases/latest)
-打开后往下找到 **Assets**，下载以 **V3Performance-** 开头的 ZIP 和 `SHA256SUMS.txt`。跳过两个 `Source code` 源码包。
+打不开 GitHub，或者想找人聊聊游戏？欢迎加入 **QQ 交流群：1030099762**。
 
-如果你打不开 GitHub，或者只是想聊聊游戏，欢迎加入 **QQ 交流群：1030099762**。
+## 能省多少时间？
 
-## 五速能快多少？
+- **单机五速**　[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) 1878 年存档，跑完 60 天从 **2 分 37 秒缩短到 51 秒**，推进速度达到原版的 **3.06 倍**（v0.5.0）。
+- **Mod 存档 120 天（v0.5.0）**　1894 大不列颠 26.78 → 17.22 秒（**1.55×**）；1902 多线战争 34.26 → 21.70 秒（**1.58×**）；1920 工业与财富 50.99 → 35.60 秒（**1.43×**）。
+- **Mod 存档 120 天（v0.4.1 原同基线，待补测）**　1878 Victorian Century 258.41 → 115.45 秒（**2.24×**）；2009 Cold War Project 297.05 → 105.92 秒（**2.80×**）。
+- **纯净原版 8 年（v0.4.3）**　1836 年开局 458.64 → 314.30 秒（**1.46×**）。
+- **后期过周**　[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030) 2009 年存档，周结算日平均耗时从 **14.10 秒降到 3.87 秒**，最慢的一次从 110 秒缩短到 16 秒（v0.4.1）。
+- **双人联机**　[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) 实测，笔记本客机的平均推进速度达到原版的 **2.85 倍**，台式机房主达到 **1.96 倍**（v0.5.0）。
 
-在 *Cold War Project* 的 2009 年存档里，同样跑完 120 个游戏日，耗时从 **4 分 57 秒缩短到 1 分 46 秒**，节省约 64% 的时间。
+联机对比使用同一份存档。原版取早期 50.25 个游戏日的平均速度，补丁版取约 20 分钟的平均速度。实际效果因电脑、存档和 Mod 而异。[查看完整实测](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/RESULTS.md)
 
-- 周结算日平均耗时从 **14.10 秒降到 3.87 秒**。
-- 最慢的周结算日耗时从 **109.96 秒缩短到 15.91 秒**。
+其他实测 Mod　[工业与财富](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737) · [海军条约拓展](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) · [铁与蒸汽：海军大修](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174)
 
-以下是单机与多人联机实测。倍数表示游戏日期推进速度（对比同一存档未优化基线）。
+## ⚙️ 我们是如何优化游戏的？
 
-**纯净原版 · 单机 8 年 · 补丁 v0.4.3**
+补丁直接优化游戏引擎。在保留原有模拟规则的前提下，它让多个 CPU 核心分担计算，减少重复工作和等待。
 
-- 1836 年开局　458.64 → 314.30 秒　**1.46×**
+- **多核并行计算**　把长长的建造队列和各州的市场更新拆成小任务。先忙完的核心可以接着分担其他任务。
+- **内存复用与数据缓存**　同一轮贸易计算中，已经查过的条约和商品成本可以直接复用，模拟交易时也能减少整张商品表的复制。
+- **经济与人口模拟**　计算市场价格时复用未变化商品的中间结果，批量处理人口迁移，加快就业更新。
+- **每周结算**　通过索引直接读取建造项目数量，省去反复清点整条队列的时间。多个核心同时计算投资优先级，再按原版顺序处理结果。
+- **智能渲染调度**　五速挂机时，减少重复绘制画面和刷新界面的次数，把更多处理器时间留给游戏模拟。
+- **多人联机**　每三个游戏日，游戏都会检查各方的模拟结果是否一致。补丁减少了校验时的线程等待，也加快了存档数据的处理，并修复了一处多核计算引起的失步问题。
 
-**Mod 存档 · 单机 60 个游戏日 · 补丁 v0.5.0（含 Wave 3）**
+## 怎么安装？
 
-- 1878 Victorian Century　156.53 → 51.17 秒　**3.06×**（1.173 天/秒，265 MB 存档逐字节一致）
+1. 打开[最新补丁下载页](https://github.com/NoFires/victoria3-performance-improvement/releases/latest)，在 **Assets** 下下载以 **V3Performance-** 开头的 ZIP 和 `SHA256SUMS.txt`，核对 SHA-256。跳过两个 `Source code` 源码包。
+2. 退出游戏和启动器。在 Steam 库右键《维多利亚 3》，选择「管理 → 浏览本地文件」，打开 `binaries` 文件夹。
+3. **已有 version.dll 或旧版补丁？** 不要直接覆盖或改名，先看[安装与升级指南](https://github.com/NoFires/victoria3-performance-improvement/blob/main/README.md#%E5%AE%89%E8%A3%85%E4%B8%8E%E4%BD%BF%E7%94%A8)。首次安装且无同名文件时，把 ZIP 里的 `version.dll` 和整个 `V3Performance` 文件夹解压到这里。
+4. 保持 Steam 运行，以后每次从 `binaries\V3Performance\Play.exe` 启动游戏。
 
-**Mod 存档 · 单机各 120 个游戏日 · 补丁 v0.4.1**
+## 常见问题
 
-- 1894 大不列颠　26.78 → 17.75 秒　**1.51×**
-- 1902 多线战争　34.26 → 22.85 秒　**1.50×**
-- 1920 工业与财富　50.99 → 36.45 秒　**1.40×**
-- 1878 Victorian Century　258.41 → 115.45 秒　**2.24×**
-- 2009 Cold War Project　297.05 → 105.92 秒　**2.80×**
+**五速挂机时，为什么画面刷新变慢了？** 补丁会把更多处理器时间留给游戏模拟。移动鼠标、点击或暂停，画面就会恢复正常刷新。
 
-**多人联机 · 1878 Victorian Century · 异构双机 20 分钟实测 · 补丁 v0.5.0**
+**联机会失步吗？** 仍有可能。v0.5.0 修复了一个导致失步的问题。双机测试中，双方保持同步约 831 个游戏日，随后出现了一次不同类型的失步。建议所有人使用相同的补丁、游戏版本、Mod 和加载顺序。
 
-- 笔记本客机（14C/20T）　0.253 → 0.7205 天/秒　**2.85×**（连跑 951.75 天 / 2.6 年，3 日校验 589.4 → 136.4 ms / **4.32×**）
-- 台式机房主（8C/16T）　0.579 → 1.1328 天/秒　**1.96×**（连跑 1,452.50 天 / 近 4 年，3 日校验 223.6 → 67.8 ms / **3.30×**）
+**怎么卸载？** 退出游戏和启动器，对照 ZIP 只移走本补丁的 6 个文件。若曾改名第三方 DLL，请按指南还原。仅取消订阅不会卸载补丁。
 
-1894 和 1902 两组含《铁与蒸汽》与 Naval Treaty Expanded。实际提升取决于硬件、存档规模和 Mod 组合。
-
-[查看完整测试数据与测试条件](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/RESULTS.md)
-
-## 哪些地方更快了？
-
-- **建造与自主投资**　减少各国反复检查建造队列和投资项目的次数，并行预计算大国自治投资优先级，缓解过周卡顿。
-- **市场与人口**　加快商品价格、贸易、人口迁移和就业计算，州贸易模拟改用原地零拷贝快照以减少堆复制开销。
-- **多核调度与联机校验**　减少线程等待并自动适配大小核处理器，无锁加速 3 日联机 OOS 校验（顺带加快存档序列化）。
-- **五速空闲节流**　五速无操作时降低画面与界面刷新频率（联机采用 50 ms 墙钟节流），操作后 <1 ms 即时恢复，不卡界面。
-
-## 玩法、存档和画面
-
-- **保留原有规则**　沿用原版的 AI 决策、经济规则和随机数顺序。
-- **无需重新开档**　补丁只在运行时生效，不改写原有游戏文件或存档。保持游戏版本和 Mod 配置一致，卸载后仍可继续原来的战役。
-- **保留画面细节**　不删除建筑模型，不降低贴图分辨率，也不移除地图细节。
-
-## 多人联机
-
-**支持多人联机加速与同步修复。** 建议房主与所有玩家安装同一版补丁，保持游戏版本、Mod 和加载顺序一致。
-
-- 确定性模拟、本地渲染与联机校验优化已在单机、客机与房主统一生效，完整提速数据见上方联机实测。
-- 修复原版 1.15.3 引擎 `0xdde080` 联机多核竞态，彻底根除 `4:Counters` (`travel_connection`) 假失步（单机仍保持并行）。
-- 上述 20 分钟实测中，客机连续 **3,323/3,323 刻（831 天 / 19.4 分钟）**零失步，房主主跑至 1500.5 s 零失步；第 21.6 分钟（`tick=3324`，1881.1.10）出现一次后期 `[0:RANDOM_COUNT]` 分叉（房主随后记 `oos=1/1534.8s`），待后续排查。其他 Mod 组合仍可能有差异。
-
-## 首次安装
-
-1. 打开[最新补丁下载页](https://github.com/NoFires/victoria3-performance-improvement/releases/latest)，在 **Assets** 下下载文件名含 **win64** 的补丁 ZIP 和 `SHA256SUMS.txt`，核对 ZIP 的 SHA-256。
-2. 退出游戏和 Paradox 启动器。在 Steam 库右键《维多利亚 3》，选择「管理 → 浏览本地文件」，打开含有 `victoria3.exe` 的 `binaries` 文件夹。
-3. **已有 version.dll 或旧版补丁时，请先停下，不要覆盖。** 标准包内置链式转发：可将第三方 `version.dll` 改名为 `version_orig.dll`，或在 `V3Performance\chain_dll.txt` 中写入单行 `.dll` 文件名共存。升级或切换前请先参考[安装与升级指南](https://github.com/NoFires/victoria3-performance-improvement/blob/main/README.md#%E5%AE%89%E8%A3%85%E4%B8%8E%E4%BD%BF%E7%94%A8)。
-4. 确认没有旧版补丁或同名 DLL 后，将 ZIP 中的 `version.dll` 和整个 `V3Performance` 文件夹复制到 `binaries`。
-5. 保持 Steam 运行，每次要启用优化时，双击 `binaries\V3Performance\Play.exe` 启动。
-
-**如何确认已生效？** 打开 `V3Performance\v3perf_error.log`，查看本次启动记录。同一行出现 `stage=runtime` 和 `reason=session_active` 就表示补丁已启用。
-
-**如何卸载？** 退出游戏和启动器，对照原 ZIP 只移走本补丁的 6 个文件。若曾为兼容其他工具改名，请按指南还原原文件。取消订阅不会移除手动安装的补丁。
-
-## 源码与反馈
-
-[下载最新补丁](https://github.com/NoFires/victoria3-performance-improvement/releases/latest) · [故障排查](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/TROUBLESHOOTING.md) · [反馈问题](https://github.com/NoFires/victoria3-performance-improvement/issues)
-
-欢迎在评论区分享你的测试结果。带上处理器型号、游戏年份、主要 Mod 和同一存档跑完一个月的前后耗时，其他玩家就更容易判断自己的存档能快多少。
-
-如果补丁帮你玩到了 1936 年，欢迎点赞、收藏，或分享给一起联机的朋友。
-
-源码和构建流程公开可查。项目采用 MITNC-1.1 许可，MinHook 采用 BSD-2-Clause 许可。
+[下载最新补丁](https://github.com/NoFires/victoria3-performance-improvement/releases/latest) · [确认是否生效与排错](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/TROUBLESHOOTING.md) · [反馈问题](https://github.com/NoFires/victoria3-performance-improvement/issues)

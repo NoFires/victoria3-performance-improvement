@@ -8,7 +8,7 @@ These proposals target `victoria3.exe` 1.15.3 (`e7fe351a...`). Review status app
 
 ### 1.1 Remaining cost of autonomous investment scoring
 
-`queue_eval_fast` (bit 61) cut time in `0x0918e00` from 28.28 s to 2.12 s (13.3×). In *Cold War Project* 2009, the `HandleAutonomousInvestment` task (profile key `0x5c73650`) still spent about 8.27 s outside `0x0927dd0`. In *Victorian Century* 1878, `0x167fca0` took about 9.1 s of wall time and `0x164d390` consumed about 11.36 s of CPU time.
+`queue_eval_fast` (bit 61) cut time in `0x0918e00` from 28.28 s to 2.12 s (13.3×). In *[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)* 2009, the `HandleAutonomousInvestment` task (profile key `0x5c73650`) still spent about 8.27 s outside `0x0927dd0`. In *[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)* 1878, `0x167fca0` took about 9.1 s of wall time and `0x164d390` consumed about 11.36 s of CPU time.
 
 Workers under `0x167fca0` frequently call `0x09649b0` and `0x08c60a0` **outside the scope of `0x0918e00`**. The path runs through `0x167f6b0 → 0x166afe0 → 0x166b2d0 → 0x164d390` and also reaches the calls via `0x166cae5`.
 

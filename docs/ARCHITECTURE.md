@@ -106,7 +106,7 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 | 无锁 OOS 校验（`oos_checksum_fast`） | 是 | 是 | 是 | `0x3e4b180` 无锁读取不可变 `max_token` 并内联 2 字节 Fletcher-16；`0x3de69f0` 展开短缓冲并按 `4096 B` 分块免除除法折叠（保留 `0xffff` 语义）。两处均为零栈帧叶函数，可与 `formation_trace` 共存；开关 `V3PERF_OOS_CHECKSUM_FAST=0`、`V3PERF_OOS_FLETCHER=0`。 |
 | 基础设施任务联机串行（`infra_sync_fix`） | 否（直通） | 是 | 是 | 挂钩 `CTickTask_UpdateStateInfrastructure`（`0xdde080`）；在 `mp_role == 1 \|\| 2` 时将并行位 `0` 替换为确定性串行位 `2`，根除 `[edge+4]` / `[world+0x4958]` 无锁并发写引发的 `4:Counters` 失步；开关 `V3PERF_INFRA_SERIAL=0`。 |
 
-正式包通过 `[diag_mp_unlock] mask=0x60 ship_hook=1` 和 `[diag_region_order] enabled=1` 标明已安装。`[ship_queue_batch]` 和 `[diag_join_combat]` 记录实际调用。正式包不启用 M3A 的 ZIP 压缩与网络传输实验，不输出原始编队样本或实验计时。建议联机双方使用同一份正式包。旧版 VC 1878 双机第 264 次校验报告人口等 7 类差异，当时军事编队记录相同。区域排序不能保证全局同步。
+正式包通过 `[diag_mp_unlock] mask=0x60 ship_hook=1` 和 `[diag_region_order] enabled=1` 标明已安装。`[ship_queue_batch]` 和 `[diag_join_combat]` 记录实际调用。正式包不启用 M3A 的 ZIP 压缩与网络传输实验，不输出原始编队样本或实验计时。建议联机双方使用同一份正式包。旧版 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) 1878 双机第 264 次校验报告人口等 7 类差异，当时军事编队记录相同。区域排序不能保证全局同步。
 
 ### 2.1 原有 27 个生产特性位
 
@@ -184,7 +184,7 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 | **原 bit 61** (`enqueue_eval_fast`) | 早期入队评估缓存实验 | 单点隔离实测**回退 `+1.598 s`**，已彻底移除并将 bit 61 重新分配给验证有效的 `queue_eval_fast`。 |
 | **bit 39** (`smart_lock_gate`) | 抑制 `0x1480316` 无条件让锁 | 1894 与 1902 双档隔离均稳定回退（`+0.647 s` / `+0.913 s`），未进入 `player`。 |
 | `pop_religion_dedup` / `pop_remove_sse2` | 人口去重与 SSE2 删元素 | 1902 隔离均回退（`+0.154 s` / `+0.496 s`），已移除。 |
-| `vc_task_grain` / `invest_dedup` | 调整国家块粒度 / 投资去重 | VC 1878 隔离证明长尾在单国/单市场内部且去重仅命中 103 次，无净收益，已移除。 |
+| `vc_task_grain` / `invest_dedup` | 调整国家块粒度 / 投资去重 | [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) 1878 隔离证明长尾在单国/单市场内部且去重仅命中 103 次，无净收益，已移除。 |
 
 ### 2.4 核心实现踩坑与工程约束（v0.5.0 沉淀）
 
