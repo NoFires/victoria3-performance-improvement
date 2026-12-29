@@ -8,15 +8,16 @@
 #include <cstring>
 #include "queue.hpp"
 #include "features.hpp"
-#ifdef V3_ACTION_BATCH
-#include "../ai/action_runtime.hpp"
-#endif
 #include "session_reset.hpp"
 #include "join_transfer.hpp"
 #include "../diag_log.hpp"
+#include "../diag/infra_sync_fix.hpp"
 #include "../diag/mp_gui_diag.hpp"
+#include "../memory/oos_checksum_fast.hpp"
+#include "../economy/invest_priority_fast.hpp"
 #include "../wait/policy.hpp"
 #ifdef V3_PROFILE
+#include "../diag/formation_trace.hpp"
 #include "../economy/employment_runtime.hpp"
 #include "../profiling/schedule_trace.hpp"
 #endif
@@ -50,6 +51,9 @@ namespace v3::pop_fast {
 bool prepare(unsigned char*, uint64_t);
 void stats(unsigned long long*);
 }
+namespace v3::employment_commit_fast {
+bool prepare(unsigned char*, bool);
+}
 namespace v3::migration {
 bool prepare(unsigned char*, uint64_t, bool);
 void activate_lookup();
@@ -70,6 +74,7 @@ void stats(unsigned long long*);
 #ifdef V3_PROFILE
 bool prepare_review(unsigned char*, std::uint64_t, bool);
 std::size_t review_summary(char*, std::size_t);
+std::size_t p1_summary(char*, std::size_t);
 #endif
 }
 namespace v3::map_opt {
@@ -105,6 +110,9 @@ unsigned long long schedule_changes() noexcept;
 void sparse_stats(unsigned long long*) noexcept;
 void incremental_stats(unsigned long long*) noexcept;
 #endif
+}
+namespace v3::goods_price_fast {
+bool prepare(unsigned char*, bool);
 }
 namespace v3::supply_astar_fast {
 #ifdef V3_PROFILE
@@ -320,6 +328,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     if (!failed_module && !v3::ai::prepare(image, mode, record)) failed_module = "prepare_ai";
     if (!failed_module && !v3::astar_fast::prepare(image, mode)) failed_module = "prepare_astar_fast";
     if (!failed_module && !v3::pop_fast::prepare(image, mode)) failed_module = "prepare_pop_fast";
+    if (!failed_module && !v3::employment_commit_fast::prepare(image, (mode & feature::pop_qual_fast) != 0))
+        failed_module = "prepare_employment_commit_fast";
     if (!failed_module && (mode & (feature::migration | feature::copy_slots | feature::migration_direct_lookup)) &&
         !v3::migration::prepare(image, mode, record)) failed_module = "prepare_migration";
     if (!failed_module && !v3::migration_commit::prepare(image, (mode & feature::migration_commit_fast) != 0))
@@ -336,6 +346,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_cnpm_fast";
     if (!failed_module && !v3::market_delta_fast::prepare(image, (mode & feature::market_delta_fast) != 0))
         failed_module = "prepare_market_delta_fast";
+    if (!failed_module && !v3::goods_price_fast::prepare(image, (mode & feature::market_delta_fast) != 0))
+        failed_module = "prepare_goods_price_fast";
     if (!failed_module && ((mode & feature::supply_astar_fast)
 #ifdef V3_PROFILE
                            || v3::mp_unlock::probe_enabled()
@@ -368,10 +380,10 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_pop_set_fast";
     if (!failed_module && !v3::queue_eval_fast::prepare(image, (mode & feature::queue_eval_fast) != 0))
         failed_module = "prepare_queue_eval_fast";
-#ifdef V3_ACTION_BATCH
-    if (!failed_module && !v3::action_batch::prepare(image,mode,record!=FALSE))
-        failed_module = "prepare_action_batch";
-#endif
+    if (!failed_module &&
+        !v3::invest_priority_fast::prepare(
+            image, (mode & feature::queue_eval_fast) != 0 && (mode & feature::wall_profile) == 0))
+        failed_module = "prepare_invest_priority_fast";
     if (!failed_module && policy &&
         (hook_st = MH_CreateHook(entry, reinterpret_cast<void*>(notify_batch),
                                  reinterpret_cast<void**>(&original))) != MH_OK)
@@ -387,6 +399,22 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     }
     // M1 probes are optional unless an experiment depends on their observer slots.
     [[maybe_unused]] const auto mask = v3::mp_gui_diag::prepare(image, mode);
+#ifdef V3_PROFILE
+    const bool formation_hooked_token =
+        v3::formation_trace::enabled.load(std::memory_order_acquire) != 0;
+#else
+    constexpr bool formation_hooked_token = false;
+#endif
+    if (!v3::oos_checksum_fast::prepare(image, true, formation_hooked_token)) {
+        log_task_fail("prepare_oos_checksum_fast", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (!v3::infra_sync_fix::prepare(image, true)) {
+        log_task_fail("prepare_infra_sync_fix", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
 #ifdef V3_PROFILE
     if ((mode & feature::mp_join_fast) && !v3::join_transfer::prepare(image, mask)) {
         log_task_fail("prepare_mp_join_fast", mode);
@@ -507,6 +535,8 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
     n += v3::cnpm_fast::pool_summary(buf + n, cap - n);
     n += v3::employment_runtime::summary(buf + n, cap - n);
     n += v3::state_trades_fast::review_summary(buf + n, cap - n);
+    n += v3::state_trades_fast::p1_summary(buf + n, cap - n);
+    n += v3::invest_priority_fast::summary(buf + n, cap - n);
     n += v3::schedule_trace::format(buf + n, cap - n);
     if (v3::feature::combined_schedule()) {
         unsigned long long search[3]{}, sparse[4]{}, incremental[5]{}, groups[4]{};
@@ -532,9 +562,6 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
         n += static_cast<size_t>(wrote);
     }
 #endif
-#ifdef V3_ACTION_BATCH
-    n += v3::action_batch::summary(buf+n,cap-n);
-#endif
     n += v3::mp_gui_diag::format_summary(buf + n, cap - n, reset_window != FALSE);
 #ifdef V3_PROFILE
     if (buf && n < cap && v3::mp_unlock::has_activity()) {
@@ -550,6 +577,34 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
             buf[n] = '\0';
         }
         n += v3::updateai_commit_probe::format_summary(buf + n, cap - n);
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::oos_checksum_fast::summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::infra_sync_fix::summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
     }
 #endif
     return n;

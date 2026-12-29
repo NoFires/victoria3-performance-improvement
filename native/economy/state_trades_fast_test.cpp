@@ -1,3 +1,4 @@
+#include "market_delta_fast.hpp"
 #include "market_rows.hpp"
 #include "state_trades_fast.hpp"
 #include "../scheduling/session_reset.hpp"
@@ -12,6 +13,9 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -23,18 +27,22 @@ static void test_gates() {
     const void* p = &dummy;
     std::int64_t out = 0;
 
-    assert(st::gate_941960(true, 0, st::kRet941960SiteA, p, p));
-    assert(st::gate_941960(true, 0, st::kRet941960SiteB, p, p));
+    for (std::uint8_t role : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{2}}) {
+        assert(st::gate_941960(true, role, st::kRet941960SiteA, p, p));
+        assert(st::gate_941960(true, role, st::kRet941960SiteB, p, p));
+        assert(st::gate_dd6260(true, role, st::kRetDd6260Site, p, &out, p));
+    }
     assert(!st::gate_941960(false, 0, st::kRet941960SiteA, p, p));
-    assert(!st::gate_941960(true, 1, st::kRet941960SiteA, p, p));
+    assert(!st::gate_941960(true, 3, st::kRet941960SiteA, p, p));
+    assert(!st::gate_941960(true, 255, st::kRet941960SiteA, p, p));
     assert(!st::gate_941960(true, 0, 0xdd6ba2u, p, p));
     assert(!st::gate_941960(true, 0, st::kRetDd6260Site, p, p));
     assert(!st::gate_941960(true, 0, st::kRet941960SiteA, nullptr, p));
     assert(!st::gate_941960(true, 0, st::kRet941960SiteA, p, nullptr));
 
-    assert(st::gate_dd6260(true, 0, st::kRetDd6260Site, p, &out, p));
     assert(!st::gate_dd6260(false, 0, st::kRetDd6260Site, p, &out, p));
-    assert(!st::gate_dd6260(true, 1, st::kRetDd6260Site, p, &out, p));
+    assert(!st::gate_dd6260(true, 3, st::kRetDd6260Site, p, &out, p));
+    assert(!st::gate_dd6260(true, 255, st::kRetDd6260Site, p, &out, p));
     assert(!st::gate_dd6260(true, 0, st::kRet941960SiteA, p, &out, p));
     assert(!st::gate_dd6260(true, 0, st::kRetDd6260Site, nullptr, &out, p));
     assert(!st::gate_dd6260(true, 0, st::kRetDd6260Site, p, nullptr, p));
@@ -105,17 +113,45 @@ static void test_role_during_trade() {
         }
         return native;
     };
-    for (std::uint8_t other : {2, 1, 255}) {
-        st::ScopeGuard batch(scope);
-        assert(query(0, 1) == 1 && query(0, 2) == 1);
-        std::thread worker([&] { assert(query(other, 3) == 3); });
-        worker.join();
-        assert(query(0, 4) == 4);
-        st::ScopeGuard nested(scope);
-        assert(!scope.active());
+    for (std::uint8_t base_role : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{2}}) {
+        {
+            st::ScopeGuard batch(scope, base_role);
+            assert(scope.active());
+            assert(query(base_role, 1) == 1 && query(base_role, 2) == 1);
+            {
+                st::ScopeGuard same_nested(scope, base_role);
+                assert(scope.active());
+            }
+            assert(scope.active());
+        }
+        for (std::uint8_t other : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{3}, std::uint8_t{255}}) {
+            if (other == base_role) continue;
+            {
+                st::ScopeGuard batch(scope, base_role);
+                assert(query(base_role, 1) == 1 && query(base_role, 2) == 1);
+                std::thread worker([&] { assert(query(other, 3) == 3); });
+                worker.join();
+                assert(!scope.active());
+                assert(query(base_role, 4) == 4);
+                st::ScopeGuard nested(scope, base_role);
+                assert(!scope.active());
+            }
+            {
+                st::ScopeGuard batch(scope, base_role);
+                assert(scope.active());
+                st::ScopeGuard switch_nested(scope, other);
+                assert(!scope.active());
+                assert(!scope.usable(base_role));
+            }
+        }
     }
-    st::ScopeGuard mp(scope, 2);
-    assert(!scope.usable(0));
+    for (std::uint8_t invalid : {std::uint8_t{3}, std::uint8_t{255}}) {
+        st::ScopeGuard bad(scope, invalid);
+        assert(!scope.active());
+        for (std::uint8_t r : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{3}, std::uint8_t{255}}) {
+            assert(!scope.usable(r));
+        }
+    }
 }
 
 #ifdef V3_PROFILE
@@ -419,6 +455,236 @@ static void test_market_rows_and_trade_batch() {
     for (auto& t : workers) t.join();
 }
 
+static void test_da4650_p1() {
+    struct MockMaps {
+        unsigned char raw[8 * st::kGoodsMapStride]{};
+        std::int64_t vals[8][128]{};
+
+        void init_all(std::int32_t count = 128, std::int32_t keep_zeros = 0) {
+            std::memset(raw, 0, sizeof(raw));
+            std::memset(vals, 0, sizeof(vals));
+            for (std::size_t i = 0; i < 8; ++i) {
+                unsigned char* m = raw + i * st::kGoodsMapStride;
+                std::int64_t* ptr = count > 0 ? vals[i] : nullptr;
+                std::memcpy(m + st::kGoodsMapValuesOff, &ptr, sizeof(ptr));
+                std::memcpy(m + st::kGoodsMapCountOff, &count, sizeof(count));
+                std::memcpy(m + st::kGoodsMapKeepZerosOff, &keep_zeros, sizeof(keep_zeros));
+            }
+        }
+        unsigned char* map(std::size_t idx) { return raw + idx * st::kGoodsMapStride; }
+        void set_entry(std::size_t idx, std::int32_t g, std::int64_t v) {
+            vals[idx][g] = v;
+            std::uint64_t w = 0;
+            const std::size_t off = st::kGoodsMapBitsetOff + static_cast<std::size_t>(g >> 6) * 8u;
+            std::memcpy(&w, map(idx) + off, sizeof(w));
+            w |= std::uint64_t{1} << (g & 63);
+            std::memcpy(map(idx) + off, &w, sizeof(w));
+        }
+        void set_raw_word(std::size_t idx, std::size_t wi, std::uint64_t w) {
+            std::memcpy(map(idx) + st::kGoodsMapBitsetOff + wi * 8u, &w, sizeof(w));
+        }
+        std::uint64_t get_word(std::size_t idx, std::size_t wi) const {
+            std::uint64_t w = 0;
+            std::memcpy(&w, raw + idx * st::kGoodsMapStride + st::kGoodsMapBitsetOff + wi * 8u, sizeof(w));
+            return w;
+        }
+        void set_keep_zeros(std::size_t idx, std::int32_t flag) {
+            std::memcpy(map(idx) + st::kGoodsMapKeepZerosOff, &flag, sizeof(flag));
+        }
+        void set_count(std::size_t idx, std::int32_t count) {
+            std::memcpy(map(idx) + st::kGoodsMapCountOff, &count, sizeof(count));
+        }
+        void set_values_ptr(std::size_t idx, std::int64_t* ptr) {
+            std::memcpy(map(idx) + st::kGoodsMapValuesOff, &ptr, sizeof(ptr));
+        }
+        bool equal_to(const MockMaps& other) const {
+            return std::memcmp(raw, other.raw, sizeof(raw)) == 0 &&
+                   std::memcmp(vals, other.vals, sizeof(vals)) == 0;
+        }
+    };
+
+    // Env toggle: default ON unless exact "0".
+    assert(st::p1_enabled_from_env(nullptr));
+    assert(st::p1_enabled_from_env(""));
+    assert(st::p1_enabled_from_env("1"));
+    assert(st::p1_enabled_from_env("01"));
+    assert(!st::p1_enabled_from_env("0"));
+
+    // Gate checks (role <= 2, exact return RVA, non-null rec & maps).
+    int dummy = 0;
+    for (std::uint8_t r : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{2}}) {
+        assert(st::gate_da4650(r, st::kRetDa4650Site, &dummy, &dummy));
+    }
+    assert(!st::gate_da4650(3, st::kRetDa4650Site, &dummy, &dummy));
+    assert(!st::gate_da4650(255, st::kRetDa4650Site, &dummy, &dummy));
+    assert(!st::gate_da4650(0, st::kRetDa4650Site - 1, &dummy, &dummy));
+    assert(!st::gate_da4650(0, st::kRetDa4650Site, nullptr, &dummy));
+    assert(!st::gate_da4650(0, st::kRetDa4650Site, &dummy, nullptr));
+
+    // Target table selection.
+    std::size_t a = 999, b = 999;
+    assert(st::p1_target_offsets(0, a, b) && a == 0x00u && b == 0x140u);
+    assert(st::p1_target_offsets(1, a, b) && a == 0x50u && b == 0x190u);
+    assert(!st::p1_target_offsets(2, a, b));
+    assert(!st::p1_target_offsets(255, a, b));
+
+    // Export (is_import == 0) mutates maps[0] and maps[4], including high bitset[1] word (g >= 64).
+    {
+        MockMaps m, orig;
+        m.init_all();
+        m.set_entry(0, 5, 100000LL);
+        m.set_entry(4, 5, 250000LL);
+        m.set_entry(0, 65, 300000LL);
+        m.set_entry(4, 65, 400000LL);
+        m.set_entry(1, 5, 777LL);
+        m.set_entry(5, 5, 888LL);
+        orig = m;
+        {
+            st::P1RestoreGuard guard;
+            assert(st::p1_try_apply(m.raw, 5, 0, 50000LL, guard) == st::P1Status::applied);
+            assert(m.vals[0][5] == 150000LL && m.vals[4][5] == 300000LL);
+            assert(m.vals[1][5] == 777LL && m.vals[5][5] == 888LL);
+        }
+        assert(m.equal_to(orig));
+        {
+            st::P1RestoreGuard guard;
+            assert(st::p1_try_apply(m.raw, 65, 0, -100000LL, guard) == st::P1Status::applied);
+            assert(m.vals[0][65] == 200000LL && m.vals[4][65] == 300000LL);
+            assert((m.get_word(0, 1) & (std::uint64_t{1} << 1)) != 0);
+        }
+        assert(m.equal_to(orig));
+    }
+
+    // Import (is_import == 1) mutates maps[1] and maps[5], incl. !was_present insert & exact restore.
+    {
+        MockMaps m, orig;
+        m.init_all();
+        m.vals[1][127] = -42LL; // stale unflagged slot value must be restored verbatim
+        m.set_entry(5, 127, 900000LL);
+        m.set_raw_word(1, 1, std::uint64_t{1} << 3);
+        orig = m;
+        {
+            st::P1RestoreGuard guard;
+            assert(st::p1_try_apply(m.raw, 127, 1, 123456LL, guard) == st::P1Status::applied);
+            assert(m.vals[1][127] == 123456LL);
+            assert(m.vals[5][127] == 1023456LL);
+            assert((m.get_word(1, 1) & (std::uint64_t{1} << 63)) != 0);
+            assert((m.get_word(1, 1) & (std::uint64_t{1} << 3)) != 0);
+        }
+        assert(m.equal_to(orig));
+    }
+
+    // Exception safety: RAII guard restores unconditionally during stack unwinding.
+    {
+        MockMaps m, orig;
+        m.init_all();
+        m.set_entry(0, 12, 500LL);
+        m.set_entry(4, 12, 900LL);
+        orig = m;
+        bool caught = false;
+        try {
+            st::P1RestoreGuard guard;
+            assert(st::p1_try_apply(m.raw, 12, 0, -200LL, guard) == st::P1Status::applied);
+            assert(m.vals[0][12] == 300LL && m.vals[4][12] == 700LL);
+            throw std::runtime_error("boom");
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        assert(caught && m.equal_to(orig));
+    }
+
+    // Zero-deletion fallback: map B deleting to 0 with keep_zeros == 0 must NOT mutate map A.
+    {
+        MockMaps m, orig;
+        m.init_all();
+        m.set_entry(0, 7, 500LL);
+        m.set_entry(4, 7, 200LL);
+        orig = m;
+        {
+            st::P1RestoreGuard guard;
+            assert(st::p1_try_apply(m.raw, 7, 0, -200LL, guard) == st::P1Status::fb_zero_del);
+            assert(guard.count == 0);
+            assert(m.equal_to(orig));
+        }
+        // keep_zeros != 0 allows zeroing in-place and restores exact value & bit.
+        m.set_keep_zeros(4, 1);
+        orig = m;
+        {
+            st::P1RestoreGuard guard;
+            assert(st::p1_try_apply(m.raw, 7, 0, -200LL, guard) == st::P1Status::applied);
+            assert(m.vals[0][7] == 300LL && m.vals[4][7] == 0LL);
+            assert((m.get_word(4, 0) & (std::uint64_t{1} << 7)) != 0);
+        }
+        assert(m.equal_to(orig));
+    }
+
+    // No-op paths (delta == 0 or is_import > 1) never require values[] or touch maps.
+    {
+        MockMaps m, orig;
+        m.init_all(0);
+        orig = m;
+        st::P1RestoreGuard guard;
+        assert(st::p1_try_apply(m.raw, 999, 0, 0, guard) == st::P1Status::noop);
+        assert(st::p1_try_apply(m.raw, 999, 2, 1000, guard) == st::P1Status::noop);
+        assert(st::p1_try_apply(m.raw, 999, 255, -1000, guard) == st::P1Status::noop);
+        assert(st::p1_try_apply(nullptr, 0, 0, 100, guard) == st::P1Status::fb_mode);
+        assert(guard.count == 0 && m.equal_to(orig));
+    }
+
+    // Bounds, null, count, and aliasing guards.
+    {
+        MockMaps m, orig;
+        m.init_all(64);
+        orig = m;
+        st::P1RestoreGuard guard;
+        assert(st::p1_try_apply(m.raw, -1, 0, 100, guard) == st::P1Status::fb_bounds);
+        assert(st::p1_try_apply(m.raw, 128, 0, 100, guard) == st::P1Status::fb_bounds);
+        assert(st::p1_try_apply(m.raw, 64, 0, 100, guard) == st::P1Status::fb_bounds);
+        m.set_count(4, 10);
+        orig = m;
+        assert(st::p1_try_apply(m.raw, 10, 0, 100, guard) == st::P1Status::fb_bounds);
+        assert(guard.count == 0 && m.equal_to(orig));
+        m.set_count(4, 64);
+        m.set_values_ptr(4, nullptr);
+        orig = m;
+        assert(st::p1_try_apply(m.raw, 10, 0, 100, guard) == st::P1Status::fb_bounds);
+        assert(guard.count == 0 && m.equal_to(orig));
+        m.set_values_ptr(4, m.vals[0]); // alias map[0] and map[4]
+        orig = m;
+        assert(st::p1_try_apply(m.raw, 10, 0, 100, guard) == st::P1Status::fb_bounds);
+        assert(guard.count == 0 && m.equal_to(orig));
+    }
+
+    // Wraparound arithmetic matches x64 `add rbx, rcx` (0x148ad31).
+    {
+        MockMaps m, orig;
+        m.init_all();
+        m.set_entry(0, 3, std::numeric_limits<std::int64_t>::max());
+        m.set_entry(4, 3, std::numeric_limits<std::int64_t>::min());
+        orig = m;
+        {
+            st::P1RestoreGuard guard;
+            assert(st::p1_try_apply(m.raw, 3, 0, 1LL, guard) == st::P1Status::applied);
+            assert(m.vals[0][3] == std::numeric_limits<std::int64_t>::min());
+            assert(m.vals[4][3] == std::numeric_limits<std::int64_t>::min() + 1LL);
+        }
+        assert(m.equal_to(orig));
+    }
+
+    // Exact fixed_mul_100k arithmetic matching 0xda4821..0xda48c7.
+    namespace md = v3::market_delta_fast;
+    assert(md::fixed_mul_100k(0LL, 123456789LL) == 0LL);
+    assert(md::fixed_mul_100k(123456789LL, 0LL) == 0LL);
+    assert(md::fixed_mul_100k(100000LL, 250000LL) == 250000LL);
+    assert(md::fixed_mul_100k(-150000LL, 200000LL) == -300000LL);
+    assert(md::fixed_mul_100k(-150000LL, -200000LL) == 300000LL);
+    assert(md::fixed_mul_100k(12345LL, -1LL) == 0LL);
+    // Large split path (> 0xb504f333)
+    assert(md::fixed_mul_100k(4000000000LL, 500000LL) == 20000000000LL);
+    assert(md::fixed_mul_100k(-4000000000LL, 500000LL) == -20000000000LL);
+    assert(md::fixed_mul_100k(4000000001LL, 100000LL) == 4000000001LL);
+}
+
 int main() {
     test_gates();
     test_role_during_trade();
@@ -430,6 +696,7 @@ int main() {
     test_multithread_concurrency();
     test_reset_during_trade();
     test_market_rows_and_trade_batch();
-    std::puts("PASS state_trades_fast gates, epoch invalidation, collisions, 8-thread concurrency, MarketRows/TradeBatch");
+    test_da4650_p1();
+    std::puts("PASS state_trades_fast gates, epoch invalidation, collisions, 8-thread concurrency, MarketRows/TradeBatch, da4650 P1");
     return 0;
 }

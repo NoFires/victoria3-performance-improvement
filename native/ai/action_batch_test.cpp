@@ -1,5 +1,3 @@
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
 #include "action_batch.hpp"
 #include "region_batch.hpp"
 #include <cassert>
@@ -157,5 +155,5 @@ int main() {
     });
     for (auto& j:jobs) j.join();
     assert(owners==1);
-    std::puts("PASS AI schedule 600 phases, 16 dynamic patterns, wrap, bounds, MP, publication");
+    std::puts("PASS offline AI: 600 phases, 16 dynamic patterns, wrap, MP, publication, region masks and invalidation");
 }

@@ -3,16 +3,15 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 
+// Offline reference model for the 1.15.3 action collector. No runtime hooks.
 namespace v3::action_batch {
 using Mask = std::uint64_t;
 using Byte = unsigned char;
 constexpr unsigned phases = 600;
 constexpr unsigned limit = 64;
 constexpr unsigned kinds = 59;
-constexpr unsigned stride = 24;
 constexpr unsigned navy_a = 0x16, navy_b = 0x26;
 
 // RVA 0x161a670: indexed jump table 0x161a9e4 -> 0x161a9b4.

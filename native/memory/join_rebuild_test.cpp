@@ -73,11 +73,16 @@ void travel() {
     many[31] = 3;
     src = {many,32,32};
     out = view();
-    assert(out != &src && out->size == 1 && out->ids[0] == 3 && frame->storage);
+    assert(out != &src && out->size == 1 && out->ids[0] == 3 && frame->storage && frame->storage_cap == 32);
+    auto* const buf_ptr = frame->storage.get();
     src = {ids, 6, 6};
-    assert(view()->size == 3 && frame->view.ids == frame->small);
+    assert(view()->size == 3 && frame->view.ids == frame->small && frame->storage_cap == 32);
+    unsigned medium[24]{};
+    medium[23] = 3;
+    src = {medium, 24, 24};
+    assert(view()->size == 1 && frame->view.ids == buf_ptr && frame->storage_cap == 32);
     src = {many, 32, 32};
-    assert(view()->size == 1 && frame->view.ids == frame->storage.get());
+    assert(view()->size == 1 && frame->view.ids == buf_ptr && frame->storage_cap == 32);
     ++sr::g_session_gen;
     assert(view() == &src);
     --sr::g_session_gen;
@@ -173,6 +178,11 @@ void scope() {
     jd::on_rebuild(base);
     assert(calls == 12 && !jd::Rebuild::current);
     previous = ((gen-1) << 40) | static_cast<unsigned char>(sr::Reset::joined);
+    sr::resync_pending.store(true, std::memory_order_release);
+    assert(!jd::ordinary_join(gen));
+    sr::resync_pending.store(false, std::memory_order_release);
+    sr::history[1 % sr::history_size].store(0, std::memory_order_release);
+    assert(jd::ordinary_join(2));
     expected = nested = true;
     try {
         jd::on_rebuild(base);

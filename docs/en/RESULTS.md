@@ -2,24 +2,49 @@
 
 [简体中文](../RESULTS.md) | **English** · [Home](../../README.en.md) · [Reproduction guide](BENCHMARKING.md)
 
+## v0.5.0 Single-player and multiplayer highlights
+
+`v0.5.0` supports **both single-player and multiplayer** on Steam Victoria 3 `1.15.3` (Windows x64). See the full [Chinese `v0.5.0` section](../RESULTS.md#v050-联机与单机实测) for per-phase breakdowns.
+
+The 1878 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) save took **51.173 seconds for 60 days** at Speed 5, down from 156.525 seconds unpatched (**3.06×**, 1.173 days/s). That is 7.4% less time than the 55.259 seconds recorded with `v0.4.2`. All 11,158 Wave 3 shadow checks matched. The 265,129,325-byte save matched after excluding 66 naval tooltip tokens.
+
+The two-player test used the same save. The unpatched rate covers 50.25 game days of an earlier run. The `v0.5.0` rates cover about 20 minutes per machine. The last column measures only the checksum operation that runs every three days.
+
+| Machine | Days simulated | Unpatched → `v0.5.0` (days/s) | Speedup | `v0.4.4` → `v0.5.0` (days/s) | `check6` time vs. `v0.4.4` (ms) |
+|---|---:|---:|---:|---:|---:|
+| Laptop client (14C/20T) | 951.75 | 0.253 → 0.7205 | **2.85×** | 0.469 → 0.7205 (1.54×) | 589.4 → 136.4 (4.32×) |
+| Desktop host (8C/16T) | 1,452.50 | 0.579 → 1.1328 | **1.96×** | 0.808 → 1.1328 (1.40×) | 223.6 → 67.8 (3.30×) |
+
+With `infra_sync_fix` enabled, the previous `4:Counters` (`travel_connection`) desync did not recur. The client stayed in sync for 3,323 ticks (about 831 days or 19.4 minutes), up from 1,038 ticks. At tick 3,324 (`1881.1.10`, 21.6 minutes), a `RANDOM_COUNT` divergence appeared. The host logged its first desync at 1,534.8 seconds.
+
 ## Five 120-day scenarios
 
-The [v0.4.1 summary](../../README.en.md#benchmarks) compares Speed 5 on the same Windows x64 machine using DX11. All five scenarios passed the simulation comparison. Two also passed the stricter normalized save-state comparison. These checks cover the measured intervals. Save compatibility requires a separate load, save and reload test.
+All five [Speed 5 results](../../README.en.md#five-120-day-saves) compare `v0.5.0` with the original unpatched baselines on the same PC using DX11. Simulation ran at **1.43×–4.97×** the original rate and used **22.9%–61.2% fewer CPU cycles**.
 
-The [shared measurements](../RESULTS.md#v041-五组实测) list scenario, elapsed seconds, seconds per day and days per second, normal-day average, weekly average and peak, CPU cycles and validation. Values run from baseline to patched. A smaller time and a higher days-per-second rate both indicate faster simulation.
+| Save and mods | Unpatched → `v0.5.0` (s) | Speedup | Game days/s | Normal day avg. (s) | Weekly update day avg. (s) | Weekly update day peak (s) | CPU cycle change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1894 · Great Britain<br>[Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) and [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174) | 26.782 → 17.224 | **1.55×** | 4.48 → 6.97 | 0.177 → 0.107 | 0.483 → 0.350 | 0.568 → 0.437 | -23.6% |
+| 1902 · Multi-front war<br>[Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) and [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174) | 34.263 → 21.702 | **1.58×** | 3.50 → 5.53 | 0.234 → 0.142 | 0.598 → 0.418 | 0.653 → 0.467 | -29.9% |
+| 1920 · Late game<br>[Industry & Wealth](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737) | 50.985 → 35.600 | **1.43×** | 2.35 → 3.37 | 0.318 → 0.215 | 1.070 → 0.790 | 1.405 → 0.962 | -22.9% |
+| 1878 · Multiplayer save replayed solo<br>[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) | 258.408 → 100.428 | **2.57×** | 0.46 → 1.19 | 1.698 → 0.668 | 4.912 → 1.858 | 6.928 → 3.365 | -49.6% |
+| 2009 · Modern-day scenario<br>[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030) | 297.052 → 59.777 | **4.97×** | 0.40 → 2.01 | 0.556 → 0.290 | 14.102 → 1.762 | 109.960 → 2.602 | -61.2% |
 
-See [benchmark saves](../save/README.md) for available inputs. Raw local archives are not distributed. The public CLI currently measures 60 days for Victorian Century and has no Cold War Project option. See [inputs and limits](BENCHMARKING.md).
+In 2009, weekly update days averaged 1.762 seconds, down from 14.102. The slowest fell from 109.960 to 2.602 seconds. These figures describe individual update days within the 120-day run.
+
+All five runs exited normally. The first three simulation checks matched. For 1878, Steam login changed the player assignments, and the same-day unpatched save matched at the first monthly checkpoint. For 2009, the Workshop files had updated. The last two ratios include these changes in test conditions.
+
+See the [full measurements and earlier runs](../RESULTS.md#五组-120-天实测), [available saves](../save/README.md) and [reproduction guide](BENCHMARKING.md). The public CLI measures 60 days for the 1878 save and has no option for the 2009 save. Raw local archives are not distributed.
 
 ## Long-run stability and known differences
 
 Both full-century campaigns ran from the same neutral observer seed per campaign (`1836.2.1 → 1936.1.1`, `36,469` game days) under v0.4.1 with yearly autosaves (older autosaves pruned on a rolling basis). All four runs (400 simulated years total) exited cleanly (`exit=0`) with zero crashes.
 
-Both campaigns diverged late in the century (`same_sim=FALSE` at `1936.1.1`) for reasons not yet identified: annual error counts matched in `95/100` years on unmodded `1.15.3` (diverging in `1925` and `1933–1935`) and in `59/100` years on *Victorian Century* (locked across `1836–1865` and `1876–1903`, diverging from `1904` onward). Short 120-day hash matches therefore do not establish identical simulation over a century.
+Both campaigns diverged late in the century (`same_sim=FALSE` at `1936.1.1`) for reasons not yet identified: annual error counts matched in `95/100` years on unmodded `1.15.3` (diverging in `1925` and `1933–1935`) and in `59/100` years on *[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)* (locked across `1836–1865` and `1876–1903`, diverging from `1904` onward). Short 120-day hash matches therefore do not establish identical simulation over a century.
 
 | Century campaign | Unpatched `base` | `V3Performance v0.4.1` | Comparison and notes |
 |---|---|---|---|
 | **Unmodded 1.15.3 (no mods)** | `9,493.33 s` (`158.22 min`, `3.842 d/s`, normal `0.211 s/d`, weekly avg `0.553 s` / peak `1.805 s`, `171,208.8 Gcyc`, peak private `17.84 GiB`) | **`6,099.00 s`** (`101.65 min`, `5.980 d/s`, normal `0.130 s/d`, weekly avg `0.389 s` / peak `1.499 s`, `129,824.4 Gcyc`, peak private `17.44 GiB`) | **`1.557×`** (**`-56.57 min`** saved, **`-24.2%`** CPU cycles, `-0.40 GiB` peak private; steady `1.53×–1.57×` across all 10 decades; `95/100` years matching annual error counts, `same_sim=FALSE` at year 100, final save `218.61 / 218.96 MB`, `0/0` missing functions, `21/21` assertions). |
-| **Victorian Century (VC)** | `20,185.73 s` (`336.43 min`, `1.81 d/s`, normal `0.428 s/d`, weekly avg `1.306 s` / peak `3.902 s`, `344,284.0 Gcyc`, peak private `20.11 GiB`) | **`11,444.88 s`** (`190.75 min`, `3.19 d/s`, normal `0.230 s/d`, weekly avg `0.813 s` / peak `2.874 s`, `232,001.5 Gcyc`, peak private `20.18 GiB`) | **`1.764×`** (**`-145.7 min`** / `2h 26m` saved, **`-32.6%`** CPU cycles, `+0.07 GiB` peak private; `1.57×–1.92×` across all 10 decades; `59/100` years matching annual error counts, divergence from `1904`, `same_sim=FALSE` at year 100, final save `345.10 / 344.75 MB`, `2/2` missing functions, `22/23` assertions). |
+| **[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) (VC)** | `20,185.73 s` (`336.43 min`, `1.81 d/s`, normal `0.428 s/d`, weekly avg `1.306 s` / peak `3.902 s`, `344,284.0 Gcyc`, peak private `20.11 GiB`) | **`11,444.88 s`** (`190.75 min`, `3.19 d/s`, normal `0.230 s/d`, weekly avg `0.813 s` / peak `2.874 s`, `232,001.5 Gcyc`, peak private `20.18 GiB`) | **`1.764×`** (**`-145.7 min`** / `2h 26m` saved, **`-32.6%`** CPU cycles, `+0.07 GiB` peak private; `1.57×–1.92×` across all 10 decades; `59/100` years matching annual error counts, divergence from `1904`, `same_sim=FALSE` at year 100, final save `345.10 / 344.75 MB`, `2/2` missing functions, `22/23` assertions). |
 
 <details>
 <summary><b>1836–1936 decade-by-decade breakdown (Unmodded 1.15.3 and Victorian Century)</b></summary>
@@ -39,7 +64,7 @@ Both campaigns diverged late in the century (`same_sim=FALSE` at `1936.1.1`) for
 | `1916–1926` (`3,650`) | `1,280.2 → 814.2` | **1.57×** | `2.85 → 4.48` | `0.272 → 0.166` | `0.825 → 0.564` | `1.756 → 1.494` | `24,142 → 17,880` (`-25.9%`) | `17.23 → 16.93` |
 | `1926–1936` (`3,650`) | `1,396.3 → 900.1` | **1.55×** | `2.61 → 4.06` | `0.298 → 0.185` | `0.892 → 0.619` | `1.805 → 1.499` | `27,393 → 20,069` (`-26.7%`) | `17.65 → 17.06` |
 
-#### Victorian Century (`base → v0.4.1`)
+#### [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) (`base → v0.4.1`)
 
 | Decade (days) | Elapsed (s) | Speedup | Days/s | Normal day avg. (s/d) | Weekly avg. (s) | Weekly peak (s) | `Gcyc` (`% Δ`) | Peak private (GiB) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|

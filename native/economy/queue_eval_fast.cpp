@@ -193,6 +193,14 @@ inline void flush_pending(std::atomic<std::uint64_t>& global, std::uint64_t& pen
 }
 
 void WINAPI on_0918e00(void* country) {
+    thread_local std::uint64_t tl_session = 1;
+    if (session_reset::changed(tl_session)) {
+        if (++tl_scope.inv_epoch == 0) tl_scope.inv_epoch = 1;
+        tl_scope.bump_count_epoch();
+        tl_scope.bump_dda_epoch();
+        tl_scope.bump_queue_epoch();
+        tl_scope.bump_foreign_epoch();
+    }
     const std::uint64_t t0 = qpc_now();
 #ifdef V3_PROFILE
     const std::uint64_t evicts_before = tl_scope.evictions();
@@ -226,7 +234,7 @@ std::uint16_t WINAPI on_08f78f0(unsigned char* entry, std::uint32_t edx_queued,
                                 std::int32_t r8d_rem_slots, void* r9_tooltip) {
     if (tl_scope.active()) {
         const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
-        if (mp_flag != 0) {
+        if (mp_flag > 2) {
             record_hit(g_diag_mp_bypass, tl_scope.pending_mp_bypass);
         } else if (entry != nullptr) {
             const auto ret_rva = static_cast<std::uintptr_t>(
@@ -339,7 +347,7 @@ DdaOut16* WINAPI on_0dda1c0(const unsigned char* state_rcx, DdaOut16* out_rdx,
         if (gate_dda1c0(true, mp_flag, state_rcx, out_rdx, btype_r8, tooltip_arg5)) {
             return eval_dda1c0_core(state_rcx, out_rdx, btype_r8, flags_r9);
         }
-        if (mp_flag != 0) {
+        if (mp_flag > 2) {
             record_hit(g_diag_mp_bypass, tl_scope.pending_mp_bypass);
 #ifdef V3_PROFILE
             if (!wall_profile::active.load(std::memory_order_relaxed))
@@ -349,7 +357,7 @@ DdaOut16* WINAPI on_0dda1c0(const unsigned char* state_rcx, DdaOut16* out_rdx,
             record_hit(g_diag_tooltip_bypass, tl_scope.pending_tooltip_bypass);
         }
 #ifdef V3_PROFILE
-        if (mp_flag == 0 && tooltip_arg5 != nullptr) {
+        if (mp_flag <= 2 && tooltip_arg5 != nullptr) {
             g_miss_tooltip_nonnull.fetch_add(1, std::memory_order_relaxed);
         } else {
             g_miss_other.fetch_add(1, std::memory_order_relaxed);
@@ -370,7 +378,7 @@ std::uint32_t WINAPI on_08c60a0(const unsigned char* queue_rcx,
                                 const unsigned char* state_r8) {
     if (tl_scope.active()) {
         const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
-        if (mp_flag != 0) {
+        if (mp_flag > 2) {
             record_hit(g_diag_mp_bypass, tl_scope.pending_mp_bypass);
         } else if (queue_rcx != nullptr && btype_rdx != nullptr && state_r8 != nullptr) {
             std::uint32_t out_count = 0u;
@@ -402,7 +410,7 @@ std::uint32_t WINAPI on_09649b0(const unsigned char* investor_rcx,
                                 const unsigned char* state_r8) {
     if (tl_scope.active()) {
         const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
-        if (mp_flag != 0) {
+        if (mp_flag > 2) {
             record_hit(g_diag_mp_bypass, tl_scope.pending_mp_bypass);
         } else if (investor_rcx != nullptr && btype_rdx != nullptr && state_r8 != nullptr) {
             std::uint32_t out_count = 0u;
@@ -455,7 +463,7 @@ void WINAPI on_08f72b0(const unsigned char* state_rcx,
                     return;
                 }
             }
-        } else if (mp_flag != 0) {
+        } else if (mp_flag > 2) {
             record_hit(g_diag_mp_bypass, tl_scope.pending_mp_bypass);
         } else if (tooltip_arg6 != nullptr) {
             record_hit(g_diag_tooltip_bypass, tl_scope.pending_tooltip_bypass);
@@ -494,7 +502,7 @@ void WINAPI on_1867ba0(const void* btype_rcx, const void* rdx_unused, const void
             }
             return;
         }
-        if (mp_flag != 0) {
+        if (mp_flag > 2) {
             record_hit(g_diag_mp_bypass, tl_scope.pending_mp_bypass);
 #ifdef V3_PROFILE
             if (!wall_profile::active.load(std::memory_order_relaxed))

@@ -25,31 +25,23 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 
 Run `python -B -m unittest tests.test_benchmark_save tests.test_benchmark_install tests.test_benchmark_custom tests.test_compare_custom` for offline checks with synthetic data and no game launch.
 
-## Experimental single-player AI filter
-
-Build with `./build.ps1 -AiSchedule` and follow the existing deployment checks for an isolated Windows 1.15.3 copy. This CPU-only option is separate from `-TaskTiming`. The default build omits the hooks.
-
-With a stock, unmodified game and a no-Mod custom save, run the tuned command above with `--ai-schedule region-check-cpu` first. It compares the predictions with the original results and is ineligible for speed comparisons. Check the matching process's exit summary and the counters in `run.json` before trying `--ai-schedule region-cpu`. For the action schedule alone use `verify` and then `cpu`. Omit the option to disable both paths.
-
-For a modded save, keep the matching playset and compare the upstream build with `--ai-schedule cpu` after a successful `--ai-schedule verify` run. On stock content, compare `cpu` with `region-cpu` on the same experimental build to isolate the regional filter.
-
-Only regional trials check the four relevant script files. A marked snapshot that changes before reuse counts as `expired` and falls back for the current pass. A final marked write needs no further check. Unexpected changes still fail validation. See the [Chinese testing guide](../BENCHMARKING.md#单机-ai-动作与地区目标实验) for counter definitions and paired timing.
-
 ## Scenarios and inputs
 
-The README reports **five 120-day tests of v0.4.1 under DX11**. The repository includes the test code and summarized results. See [benchmark saves](../save/README.md) for availability and on-demand Git LFS downloads. Game files, mods and raw run directories are not distributed. You can run the offline unit tests from a fresh checkout. Reproducing historical runs requires additional inputs.
+The [five 120-day runs](RESULTS.md#five-120-day-scenarios) compare the original unpatched baselines with `v0.5.0` under DX11. The repository includes the test code and summarized results. See [benchmark saves](../save/README.md) for availability and on-demand Git LFS downloads. Game files, mods and raw run directories are not distributed. You can run the offline unit tests from a fresh checkout. Reproducing historical runs requires additional inputs.
 
 The table lists the options currently supported by [scripts/benchmark.py](../../scripts/benchmark.py). Use the same options for both `base` and `tuned`. Selecting a year still requires the matching files.
 
 | README scenario | Options | Current measurement window | Required inputs and limitations |
 |---|---|---|---|
-| 1894 · Lightweight save | `--year 1894 --navy-copy` | 120 days | `warm/save games/input.v3` must match `INPUT_HASH`. Supply the two pinned naval mods. |
-| 1902 · Multi-front war | `--war 1` | 120 days | January war save, matching run manifest, and copies of the naval mods. The July save is a separate scenario. |
-| 1920 · Late game with a major mod | `--year 1920` | 120 days | Save, manifest, and matching mod under `iw1920`. |
-| 1878 · Multiplayer save | `--year 1878` | **60 days** | Requires the save, manifest, and mod under `vc1878`. This command cannot reproduce the 120-day window in the README. |
-| 2009 · Modern-day scenario | No CLI option | N/A | Historical results only. |
+| 1894 · Lightweight save | `--year 1894 --navy-copy` | 120 days | `warm/save games/input.v3` must match `INPUT_HASH`. Supply [Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) and [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174). |
+| 1902 · Multi-front war | `--war 1` | 120 days | January war save, matching run manifest, and copies of [Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) and [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174). The July save is a separate scenario. |
+| 1920 · Late game with a major mod | `--year 1920` | 120 days | Save, manifest, and matching [Industry & Wealth](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737) files under `iw1920`. |
+| 1878 · Multiplayer save | `--year 1878` | **60 days** | Requires the save, manifest, and [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) files under `vc1878`. This command cannot reproduce the 120-day window in the README. |
+| 2009 · Modern-day scenario | No CLI option | N/A | [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030). See the results table for measurements. |
 
-Paths are relative to the local `.local/` directory. All scenarios require `warm/pdx_settings.json` and a populated `warm/shadercache`. Naval scenarios also require `warm/content_load.json` and matching copies under `navy/`. See `fixture_save()` and `replay()` for input validation. The current script saves every six months. The historical 1878 and 2009 runs used monthly autosaves.
+Paths are relative to the local `.local/` directory. All scenarios require `warm/pdx_settings.json` and a populated `warm/shadercache`. Naval scenarios also require `warm/content_load.json` and matching copies under `navy/`. See `fixture_save()` and `replay()` for input validation. The current script saves every six months. The 120-day runs for 1878 and 2009 used monthly autosaves.
+
+When repeating a test on another day, keep the Steam login state the same and check player slots, mod files and load order. Workshop updates can change the input files. If you reuse a baseline, record any changes and the last checkpoint at which the saves matched.
 
 ## Run a comparison
 

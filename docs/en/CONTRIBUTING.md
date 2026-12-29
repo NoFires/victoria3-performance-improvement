@@ -28,7 +28,9 @@
 
 Use Windows x64, PowerShell, MSYS2 UCRT64 with GCC 13+ (C++20) and Python 3.11+ (CI uses 3.12). The build searches `-Toolchain`, `V3_TOOLCHAIN`, `.local/toolchain.txt`, `PATH` and the default UCRT64 folder, in that order.
 
-**Upgrading or uninstalling?** Close the game first. Before rebuilding, set `$gameDir` to the installed binaries directory and run `./deploy.ps1 -GameDir $gameDir -Uninstall` with the matching old `dist`. The script verifies hashes and moves files to a local backup. Check for leftover logs and back them up. Installation refuses to overwrite an existing `version.dll` or `V3Performance` directory.
+**Install only one project entry.** Close the game and launcher before deployment. For the [plugin](#optional-plugin-entry-for-an-existing-third-party-versiondll) entry or [built-in chain forwarding](#built-in-chain-forwarding), stop before the standard deployment command and use the matching instructions below.
+
+**Upgrading or uninstalling the standard entry?** Before rebuilding, set `$gameDir` to the installed binaries directory and run `./deploy.ps1 -GameDir $gameDir -Uninstall` with the matching old `dist`. The script verifies hashes and moves files to a local backup. Check for leftover logs and back them up. Installation refuses to overwrite an existing `version.dll` or `V3Performance` directory.
 
 Run commands from the repository root. `python -B -m unittest` discovers `tests/test_*.py`. To run one module, use a command such as `python -B -m unittest tests.test_mp`. The deployment test uses temporary files. Run `tests/bootstrap.py` separately after each build because it checks the compiled files.
 
@@ -43,7 +45,7 @@ python -B -m unittest
 python -B -m unittest tests.bootstrap
 ./build.ps1
 python -B -m unittest tests.bootstrap
-# Stop here for offline testing. Close the game before deployment.
+# Stop here for offline testing, the plugin entry or chain forwarding.
 ./deploy.ps1 -GameDir $gameDir
 ```
 
@@ -59,7 +61,25 @@ Complete the offline checks above, skip the standard deployment command and keep
 ./deploy.ps1 -GameDir $gameDir -Plugin
 ```
 
-Start through `V3Performance\Play.exe` as usual and check this session's log in the [troubleshooting guide](TROUBLESHOOTING.md). Install only one project entry at a time. To upgrade or switch modes, close the game and run `./deploy.ps1 -GameDir $gameDir -Plugin -Uninstall` with the matching old build before rebuilding. The script verifies all hashes before moving the project files. It leaves the third-party `version.dll`, other plugins and logs in place. Back up any remaining logs outside `V3Performance` before reinstalling.
+Start through `V3Performance\Play.exe` as usual and check this session's log in the [troubleshooting guide](TROUBLESHOOTING.md). Install only one project entry at a time. To upgrade or switch modes, close the game and run `./deploy.ps1 -GameDir $gameDir -Plugin -Uninstall` with the matching old build before rebuilding. The script verifies all hashes before moving the project files. It leaves the third-party `version.dll`, other plugins and logs in place. If only logs remain, move them elsewhere and remove the empty `V3Performance` directory before reinstalling. Check unfamiliar files before moving them.
+
+### Built-in chain forwarding
+
+The standard `dist/version.dll` includes chain forwarding directly, so there is only one release ZIP. When deploying alongside a trusted third-party `version.dll`, rename it to `version_orig.dll` (or write a custom single-line `.dll` filename in `V3Performance\chain_dll.txt`) before copying the six standard files, or use `deploy.ps1 -ChainName`:
+
+```powershell
+# Atomically rename the existing third-party version.dll and restore it on uninstall
+./deploy.ps1 -GameDir $gameDir -ChainName version_orig.dll
+./deploy.ps1 -GameDir $gameDir -Uninstall
+
+# Or use a custom name (also writes V3Performance\chain_dll.txt)
+./deploy.ps1 -GameDir $gameDir -ChainName custom_third.dll
+./deploy.ps1 -GameDir $gameDir -Uninstall
+```
+
+- `./build.ps1` builds `.local/chain-test/{host.exe, partner.dll, partner2.dll, partner_no_exports.dll}`. Run `python -B -m unittest tests.bootstrap tests.chain` to exercise the real `dist/version.dll` across default forwarding, custom `chain_dll.txt` parsing/rejection, zero-export DLLs, missing/failed loads, non-`victoria3.exe` hosts, and mismatched game builds.
+- `./tests/test_deploy.ps1` tests `-ChainName version_orig.dll`, custom `-ChainName`, invalid names, mutual exclusion with `-Plugin`, and install/uninstall rollback using temporary fixtures.
+- For live testing, use an isolated copy and verify `stage=version_chain` alongside `stage=runtime`/`reason=session_active`, the partner DLL's behavior, save loading, exit, and direct launches with optimizations disabled. Keep third-party files, local paths and raw logs out of commits.
 
 ## Adding an optimization
 

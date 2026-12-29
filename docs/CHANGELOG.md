@@ -6,6 +6,67 @@
 
 ## [Unreleased]
 
+## [v0.5.0] - 2026-12-29
+
+适用于 Steam 版《维多利亚 3》1.15.3（Windows x64），**支持单机与多人联机**。标准包内置链式转发。若已有第三方 `version.dll`，请先查看[安装指南](../README.md#安装与使用)，确认原组件允许改名和稍后加载。无链式候选且未激活时，不创建线程或写入日志。
+
+### Added
+- **3 日联机 OOS 校验无锁加速（`oos_checksum_fast`）**：`0x3e4b180` 跳过全局读写锁直读启动期不可变 `max_token` 并内联 2B Fletcher-16，`0x3de69f0` 针对小包（`<= 8 B`）展开并配 `4096 B` 无除法分块折叠（精确保留 `0xffff`）；双钩均为零栈帧叶函数（`push=0/sub rsp=0/call=0/emutls=0/lock=0`），与 `formation_trace` 无冲突组合，可用 `V3PERF_OOS_CHECKSUM_FAST=0` 或 `V3PERF_OOS_FLETCHER=0` 独立开关；同时惠及二进制存档序列化。
+- **Wave 3 自治投资优先级并行预计算（`invest_priority_fast`）**：以纯 MinHook 拦截 `0x166b2d0`（随 `queue_eval_fast` 启用，自动避让 `wall_profile`），对 `64–512` 州大国使用常驻轻量工作池克隆 `cand` 并行预计算、以非阻塞 `g_wave3_busy` 防重入，并将 `0x166d010` 内联 PRNG 拆回调用线程按原序严格串行提交；可用 `V3PERF_WAVE3=0`、`V3PERF_WAVE3_MIN_STATES` 与 `V3PERF_WAVE3_SHADOW=1` 控制。
+- **联机安全空闲 GUI / 渲染墙钟节流（`pace` / `gui_update_fast`）**：仅对 `mp_role == 1 || 2` 五速空闲启用纯墙钟 `50 ms`（20 Hz）渲染与 `0x38cfe00` 跳遍历（不触碰 `on_poll`/`on_sleep`，不使用单机 `4 tick` 逻辑），叠加 `MsgWaitForMultipleObjects(..., QS_ALLINPUT)`、`150 ms` 前台输入窗及 `tt_cnt`/`cmd_epoch`/`dirty_150`/`focus_same` 实现 `<1 ms` 即时唤醒；可用 `V3PERF_MP_PACE_MS=0` 关闭或在 `[25, 100]` ms 调节。
+- **`UpdateStateTrades` (`0xda4650`) 原地零拷贝快照**：`simulate_flag==1` 路径跳过每次 8 张堆上 `GoodsMap` 深拷贝释放，改为 32B 栈快照与 RAII 原地修改还原（84% 命中，删零及空表安全回退）；可用 `V3PERF_STATE_TRADES_P1=0` 关闭。
+
+### Fixed
+- **修复《维多利亚 3》1.15.3 原版引擎 `CTickTask_UpdateStateInfrastructure` (`0xdde080`) 联机多核竞态 OOS（`infra_sync_fix`）**：原版并行分块跨过 `PAVED_ROAD_MIN_INFRASTRUCTURE` 时无锁并发写共享旅行边 `[edge+4]` 与 `[world+0x4958]`，导致不同核数（如 8C/16T 房主 vs 14C/20T 客机）在同刻触发 `4:Counters` (`travel_connection`) 假 OOS；仅在联机（`mp_role == 1 || 2`）将 `0xdde080` 标志位切为确定性单遍串行位 `2`。单机保持原路径，联机可用 `V3PERF_INFRA_SERIAL=0` 关闭。
+- **清除热路径 MinGW `emutls` 与诊断锁开销**：移除 `goods_price_fast` Release 无效 `thread_local` 统计计数器，以及 `oos_checksum_fast` / `state_trades_p1` 热路径逐次 TLS 与原子计数。
+
+### Verified
+
+五组单机存档均在五速下计时 120 天，沿用原版基线。[完整数据与测试条件](RESULTS.md#五组-120-天实测)
+
+| 存档与 Mod | 原版 → `v0.5.0`（秒） | 加速比 | 推进速度（天/秒） | 常规日均（秒） | 周结算日均（秒） | 周结算日峰值（秒） | CPU 周期变化 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1894 · 大不列颠<br>[海军条约拓展](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) 和 [铁与蒸汽：海军大修](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174) | 26.782 → 17.224 | **1.55×** | 4.48 → 6.97 | 0.177 → 0.107 | 0.483 → 0.350 | 0.568 → 0.437 | -23.6% |
+| 1902 · 多线战争<br>[海军条约拓展](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) 和 [铁与蒸汽：海军大修](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174) | 34.263 → 21.702 | **1.58×** | 3.50 → 5.53 | 0.234 → 0.142 | 0.598 → 0.418 | 0.653 → 0.467 | -29.9% |
+| 1920 · [工业与财富](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737) | 50.985 → 35.600 | **1.43×** | 2.35 → 3.37 | 0.318 → 0.215 | 1.070 → 0.790 | 1.405 → 0.962 | -22.9% |
+| 1878 · [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) | 258.408 → 100.428 | **2.57×** | 0.46 → 1.19 | 1.698 → 0.668 | 4.912 → 1.858 | 6.928 → 3.365 | -49.6% |
+| 2009 · [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030) | 297.052 → 59.777 | **4.97×** | 0.40 → 2.01 | 0.556 → 0.290 | 14.102 → 1.762 | 109.960 → 2.602 | -61.2% |
+
+2009 年存档的周结算日均耗时从 14.102 秒降到 1.762 秒，峰值从 109.960 秒降到 2.602 秒。
+
+- **1878 单机短测**。60 天耗时从 156.525 秒降至 51.173 秒（**3.06×**）。Wave 3 的 11,158 次影子校验全部一致。排除 66 处海战提示标记后，存档逐字节一致。
+- **1878 双人联机**。客机从 0.253 提高到 0.7205 天/秒（**2.85×**），房主从 0.579 提高到 1.1328 天/秒（**1.96×**）。原版平均速度取自早期 50.25 个游戏日，补丁版取自约 20 分钟的测试。
+- **同步情况**。本轮未复现 `4:Counters` 失步。前 3,323 刻保持同步，第 3,324 刻出现 `RANDOM_COUNT` 失步。[双机计时与同步记录](RESULTS.md#v050-联机与单机实测)
+
+## [v0.4.4] - 2026-12-29
+
+适用于 Steam Windows x64 的《维多利亚 3》1.15.3。**单份标准发布包已内置链式转发**，不再提供独立链式双包与 DPAPI 安装器。
+
+### 如何兼容其他第三方 `version.dll`
+1. **最简方法（推荐）**：把游戏 `binaries\` 里原有的第三方 `version.dll` 改名为 **`version_orig.dll`**，然后直接解压本单 ZIP（放入本包的 `version.dll` 和 `V3Performance\`），无需安装器或任何额外配置即可共存。
+2. **自定义文件名**：如果不想叫 `version_orig.dll`（或该名已被占），在 `binaries\V3Performance\chain_dll.txt` 里写一行你改后的 `.dll` 文件名（例如 `my_loader.dll`，自动忽略空行与 `#` 注释），即可按自定义名加载。
+3. **直启/更新与插件说明**：即使不走 `Play.exe` 直接从 Steam 启动原版，或未来游戏更新版本，本包的 `version.dll` 仍会继续代为转发改名后的第三方 DLL（`V3Performance.dll` 仍严格校验 `1.15.3`）；若第三方加载器原生支持 `plugins\` 目录，也仍可通过源码构建 `-Plugin`（`plugins\V3PerformanceLoader.dll`）。
+
+### Added
+- **统一单 ZIP 链式转发**：`version.dll` 预解析系统原生全部 17 个导出至内存表（免 `.idata` 硬编码、避免 Loader Lock 死锁、兼容 Wine/Proton），默认查找 `version_orig.dll`，支持 `V3Performance/chain_dll.txt`（UTF-8、可选 BOM、空行与 `#` 注释、安全文件名校验）自定义目标；无链式候选且未激活时零线程零日志返回；原版直启与游戏更新日仍可转发原组件（`V3Performance.dll` 仍严格校验 `1.15.3`）。
+- **混合大小核与笔记本专项优化**（思路参考 MIT 许可的社区性能优化实践，已对照 `1.15.3` 独立复核实现）：
+  - `V3Scheduler.dll` 动态关闭 Win11 EcoQoS（`PowerThrottling`）节流，并兼容 Win11 闲置核心停放（Core Parking），仅排除他进程独占核。
+  - `version.dll` 在激活启动且未显式指定 `-taskthreads` 时，经 `GetCommandLineW` IAT 安全路径零竞态自动追加混合核推荐 `-taskthreads`（纯原版直启零介入；同构 CPU 不修改）。
+  - 帧限器 `0x0682060` 在 `0x37c0bec` 高频自旋等待时每 256 次调用让核（`SwitchToThread()`），降低前台渲染抢核。
+- **经济与就业热路径加速**（零跨调用缓存、零堆分配、100% 逐位等价、单机与联机均适用）：
+  - `goods_price_fast`（随 `market_delta_fast` 启用）：`0x148b030` / `0x148b170` 原地加减（零和无副作用回退原函数）；`0x148a380` / `0x148a570` 消除 `int16 * 100000 / 100000` 往返乘法并用单调游标加速有序 breakdown 查询（含溢出与无序回退）。
+  - `employment_commit_fast`（随 `pop_qual_fast` 启用）：`jobs` `0xa39bd0` 内联人口查表并融合首遍求和、`support` `0xe79b80` 空表快退与单遍 Robin Hood 探测、`dependents` `0xe709e0` 消除往返定点数乘法（含符号与溢出守卫）、`erase_id` `0x95b640` 便携 SSE2 扫描与保序 `memmove`。
+- **联机评测工具增强**：`scripts/mp_run.py` 新增共享 `shadercache`（NTFS 目录联结免冷启重编，可用 `--no-shared-shadercache` 关闭）、默认 `borderless_fullscreen` 的 `--display-mode`、`--taskthreads auto` 以及 `--fps-cap` / `--vsync` / `--no-vsync`；`FULL` 模式支持搭配 `--mp-unlock 96`，`scripts/mp_compare.py` 同步支持解析。
+
+### Changed
+- **统一单机与联机确定性加速（`role <= 2`）**：15 项确定性与本地渲染优化（`cnpm_fast`、`migration_commit`、`migration` 复制路径、`pop_fast`、`pop_set_fast`、`parallel`、`military_cache`、`diorama_opt`、`marker_diff`、`state_trades_fast`、`queue_eval_fast`、`market_delta_fast`、`astar_fast`、`fast_paths`、`supply_astar_fast`）全部对单机/客机/房主生效，仅拒绝 `role > 2`；`migration_direct_lookup` 维持仅单机启用以对齐联机与换代安全不变量。
+- **[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) 1878 8.5 分钟合并长跑验证**：异构双机（8C/16T 房主 + 14C/20T 笔记本客机，`taskthreads=12` + `fps_cap=60` + EcoQoS 关闭 + Wave 2）下，客机 `50.25d` 由 `198.67 s` 降至 **`114.94 s`**（**`1.73×`**），`151.75d` 由 `471.84 s` 降至 **`315.91 s`**（**`1.49×`**），`260d` 稳在 `0.469 d/s`；州贸易 `5c762b0` **`2.20×`**（CPU **`-60.7%`**），就业 `5c76310` **`1.66×`**；房主 `50.25d` 降至 **`66.58 s`**；退出前净快照 **`checks=1,038/1,038`**（`WM_CLOSE` 前 `1,295/1,295`）、逐刻 **`1,616/1,616`**、三块人口见证 **`78/78`** 全零差异。详见 [实测结果](RESULTS.md)。
+
+### Fixed
+- **修复热加入、重同步与并行重试 4 处边界问题**：完善 `session_reset` 重同步待决状态清理、`join_deflate` 首局放行与 `travel_view` 独立容量维护、`cnpm_fast` 每批 `job_.retry` 清零，并收敛 `updateai_phases::selected()` 仅在无冲突的 4 位 `paired` 模式下启用（消除 `-TaskTiming FULL` 下 `0x165c4c0`/`0x16e1e40`/`0x237d440` 重复挂钩）。
+- **修复 Win11 核心停放（Core Parking）误判**：`scripts/mp_run.py` 与 `V3Scheduler.dll` 不再排除闲置停放核（`Parked=1`），12700H 真机 `--taskthreads auto` 正确解析为 `12`。
+- **`state_trades_fast` / `queue_eval_fast` 会话安全加固**：`ScopeState` 绑定角色并在跨角色切换时毒化缓存；`queue_eval_fast` 入口新增 `session_reset::changed` 换代递增全部 5 个 epoch。
+
 ## [v0.4.3] - 2026-12-27
 
 适用于 Steam Windows x64 的《维多利亚 3》1.15.3。本次更新沿用 v0.4.3 版本号。之前下载过 v0.4.3 的玩家请重新下载，退出游戏后再替换文件。如果已有其他工具提供的 `version.dll`，请勿直接覆盖，参阅[安装指南](../README.md#安装与使用)。
@@ -41,7 +102,7 @@
 ## [v0.4.1] - 2026-12-26
 
 ### Added
-- **后期每周建造队列卡顿优化（`queue_eval_fast`，默认启用共 27 项优化）**：为建筑建造队列与投资池评估引入 O(1) 队列计数索引、跨国投资分桶缓存与无提示评估快路径，显著消除中后期及大型 Mod 档每周建造队列刷新导致的卡顿（*Cold War Project* 2009 实测 31 天总耗时从 `62.62 s` 降至 `25.66 s` / **2.44×**，周峰值卡顿从 `21.04 s` 降至 `3.69 s` / **5.70×**；*Victorian Century* 1878 实测进一步提升至 `55.64 s` / **1.08 天/秒**），100% 保持原版模拟与存档完全一致。
+- **后期每周建造队列卡顿优化（`queue_eval_fast`，默认启用共 27 项优化）**：为建筑建造队列与投资池评估引入 O(1) 队列计数索引、跨国投资分桶缓存与无提示评估快路径，显著消除中后期及大型 Mod 档每周建造队列刷新导致的卡顿（*[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)* 2009 实测 31 天总耗时从 `62.62 s` 降至 `25.66 s` / **2.44×**，周峰值卡顿从 `21.04 s` 降至 `3.69 s` / **5.70×**；*[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)* 1878 实测进一步提升至 `55.64 s` / **1.08 天/秒**），100% 保持原版模拟与存档完全一致。
 
 ### Changed
 - **`Play.exe` 默认打开原版 Steam / Paradox 启动器**：双击 `Play.exe` 现在默认拉起原版启动器，方便玩家直接调整 Mod 播放集与存档，启动游戏后自动启用补丁。未进入游戏时，启动凭证可能保留 15 分钟，详见[停用说明](../README.md#安装与使用)。
@@ -79,7 +140,7 @@
 ### Added
 - 新增 3 项零误差原生优化：`astar_fast`、`pop_qual_fast`、`migration_direct_lookup`（共 **18 项生产特性**）。
 - 新增 `smart_pace` 的 `tick_in_flight` 逻辑，修复超大型 Mod 单 tick 超过 1 秒时误解除节流的问题。
-- 四场景四轮 ABBA 实测验证（1894 常规、1902 战时、1920 工业与财富、1878 Victorian Century），加速比 `1.23×`–`1.51×`，100% 模拟一致。
+- 四场景四轮 ABBA 实测验证（1894 常规、1902 战时、1920 [工业与财富](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737)、1878 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)），加速比 `1.23×`–`1.51×`，100% 模拟一致。
 
 ### Changed
 - 移除 `build.ps1` 与 `README.md` 中的本机硬编码工具链路径；面向玩家重写 `README.md`。

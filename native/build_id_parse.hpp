@@ -9,7 +9,7 @@
 
 namespace v3::diag {
 
-constexpr const char* kPatchVersion = "v0.4.3";
+constexpr const char* kPatchVersion = "v0.5.0";
 constexpr uint64_t kExpectedExeSize = 100431480ULL;
 constexpr const char* kExpectedExeSha256 =
     "e7fe351a1428a6fc402c3c3369e682671a3483c76cebc1969df50c84e8056a25";
@@ -175,6 +175,72 @@ inline size_t format_runtime_counters(char* out, size_t cap,
         extra[38], extra[39], extra[40], extra[41], extra[42]);
     if (n <= 0) return 0;
     return static_cast<size_t>(n) >= cap ? (cap - 1) : static_cast<size_t>(n);
+}
+
+inline bool has_taskthreads_arg(const wchar_t* cmdline) noexcept {
+    if (!cmdline) return false;
+    constexpr const char kKey[] = "taskthreads";
+    constexpr size_t kKeyLen = sizeof(kKey) - 1;
+    bool in_quotes = false;
+    bool at_token = true;
+    for (size_t i = 0; cmdline[i] != L'\0'; ++i) {
+        const wchar_t c = cmdline[i];
+        if (c == L'"') {
+            in_quotes = !in_quotes;
+            at_token = false;
+            continue;
+        }
+        if (!in_quotes && (c == L' ' || c == L'\t')) {
+            at_token = true;
+            continue;
+        }
+        if (!in_quotes && at_token && c == L'-') {
+            size_t p = i + 1;
+            if (cmdline[p] == L'-') ++p;
+            bool match = true;
+            for (size_t j = 0; j < kKeyLen; ++j) {
+                wchar_t wc = cmdline[p + j];
+                if (wc >= L'A' && wc <= L'Z') wc = static_cast<wchar_t>(wc - L'A' + L'a');
+                if (wc != static_cast<wchar_t>(kKey[j])) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                const wchar_t next = cmdline[p + kKeyLen];
+                if (next == L'\0' || next == L' ' || next == L'\t' || next == L'=') {
+                    return true;
+                }
+            }
+        }
+        at_token = false;
+    }
+    return false;
+}
+
+inline bool format_taskthreads_cmdline(const wchar_t* orig, unsigned rec,
+                                       wchar_t* out, size_t cap) noexcept {
+    if (!orig || !out || cap == 0 || rec < 4u || has_taskthreads_arg(orig)) return false;
+    size_t len = 0;
+    while (orig[len] != L'\0') {
+        if (len + 1 >= cap) return false;
+        ++len;
+    }
+    wchar_t digits[16]{};
+    size_t d = 0;
+    unsigned v = rec;
+    do {
+        digits[d++] = static_cast<wchar_t>(L'0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0u && d < 16);
+    constexpr const wchar_t kPrefix[] = L" -taskthreads=";
+    constexpr size_t kPrefixLen = (sizeof(kPrefix) / sizeof(wchar_t)) - 1;
+    if (len + kPrefixLen + d + 1 > cap) return false;
+    for (size_t i = 0; i < len; ++i) out[i] = orig[i];
+    for (size_t i = 0; i < kPrefixLen; ++i) out[len + i] = kPrefix[i];
+    for (size_t i = 0; i < d; ++i) out[len + kPrefixLen + i] = digits[d - 1 - i];
+    out[len + kPrefixLen + d] = L'\0';
+    return true;
 }
 
 } // namespace v3::diag

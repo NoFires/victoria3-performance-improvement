@@ -872,7 +872,7 @@ struct F1867ba0Cache {
 inline bool gate_dda1c0(bool inv_active, std::uint8_t mp_flag,
                         const void* state_rcx, const void* out_rdx,
                         const void* btype_r8, const void* tooltip_arg5) noexcept {
-    return inv_active && mp_flag == 0 && tooltip_arg5 == nullptr &&
+    return inv_active && mp_flag <= 2 && tooltip_arg5 == nullptr &&
            state_rcx != nullptr && out_rdx != nullptr && btype_r8 != nullptr;
 }
 
@@ -880,7 +880,7 @@ inline bool gate_1867ba0(bool inv_active, std::uint8_t mp_flag, std::uintptr_t r
                          const void* btype_rcx, const void* state_r8,
                          std::uint32_t r9d, std::uint32_t arg5,
                          const void* err_arg6, const void* tooltip_arg7) noexcept {
-    return inv_active && mp_flag == 0 && ret_rva == kRet1867ba0Site &&
+    return inv_active && mp_flag <= 2 && ret_rva == kRet1867ba0Site &&
            r9d == 1u && arg5 == 1u &&
            btype_rcx != nullptr && state_r8 != nullptr &&
            err_arg6 != nullptr && tooltip_arg7 == nullptr;
@@ -909,7 +909,7 @@ inline bool check_state_valid(const unsigned char* state, bool& valid_out) noexc
 inline bool gate_8f72b0(bool inv_active, std::uint8_t mp_flag,
                         const void* state_rcx, const void* btype_rdx,
                         const void* err_arg5, const void* tooltip_arg6) noexcept {
-    return inv_active && mp_flag == 0 && tooltip_arg6 == nullptr &&
+    return inv_active && mp_flag <= 2 && tooltip_arg6 == nullptr &&
            state_rcx != nullptr && btype_rdx != nullptr && err_arg5 != nullptr;
 }
 

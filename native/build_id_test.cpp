@@ -200,7 +200,23 @@ int main() {
         assert(!is_v3perf_module_name("d3d11.dll"));
         assert(!is_v3perf_module_name(nullptr));
 
-        assert(std::strcmp(kPatchVersion, "v0.4.3") == 0);
+        assert(std::strcmp(kPatchVersion, "v0.5.0") == 0);
+
+        // Auto -taskthreads command-line helper checks
+        {
+            wchar_t cmd[128]{};
+            assert(format_taskthreads_cmdline(L"\"C:\\Game\\victoria3.exe\" -noaudio", 12u, cmd, 128));
+            assert(std::wcscmp(cmd, L"\"C:\\Game\\victoria3.exe\" -noaudio -taskthreads=12") == 0);
+            assert(format_taskthreads_cmdline(L"\"C:\\foo-taskthreads\\victoria3.exe\"", 12u, cmd, 128));
+            assert(std::wcscmp(cmd, L"\"C:\\foo-taskthreads\\victoria3.exe\" -taskthreads=12") == 0);
+            assert(!format_taskthreads_cmdline(L"victoria3.exe -taskthreads=15", 12u, cmd, 128));
+            assert(!format_taskthreads_cmdline(L"victoria3.exe -TaskThreads 14", 12u, cmd, 128));
+            assert(!format_taskthreads_cmdline(L"victoria3.exe --taskthreads=10", 12u, cmd, 128));
+            assert(!format_taskthreads_cmdline(L"victoria3.exe", 3u, cmd, 128));
+            assert(!format_taskthreads_cmdline(L"victoria3.exe -noaudio", 12u, cmd, 20));
+            assert(!format_taskthreads_cmdline(nullptr, 12u, cmd, 128));
+            assert(!format_taskthreads_cmdline(L"victoria3.exe", 12u, nullptr, 128));
+        }
 
         unsigned long long task[19]{};
         unsigned long long extra[43]{};
@@ -322,7 +338,7 @@ int main() {
         std::stringstream ss;
         ss << ifs.rdbuf();
         const std::string text = ss.str();
-        assert(text.find("(v0.4.3)") != std::string::npos);
+        assert(text.find("(v0.5.0)") != std::string::npos);
         assert(text.find("reason=session_active") != std::string::npos);
         assert(text.find("activate_via=token") != std::string::npos);
         assert(text.find("mimalloc_opts=0,10,100") != std::string::npos);

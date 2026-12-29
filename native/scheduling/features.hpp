@@ -84,16 +84,6 @@ constexpr uint64_t player = wait | copy_slots | modifiers | compact_save |
                             gui_update_skip | cnpm_fast | market_delta_fast |
                             supply_astar_fast | pop_set_fast | queue_eval_fast;
 
-// A second, benchmark-only word: the player mask has no unassigned bits.
-// It never changes the public task mode, scheduler selection or CSV schema.
-constexpr unsigned action_table = 1, action_verify = 4, region_filter = 8;
-
-// The base mask has already passed valid(mode) in V3StartTasks.
-constexpr bool valid_study(uint64_t mode, bool record, unsigned study) {
-    return !study || (mode == player && record && (study & action_table) &&
-        !(study & ~(action_table | action_verify | region_filter)));
-}
-
 // Profiling builds keep explicit opt-in for paired runs with the same task mask.
 constexpr bool player_paths(uint64_t mode) {
 #ifdef V3_PROFILE
@@ -147,11 +137,5 @@ constexpr bool valid(uint64_t mode) {
     if (mode & diagnostic) return false;
 #endif
     return true;
-}
-
-// Combined validation for callers holding both words. At startup, the base
-// mask is checked before any hooks and the option when the AI module starts.
-constexpr bool valid(uint64_t mode, bool record, unsigned study) {
-    return valid(mode) && valid_study(mode,record,study);
 }
 } // namespace v3::feature

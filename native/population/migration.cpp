@@ -68,17 +68,18 @@ const void** WINAPI find_once(const void* table, const void** out, const void* k
 template<bool record>
 const void* WINAPI copy_table(void* dst, const void* src) {
     const auto at = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - base;
-    if (__atomic_load_n(reinterpret_cast<const unsigned char*>(base + 0x5c9d578),
-                        __ATOMIC_ACQUIRE) != 0) {
+    const auto role = __atomic_load_n(reinterpret_cast<const unsigned char*>(base + 0x5c9d578),
+                                      __ATOMIC_ACQUIRE);
+    if (role > 2) {
         lookup = {};
         return original(dst, src);
     }
     Lookup item;
     if (find && lookup.table &&
-        (lookup.table == dst || at == outer_return || at == inner_return ||
+        (role != 0 || lookup.table == dst || at == outer_return || at == inner_return ||
          at == 0x14ee575 || at == 0x14eea73)) {
         lookup = {};
-    } else if (find && active.load(std::memory_order_acquire) && !lookup.table &&
+    } else if (role == 0 && find && active.load(std::memory_order_acquire) && !lookup.table &&
                item.bind(base, at, dst, src)) {
         if (direct) {
             empty(dst, src);

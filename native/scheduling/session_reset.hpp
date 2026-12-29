@@ -15,6 +15,7 @@ inline constexpr unsigned history_size = 8;
 inline constexpr std::uint64_t max_recorded_gen = 0xffffff;
 inline std::atomic<std::uint64_t> history[history_size]{};
 inline std::atomic<unsigned> active_hotjoins{};
+inline std::atomic<bool> resync_pending{false};
 
 inline std::uint64_t generation() noexcept {
     return g_session_gen.load(std::memory_order_acquire);

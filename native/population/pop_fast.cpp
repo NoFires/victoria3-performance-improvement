@@ -35,7 +35,7 @@ bool matches(const unsigned char* base, size_t rva, const char (&bytes)[N]) noex
 void WINAPI on_qual(unsigned char* a, unsigned char* b,
                     const unsigned char* const* pair, const int64_t* moved_ptr) {
     if (a && b && pair && moved_ptr && pair[0] && pair[1] &&
-        image && __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0) {
+        image && __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) <= 2) {
         const auto* const* db_slot = native_db_slot();
         const unsigned char* db = db_slot ? *db_slot : nullptr;
         if (db && load<int32_t>(db + 0xf08) == 0) {

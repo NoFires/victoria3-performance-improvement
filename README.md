@@ -7,49 +7,63 @@
 **《维多利亚 3》`1.15.3` 原生运行时性能优化补丁（Windows x64）**  
 *Native Windows x64 runtime scheduler, smart Speed-5 render pacing, and engine optimizer for Victoria 3 `1.15.3`*
 
-[![Release](https://img.shields.io/github/v/release/NoFires/victoria3-performance-improvement?label=Release&color=blue)](https://github.com/NoFires/victoria3-performance-improvement/releases)
+[![Release](https://img.shields.io/github/v/release/NoFires/victoria3-performance-improvement?label=Release&color=blue)](https://github.com/NoFires/victoria3-performance-improvement/releases/latest)
 [![Build](https://img.shields.io/github/actions/workflow/status/NoFires/victoria3-performance-improvement/release.yml?branch=main&label=Win64%20CI)](https://github.com/NoFires/victoria3-performance-improvement/actions/workflows/release.yml)
 [![Game](https://img.shields.io/badge/Victoria%203-1.15.3%20Steam%20Win64-informational)](#安装与使用)
 [![License](https://img.shields.io/badge/License-MITNC--1.1-orange)](LICENSE)
 
-[实测成绩](#实测性能提升) · [安装与使用](#安装与使用) · [报错排查与日志反馈](#报错排查与日志反馈) · [优化一览](#核心优化一览) · [更新日志](docs/CHANGELOG.md) · [开发者指南](#开发者指南) · [贡献指南](docs/CONTRIBUTING.md)
+[下载最新补丁](https://github.com/NoFires/victoria3-performance-improvement/releases/latest) · [实测成绩](#实测性能提升) · [安装与使用](#安装与使用) · [报错排查与日志反馈](#报错排查与日志反馈) · [优化一览](#核心优化一览) · [更新日志](docs/CHANGELOG.md) · [开发者指南](#开发者指南) · [贡献指南](docs/CONTRIBUTING.md)
 
 </div>
 
 ---
 
-面向 Steam 正版《维多利亚 3》`1.15.3`（Windows x64）的轻量原生性能优化模块。通过 MinHook 在游戏运行时优化线程调度、五速渲染和模拟计算，减少后期大型 Mod 存档的周结算卡顿。
+V3 Performance 加快建造、投资、贸易和人口计算，缩短后期大存档每周结算的等待时间。补丁通过 MinHook 在运行时优化线程调度、五速渲染和联机校验，**单机和多人联机都能用**。
 
-在 5 个存档中，五速推进速度提升 **40%–180%**，CPU 周期消耗降低 **21%–46%**。其中，*Cold War Project* 的周结算峰值耗时从 **109.96 秒**降至 **15.91 秒**。
+**首次安装请先看[安装指南](#安装与使用)**。如果 `binaries` 里已有 `version.dll`，请保留原件。安装后用 `V3Performance\Play.exe` 启动游戏。
 
 ## 实测性能提升
+
+### v0.5.0 单机与多人联机实测
+
+**单机五速**下，五组存档各跑 120 天，推进速度达到原版的 **1.43×–4.97×**，CPU 周期减少 **22.9%–61.2%**。2009 年存档的周结算日平均耗时从 **14.10 秒降到 1.76 秒**。[查看五组对照](#五组-120-天实测)
+
+下表使用同一份 1878 年的 [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272) 存档。联机按各端平均推进速度比较，原版取早期 50.25 个游戏日，`v0.5.0` 取约 20 分钟。`check6` 只计每三个游戏日执行一次的同步校验，耗时与 `v0.4.4` 对比。
+
+| 场景与测量窗口 | 原版 → `v0.5.0` | 相对原版 | 与早期补丁对比 | 存档校验与联机同步 |
+|---|---:|---:|---|---|
+| **单机五速** · 60 天<br>启用 Wave 3 | 156.53 → 51.17 秒<br>0.383 → 1.173 天/秒 | **3.06×** | `v0.4.2` 用时 55.26 秒<br>耗时再降 **7.4%** | 11,158/11,158 次影子校验一致。排除 66 处海战提示标记后，265 MB 存档逐字节一致 |
+| **笔记本客机**（14 核 20 线程）<br>951.75 天，用时 1,321.00 秒 | 0.253 → 0.7205 天/秒 | **2.85×** | `v0.4.4` 为 0.469 天/秒<br>**1.54×**（+53.6%） | `check6` 由 589.4 降至 136.4 毫秒（**4.32×**）。连续同步从 1,038 刻延长到 3,323 刻（**3.2×**，19.4 分钟） |
+| **台式机房主**（8 核 16 线程）<br>1,452.50 天，用时 1,282.26 秒 | 0.579 → 1.1328 天/秒 | **1.96×** | `v0.4.4` 为 0.808 天/秒<br>**1.40×**（+40.2%） | `check6` 由 223.6 降至 67.8 毫秒（**3.30×**）。运行至 1,500.5 秒时未记录失步，1,534.8 秒时记录首次失步 |
+
+本轮未再出现 `4:Counters` 失步。双方前 3,323 刻保持同步（约 831 个游戏日），第 3,324 刻出现 `RANDOM_COUNT` 失步。[查看逐项耗时、存档校验和同步记录](docs/RESULTS.md#v050-联机与单机实测)
+
+### 五组 120 天实测
+
+同一台电脑、DX11、默认配置。每组跳过首月预热，连续测量 120 个游戏日。前三组每半年自动存档，后两组每月自动存档。表中按 **原版 → `v0.5.0`** 列出数据。
+
+1894 年是大不列颠战役。1878 年使用联机存档做单机回放。
+
+<!-- benchmarks:start -->
+
+| 存档与 Mod | 总耗时（秒） | 加速比 | 推进速度（天/秒） | 周结算日均耗时（秒） | 周结算日峰值（秒） | CPU 周期变化 |
+|---|---:|---:|---:|---:|---:|---:|
+| **1894 · 轻量档**<br>*[Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983)* + *[Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174)* | `26.78 → 17.22` | **1.55×** | `4.48 → 6.97` | `0.483 → 0.350` | `0.568 → 0.437` | **-23.6%** |
+| **1902 · 多线战争档**<br>*[Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983)* + *[Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174)* | `34.26 → 21.70` | **1.58×** | `3.50 → 5.53` | `0.598 → 0.418` | `0.653 → 0.467` | **-29.9%** |
+| **1920 · 大型 Mod 后期档**<br>*[工业与财富 / Industry & Wealth](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737)* | `50.99 → 35.60` | **1.43×** | `2.35 → 3.37` | `1.070 → 0.790` | `1.405 → 0.962` | **-22.9%** |
+| **1878 · 多人联机档**<br>*[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)* | `258.41 → 100.43` | **2.57×** | `0.46 → 1.19` | `4.912 → 1.858` | `6.928 → 3.365` | **-49.6%** |
+| **2009 · 现代剧本档**<br>*[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)* | `297.05 → 59.78` | **4.97×** | `0.40 → 2.01` | `14.102 → 1.762` | `109.960 → 2.602` | **-61.2%** |
+
+<!-- benchmarks:end -->
+
+五组均沿用原版基线。1878 年的玩家分配和 2009 年的 Mod 内容有变化。[完整数据与校验范围](docs/RESULTS.md#五组-120-天实测) · [复现方法](docs/BENCHMARKING.md) · [百年测试](docs/RESULTS.md#百年稳定性测试与已知差异)
 
 ### v0.4.3 五速实测
 
 | 存档与 Mod | 总耗时（秒） | 加速比 | 推进速度（天/秒） | 周结算日均耗时（秒） | 周结算日峰值（秒） | CPU 周期变化 |
 |---|---:|---:|---:|---:|---:|---:|
 | **1836 · 纯净原版**<br>无 Mod，8 年 | `458.64 → 314.30` | **1.46×** | `6.37 → 9.29` | `0.286 → 0.227` | `0.818 → 0.718` | — |
-| **1878 · 多人联机档**<br>*Victorian Century*，单机回放 270 天 | `418.52 → 261.36` | **1.60×** | `0.65 → 1.03` | `3.594 → 2.277` | `5.217 → 3.722` | — |
-
-### v0.4.1 五组实测
-
-在同一台电脑上使用 DX11，对比原版与 `v0.4.1` 默认配置。每个存档跳过首月预热，从次月 1 日起连续测试 **120 个游戏日**。两版使用相同的自动存档周期，前三组为半年，后两组为每月。
-
-下表按 **原版 → 优化版** 列出数据。1894 年的轻量档来自大不列颠战役。1878 年的多人联机档来自 *Victorian Century* 联机战役，本次测的是单机回放速度。
-
-<!-- benchmarks:start -->
-
-| 存档与 Mod | 总耗时（秒） | 加速比 | 推进速度（天/秒） | 周结算日均耗时（秒） | 周结算日峰值（秒） | CPU 周期变化 |
-|---|---:|---:|---:|---:|---:|---:|
-| **1894 · 轻量档**<br>*Naval Treaty Expanded* + *Iron & Steam: Naval Overhaul* | `26.78 → 17.75` | **1.51×** | `4.48 → 6.76` | `0.483 → 0.362` | `0.568 → 0.438` | **-21.1%** |
-| **1902 · 多线战争档**<br>*Naval Treaty Expanded* + *Iron & Steam: Naval Overhaul* | `34.26 → 22.85` | **1.50×** | `3.50 → 5.25` | `0.598 → 0.441` | `0.653 → 0.494` | **-26.2%** |
-| **1920 · 大型 Mod 后期档**<br>*工业与财富 / Industry & Wealth v3.0 DEV* | `50.99 → 36.45` | **1.40×** | `2.35 → 3.29` | `1.070 → 0.825` | `1.405 → 0.995` | **-20.7%** |
-| **1878 · 多人联机档**<br>*Victorian Century* | `258.41 → 115.45` | **2.24×** | `0.46 → 1.04` | `4.912 → 2.148` | `6.928 → 3.463` | **-45.6%** |
-| **2009 · 现代剧本档**<br>*Cold War Project v0.3.1* | `297.05 → 105.92` | **2.80×** | `0.40 → 1.13` | `14.102 → 3.869` | `109.960 → 15.911` | **-33.1%** |
-
-<!-- benchmarks:end -->
-
-五组模拟结果均一致，1894 和 2009 两组的存档状态在归一化后也一致。[完整数据与长期测试](docs/RESULTS.md) · [测试方法与复现条件](docs/BENCHMARKING.md)
+| **1878 · 多人联机档**<br>*[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)*，单机回放 270 天 | `418.52 → 261.36` | **1.60×** | `0.65 → 1.03` | `3.594 → 2.277` | `5.217 → 3.722` | — |
 
 ## 优化原则
 
@@ -61,34 +75,73 @@
 
 ## 安装与使用
 
-1. 确认游戏为 **Steam Windows x64 正版 `1.15.3`**。
-2. 前往 [GitHub Releases](https://github.com/NoFires/victoria3-performance-improvement/releases) 下载 `V3Performance-*-win64-v3-1.15.3.zip`，按[排错指南](docs/TROUBLESHOOTING.md)对照同一版本的 `SHA256SUMS.txt` 核验压缩包。
-3. 标准包共 6 个文件。将 `version.dll` 和完整的 `V3Performance/` 文件夹**直接解压**到 `Victoria 3\binaries\`，与已有的 `victoria3.exe` 同级。
+适用于 **Steam 版《维多利亚 3》1.15.3，Windows x64**。退出游戏和 Paradox 启动器。在 Steam 库右键游戏，选择「管理 → 浏览本地文件」，打开含有 `victoria3.exe` 的 `binaries` 文件夹。
+
+> [!IMPORTANT]
+> **先看目录，再解压。已有 `version.dll` 时不要覆盖。** 如果看到 `V3Performance`、`plugins\V3PerformanceLoader.dll` 或 `version_orig.dll`，先看[升级与卸载](#升级与卸载)。不清楚文件来自哪里时，保留原件，先查原安装包的说明。
+
+### 选哪一种
+
+**发布页只提供一份标准 ZIP，已内置链式转发。** 普通插件版需从源码构建。每次只装一种，表中路径均从 `binaries` 开始。
+
+| 你的情况 | 选择 | `version.dll` 怎么处理 |
+|---|---|---|
+| 首次安装，目录里没有 `version.dll` | [标准版](#标准版) · 发布页下载 | 放入本项目的 `version.dll` |
+| 已有可信的 `version.dll`，没有可用的插件加载工具，且原组件允许改名和稍后加载 | [标准版（内置链式转发）](#链式转发) · 同一份发布包 | 将原件改名为 `version_orig.dll`（或在 `V3Performance\chain_dll.txt` 写自定义单行 `.dll` 文件名），再放入本项目文件 |
+| 已有可信的 `version.dll`，并且现有工具支持在游戏启动时加载指定插件 | [普通插件版](#普通插件版) · 从源码构建 | 原名和位置不变 |
+
+仅凭文件名无法判断组件支持哪种方式。若它必须保留原名且无法加载普通插件，请维持现状。
+
+### 标准版
+
+1. 打开[最新发布页](https://github.com/NoFires/victoria3-performance-improvement/releases/latest)，在 **Assets** 下下载以 `V3Performance-` 开头的 ZIP 和同一版本的 `SHA256SUMS.txt`。跳过两个 `Source code` 源码包，按[校验说明](docs/TROUBLESHOOTING.md#核对下载与安装)核对 ZIP。
+2. 先解压到游戏目录外。把包里的 `version.dll` 和整个 `V3Performance` 文件夹复制到 `binaries`。如果提示替换或合并，取消操作并检查已有文件。
+3. 对照下面的目录。标准包共 6 个文件，`victoria3.exe` 是游戏原有文件。确认无误后直接看[启动与验证](#启动与验证)。
 
 ```text
 Victoria 3\binaries\
 ├── victoria3.exe
 ├── version.dll
 └── V3Performance\
-    ├── Play.exe               <-- 保持 Steam 运行，双击此文件启动
+    ├── Play.exe
     ├── V3Performance.dll
     ├── V3Scheduler.dll
     ├── V3TaskQueue.dll
     └── V3Memory.dll
 ```
 
-> [!IMPORTANT]
-> 不要多套一层目录，也不要覆盖第三方 `version.dll`。如果已有可信的插件宿主，能在启动早期加载 `plugins\V3PerformanceLoader.dll` 并保留至游戏退出，可以改用[源码构建的可选插件入口](docs/CONTRIBUTING.md)。两个入口只能安装一个。
+### 链式转发
 
-**日常使用与卸载**
-- **正常启动**。保持 Steam 运行。`v0.4.3` 双击 `Play.exe` 默认通过 `steam://rungameid/529340` 请求启动，与 `Play.exe --steam` 相同。若出现 Paradox 启动器，请选择播放集，在一次性凭证的 15 分钟有效期内进入游戏。
-- **跳过启动器**。`Play.exe --direct` 或 `Play.exe --quick` 直接启动 `victoria3.exe`，沿用已有 Mod 配置。游戏参数跟在后面，例如 `Play.exe --direct -continuelastsave`。
-- **带参数启动**。未指定模式的参数会传给 `launcher\dowser.exe`，也可用 `--launcher` 或 `--dowser` 显式选择它。固定 Steam 链接不传参。若 `--steam` 后还有参数，弹窗可选择保留参数直启游戏或取消。
-- **启动自检**。标准包会预检 5 个 DLL。若存在 `plugins\V3PerformanceLoader.dll`，也会检查该文件。
-- **临时停用**：退出游戏和启动器，确认 Steam 启动项未调用 `Play.exe`、游戏未继承 `V3PERF_ACTIVE=1`，且距最后一次运行 `Play.exe` 已超过 15 分钟（待一次性凭证过期）再从 Steam 库直接启动。按本次启动时间检查日志是否新增 `session_active`，仅看到 `launcher_platform=steam` 无法判断是否停用。
-- **卸载**。关闭游戏，先备份所需日志。标准包只移除本项目的 `binaries\version.dll` 与 `binaries\V3Performance\`。插件版请按[贡献指南](docs/CONTRIBUTING.md)使用匹配构建执行 `./deploy.ps1 -Plugin -Uninstall`，保留第三方 `version.dll`。
+若 `binaries\` 中已有可信且允许改名和延迟初始化的第三方 `version.dll`，**无需下载第二个包或额外安装器**。先关闭游戏并在游戏目录外备份原件与配置：
 
-**确认补丁生效**：进入游戏后打开 `V3Performance\v3perf_error.log`，按 `timestamp_utc` 找到本次启动。出现 `stage=runtime` 和 `reason=session_active` 表示补丁运行时已激活。插件版还应在同一条记录中看到 `bootstrap=plugin_entry`。
+1. **最简方法（推荐）**：把游戏 `binaries\` 里原有的第三方 `version.dll` 改名为 **`version_orig.dll`**，然后直接解压本单 ZIP（放入本包的 `version.dll` 和 `V3Performance\`），无需安装器或任何额外配置即可共存（源码部署也可用 `./deploy.ps1 -GameDir $gameDir -ChainName version_orig.dll`）。
+2. **自定义文件名**：如果不想叫 `version_orig.dll`（或该名已被占），在 `binaries\V3Performance\chain_dll.txt` 里写一行你改后的 `.dll` 文件名（例如 `my_loader.dll`，UTF-8，自动忽略空行与 `#` 注释；不得含路径分隔符、`..`，也不得与本项目文件或 `steam_api64.dll` 同名），即可按自定义名加载。
+3. **直启/更新与插件说明**：即使不走 `Play.exe` 直接从 Steam 启动原版，或未来游戏更新版本，我们的 `version.dll` 仍会继续代为转发改名后的第三方 DLL（`V3Performance.dll` 仍严格校验 `1.15.3`，不会强行加载不兼容的优化模块）；若第三方加载器原生支持 `plugins\` 目录，也仍可通过源码构建 `-Plugin`（`plugins\V3PerformanceLoader.dll`）。
+
+### 普通插件版
+
+确认已有工具能在 `victoria3.exe` 启动早期加载 `plugins\V3PerformanceLoader.dll`，并保持加载到游戏退出。按[插件版说明](docs/CONTRIBUTING.md#已有第三方-versiondll-时使用插件入口)从源码构建，使用 `-Plugin` 部署，再按该工具的说明启用插件。保留同次构建的 `dist` 和 `dist-plugin` 供卸载。标准 ZIP 不含此插件。
+
+### 启动与验证
+
+保持 Steam 运行，双击 **`binaries\V3Performance\Play.exe`**。若出现 Paradox 启动器，选择播放集并在 15 分钟内进入游戏。
+
+打开 `V3Performance\v3perf_error.log`，按 `timestamp_utc` 找到这次启动。所有方式都应在同一条记录中看到 **`stage=runtime` 和 `reason=session_active`**。普通插件版还要在该记录中看到 `bootstrap=plugin_entry`。启用链式转发时，另查相同 `pid` 的 `stage=version_chain` 记录（正常为 `reason=chain_ready` 或零导出组件的 `reason=chain_loaded_no_overrides`），并在游戏内确认原组件的功能。
+
+- **启动参数**　v0.4.3 默认通过 Steam 启动，等同 `Play.exe --steam`。`--launcher` 或 `--dowser` 打开 Paradox 启动器，未指定模式的参数也传给它。Steam 链接不接受参数，`--steam` 后还有参数时可选择保留参数直启或取消。
+- **跳过启动器**　`Play.exe --direct` 或 `--quick` 沿用已有 Mod 配置，例如 `Play.exe --direct -continuelastsave`。读档前请核对播放集和 DLC。
+- **临时停用优化**　退出游戏和启动器，确认 Steam 启动项未调用 `Play.exe`，游戏没有继承 `V3PERF_ACTIVE=1`。距上次运行 `Play.exe` 超过 15 分钟后从 Steam 库启动。检查本次日志没有新增 `session_active`，单看 `launcher_platform=steam` 无法判断。若存在 `version_orig.dll` 或 `V3Performance\chain_dll.txt`，代理仍会加载并转发原组件。
+
+### 升级与卸载
+
+先退出游戏和启动器，备份日志。升级或切换时，**先用原来的方式卸载，再安装新包**。源码版请在重新构建前用旧构建卸载。
+
+| 目前安装的版本 | 如何移除 |
+|---|---|
+| 标准版 | 对照原包，只移走上图中本项目的 6 个文件。若使用链式转发，同时移走自己创建的 `chain_dll.txt`（如有），再把 `version_orig.dll`（或自定义文件名）改回 `version.dll`。用源码脚本部署的，按[贡献指南](docs/CONTRIBUTING.md#常用命令)用匹配构建卸载（脚本会自动还原原组件）。 |
+| 普通插件版 | 在原构建目录按[插件版说明](docs/CONTRIBUTING.md#已有第三方-versiondll-时使用插件入口)用 `-Plugin -Uninstall` 卸载。保留第三方 `version.dll` 和其他插件。 |
+
+卸载后若 `V3Performance` 里只剩日志，请将日志移到别处保存，再移走空目录，再部署标准版或普通插件版。还有不认识的文件时，请先查明来源。
 
 ## 报错排查与日志反馈
 
@@ -97,9 +150,10 @@ Victoria 3\binaries\
 | 日志中的 `reason` / 现象 | 含义与自查方式 |
 |---|---|
 | `smart_app_control_blocked`（`0xc0e90002` / Win32 `4551`、`577`） | Windows 11 智能应用控制拦截了 DLL。请核对下载来源和 Windows 安全中心的保护历史记录。 |
-| `dll_corrupt_or_blocked` | 检查 `version.dll` 和 `V3Performance\` 下的 4 个核心 DLL 是否缺失、为空或被隔离。查看日志中的文件大小和 SHA-256，核对下载来源后重新完整解压。 |
+| `dll_corrupt_or_blocked` | 检查 `version.dll` 和 `V3Performance\` 下的 4 个核心 DLL 是否缺失、为空或被隔离。核对日志中的文件名、大小和 SHA-256。按原安装方式修复，勿混用不同入口的文件。 |
 | `exe_not_found` | 检查解压时是否多套了一层目录。`Play.exe` 的上级目录应包含 `victoria3.exe`。 |
-| `version_dll_missing`（旧版） | `binaries\` 下缺少 `version.dll`，请将压缩包内的 `version.dll` 一并解压到 `binaries\`。 |
+| `version_dll_missing`（旧版） | 先确认安装方式。仅标准版从匹配的标准包补回缺失的 `version.dll`。其他版本请查原安装包和备份。 |
+| `chain_config_invalid` 或 `partner_*`（链式转发） | 检查 `V3Performance\chain_dll.txt` 格式（单行安全 `.dll` 文件名、UTF-8、无路径或保留名）及对应文件是否存在、可加载；转发失败不会阻断 `V3Performance` 启动。 |
 | `armed_token_invalid_or_expired` | `Play.exe` 写入的限时启动授权令牌（有效期 15 分钟）已过期或损坏，重新双击 `Play.exe` 启动即可。 |
 | `size_mismatch` / `sha256_mismatch` | 本机 `victoria3.exe` 与 Steam 正版 `1.15.3` 不一致（如其他小版本、测试分支、非 Steam 版或已改写 EXE）。 |
 | `open_failed` / `hash_failed` | 检查 `victoria3.exe` 的读取权限和文件占用情况，关闭占用程序后重试。 |
@@ -127,7 +181,7 @@ Victoria 3\binaries\
 <details>
 <summary><b>五速画面会不会卡？点击菜单或暂停会不会延迟？</b></summary>
 
-单机五速下，开局前 4 天过后，若没有操作，渲染间隔通常为 50 ms，模拟负载较高时可增至 150 ms，静态界面数据每个游戏日刷新一次。移动鼠标、点击、滚动、按键、打开面板、暂停或切回 1～4 速时，恢复原生帧率和完整界面刷新。
+单机五速下，开局前 4 天过后，若没有操作，渲染间隔通常为 50 ms，模拟负载较高时可增至 150 ms，静态界面数据每个游戏日刷新一次。移动鼠标、点击、滚动、按键、打开面板、暂停或切回 1～4 速时，恢复原生帧率和完整界面刷新。`v0.5.0` 在多人联机五速空闲下另启用纯墙钟 `50 ms`（20 Hz）渲染与界面跳遍历（`V3PERF_MP_PACE_MS`，设 `0` 关闭或在 `[25, 100]` ms 调节，不碰网络轮询，操作/命令变更 `<1 ms` 恢复）。
 
 | 环境变量 | 用途 | 范围 | 默认值 |
 |---|---|---|---|
@@ -140,8 +194,8 @@ Victoria 3\binaries\
 <details>
 <summary><b>兼容大型 Mod 与多人联机吗？</b></summary>
 
-- **常规 Mod**：已测试 *工业与财富 v3.0 DEV*、*Victorian Century* 和 *Cold War Project v0.3.1*。改写游戏 EXE 的 Mod 可能无法通过版本校验。
-- **多人联机**。建议房主和所有客户端安装同一份 `v0.4.3` 正式包，并保持游戏版本与 Mod 顺序一致。原有单机专用优化仍会回退。旧版 [VC 1878 双机实测](docs/RESULTS.md#双机进房与首周推进)在第 264 次校验时出现人口等 7 类差异，当时军事编队记录相同。联机仍有不同步风险。
+- **已测试的 Mod** 包括 *[工业与财富](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737)*、*[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)*、*[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)*、*[海军条约拓展](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983)* 和 *[铁与蒸汽：海军大修](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174)*。改写游戏 EXE 的 Mod 可能无法通过版本校验。
+- **多人联机时**，建议房主和所有客户端使用同一份补丁、游戏版本、Mod 和加载顺序。15 项优化对单机、客机和房主均生效，`migration_direct_lookup` 仅限单机。联机仍可能失步，详见[双机实测](#v050-单机与多人联机实测)。
 
 </details>
 
@@ -154,17 +208,24 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。当前版
 
 ## 核心优化一览
 
-`v0.4.3` 只发布一份正式包。照常运行 `Play.exe` 即可。除[原有掩码](native/scheduling/features.hpp)中的 **27 项生产特性** 外，还会按当前角色自动启用三项优化，无需设置环境变量。
+`v0.5.0` 只发布一份正式包（已内置链式转发）。照常运行 `Play.exe` 即可。除[原有掩码](native/scheduling/features.hpp)中的 **27 项生产特性** 外，还会按当前角色自动启用下列优化，无需设置环境变量：
 
+- **OOS 校验无锁加速（`oos_checksum_fast`）**：`0x3e4b180` 跳过全局读写锁并内联 2B Fletcher-16，`0x3de69f0` 小包展开加 `4096 B` 分块折叠（保留 `0xffff`），双钩均为零栈帧叶函数，与 `v0.4.4` 相比，客机 `check6_ms` 由 `589.4 ms` 降至 **`136.4 ms`**（`4.32×`），房主 `223.6 → 67.8 ms`（`3.30×`），顺带加速二进制存档序列化。
+- **Wave 3 自治投资并行（`invest_priority_fast`）**：拦截 `0x166b2d0`（随 `queue_eval_fast` 启用，避让 `wall_profile`），`64–512` 州大国并行预计算、按原序严格串行消费 PRNG 并提交；单机 VC 1878 60 天由 `v0.4.2` 的 `55.26 s` 降至 **`51.17 s`**（较原版 **`3.06×`**）。
+- **联机安全空闲 GUI/渲染墙钟节流**：仅对 `mp_role == 1 || 2` 五速空闲启用 `50 ms`（20 Hz）渲染与界面跳遍历，输入/焦点/命令变更 `<1 ms` 即时唤醒（不影响网络收包与锁步）。
+- **`UpdateStateTrades` (`0xda4650`) 原地零拷贝**：`simulate_flag==1` 路径改用 32B 栈快照与 RAII 还原（84% 命中），消除堆上 `GoodsMap` 深拷贝释放，并清理热路径无效 `emutls` 与诊断锁开销。
+- **联机基础设施更新（`infra_sync_fix`）**。联机时将 `CTickTask_UpdateStateInfrastructure`（`0xdde080`）切到串行模式（标志位 `2`），避免多个线程同时写入旅行路线。单机保留原路径。本轮双机实测未再出现 `4:Counters`（`travel_connection`）失步。
+- **混合核与笔记本调度**：自动禁用 Win11 EcoQoS 节流、兼容闲置核心停放，并在混合 P+E 核 CPU 上免配置自动追加推荐 `-taskthreads`（纯原版直启零介入；同构 CPU 不修改）；帧限器 `0x0682060` 高频自旋时定期让核。
+- **经济与就业无状态热路径**（随 `market_delta_fast` / `pop_qual_fast` 启用，100% 逐位等价、单机联机均生效）：`goods_price_fast`（`0x148b030`/`148b170`/`148a380`/`148a570`）与 `employment_commit_fast`（`jobs` `0xa39bd0`、`support` `0xe79b80`、`dependents` `0xe709e0`、便携 SSE2 `erase_id` `0x95b640`）。
 - **造船队列**。单机、房主和客户端均在每次遍历中去重，复用本次刷新的舰船统计。
 - **军事编队**。单机、房主和客户端均在并行任务结束后统一排序待更新区域。
 - **进房重建**。仅房主在其他玩家加入时复用战斗单位修正计算中的查表工作，减少本地状态重建开销。
 
-正式包保留运行摘要，不启用 M3A 的 ZIP 压缩与网络传输实验，不采集原始编队样本或实验计时数据。[架构说明](docs/ARCHITECTURE.md)列出原有特性位与三项优化的适用条件。
+正式包保留运行摘要，不启用 M3A 的 ZIP 压缩与网络传输实验，不采集原始编队样本或实验计时数据。[架构说明](docs/ARCHITECTURE.md)列出原有特性位与五项自动优化的适用条件。
 
 | 类别 | 特性标识 | 优化内容 |
 |---|---|---|
-| **建造队列与周结算** | `queue_eval_fast` | 直击中后期及大型 Mod 每周建造队列与投资池校验的 `O(K × Q²)` 重复扫描；用 O(1) 队列计数索引、跨国投资分桶索引与无提示快路径缓存重复合法性查询，大幅压低过周峰值卡顿（如 *Cold War Project* 周峰值 `109.96 s → 15.91 s`），同时 100% 保持原版建造顺序与模拟结果 |
+| **建造队列与周结算** | `queue_eval_fast` | 用计数索引和跨国投资分桶减少队列扫描，复用无提示的合法性检查结果，按原有顺序处理建造项目。启用整套补丁后，*[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)* 存档的周结算日峰值从 `109.96 s` 降到 `2.60 s` |
 | | `construction_grain` | 细分建造队列并行粒度，避免超长建造队列集中在少数工作线程形成长尾，不改变作业数与归并顺序 |
 | **渲染与调度** | `smart_pace`、`adaptive_pace` | 单机无操作五速自适应渲染节流（含重 tick 持续节流与开局 4 天确定性宽限期）、主/会话线程双向事件唤醒，操作/暂停 `< 1 ms` 即时恢复 |
 | | `gui_update_skip` | 无操作五速期间按每日节拍跳过重复 UI 控件树重算（不删任何画面/3D 模型，操作、焦点切换或脏标记变化当帧即刷新） |
@@ -197,7 +258,7 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。当前版
 | `V3Performance/Play.exe` | 校验游戏版本、标准包的 5 个 DLL 及存在时的插件入口，按启动模式请求 Steam、调用 Paradox 启动器或直启游戏 |
 | `V3Performance/V3Performance.dll` | 二次校验游戏版本、加载玩家配置并协调采样调度 |
 | `V3Performance/V3Scheduler.dll` | 动态匹配活跃线程与物理核心（Windows 首选处理器提示） |
-| `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验、原有特性位与按角色启用的三项优化 |
+| `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验、原有特性位与按角色启用的五项优化 |
 | `V3Performance/V3Memory.dll` | 配置 mimalloc 按需提交及回收延迟 |
 
 </details>

@@ -14,7 +14,11 @@
 
 使用[源码构建的插件入口](CONTRIBUTING.md)时，还应在同一条 `session_active` 记录中看到 `bootstrap=plugin_entry`。只有 `stage=plugin_entry` 的错误记录时，按 `reason` 排查凭证或核心模块。若只有启动器记录，请检查宿主是否在游戏进程启动早期加载并持续保留 `plugins\V3PerformanceLoader.dll`。不要用标准包覆盖现有第三方 `version.dll`。
 
+使用[内置链式转发](../README.md#链式转发)时，按本次时间和相同 `pid` 找到另一条含 `stage=version_chain` 的记录（正常为 `reason=chain_ready` 或零导出组件的 `reason=chain_loaded_no_overrides`）。只有 `session_active` 时请检查 `version_orig.dll` 或 `V3Performance\chain_dll.txt`；只有 `version_chain` 时请检查是否通过 `Play.exe` 启动。仅停用优化仍会加载原组件。
+
 ## 核对下载与安装
+
+先按[目录情况](../README.md#选哪一种)确认安装方式。以下 ZIP 校验示例仅适用于标准发布包。用过其他版本时，先按[原方式卸载](../README.md#升级与卸载)，勿用标准包覆盖。
 
 - 关闭游戏。在[发布页](https://github.com/NoFires/victoria3-performance-improvement/releases)下载同一版本的 Windows ZIP 和 `SHA256SUMS.txt`。在下载目录打开 PowerShell，将下面的文件名替换为实际名称。
 
@@ -35,7 +39,9 @@
 | `size_mismatch` 或 `sha256_mismatch` | 游戏 EXE 与补丁支持的版本不符。核对 Steam 分支、游戏版本及修改 EXE 的插件。 |
 | `open_failed` 或 `hash_failed` | 检查游戏文件的读取权限及占用情况。关闭游戏和占用文件的程序后重试。 |
 | `smart_app_control_blocked` 或 `0xc0e90002` | 查看 Windows 安全中心的保护历史记录，核对来源和文件哈希。仍被拦截时保留系统防护，记录文件名和错误码并反馈。 |
-| `dll_corrupt_or_blocked`、`load_v3performance_failed` 或 `missing_v3run_export` | 查看 `dll_name`、`dll_subreason` 和 `dll_win32_error`（如有），检查缺失、隔离或混用不同版本的文件。核对 ZIP 后完整解压同一版本。 |
+| `dll_corrupt_or_blocked`、`load_v3performance_failed` 或 `missing_v3run_export` | 查看 `dll_name`、`dll_subreason` 和 `dll_win32_error`（如有），检查缺失、隔离或混用不同版本的文件。标准版请在游戏目录外核对原包；插件版用匹配构建修复。 |
+| `chain_config_invalid`、`partner_missing` 或 `partner_load_failed` | 检查 `V3Performance\chain_dll.txt` 是否为 UTF-8 单行安全 `.dll` 文件名（无路径、`..` 或保留名），以及对应 DLL 是否存在且兼容 x64。转发失败不会阻断 `V3Performance` 加载。 |
+| `receipt_invalid`（旧版链式安装） | 若目录中残留旧版 `V3Performance\.chain-install`，请先用旧版链式包卸载恢复原件，再改用新版标准包。 |
 | `armed_token_invalid_or_expired` | 关闭启动器，重新运行 `Play.exe` 并在 15 分钟内进入游戏。 |
 | `write_armed_token_failed` 或 `steam_uri_launch_failed` | 检查补丁目录是否可写、Steam 是否正在运行。若弹窗提供直启选项，可选择直接进入游戏。 |
 | `armed_token_cleanup_failed` | 启动失败后可能仍有有效凭证。退出启动器，从凭证生成时起等待超过 15 分钟后再测试停用。 |

@@ -1,0 +1,56 @@
+Engine Performance Optimization
+引擎性能优化
+================================================
+
+[English]
+Notice-only Workshop item: contains no DLL, EXE, or game file overrides.
+Subscribing alone does not install or activate the patch.
+
+Game: Victoria 3 1.15.3 (Steam, Windows x64) — Single-player & Multiplayer supported
+License: MITNC-1.1 (source-available, not OSI open-source; third-party hooking library: BSD-2-Clause)
+In a Victorian Century test, v0.5.0 ran 60 days in 51 seconds at Speed 5, down from 2 minutes 37 seconds without the patch.
+https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272
+
+Download (CI builds + SHA256SUMS.txt):
+https://github.com/NoFires/victoria3-performance-improvement/releases/latest
+Under Assets, choose the ZIP starting with V3Performance- and SHA256SUMS.txt. Skip both Source code archives.
+Source & Guide:
+https://github.com/NoFires/victoria3-performance-improvement/blob/main/README.en.md
+Troubleshooting:
+  https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/en/TROUBLESHOOTING.md
+
+Install:
+  1. Download the ZIP + SHA256SUMS.txt from GitHub Releases and verify SHA-256.
+  2. Close the game and launcher. If version.dll or a previous installation is present,
+     read the guide before renaming or replacing any files.
+  3. For a clean install, copy version.dll and the V3Performance folder into <Victoria 3>\binaries\.
+  4. Keep Steam open and run <Victoria 3>\binaries\V3Performance\Play.exe.
+  To uninstall, close the game and launcher and remove only the six files from the ZIP.
+  Follow the guide to restore any third-party DLL you renamed. Unsubscribing leaves the patch installed.
+
+------------------------------------------------
+
+[简体中文]
+本创意工坊条目仅含说明与封面，不包含 DLL、EXE 或任何游戏文件覆盖。
+仅订阅或加入播放集不会安装或启用补丁。
+
+适用版本：Steam 正版《维多利亚 3》1.15.3（Windows x64）— 同时支持单机与多人联机
+许可协议：MITNC-1.1（源码可用，非 OSI 开源；第三方挂钩库为 BSD-2-Clause）
+Victorian Century 单机实测中，安装 v0.5.0 后，五速跑完 60 个游戏日从 2 分 37 秒缩短到 51 秒。
+https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272
+
+官方构建与 SHA256SUMS.txt 下载：
+https://github.com/NoFires/victoria3-performance-improvement/releases/latest
+在 Assets 下下载以 V3Performance- 开头的 ZIP 和 SHA256SUMS.txt。跳过两个 Source code 源码包。
+源码与说明：
+https://github.com/NoFires/victoria3-performance-improvement/blob/main/README.md
+排错指南：
+  https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/TROUBLESHOOTING.md
+
+安装：
+  1. 从 GitHub Releases 下载 ZIP 与 SHA256SUMS.txt 并核对 SHA-256。
+  2. 退出游戏和启动器。若已有 version.dll 或旧版补丁，请先查看安装指南，不要直接改名或覆盖。
+  3. 首次安装且无同名 DLL 时，将 version.dll 和整个 V3Performance 文件夹复制到 <Victoria 3>\binaries\。
+  4. 保持 Steam 运行，双击 <Victoria 3>\binaries\V3Performance\Play.exe 启动。
+  卸载时退出游戏和启动器，只移走原 ZIP 内的 6 个文件。若曾改名第三方 DLL，请按指南还原。
+  取消订阅不会移除手动安装的补丁。

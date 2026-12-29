@@ -372,14 +372,19 @@ void test_f_sp_bypass_and_gates() {
     qe::DdaOut16 o{};
     std::uint64_t err = 0;
 
-    assert(qe::gate_dda1c0(true, 0, p, &o, p, nullptr));
-    assert(!qe::gate_dda1c0(true, 1, p, &o, p, nullptr)); // MP bypass!
+    for (std::uint8_t role : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{2}}) {
+        assert(qe::gate_dda1c0(true, role, p, &o, p, nullptr));
+        assert(qe::gate_1867ba0(true, role, qe::kRet1867ba0Site, p, p, 1u, 1u, &err, nullptr));
+        assert(qe::gate_8f72b0(true, role, p, p, &err, nullptr));
+    }
+    assert(!qe::gate_dda1c0(true, 3, p, &o, p, nullptr)); // role > 2 bypass!
+    assert(!qe::gate_dda1c0(true, 255, p, &o, p, nullptr));
     assert(!qe::gate_dda1c0(false, 0, p, &o, p, nullptr));
     assert(!qe::gate_dda1c0(true, 0, p, &o, p, p));       // non-null tooltip!
     assert(!qe::gate_dda1c0(true, 0, nullptr, &o, p, nullptr));
 
-    assert(qe::gate_1867ba0(true, 0, qe::kRet1867ba0Site, p, p, 1u, 1u, &err, nullptr));
-    assert(!qe::gate_1867ba0(true, 1, qe::kRet1867ba0Site, p, p, 1u, 1u, &err, nullptr)); // MP bypass!
+    assert(!qe::gate_1867ba0(true, 3, qe::kRet1867ba0Site, p, p, 1u, 1u, &err, nullptr)); // role > 2 bypass!
+    assert(!qe::gate_1867ba0(true, 255, qe::kRet1867ba0Site, p, p, 1u, 1u, &err, nullptr));
     assert(!qe::gate_1867ba0(false, 0, qe::kRet1867ba0Site, p, p, 1u, 1u, &err, nullptr));
     assert(!qe::gate_1867ba0(true, 0, 0x08f7a43u, p, p, 1u, 1u, &err, nullptr));
     assert(!qe::gate_1867ba0(true, 0, qe::kRet1867ba0Site, p, p, 2u, 1u, &err, nullptr));
@@ -387,9 +392,9 @@ void test_f_sp_bypass_and_gates() {
     assert(!qe::gate_1867ba0(true, 0, qe::kRet1867ba0Site, p, p, 1u, 1u, nullptr, nullptr));
     assert(!qe::gate_1867ba0(true, 0, qe::kRet1867ba0Site, p, p, 1u, 1u, &err, p));
 
-    // W7-QUEUE-2 0x08f72b0 gate (SP=1 and non-null tooltip bypass)
-    assert(qe::gate_8f72b0(true, 0, p, p, &err, nullptr));
-    assert(!qe::gate_8f72b0(true, 1, p, p, &err, nullptr));
+    // W7-QUEUE-2 0x08f72b0 gate (role > 2 and non-null tooltip bypass)
+    assert(!qe::gate_8f72b0(true, 3, p, p, &err, nullptr));
+    assert(!qe::gate_8f72b0(true, 255, p, p, &err, nullptr));
     assert(!qe::gate_8f72b0(false, 0, p, p, &err, nullptr));
     assert(!qe::gate_8f72b0(true, 0, p, p, &err, p));
     assert(!qe::gate_8f72b0(true, 0, nullptr, p, &err, nullptr));

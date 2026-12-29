@@ -47,7 +47,7 @@ struct ConstructionDispatch {
         if (reinterpret_cast<uintptr_t>(__builtin_return_address(0)) != price_base + CallerRva ||
             !d || !job || !source ||
             __atomic_load_n(reinterpret_cast<const unsigned char*>(price_base + 0x5c9d578),
-                            __ATOMIC_ACQUIRE))
+                            __ATOMIC_ACQUIRE) > 2)
             return target(d, job, a, b, source);
         const int grain = country_grain(*d, false);
         if (grain == d->grain) return target(d, job, a, b, source);
@@ -65,7 +65,7 @@ void WINAPI dispatch_prices(const Desc* d, const void* job, uintptr_t a, uintptr
     const auto prices = market ? market_prices : state_prices;
     if (!price_job(price_base, ret, d, job, source, market) ||
         __atomic_load_n(reinterpret_cast<const unsigned char*>(price_base + 0x5c9d578),
-                        __ATOMIC_ACQUIRE)) return prices(d, job, a, b, source);
+                        __ATOMIC_ACQUIRE) > 2) return prices(d, job, a, b, source);
     if constexpr (!market) price_runs.fetch_add(1, std::memory_order_relaxed);
     const int grain = country_grain(*d, market);
     if (grain == d->grain) return prices(d, job, a, b, source);
@@ -79,7 +79,7 @@ void WINAPI dispatch_modifiers(const Desc* d, const void* job, uintptr_t a, uint
                                const void* source) {
     if (__builtin_return_address(0) != modifier_caller || !d || !job || !source ||
         __atomic_load_n(reinterpret_cast<const unsigned char*>(price_base + 0x5c9d578),
-                        __ATOMIC_ACQUIRE))
+                        __ATOMIC_ACQUIRE) > 2)
         return modifiers(d, job, a, b, source);
     modifier_runs.fetch_add(1, std::memory_order_relaxed);
     const auto grain = modifier_grain(*d);

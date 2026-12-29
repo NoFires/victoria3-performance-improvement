@@ -64,7 +64,7 @@ template<const SetLayout& L>
 void handle_add(unsigned char* obj, const unsigned char* pop,
                 AddPopFn orig_fn, ShadowTable* table) {
     if (!image || !obj || !pop || !table ||
-        __atomic_load_n(image + rva_mp_flag, __ATOMIC_RELAXED) != 0u) {
+        __atomic_load_n(image + rva_mp_flag, __ATOMIC_RELAXED) > 2u) {
         orig_fn(obj, pop);
         return;
     }
@@ -96,7 +96,7 @@ void handle_remove(unsigned char* obj, const unsigned char* pop,
                    std::atomic<unsigned long long>& hits_cnt,
                    std::atomic<unsigned long long>& fb_cnt) {
     if (!image || !obj || !pop || !table ||
-        __atomic_load_n(image + rva_mp_flag, __ATOMIC_RELAXED) != 0u) {
+        __atomic_load_n(image + rva_mp_flag, __ATOMIC_RELAXED) > 2u) {
 #ifdef V3_PROFILE
         const auto token = mp_gui_diag::week_live.load(std::memory_order_relaxed);
         if (token && token != UINT64_MAX && obj && pop && table && image) {

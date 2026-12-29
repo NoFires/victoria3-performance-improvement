@@ -7,8 +7,6 @@ import subprocess
 
 import psutil
 
-import action_batch
-
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / '.local'
 EXE = Path(r'C:\Program Files (x86)\Steam\steamapps\common\Victoria 3\binaries\victoria3.exe')
@@ -40,15 +38,10 @@ def check_game(exe):
         raise RuntimeError('已有 V3 进程，未启动或修改任何游戏。')
 
 
-def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, ai_schedule=None):
-    if ai_schedule is not None and (not tuned or not test_args or not trace
-                                    or ai_schedule not in action_batch.MODES):
-        raise ValueError('Invalid AI schedule benchmark')
+def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False):
     check_game(exe)
     cmd = [str(exe), *test_args]
     env = os.environ.copy()
-    env.pop('V3PERF_ACTION_BATCH', None)
-    env.pop('V3PERF_REGION_STOCK', None)
     if test_args:
         # Keep benchmark-only changes local to the child process.
         env = {k: v for k, v in env.items() if not k.startswith(('MIMALLOC_', 'V3PERF_'))}
@@ -69,10 +62,6 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, ai_sched
         env['TMP'] = env['TEMP'] = str(LOCAL)
         if tuned and trace:
             env['V3PERF_TEST_TRACE'] = str(trace)
-            if ai_schedule:
-                env['V3PERF_ACTION_BATCH'] = str(action_batch.MODES[ai_schedule])
-                if action_batch.MODES[ai_schedule] & action_batch.REGION:
-                    env['V3PERF_REGION_STOCK'] = '1'
         if not visible:
             info.dwFlags = subprocess.STARTF_USESHOWWINDOW
             info.wShowWindow = 0

@@ -8,10 +8,6 @@ constexpr unsigned width=64;
 constexpr unsigned levels=8;
 using Bits=std::uint64_t;
 
-// The pool's sparse handle range can exceed the number of live countries.
-constexpr unsigned pool_limit=4096;
-constexpr unsigned no_row=capacity;
-
 // A mutation marker requests a comparison only if the masks are used again.
 // A changed, marked snapshot expires for this pass. An unmarked change
 // could have affected earlier decisions and must fail the exit audit.
