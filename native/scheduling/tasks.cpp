@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include "queue.hpp"
+#include "../ai/action_runtime.hpp"
 #include "features.hpp"
 #include "session_reset.hpp"
 #include "join_transfer.hpp"
@@ -339,6 +340,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     if (!failed_module && !v3::marker_diff::prepare(image, mode)) failed_module = "prepare_marker_diff";
     if (!failed_module && !v3::gui_cache::prepare(image, mode)) failed_module = "prepare_gui_cache";
     if (!failed_module && !v3::ai::prepare(image, mode, record)) failed_module = "prepare_ai";
+    if (!failed_module && !v3::action_batch::prepare(image, mode, record != FALSE))
+        failed_module = "prepare_action_batch";
     if (!failed_module && !v3::astar_fast::prepare(image, mode)) failed_module = "prepare_astar_fast";
     if (!failed_module && !v3::pop_fast::prepare(image, mode)) failed_module = "prepare_pop_fast";
     if (!failed_module && !v3::employment_commit_fast::prepare(image, (mode & feature::pop_qual_fast) != 0))
@@ -586,6 +589,7 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
     }
 #ifndef V3_PROFILE
     if (unlock) n += v3::region_order::summary(buf + n, cap - n);
+    n += v3::action_batch::summary(buf + n, cap - n);
 #else
     n += v3::cnpm_fast::pool_summary(buf + n, cap - n);
     n += v3::employment_runtime::summary(buf + n, cap - n);

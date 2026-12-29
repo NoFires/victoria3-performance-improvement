@@ -143,7 +143,24 @@ python -B scripts/weekly_tasks.py ".local/<run>" --offset 4 --details
 
 普通命令运行默认组合。`scripts/benchmark.py` 启动时清除外部 `V3PERF_*`。`Play.exe` 从继承的 `V3PERF_*` 中只保留玩家设置 `PACE_MS`、`PACE_MAX_MS`、`MP_PACE_MS`、`GUI_TICKS` 和 `AUTO_TASKTHREADS`（均带 `V3PERF_` 前缀），直启游戏或创建 `dowser.exe` 前再设置 `V3PERF_ACTIVE=1`。已运行的 Steam 或启动器仍使用自己的环境。只在终端设置 `V3PERF_TASK_TEST` 无法完成单项实验。
 
-当前公开命令行没有单独选择实验特性的参数。开发测试入口须在启动游戏进程时同时传入 `V3PERF_TEST_TRACE` 和 `V3PERF_TASK_TEST`，并从 `engine.csv` 核对实际模式与预期掩码。未确认模式时，不把默认组合的收益归给单项优化。
+当前公开命令行没有单独选择实验特性的参数。改变任务掩码的开发测试须在启动游戏进程时同时传入 `V3PERF_TEST_TRACE` 和 `V3PERF_TASK_TEST`，并从 `engine.csv` 核对实际模式与预期掩码。未确认模式时，不把默认组合的收益归给单项优化。
+
+### 单机 AI 实验
+
+使用现有标准版构建和 1.15.3 干净副本。普通回放及玩家配置不变。开发者可在 `scripts` 目录调用现有 Python 接口，传入自选存档和无 Mod 设置目录。先用无补丁副本运行 `base` 建立正确性参考，再安装标准版。每次调用都会启动新进程。
+
+```python
+import benchmark
+
+fixture = dict(game_dir="<game>", save="<save.v3>", user_dir="<settings>")
+check = benchmark.replay("tuned", **fixture, ai_trial="check")
+```
+
+先用 `compare.py` 对照无补丁参考。旁路使用原函数的结果，`speedup` 为空。两项一致性检查通过、错误无增减且两条路径都有核对记录后，另开进程测量 `benchmark.replay("tuned", **fixture, ai_trial="apply")`。不传 `ai_trial` 即为普通回放。不要从外部设置实验变量。
+
+两种实验均保留默认任务掩码和调度器。启动器校验最终参数、隔离播放集和[脚本摘要](../scripts/action_batch.py)，拒绝 Mod、诊断版和缺失输入。按 PID 提取退出时的动作表及地区预筛计数，写入 `run.json` 的 `action_counters`。快照无命中、旁路与实写混用、未标记变化或数值不一致均不能通过。跨构建测速时分别固定六个文件，核对仅任务库不同。两边各自与无补丁参考校验，速度按完整 ABBA 和 BAAB 中相邻的实测端点配对。
+
+### 组合调度与路径实验
 
 **单机组合调度。** 用同一份 `-TaskTiming` 构建，在游戏子进程同时传入 `V3PERF_TEST_TRACE`、`V3PERF_TASK_TEST=3816307413915568132` 和 `V3PERF_SCHEDULE`。用 `0` 做对照，用 `3` 一次启用全部候选，按同档 120 日比较吞吐、模拟结果和错误差异。`1`（仅线程池扩容）和 `2`（扩容及共享游标）只用于定位问题。缺省、非法值、未显式选择玩家掩码或关闭追踪时不启用。Release 不读取该选项，联机回退原路径。
 

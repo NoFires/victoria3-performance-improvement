@@ -94,6 +94,17 @@ constexpr bool player_paths(uint64_t mode) {
 #endif
 }
 
+// A separate, trace-only selector. No free production bits and no change
+// to the player mask. Both trials include the region and action paths.
+constexpr unsigned ai_check = 4;
+constexpr unsigned ai_apply = 1 | 8;
+constexpr unsigned ai_trial(const wchar_t* value, unsigned length) noexcept {
+    if (!value) return 0;
+    if (length == 1 && value[0] == L'9') return ai_apply;
+    if (length == 2 && value[0] == L'1' && value[1] == L'3') return ai_apply | ai_check;
+    return 0;
+}
+
 constexpr bool valid(uint64_t mode) {
     constexpr uint64_t needs_timer = render_budget | short_label | wake | observe_calls |
                                      trivial_action | observe_save | pulse_filter | fast_rate |

@@ -18,12 +18,14 @@ import time
 
 import psutil
 
+import action_batch
+
 from benchmark_config import REPORT_FIELDS, capture_observations, input_config
 from benchmark_install import diagnostic_build, resolve_exe, verify_install
 from benchmark_save import custom_window, read_date
 from benchmark_startup import BenchmarkHistory
 from benchmark_threads import THREAD_FIELDS, thread_evidence, thread_plan
-from v3 import ALLOCATOR, EXE_HASH, LOCAL, TASK_MODE, check_game, digest, launch
+from v3 import ALLOCATOR, EXE_HASH, LOCAL, TASK_MODE, benchmark_args, check_game, digest, launch
 
 INPUT_HASH = 'd2f452420f2614053acde7f2a2fd8181d83923050d000a1b78e6f1ec807aee39'
 START = dt.datetime(1894, 2, 1)
@@ -444,7 +446,9 @@ def prepare_custom(save, user_dir, folder):
 
 
 def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year=None,
-           game_dir=None, save=None, user_dir=None, visible=False):
+           game_dir=None, save=None, user_dir=None, visible=False, ai_trial=None):
+    if ai_trial is not None and (profile != 'tuned' or save is None or ai_trial not in action_batch.MODES):
+        raise ValueError('AI trials require a tuned custom-save replay')
     preparing = profile == 'seed1914'
     tuned = profile not in ('base', 'seed1914')
     if save is not None and (navy_copy or late or war is not None or year is not None or preparing):
@@ -461,6 +465,8 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
     check_game(exe)
     install = verify_install(exe, tuned=tuned)
     diagnostic = bool(install) and diagnostic_build(exe)
+    if diagnostic and ai_trial is not None:
+        raise ValueError('AI trials cannot be combined with weekly profiling')
     if diagnostic and profile != 'tuned':
         raise ValueError('诊断版仅支持 tuned 回放，请恢复正式构建后测速')
     plan = thread_plan(None)
@@ -473,6 +479,9 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
         meta, content = prepare_fixture(folder, preparing, navy_copy, late, war, year)
         fixture = LOCAL / 'warm'
         shutil.copyfile(folder / 'pdx_settings.json', folder / 'input_settings.json')
+    if ai_trial is not None:
+        action_batch.check_scripts(exe, content)
+        meta['ai_trial'] = ai_trial
     meta.update(plan)
     meta.update(input_config(folder, tuned=tuned, vulkan=vulkan))
     if 'mods_sha256' not in meta:
@@ -541,7 +550,7 @@ def session_log_snapshot(paths):
     return snapshot
 
 
-def session_evidence(snapshot, pid):
+def runtime_records(snapshot, pid):
     """Check only new runtime session records for this process."""
     for path, before in snapshot.items():
         try:
@@ -555,10 +564,13 @@ def session_evidence(snapshot, pid):
                 stream.seek(before.st_size)
             data = stream.read().decode('utf8', errors='replace')
         for record in re.split(r'(?m)^=====', data):
-            lines = set(record.splitlines())
-            if {f'pid={pid}', 'stage=runtime', 'reason=session_active'} <= lines:
-                return True
-    return False
+            lines = record.splitlines()
+            if f'pid={pid}' in lines and 'stage=runtime' in lines:
+                yield lines
+
+
+def session_evidence(snapshot, pid):
+    return any('reason=session_active' in lines for lines in runtime_records(snapshot, pid))
 
 
 def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
@@ -566,12 +578,8 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
     hours = None
     if meta.get('week_timing'):
         hours = week_window(meta['year'], meta['month'], custom_save=meta.get('custom_save', False))
-    args = ['-userdir=' + folder.as_posix(), '-debug_mode', '-handsoff', '-run_until=' + until,
-            '-loadsave=input', '-no_notifications', '-no_crash_reporter', '-only_log_asserts',
-            '-noaudio', '-nofilewatcher']
+    args = benchmark_args(folder, until, vulkan)
     cache = fixture / ('shadercache-vulkan' if vulkan else 'shadercache')
-    if vulkan:
-        args.append('-vulkan')
     if cache.resolve() != cache.absolute():
         raise ValueError('着色器缓存不能指向其他目录')
     if vulkan or meta.get('custom_save'):
@@ -586,7 +594,7 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
         if meta['files_verified'] != verify_install(exe, tuned=tuned):
             raise RuntimeError('准备期间安装文件有变动')
         game = launch(exe, tuned=tuned, test_args=args, trace=folder / 'engine.csv',
-                      visible=meta['visible'], week_window=hours)
+                      visible=meta['visible'], week_window=hours, ai_trial=meta.get('ai_trial'))
         meta.update(pid=game.pid, exit_code=None, error_log_sha256=[])
         print(folder, game.pid, flush=True)
         command = game.cmdline()
@@ -639,6 +647,9 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
                 meta['week_files'] = files
             except ValueError as exc:
                 raise RuntimeError(f'诊断计时文件缺失或与本轮配置不符，请检查构建和启动参数。{exc}') from exc
+        if 'ai_trial' in meta:
+            action_batch.check_region_inputs(exe, folder)
+            meta['action_counters'] = action_batch.evidence(runtime_records(snapshot, game.pid), meta['ai_trial'])
         # Only seal a successful run once all post-run checks have passed.
         record_exit(folder, meta, history, exit_code)
     except BaseException as error:

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 
+import action_batch
 from benchmark import (DAYS, IW1920_MOD_NAME, VC1878_MOD_NAME, custom_plan, fixture_save,
                        measure, state_digest, window, window_days)
 from benchmark_config import scheduler_metrics, selected_renderer, verify_config
@@ -22,6 +23,10 @@ def valid_hash(value):
 
 
 def conditions(meta):
+    if 'ai_trial' in meta or 'action_counters' in meta:
+        if meta.get('profile') != 'tuned' or meta.get('custom_save') is not True or meta.get('week_timing'):
+            raise ValueError('Unexpected AI trial conditions')
+        action_batch.validate(meta.get('action_counters'), meta.get('ai_trial'))
     args = meta['command'][1:]
     if sum(arg.startswith('-userdir=') for arg in args) != 1 or '-nographics' in args:
         raise ValueError('Expected an isolated, rendered game')
@@ -455,7 +460,7 @@ def compare(base, candidate):
         raise ValueError('Different worker counts')
     return dict(baseline=a, tuned=b, same_save_state=a['state_sha256'] == b['state_sha256'],
                 same_simulation=a['simulation_sha256'] == b['simulation_sha256'],
-                speedup=round(a['seconds']/b['seconds'], 4),
+                speedup=None if right.get('ai_trial') == 'check' else round(a['seconds']/b['seconds'], 4),
                 private_pct=round(100*(b['private_mib']/a['private_mib']-1), 2),
                 working_set_pct=round(100*(b['working_set_mib']/a['working_set_mib']-1), 2),
                 added_errors=after-before, removed_errors=before-after)

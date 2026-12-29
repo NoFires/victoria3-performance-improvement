@@ -2,10 +2,13 @@
 
 import hashlib
 import os
+import re
 from pathlib import Path
 import subprocess
 
 import psutil
+
+import action_batch
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / '.local'
@@ -42,7 +45,36 @@ def check_game(exe):
         raise RuntimeError('已有 V3 进程，未启动或修改任何游戏。')
 
 
-def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, week_window=None):
+def benchmark_args(folder, until, vulkan=False):
+    args = ['-userdir=' + folder.as_posix(), '-debug_mode', '-handsoff', '-run_until=' + until,
+            '-loadsave=input', '-no_notifications', '-no_crash_reporter', '-only_log_asserts',
+            '-noaudio', '-nofilewatcher']
+    if vulkan:
+        args.append('-vulkan')
+    return args
+
+
+def _check_region_launch(exe, args, trace):
+    trace = Path(trace)
+    folder = trace.parent
+    if (not trace.is_absolute() or trace.name != 'engine.csv' or os.path.lexists(trace)
+            or folder.parent != LOCAL
+            or not re.fullmatch(r'tuned_[0-9]{8}_[0-9]{6}_[0-9]{6}', folder.name)
+            or folder.resolve(strict=True) != folder or exe.resolve(strict=True) != exe):
+        raise ValueError('Expected a fresh isolated region benchmark directory')
+    # Match the complete command so no second userdir or mod override can
+    # change which playset is loaded after the stock check.
+    until = next((s.removeprefix('-run_until=') for s in args if s.startswith('-run_until=')), '')
+    if (not re.fullmatch(r'[0-9]{1,4}\.(?:1|7)\.2', until)
+            or args != benchmark_args(folder, until, '-vulkan' in args)):
+        raise ValueError('Unexpected region benchmark command')
+    action_batch.check_region_inputs(exe, folder)
+
+
+def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, week_window=None, ai_trial=None):
+    if ai_trial is not None and (not tuned or not test_args or not trace or week_window is not None
+                                 or ai_trial not in action_batch.MODES):
+        raise ValueError('AI trials require an isolated standard tuned replay')
     if week_window is not None:
         if not (tuned and test_args and trace):
             raise ValueError('周任务计时仅支持带追踪的优化组回放')
@@ -54,6 +86,7 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, week_win
     check_game(exe)
     cmd = [str(exe), *test_args]
     env = os.environ.copy()
+    env.pop('V3PERF_TEST_AI', None)
     if test_args:
         # Keep benchmark-only changes local to the child process.
         env = {k: v for k, v in env.items() if not k.startswith(('MIMALLOC_', 'V3PERF_'))}
@@ -74,6 +107,9 @@ def launch(exe, *, tuned=True, test_args=(), trace=None, visible=False, week_win
         env['TMP'] = env['TEMP'] = str(LOCAL)
         if tuned and trace:
             env['V3PERF_TEST_TRACE'] = str(trace)
+            if ai_trial is not None:
+                _check_region_launch(exe, cmd[1:], trace)
+                env['V3PERF_TEST_AI'] = str(action_batch.MODES[ai_trial])
             if week_window is not None:
                 # Keep the default mask. Legacy experiment bits can claim the same hooks.
                 env['V3PERF_WEEK_WINDOW'] = ','.join(map(str, week_window))

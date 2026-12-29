@@ -3,6 +3,11 @@
 #include "join_transfer.hpp"
 
 static_assert(v3::feature::valid(v3::feature::player));
+static_assert(v3::feature::ai_trial(nullptr, 0) == 0);
+static_assert(v3::feature::ai_trial(L"1", 1) == 0);
+static_assert(v3::feature::ai_trial(L"9", 1) == v3::feature::ai_apply);
+static_assert(v3::feature::ai_trial(L"13", 2) == (v3::feature::ai_apply | v3::feature::ai_check));
+static_assert(v3::feature::ai_trial(L"13x", 3) == 0);
 static_assert(v3::feature::valid(v3::feature::wait | v3::feature::migration));
 static_assert(v3::feature::valid(v3::feature::quick_wait | v3::feature::pool));
 static_assert(!v3::feature::valid(v3::feature::wait | v3::feature::quick_wait));
