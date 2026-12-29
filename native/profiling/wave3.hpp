@@ -81,7 +81,7 @@ struct Trace {
     void end() noexcept {
         const auto state = gate.exchange(0);
         const unsigned i = sealed.load();
-        if ((state >> 32) != i + 1 || completed.load() != std::uint32_t(state)) {
+        if (i >= capacity || (state >> 32) != i + 1 || completed.load() != std::uint32_t(state)) {
             failed.store(true);
             return;
         }
@@ -91,7 +91,7 @@ struct Trace {
     bool ready() const noexcept { return !gate.load() && !failed.load(); }
 
     bool write(FILE* out, unsigned i) const noexcept {
-        if (!out || i >= sealed.load() || !ready()) return false;
+        if (!out || i >= capacity || i >= sealed.load() || !ready()) return false;
         const auto& r = rows[i];
         return r.parallel <= r.calls &&
             std::fprintf(out, ",%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu",

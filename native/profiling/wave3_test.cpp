@@ -82,6 +82,10 @@ void concurrent_entries() {
         assert(t.ready() && t.rows[i].calls == 1);
     }
     assert(!t.write(stdout, capacity) && !t.write(nullptr, 0));
+    // An inconsistent publication count must never extend the backing array.
+    t.sealed.store(capacity + 1);
+    assert(!t.write(stdout, capacity));
+    t.sealed.store(capacity);
     t.begin(capacity);
     assert(!t.ready());
 }
