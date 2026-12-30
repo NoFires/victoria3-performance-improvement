@@ -2,7 +2,7 @@
 
 [简体中文](../ARCHITECTURE.md) | **English** · [Home](../../README.en.md)
 
-This guide covers the v0.5.2 startup sequence, the original 27 feature bits and role-based optimizations, retired experiments, runtime diagnostics and offline tests. It targets Victoria 3 **1.15.3 on Steam for Windows x64**. See the [engine notes](ENGINE_RE_NOTES.md) for image checks and relative virtual addresses (RVAs), the [roadmap](ROADMAP_SPECS.md) for proposals, and the [contribution guide](CONTRIBUTING.md) for development requirements.
+This guide covers the v0.5.3 startup sequence, the original 27 feature bits and role-based optimizations, retired experiments, runtime diagnostics and offline tests. It targets Victoria 3 **1.15.3 on Steam for Windows x64**. See the [engine notes](ENGINE_RE_NOTES.md) for image checks and relative virtual addresses (RVAs), the [roadmap](ROADMAP_SPECS.md) for proposals, and the [contribution guide](CONTRIBUTING.md) for development requirements.
 
 Keep public, redacted architecture notes, research findings and plans in `docs/`. Keep private test saves, raw logs, intermediate builds and local toolchain settings in the Git-ignored `.local/` directory.
 

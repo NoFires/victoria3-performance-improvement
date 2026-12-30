@@ -2,7 +2,7 @@
 
 [简体中文](../RESULTS.md) | **English** · [Home](../../README.en.md) · [Reproduction guide](BENCHMARKING.md)
 
-## Unreleased Tier-1 memory and stability
+## v0.5.3 Tier-1 memory and stability
 
 These single-PC runs used the 32 GiB desktop against `v0.5.2` (`8d25fa9`) with `texture_streaming: false` on disk and no `-debug_mode` (so both `font_map_ro` and compressed `SAV0103` `stream_save` ran). Keep these desktop deltas separate from the earlier 16 GB laptop table below.
 
@@ -72,7 +72,7 @@ The 6P+8E laptop used the default `auto` mode with no environment overrides and 
 
 During a compressed autosave, `priv` peaked at 17,155.4 MiB and `pf` at 17,276.0 MiB. The latter remained 1.12 GiB below the earlier steady-state `peak_pf`. The 50,451,669 B `autosave.v3` returned `testzip=null`. After exit, `pdx_settings.json` still held `quality="medium"` and `texture_streaming=false`.
 
-**Allocator settings.** The default keeps `MIMALLOC_ABANDONED_PAGE_DECOMMIT=1`. Wave 2 briefly tried `(10,0)` in low-memory mode; later Tier-1 testing showed `4.14×` soft-fault thrashing on 32 MiB segment boundaries, so **current development unifies both standard and low-memory modes at `(10,100)`** (see [Tier-1 results](#unreleased-tier-1-memory-and-stability)). Tests ruled out `(0,0)` (OOM crash `0xCA5437`, exit crash, `4.1×` faults) and `(5,25)` (`+84 MiB` peak `miCommit`, `+0.51 s`).
+**Allocator settings.** The default keeps `MIMALLOC_ABANDONED_PAGE_DECOMMIT=1`. Wave 2 briefly tried `(10,0)` in low-memory mode; later Tier-1 testing showed `4.14×` soft-fault thrashing on 32 MiB segment boundaries, so **`v0.5.3` unifies both standard and low-memory modes at `(10,100)`** (see [v0.5.3 results](#v053-tier-1-memory-and-stability)). Tests ruled out `(0,0)` (OOM crash `0xCA5437`, exit crash, `4.1×` faults) and `(5,25)` (`+84 MiB` peak `miCommit`, `+0.51 s`).
 
 ### Low-memory mode and autosave peaks
 

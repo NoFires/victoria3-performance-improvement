@@ -1,15 +1,15 @@
-v0.5.0
+v0.5.3
 Supports single-player and multiplayer. The Workshop item contains instructions only. Install the patch manually.
 Download the latest patch at https://github.com/NoFires/victoria3-performance-improvement/releases/latest
 The standard ZIP includes chain forwarding. If you already have version.dll, keep it in place and read the installation guide first.
 
-- Five 120-day single-player saves at Speed 5 reached 1.43× to 4.97× the unpatched speed.
-- 1894 took 26.78 → 17.22 s (1.55×), 1902 took 34.26 → 21.70 s (1.58×), and 1920 took 50.99 → 35.60 s (1.43×).
-- 1878 took 258.41 → 100.43 s (2.57×) and 2009 took 297.05 → 59.78 s (4.97×).
-- Autonomous investment priorities now run in parallel, and state trade simulations copy less data. The 1878 save took 51.17 s for 60 days, down from 156.53 s (3.06×). All 11,158 shadow checks matched.
-- Compared with v0.4.4, three-day sync checks fell from 589.4 to 136.4 ms on the client and from 223.6 to 67.8 ms on the host. The interface refreshes less often at idle Speed 5 and resumes on input.
-- In multiplayer, the client averaged 2.85× its unpatched speed and the host averaged 1.96×. The unpatched average covers 50.25 game days and the patched average covers about 20 minutes.
-- Fixed a desync caused by parallel infrastructure updates. Both machines stayed in sync for 3,323 ticks before a different desync (RANDOM_COUNT) at tick 3,324.
+- Added shader reflection slimming (SP+MP), dropping dead cbuffer and variable metadata (5,039 shaders kept in 6.31 MiB).
+- Low-memory mode (outside -debug_mode) maps 52 loose font files read-only with write denial (180.0 MiB), falling back cleanly on conflicts or archives.
+- Switched immutable DX11 texture deduplication to scalar SHA-256 with a compact table, removing the 64 MiB copy pool and covering pairs.
+- Added a load-time null guard and halved redundant atomic operations in investment evaluation (988,696 shadow checks, 0 mismatches), plus six robustness fixes.
+- Unified mimalloc decommit delays at (10, 100) for standard and low-memory modes, eliminating 4.14× soft-fault thrashing from (10, 0) segment-boundary churn.
+- Desktop 32 GiB low-memory test (VC 1878 60d + compressed save, vs. v0.5.2): Private Bytes -468.4 MiB, peak commit -484.2 MiB, WS -542.4 MiB, GPU commit -46.7 MiB. Standard 32 GiB mode saved 124.8 MiB Private and 316.2 MiB WS at flat speed.
+- Physical 16 GB laptop re-testing is pending for this release.
 
 Victorian Century (VC)
 https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272

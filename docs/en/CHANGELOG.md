@@ -2,11 +2,11 @@
 
 [简体中文](../CHANGELOG.md) | **English** · [Home](../../README.en.md)
 
-The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.5.2 plus unreleased development work.
+The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.5.3.
 
-## Unreleased
+## v0.5.3 · 2026-12-30
 
-Five zero-compromise memory and stability optimizations (plus six robustness fixes) landed after `v0.5.2`. See [benchmark details](RESULTS.md#unreleased-tier-1-memory-and-stability) and [architecture notes](ARCHITECTURE.md#peak-memory-on-16-gb-systems).
+For Steam Victoria 3 1.15.3 on Windows x64. Adds five zero-compromise memory and stability optimizations plus six robustness fixes on top of `v0.5.2`, and unifies allocator decommit delays at `(10, 100)`. See [benchmark details](RESULTS.md#v053-tier-1-memory-and-stability) and [architecture notes](ARCHITECTURE.md#peak-memory-on-16-gb-systems).
 
 - **`shader_reflect_mini` (SP+MP, `V3PERF_SHADER_REFLECT_MINI=0`).** Replaces D3D11 shader reflection objects at `0x3c9c5f0` with a single-allocation COM stub keeping only descriptor, input parameters and sorted binding lookups (`5,039` shaders replaced, `19,553` dead cbuffers / `436,324` variables dropped, `6.31 MiB` retained, `unexpected=0`).
 - **`font_map_ro` (low-memory, non-`-debug_mode`, `V3PERF_FONT_MAP_RO=0|1`).** Maps loose font files at `0x3ab0cd8` with `FILE_SHARE_READ` write denial and `PAGE_READONLY` / `FILE_MAP_READ` (`52/52` fonts / `180.0 MiB` mapped, `fallbacks=0`), unmapping via a custom allocator and falling back cleanly on sharing violations, archives or size mismatches.
