@@ -113,6 +113,24 @@ python -B scripts/compare.py --scope-pair ".local/<off>" ".local/<fast>"
 - `off` 是不带 `--scope-test` 的普通 `tuned`，不安装作用域挂钩。`fast` 在同一玩家掩码下启用实验，只记录窗口内是否确实复用过首项。两份记录 `engine.csv.timings.scope_type` 与 `scope_chains.csv` 的 SHA-256 写入 `run.json`，比较时重验。
 - 将占位目录替换为实际输出。普通比较以 `base` 为参照，反映整套优化。`--scope-pair` 要求按关闭、开启的顺序传入同构建的两次 `tuned`，`speedup` 为关闭用时除以开启用时。建议按 ABBA 和 BAAB 交替运行，保留所有样本。核对模拟摘要及完整错误增减，比较失败的轮次不作为默认启用依据。见[逐轮数据和限制](RESULTS.md#嵌套逻辑组首项的作用域复用实验)。
 
+#### 首项复用微基准
+
+在 Windows x64 的 UCRT64 环境中，从仓库根目录单独编译[离线基准](../native/scripting/scope_chain_benchmark.cpp)。不需要安装补丁或读取游戏文件。每次启动输出一张表，运行三次并在合并时添加从 1 开始的 `run` 列。
+
+```powershell
+New-Item -ItemType Directory -Force .local | Out-Null
+g++ -std=c++20 -O3 -Wall -Wextra -Werror -static native/scripting/scope_chain_benchmark.cpp -o .local/scope_chain_benchmark.exe
+if ($LASTEXITCODE) { throw 'Compilation failed' }
+foreach ($run in 1..3) {
+    & .local/scope_chain_benchmark.exe > ".local/scope-$run.csv"
+    if ($LASTEXITCODE) { throw 'Scope check failed' }
+}
+```
+
+两侧都执行 `run_chain`。对照 `full` 通过嵌套回调重新执行完整检查，`reuse` 识别嵌套的 `AND` 逻辑组，通过 `first_in_group` 沿用父项检查。只在两侧之间改变识别开关。准备阶段逐组核验结果和计数，计时阶段核验结果摘要和命中标记。计时包含回调、分派和摘要累积，不含输入生成与逐项计数。
+
+每批 7,739 个组，访问 10,000 个子项，含空掩码 3,332 个、带类型要求 6,653 个、回退 15 个。按[实机核对数据](data/scope-chains.csv)的 `port,check` 轮换算。固定随机种子 13，设 0、1,482、3,332 个空掩码项各带一个有类型要求的首项。每侧先预热 32 批，再交替首发顺序测 12 对，每侧每次 256 批。以实际访问子项数为分母，按同一进程、比例与配对序号比较。先查看 0 命中对照，保留所有样本。[结果与适用范围](RESULTS.md#首项复用的离线局部计时)。
+
 ### 会话实验与交互回归
 
 Release 和 `-TaskTiming` 均可显式使用 `8427993432342956036`（原有掩码加 bit 62）验证会话重置。该掩码不触发 Release 的三项自动优化。Release 不含换代历史和 `[diag_sync]`，双机校验须使用 `-TaskTiming`。单测进房时可选 `13835058055282163712`（仅 bit 62、63），对照为 `4611686018427387904`（仅 bit 62）。两者都没有 `smart_pace`，不能用于依赖命令钩子的过周统计。
