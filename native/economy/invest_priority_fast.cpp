@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include "invest_priority_fast.hpp"
 #include "../population/cnpm_fast.hpp"
 #include "../scheduling/topology.hpp"
@@ -784,7 +785,9 @@ private:
 };
 
 Wave3Pool* pool() noexcept {
-    static Wave3Pool* const instance = new Wave3Pool();
+    // Caller holds g_wave3_busy. Retryable on transient OOM without std::terminate().
+    static Wave3Pool* instance = nullptr;
+    if (!instance) instance = new (std::nothrow) Wave3Pool();
     return instance;
 }
 
@@ -828,6 +831,10 @@ void WINAPI on_166b2d0(PriorityCtx* ctx, unsigned char* country) {
     }
 
     Wave3Pool* const p = pool();
+    if (!p) {
+        orig_166b2d0(ctx, country);
+        return;
+    }
     p->ensure_started(budget);
 
 #ifdef V3_PROFILE

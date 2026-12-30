@@ -68,18 +68,23 @@
 
 如果闪退集中在自动存档时，先看任务管理器「性能 → 内存」里的「已提交」用量和上限，记录存档前后还剩多少余量。建议保留 Windows 系统管理的分页文件，并给所在磁盘留出空间。游戏的工作集只反映驻留在物理内存中的部分。仅凭工作集大小或 `0xC0000005` 访问冲突无法认定内存耗尽。
 
-正常游玩无需设置环境变量，也无需修改 `pdx_settings.json`。当前源码的 `Play.exe` 会清除下表六项继承变量，已运行的 Steam 或启动器沿用自己的环境。开发排查按[单项优化实验](BENCHMARKING.md#单项优化实验)直接给游戏子进程传值，每次只改一项，移除变量后重启恢复默认。
+正常游玩无需设置环境变量，也无需修改 `pdx_settings.json`。当前源码的 `Play.exe` 会清除下表相关继承变量，已运行的 Steam 或启动器沿用自己的环境。开发排查按[单项优化实验](BENCHMARKING.md#单项优化实验)直接给游戏子进程传值，每次只改一项，移除变量后重启恢复默认。
 
 | 环境变量 | 默认值与排查方法 |
 |---|---|
-| `V3PERF_LOW_MEM` | 默认 `auto`。检测到物理内存总量大于零且不超过 17 GiB 时启用，检测失败时关闭。`1` 强制启用，`0` 关闭。控制空闲整段的默认回收延迟、粒子只读页共享、单机存档缓冲预留、提交余量检查，以及纹理流送和 DXGI 回收的默认值。关闭后压缩存档仍可流式保存。 |
+| `V3PERF_LOW_MEM` | 默认 `auto`。检测到物理内存总量大于零且不超过 17 GiB 时启用，检测失败时关闭。`1` 强制启用，`0` 关闭。控制粒子只读页共享、单机存档缓冲预留、字体只读映射、不可变纹理去重、提交余量检查，以及纹理流送和 DXGI 回收的默认值。关闭后压缩存档仍可流式保存。**注意**：常规与低内存默认均保持 `MIMALLOC_DECOMMIT_DELAY=10`、`MIMALLOC_SEGMENT_DECOMMIT_DELAY=100`；手动设为 `(10, 0)` 可能在 32 MiB 段边界触发持续软缺页震荡（实测 `4.14×`）。 |
 | `V3PERF_FORCE_TEX_STREAM` | 默认跟随低内存模式。`1` 请求在创建渲染后端时临时开启纹理流送，返回即还原参数。`0` 禁止补丁干预。游戏本已开启流送时保留原设置和缓存大小。 |
 | `V3PERF_TEX_STREAM_MB` | 仅在补丁临时开启流送时生效。缓存大小接受 128～4096 MiB 的十进制整数，未设置或无效时用 2048 MiB。 |
 | `V3PERF_DXGI_TRIM` | 默认跟随低内存模式。`0` 关闭，`1` 请求启用。支持 `IDXGIDevice3` 的 DX11 后端在窗口最小化、连续暂停满 30 秒或读档换代时，由渲染线程各尝试一次 `Trim()`。低内存模式下，进程可用提交量降至 2 GiB 或以下也会尝试一次，余量恢复至 3 GiB 后才允许再次触发。实际释放量取决于驱动。 |
+| `V3PERF_SHADER_REFLECT_MINI` | 默认在单机与联机均开启。`0` 关闭着色器反射精简，恢复保留完整 `D3DReflect` 对象。 |
+| `V3PERF_FONT_MAP_RO` | 默认随低内存模式且仅在非 `-debug_mode` 下开启。`0` 关闭，回退为原生堆拷贝；`1` 可强制启用。若出现 `ERROR_SHARING_VIOLATION` 等冲突，会自动回退原生加载。 |
+| `V3PERF_TEX_SHARE` | 默认随低内存 DX11 模式开启。`0` 关闭不可变纹理 SHA-256 去重。 |
+| `V3PERF_LOAD_CRASH_GUARD` | 默认在单机与联机均开启。`0` 关闭 `0x1925d40` 读档期空指针守卫。 |
+| `V3PERF_BUILDING_EVAL_FAST` | 默认在单机与联机均开启。`0` 关闭 `0x1868f70` 原子引用计数合并。 |
 | `V3PERF_STREAM_SAVE` | 默认跟随 `compact_save`，玩家配置开启。仅对符合条件的单机压缩存档边压缩边释放分段。`0` 单独关闭流式保存，保留原有缓冲预留优化。`1` 请求启用，联机仍走原路径。 |
 | `V3PERF_SPIN_PARK_US` | 普通工作池线程休眠前的自旋上限，接受 0～200 微秒的整数。默认和无效值均为 `0`，不安装自旋钩子。非零值会额外消耗 CPU 周期，建议保持 `0`。 |
 
-用 `-TaskTiming` 诊断摘要核对实际效果。`[low_mem_gfx]` 的 `active=1` 只表示进入低内存模式，`tex_applied=1` 才表示补丁覆盖过参数，`tex_stream_late=1` 表示渲染后端已创建，错过了挂钩时机。查看 `trims` 和 `[stream_save]` 的 `saves_streamed` 是否增加，并核对 `[multicore_boost]` 的默认值 `park_hook=0 spin_us=0`。Release 不输出这三段摘要。
+用 `-TaskTiming` 诊断摘要核对实际效果。`[low_mem_gfx]` 的 `active=1` 只表示进入低内存模式，`tex_applied=1` 才表示补丁覆盖过参数，`tex_stream_late=1` 表示渲染后端已创建，错过了挂钩时机，`tex_share_hits`/`tex_share_bytes`/`tex_share_full` 反映纹理去重状况。另可核对 `[shader_reflect_mini]`（`replaced`/`unexpected`）、`[font_map_ro]`（`mapped`/`fallbacks`/`sharing_denied`）、`[load_crash_guard]`（`hook`/`guarded`）、`[building_eval_fast]`（`calls`/`shadow_mismatches`）、`[stream_save]`（`saves_streamed`）以及 `[multicore_boost]` 的默认值 `park_hook=0 spin_us=0`。Release 不输出上述摘要。
 
 ## 提交反馈
 

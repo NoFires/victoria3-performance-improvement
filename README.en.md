@@ -173,16 +173,21 @@ After the first four game days, idle single-player Speed 5 normally renders ever
 
 **Why is memory use similar?**
 
-DX11 driver allocations, terrain and loading buffers still account for much of the memory footprint. Tests with the original texture budget showed roughly 0.1%–2.0% lower memory use. On the 16 GB test laptop, low-memory mode enabled texture streaming automatically. Steady-state Private Bytes fell by 2.70 GiB over the 60-day test, with graphics settings unchanged on disk.
+DX11 driver allocations, terrain and loading buffers still account for much of the memory footprint. Tests with the original texture budget showed roughly 0.1%–2.0% lower memory use. On the 16 GB test laptop, low-memory mode enabled texture streaming automatically; steady-state Private Bytes fell by 2.70 GiB over the 60-day test, with graphics settings unchanged on disk. `v0.5.3` adds shader reflection slimming, read-only font mapping, SHA-256 texture deduplication and unified `(10, 100)` decommit delays; see [v0.5.3 highlights](docs/en/CHANGELOG.md#v053--2026-12-30) and [desktop re-tests](docs/en/RESULTS.md#v053-tier-1-memory-and-stability).
 
 ## Optimizations
+
+**Changes in `v0.5.3`** ([test results and conditions](docs/en/RESULTS.md#v053-tier-1-memory-and-stability))
+
+- Adds shader reflection slimming (SP+MP), read-only font file mapping (low-memory, non-`-debug_mode`), SHA-256 immutable DX11 texture deduplication, a load-time null guard and redundant atomic halving in investment evaluation, with no loss of quality or gameplay rules.
+- Unifies `MIMALLOC_DECOMMIT_DELAY=10` and `MIMALLOC_SEGMENT_DECOMMIT_DELAY=100` across standard and low-memory modes (eliminating `(10, 0)` segment-boundary soft-fault thrashing), alongside six robustness fixes.
 
 **Changes in `v0.5.2`** ([test results and conditions](docs/en/RESULTS.md#v052-memory-tests))
 
 - Low-memory mode reduces temporary storage for single-player saves and map borders. When memory allows, city rendering can briefly reuse one idle segment. This mode is automatic on systems with up to 17 GiB of RAM.
 - Pathfinding, construction scoring, population updates and migration sorting use less temporary memory. Multiplayer keeps the v0.5.1 infrastructure fix.
 
-There is one `v0.5.2` release package with built-in chain forwarding. Run `Play.exe` as usual. The [original mask](native/scheduling/features.hpp) still selects **27 features**, alongside automatic role-based optimizations:
+There is one `v0.5.3` release package with built-in chain forwarding. Run `Play.exe` as usual. The [original mask](native/scheduling/features.hpp) still selects **27 features**, alongside automatic role-based optimizations:
 
 - **Lock-free OOS checksum acceleration (`oos_checksum_fast`).** Hooks `0x3e4b180` (skips the global RWLock with inline 2B Fletcher-16) and `0x3de69f0` (`<= 8 B` unrolled path plus `4096 B` chunked folding preserving `0xffff`) as zero-frame leaf functions, cutting client `check6_ms` compared with `v0.4.4` from `589.4 ms` to **`136.4 ms`** (`4.32×`) and host from `223.6 ms` to **`67.8 ms`** (`3.30×`) while also speeding up binary saves.
 - **Wave 3 autonomous investment parallelism (`invest_priority_fast`).** Hooks `0x166b2d0` (with `queue_eval_fast`, deferred under `wall_profile`, now single-player only in source) to precompute `64–512`-state countries in parallel and commit PRNG-bearing state serially in original order, cutting single-player VC 1878 60-day runtime from `55.26 s` in `v0.4.2` to **`51.17 s`** (**`3.06×`** vs vanilla).

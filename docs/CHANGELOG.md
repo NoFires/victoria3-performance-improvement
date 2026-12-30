@@ -6,6 +6,27 @@
 
 ## [Unreleased]
 
+## [v0.5.3] - 2026-12-30
+
+适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。本版在 `v0.5.2` 基础上新增五项零画质/规则损失的内存与稳定性优化，并统一内存回收延迟为 `(10, 100)`（`v0.5.2` 历史章节保持不变）。详见[实测记录](RESULTS.md#v053-内存与稳定性补强tier-1)与[架构说明](ARCHITECTURE.md#16-gb-机器的内存峰值控制)。
+
+### 主要变化
+
+- **着色器反射精简（`shader_reflect_mini`，SP+MP 默认开启，`V3PERF_SHADER_REFLECT_MINI=0`）**：拦截 `0x3c9c5f0`，将 `[shader+0x28]` 替换为单块分配的轻量 COM `MiniReflection` 并释放原 `D3DReflect` 对象，保留 `[shader+0x30]` VS DXBC 与描述/输入参数/绑定查表（按名二分，保持原索引顺序）。
+- **字体只读文件映射（`font_map_ro`，低内存且非 `-debug_mode` 开启，`V3PERF_FONT_MAP_RO=0|1`）**：拦截 `0x3ab0cd8`，以 `FILE_SHARE_READ` 内核级拒写打开 `[rsp+0x40]` 已解析的字体路径并映射为 `PAGE_READONLY` / `FILE_MAP_READ` 可丢弃页，配自定义 `unmap` 分配器；共享冲突、归档、大小不符或表满（256 槽）均干净回退原生堆拷贝。
+- **不可变 DX11 纹理去重（`tex_share`，低内存，`V3PERF_TEX_SHARE=0`）**：移除 64 MiB 载入期拷池，改为纯标量 FIPS 180-4 SHA-256 与 `8,192` 槽紧凑表（`< 2 MiB`）去重同设备 `IMMUTABLE` + 独占 `SRV` 纹理（完整覆盖 `count==2` 成对重复，上限 8 MiB），沿用 `close_lock → lock` 设备退出同步与 1.5 s 闲置释放。
+- **读档期空指针守卫（`load_crash_guard`，SP+MP，`V3PERF_LOAD_CRASH_GUARD=0`）**：拦截 `0x1925d40`，仅在 `app`/`logic`/`[logic+0x120]` 任一为空时返回引擎自有无效哨兵 `[0x5ca72f8]`。
+- **建筑估价去冗余原子锁（`building_eval_fast`，SP+MP，`V3PERF_BUILDING_EVAL_FAST=0`）**：拦截 `0x1868f70`，将同对象双份 `shared_ptr` `lock inc`/`lock xadd -1` 减半为 2 次并保留归零释放与定点算术。
+- **健壮性修复**：`mesh_share` 增加 `close_lock → lock` 等待在途 `Release()`；`low_mem_gfx` 解耦 `modifier_pool` 与 `V3PERF_FORCE_TEX_STREAM=0`；`options.hpp` `expected_segment_delay()` 精确解析 `[INT_MIN, INT_MAX]` 自定义延迟；`invest_priority_fast` 与 `pop_set_fast` 改用 `new (std::nothrow)` 判空回退；`infra_parallel` 改用 `SRWLOCK` 消除 `-DV3_PROFILE` `atexit`；`font_map_ro.hpp` 补齐 `WIN32_LEAN_AND_MEAN`/`NOMINMAX` 宏守卫。
+- **回收延迟定稿 `(10, 100)`**：常规与低内存模式统一 `MIMALLOC_DECOMMIT_DELAY=10`、`MIMALLOC_SEGMENT_DECOMMIT_DELAY=100`（保留显式环境变量覆写），根治低内存 `(10, 0)` 在内存释放后落入 32 MiB 段边界导致的 `4.14×` 软缺页震荡。
+
+### 实测与限制
+
+- 32 GiB 台式机 `V3PERF_LOW_MEM=1`（无 `-debug_mode`，VC 1878 60 天 + `SAV0103` 压缩存档）相对 `v0.5.2 (10, 0)`：`Private Bytes -468.4 MiB`、`allPrivPk -521.7 MiB`、`peak_pf -484.2 MiB`、`WS -542.4 MiB`、`miCommit -213.9 / -246.2 MiB`、`GPU Commit -46.7 MiB`、`pf60 -4.7%`（47.891 s）；`SAV0103` 通过 `testzip` 校验且模拟等价，磁盘 `pdx_settings.json` 保持未改。
+- 常规 32 GiB 模式（标准 VC 1878 60 天）：`48.231 s`（相对 `v0.5.2` `48.206 s` 持平），`Private -124.8 MiB`、`WS -316.2 MiB`、`sim=231cc0ab641f`。
+- `-TaskTiming` 遥测：`shader_reflect_mini` 替换 5,039 着色器（剔除 19,553 cbuffer / 436,324 变量，仅占 `6.31 MiB`，`unexpected=0`），`font_map_ro` 映射 52/52 字体（`180.0 MiB`，`fallbacks=0`），`tex_share` 命中 80 次 / `32.92 MiB`（`full=0`），`building_eval_fast` 988,696 次影子校验 `0` 失配。
+- 尚未在 16 GB 物理笔记本上复测本版变更；`v0.5.2` 既有数据独立保留，不与本版台式机差额相加。
+
 ## [v0.5.2] - 2026-12-30
 
 适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。本版重点降低自动存档和地图更新时的内存峰值。16 GB 电脑默认启用低内存模式，无需调整画质或启动参数。

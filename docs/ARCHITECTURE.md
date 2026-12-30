@@ -2,7 +2,7 @@
 
 **简体中文** | [English](en/ARCHITECTURE.md)
 
-本文档面向外部贡献者与二次开发者，说明 **V3Performance（v0.5.2）** 的完整模块加载链、原有 27 个特性位和按角色启用的优化、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
+本文档面向外部贡献者与二次开发者，说明 **V3Performance（v0.5.3）** 的完整模块加载链、原有 27 个特性位和按角色启用的优化、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
 
 > 目标版本：《维多利亚 3》Steam Windows x64 `1.15.3`（映像校验与底层 RVA 细节见 [ENGINE_RE_NOTES.md](ENGINE_RE_NOTES.md)，后续开发蓝图见 [ROADMAP_SPECS.md](ROADMAP_SPECS.md)）。
 >
@@ -121,16 +121,20 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 - **Wave 1** 在 `invest_priority_fast` 的并行预计算中，只有阈值能排除一种模式时才剪掉该分支。提交线程仍按原州序复查候选条件，并保留原有随机数抽取顺序。
 - **Wave 2** 的 `invest_eval_fast` 在 `0x0c87400` 合并商品估价循环，复用已校验的商品数量与索引。存在提示框、商品库锁定或输入无效时回退。诊断版设置 `V3PERF_INVEST_EVAL_SHADOW=1` 可对照原生计算，保留参考结果，发现差异后停用快路径。
 - **Wave 2 调度** 由 `multicore_boost` 在 `UpdateStateTrades` 的三批动态任务内细分领取粒度（约为原值的 1/4，最小 4），仅对 `UpdateAI` 白名单中的高耗时分片按历史开销降序派发（LPT，同值按原索引）。不跨 `CTickTask` 重排。启动时将低于普通优先级池（BN）超过 4 的可转移名额分给普通池（N），池已创建则跳过。`V3PERF_SPIN_PARK_US` 默认 `0`。
-- **Wave 2 内存** 默认启用 `MIMALLOC_ABANDONED_PAGE_DECOMMIT=1`，普通页仍保留 10 ms 的复用窗口。只有低内存模式且页延迟为 10 ms 时，整段归还延迟默认为 0 ms，其他情况下为 100 ms。保留用户已指定的分配器选项。释放整段的提交不会释放其保留地址。
+- **Wave 2 内存** 默认启用 `MIMALLOC_ABANDONED_PAGE_DECOMMIT=1`，常规与低内存模式统一默认页延迟 `10 ms`、整段归还延迟 `100 ms`（`(10, 100)`，保留用户已指定的分配器选项；`options.hpp` 的 `expected_segment_delay()` 精确解析 `[INT_MIN, INT_MAX]` 十进制覆写值）。此前低内存默认 `(10, 0)` 在释放约 `245 MiB` 后易落入 32 MiB 段边界触发持续软缺页震荡（实测 `4.14×`），现已弃用。释放整段的提交不会释放其保留地址。
 
 ### 16 GB 机器的内存峰值控制
 
 - **纹理流送与 DX11 回收**。`low_mem_gfx` 的 `V3PERF_LOW_MEM=auto` 在检测到物理内存总量大于零且不超过 17 GiB 时生效。`0x3c5da70` 仅在原配置未开启流送时临时设置 `texture_streaming=true` 和 2048 MiB 缓存，返回时还原，不写 `pdx_settings.json`。渲染线程核对 Clausewitz DX11 后端 `[base + 0x5c71208]`，进入最小化、连续暂停满 30 秒或读档换代时请求一次 `IDXGIDevice3::Trim()`，随即释放接口。低内存模式还每秒最多检查一次进程可用提交量 `ullAvailPageFile`。当余量 ≤2 GiB 时请求一次回收，恢复到 ≥3 GiB 后才允许再次触发。同帧触发只调用一次。 同时查询 Windows 物理内存不足通知。持续告警只请求一次，连续 30 次正常采样后重新允许。后端切换或查询接口失败时，下次采样仍可重试。既不改变纹理预算，也不强制清空工作集。
-- **首轮加载的模型缓冲**。仅在低内存模式、渲染回调和设备退出挂钩均就绪时启用。对同一设备上的不可变顶点或索引缓冲，首次记录标签，再次遇到同一标签时暂存原生上传字节并持有一个 COM 引用。后续要求类型、长度及每个字节都一致才共享底层资源，各包装器独立持有和释放引用。比对数据按需提交，预算最多 24 MiB。连续 1.5 秒未增加副本后的下一次有效渲染回调、设备退出或更替时释放。内存不足、锁忙、数据不符或属于其他用途时走原生创建路径。
+- **首轮加载的模型缓冲**。仅在低内存模式、渲染回调和设备退出挂钩均就绪时启用。对同一设备上的不可变顶点或索引缓冲，首次记录标签，再次遇到同一标签时暂存原生上传字节并持有一个 COM 引用。后续要求类型、长度及每个字节都一致才共享底层资源，各包装器独立持有和释放引用。比对数据按需提交，预算最多 24 MiB。连续 1.5 秒未增加副本后的下一次有效渲染回调、设备退出或更替时释放。内存不足、锁忙、数据不符或属于其他用途时走原生创建路径。`mesh_share` 使用单向锁序 `close_lock → lock` 串行等待在途 COM `Release()` 与 `VirtualFree` 完成。
+- **不可变 DX11 纹理去重（`tex_share`）**。低内存 DX11 模式下随 `low_mem_gfx` 启用（开关 `V3PERF_TEX_SHARE=0`），挂钩唯一 `CreateTexture2D` 包装 `0x3c94d80`（`ret == 0x3c911a4`），仅接受同设备、`IMMUTABLE`、独占 `SRV`、非 MSAA、`owns_resource == 1`、完整不重复子资源（`[4 KiB, 8 MiB]`）。使用纯 C++20 标量 FIPS 180-4 SHA-256（域前缀 `"V3TXSHA1"` 绑定完整 `Key`、维度、规范序子资源元数据与全像素字节）及 96 B `head/mid/tail` 边缘样本写入 `8,192` 槽紧凑表（`< 2 MiB`，无需 64 MiB 载入拷池），覆盖 `count==2` 成对重复并沿用 `close_lock → lock` 与 1.5 s 闲置释放。
+- **着色器反射精简（`shader_reflect_mini`）**。单机与联机默认开启（`V3PERF_SHADER_REFLECT_MINI=0`），挂钩 `0x3c9c5f0`（全 `.text` 唯一 `D3DReflect` 调用点位于 `0x3c9ca99`），保留 `[shader+0x30]` VS DXBC 不动，仅将 `[shader+0x28]` 替换为单块 `std::malloc` 分配的轻量原子引用计数 COM `MiniReflection`（实现描述、输入参数、按名二分且保持原序的绑定查表，上限 `256` 输入 / `1024` 绑定），随即 `real->Release()` 释放全部死 cbuffer / 变量。非预期槽位记 `unexpected` 计数并返回 `E_NOTIMPL`/`nullptr`/`E_NOINTERFACE`。
+- **字体只读文件映射（`font_map_ro`）**。低内存模式且未传 `-debug_mode` 时启用（`V3PERF_FONT_MAP_RO=0|1`），挂钩 `0x3ab0cd8`（裸 stub 完整保护 `eflags` 与 `edi=0xffffffff` 等全部 14 个 GPR），直接从 `[orig_rsp+0x40]` 读取已解析的 UTF-8 OS 路径（不调用 `0x3e43270`、不碰 `VFS_mtx`），经 `CreateFileW(..., FILE_SHARE_READ)` 内核级拒写与 `PAGE_READONLY` / `FILE_MAP_READ` 映射字体并交自定义 `unmap` 分配器（`256` 槽纯叶锁 `SRWLOCK` 表，锁外 `UnmapViewOfFile` + `CloseHandle`，未知指针透传原生 `0x5439dc0`）。共享冲突、归档、大小不符或表满均干净回退原生堆拷贝。
+- **读档期空指针守卫（`load_crash_guard`）与建筑估价去冗余原子锁（`building_eval_fast`）**。均在单机与联机默认开启：`load_crash_guard`（`V3PERF_LOAD_CRASH_GUARD=0`）拦截 `0x1925d40`，仅在 `app`/`logic`/`[logic+0x120]` 任一为空且 `[0x5ca72f8]` 非空时返回引擎自有无效哨兵；`building_eval_fast`（`V3PERF_BUILDING_EVAL_FAST=0`）拦截 `0x1868f70`，将同指针冗余 `shared_ptr` 原子增减由 `4` 减半为 `2`（Release 实测仅 2 条 `lock` 指令），完整保留归零释放 `0x798ad0` 与定点算术。
 - **逐州邻接表预留**。低内存单机路径在地图构造器进入下一州时，只将临时候选边数组的长度归零。保留内存复用和原生排序去重，预留量按当前州计算。后续实际写边、扩容、释放和寻路继续走原路径。实现见 `native/map/state_adjacency.hpp`。
 - **地图边界临时表**。低内存单机模式保留每个工作槽的两个原生空表，输入表沿用原生按需分配。输出表清空后，只在容量不足时按过滤后的实际行数预留。几何生成、合并与析构顺序不变。
 - **城市地图的整段回收**。仅在低内存单机 DX11 路径、页与段延迟为 10、0 ms 且有内存余量时，允许反复释放的城市表使用一个原生 mimalloc 空闲槽。该槽最多暂留 7 MiB，80 ms 后可由原生扫描回收。不会改写选项表或接管内存。条件和专项验证见[引擎笔记](ENGINE_RE_NOTES.md)。
-- **修正项对象池**。低内存模式下，在已校验的渲染后端创建入口尝试一次空池调整。1.15.3 的每批修正项占七个 512 KiB 单元。按 800 字节的原生步长，可将每批 4,096 项增加至 4,587 项。仅修改首次分配前的批量，保留原有分配、访问与销毁路径。
+- **修正项对象池**。低内存模式下，在已校验的渲染后端创建入口尝试一次空池调整（与 `V3PERF_FORCE_TEX_STREAM=0` 解耦，仅在 `0x5c9d578 == 0` 单机门控内生效）。1.15.3 的每批修正项占七个 512 KiB 单元。按 800 字节的原生步长，可将每批 4,096 项增加至 4,587 项。仅修改首次分配前的批量，保留原有分配、访问与销毁路径。
 - **粒子分派表**。低内存模式下，仅对 `CGetUserData` 和 `CEmitter` 的工厂和克隆结果共享相同的分派表。每个节点的可写头部都落在自己的写时复制页内。按 128 字节对齐放置，每组 64 个对象，最后一个对象销毁后解除映射。读档和切换联机会话都不直接清空仍有对象的视图。实现和边界见[引擎笔记](ENGINE_RE_NOTES.md)。
 - **未压缩存档**。低内存模式下，单机格式 0/1 可复用输出缓冲。仅在全部 78 段已写完、所有权和原生扩容请求通过校验后，按剩余长度推算最终容量。若总长度加 4 MiB 并按 4 KiB 向上对齐后仍小于原计划，直接预留该容量。后续存档能放下就复用，超出时重新计算。
 - **流式存档**。`stream_save` 默认跟随 `compact_save`，独立于内存容量。单机格式 2/3 在进入 `0x3686130` 时先申请 32 KiB 回读环缓，在 `0x1473594` 校验成功后才接管分段。原生 ZIP 函数 `0x3ba8dd0` 从只读虚拟 `IFile` 消费数据，按段调用 `0x14a4c40` 释放。接管前失败可走原版，接管后若 ZIP 输入校验失败则清理并报错。从 `0x14735b0` 起的 25 字节保留给 `save_capacity`。 接管前借用回读区排序索引，拒绝重复所有者或容量范围相交的分段。接管后只从每次读取的新输出更新最后 32 KiB 历史，已释放的源段不再访问。超过 128 段的描述符另行分配，归还前先解除流的引用。
@@ -271,17 +275,17 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 
 ## 4. 离线单元测试矩阵
 
-每次 `./build.ps1` 构建自动编译并运行全部 C++ 单元测试（Release **51 项**，`-TaskTiming` **60 项**，均含 `auto_resync_test`、`infra_sync_fix_test`、`oos_checksum_fast_test`、`invest_priority_fast_test` 和用诊断选项编译的 `cnpm_pool_test`）。Python 离线测试通过 `python -B -m unittest discover -s tests -t . -p "test_*.py"` 独立运行（无需启动游戏）。保留 `-t .`，让测试发现过程通过 `tests/__init__.py` 把 `scripts/` 加入模块搜索路径。
+每次 `./build.ps1` 构建自动编译并运行全部 C++ 单元测试（Release **56 项**，`-TaskTiming` **65 项**，均含 `auto_resync_test`、`infra_sync_fix_test`、`oos_checksum_fast_test`、`invest_priority_fast_test`、`load_crash_guard_test`、`tex_share_test`、`shader_reflect_mini_test`、`font_map_ro_test`、`building_eval_fast_test` 和用诊断选项编译的 `cnpm_pool_test`）。Python 离线测试通过 `python -B -m unittest discover -s tests -t . -p "test_*.py"` 独立运行（无需启动游戏）。保留 `-t .`，让测试发现过程通过 `tests/__init__.py` 把 `scripts/` 加入模块搜索路径。
 
 | 类别 | 测试目标（`build.ps1` / `unittest`） | 数量 | 覆盖重点 |
 |---|---|---:|---|
-| 启动器与诊断 | `build_id_test`, `mp_gui_diag_test`, `infra_sync_fix_test`, `seed_trace_test`, `auto_resync_test`, `play_test` | 6 | 随机数窗口与环缓、自动重同步、PE 解析、运行计数格式化、运行时日志快照、`0xdde080` 标志位/角色/开关门控、OOS 读写锁竞争及释放后复核、14 天/Top-8 排除暂停时间、FNV 日志去重与 `\Users\<user>\` 脱敏、8 线程并发、`.launch_armed` 令牌/时钟偏移、默认 Steam 与 `--direct`/`--launcher` 参数解析、`dowser` 回退决策、Smart App Control 错误码 |
+| 启动器与诊断 | `build_id_test`, `mp_gui_diag_test`, `infra_sync_fix_test`, `load_crash_guard_test`, `seed_trace_test`, `auto_resync_test`, `play_test` | 7 | 读档期空指针守卫、随机数窗口与环缓、自动重同步、PE 解析、运行计数格式化、运行时日志快照、`0xdde080` 标志位/角色/开关门控、OOS 读写锁竞争及释放后复核、14 天/Top-8 排除暂停时间、FNV 日志去重与 `\Users\<user>\` 脱敏、8 线程并发、`.launch_armed` 令牌/时钟偏移、默认 Steam 与 `--direct`/`--launcher` 参数解析、`dowser` 回退决策、Smart App Control 错误码 |
 | 调度、等待与节流 | `scheduler_test`, `topology_test`, `multicore_boost_test`, `queue_test`, `pace_test`, `wait_test` | 6 | 线程池配额与 LPT、CPU-Set 排序、`feature::valid()` 互斥与 `player` 位掩码、96h 开局宽限期、联机墙钟空闲节流与校准等待策略 |
 | 地图与 GUI | `diorama_opt_test`, `marker_diff_test`, `military_cache_test`, `gui_update_fast_test` | 4 | 近景 0 帧恢复、标记差量、2048 槽 TLS 军事缓存失效、单机 4-tick 与联机墙钟 UI 控件树跳帧及 `0x4bc` 邮戳保护 |
 | AI 与寻路 | `ai_fast_test`, `action_batch_test`, `astar_fast_test`, `supply_astar_fast_test`, `ship_queue_batch_fast_test` | 5 | 造船刷新作用域、跨代失效、重复编号和预算边界、定点 `isqrt` 逐位边界、州邻接临时数组复用、A* 开放集与回退、补给双生 A* 与 `UpdateAI` 作用域缓存 |
 | 人口与迁移 | `pop_fast_test`, `employment_commit_fast_test`, `pop_set_fast_test`, `cnpm_fast_test`, `cnpm_pool_test`, `growth_test`, `migration_test`, `migration_commit_test`, `population_test`, `pop_test` | 10 | 人口资质与 SSE2 就业提交、IG/运动 `O(1)` 尾交换影子表、CNPM 按需扩容、批内窃取、迟到助手与确定性归并、迁移查找与提交缓存、离线人口模型核验 |
-| 经济与市场 | `state_trades_fast_test`, `employment_candidates_test`, `market_delta_fast_test`, `goods_price_fast_test`, `queue_eval_fast_test`, `invest_priority_fast_test`, `invest_eval_fast_test`, `eval_goods_test` | 8 | 估价商品表所有权与内联存储、投资剪枝与商品估价、贸易按代失效 TLS 缓存与 `0xda4650` P1 原地快照恢复、就业候选分桶、市场定点数溢出与裁剪、`goods_price_fast` 映射操作、Robin-Hood 多投资方键隔离与 `QevDiagSnapshot` 契约、Wave 3 `0x166b2d0` 准入/重入/PRNG 分离与影子并行核对 |
-| 内存与存档 | `task_pool_test`, `save_capacity_test`, `oos_checksum_fast_test`, `low_mem_gfx_test`, `particle_pages_test`, `stream_save_test` | 6 | 粒子只读页、跨线程销毁、纹理配置还原、Trim 触发条件与存档流回读、任务对象池并发安全、存档缓冲预留策略、Fletcher-16 `0xffff` 分块折叠与无锁 token 读取 |
+| 经济与市场 | `state_trades_fast_test`, `employment_candidates_test`, `market_delta_fast_test`, `goods_price_fast_test`, `queue_eval_fast_test`, `invest_priority_fast_test`, `invest_eval_fast_test`, `building_eval_fast_test`, `eval_goods_test` | 9 | 投资商品表容量与所有权、建筑估价原子引用计数合并与归零释放、投资剪枝与商品估价、贸易按代失效 TLS 缓存与 `0xda4650` P1 原地快照恢复、就业候选分桶、市场定点数溢出与裁剪、`goods_price_fast` 映射操作、Robin-Hood 多投资方键隔离与 `QevDiagSnapshot` 契约、Wave 3 `0x166b2d0` 准入/重入/PRNG 分离与影子并行核对 |
+| 内存与存档 | `task_pool_test`, `save_capacity_test`, `oos_checksum_fast_test`, `low_mem_gfx_test`, `tex_share_test`, `shader_reflect_mini_test`, `font_map_ro_test`, `particle_pages_test`, `stream_save_test` | 9 | 粒子只读页、跨线程销毁、纹理配置还原、Trim 触发条件、SHA-256 纹理去重、反射精简 COM 查表与计数、字体内核拒写映射与冲突回退、存档流回读、任务对象池并发安全、存档缓冲预留策略、Fletcher-16 `0xffff` 分块折叠与无锁 token 读取 |
 | 会话重置 | `session_reset_test` | 1 | 入口签名拒绝、部分失败回滚、跨线程换代和异常展开 |
 | 进房与编队 | `combat_join_test`, `region_order_test` | 2 | 战斗单位修正的定点计算、区域成员与排序 |
 | 房主重建（仅 Release） | `join_rebuild_test` | +1 | 房主重建的签名校验、部分失败回滚与异常清理 |

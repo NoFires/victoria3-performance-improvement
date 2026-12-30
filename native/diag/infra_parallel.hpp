@@ -11,7 +11,6 @@
 #include <cstring>
 #include <iterator>
 #include <memory>
-#include <mutex>
 #include <new>
 
 namespace v3::infra_parallel {
@@ -80,13 +79,21 @@ struct Batch {
     }
 };
 
+struct SrwExclusiveGuard {
+    SRWLOCK* lock;
+    explicit SrwExclusiveGuard(SRWLOCK* l) noexcept : lock(l) { AcquireSRWLockExclusive(lock); }
+    ~SrwExclusiveGuard() noexcept { ReleaseSRWLockExclusive(lock); }
+    SrwExclusiveGuard(const SrwExclusiveGuard&) = delete;
+    SrwExclusiveGuard& operator=(const SrwExclusiveGuard&) = delete;
+};
+
 inline const Byte* image = nullptr;
 inline DispatchFn dispatch = nullptr;
 inline RangeFn run_range = nullptr;
 inline RoadFn road = nullptr;
 inline thread_local Slice* local = nullptr;
 struct RestoreSlice { Slice* saved = local; ~RestoreSlice() { local = saved; } };
-inline std::mutex writes;
+inline SRWLOCK writes = SRWLOCK_INIT;
 inline std::atomic<void*> owner{nullptr};
 inline Batch* active = nullptr;
 inline std::atomic_flag busy{};
@@ -118,7 +125,7 @@ inline void WINAPI on_road(void* state, Byte kind, Byte enabled, Byte extra) {
         if (local->capture(state, kind, enabled, extra)) return;
         // A broken range contract invalidates this run. Never repeat a state.
         ++bad;
-        std::lock_guard lock(writes);
+        SrwExclusiveGuard lock(&writes);
         return road(state, kind, enabled, extra);
     }
     road(state, kind, enabled, extra);
@@ -158,7 +165,7 @@ inline void run_batch(void* task, Byte* desc, void* next) {
         ++fallback;
         RestoreSlice restore;
         local = nullptr;
-        std::lock_guard lock(writes);
+        SrwExclusiveGuard lock(&writes);
         const bool last = true;
         return run_range(closure + 8, next, range, &last);
     };
@@ -183,7 +190,7 @@ inline void run_batch(void* task, Byte* desc, void* next) {
     }
     // The native dispatcher has joined all chunks, including those run by its caller.
     const auto joined = Clock::now();
-    std::lock_guard lock(writes);
+    SrwExclusiveGuard lock(&writes);
     const unsigned done = batch.commit(road);
     if (batch.covered.load() != unsigned(count) || batch.queued.load() != done) ++bad;
     const auto end = Clock::now();

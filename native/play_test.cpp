@@ -185,7 +185,8 @@ int main() {
         }
     }
 
-    // Low memory only decommits whole idle segments, preserving page reuse.
+    // Unified (10, 100) mimalloc delay policy across standard and low-memory modes,
+    // while preserving explicit environment overrides and integer parsing.
     {
         using namespace v3::memory;
         const auto check = [](const wchar_t* name, const wchar_t* expected) {
@@ -198,12 +199,16 @@ int main() {
         assert(SetEnvironmentVariableW(L"V3PERF_LOW_MEM", L"1"));
         assert(prepare_environment());
         check(L"MIMALLOC_DECOMMIT_DELAY", L"10");
-        check(kSegmentDelay, L"0");
-        assert(expected_segment_delay() == 0);
-        assert(SetEnvironmentVariableW(kSegmentDelay, L"100"));
-        assert(prepare_environment());
         check(kSegmentDelay, L"100");
         assert(expected_segment_delay() == 100);
+        assert(SetEnvironmentVariableW(kSegmentDelay, L"0"));
+        assert(prepare_environment());
+        check(kSegmentDelay, L"0");
+        assert(expected_segment_delay() == 0);
+        assert(SetEnvironmentVariableW(kSegmentDelay, L"25"));
+        assert(prepare_environment());
+        check(kSegmentDelay, L"25");
+        assert(expected_segment_delay() == 25);
         assert(SetEnvironmentVariableW(kSegmentDelay, nullptr));
         assert(SetEnvironmentVariableW(L"V3PERF_LOW_MEM", L"0"));
         assert(prepare_environment());
@@ -212,12 +217,26 @@ int main() {
         assert(SetEnvironmentVariableW(kSegmentDelay, L"37"));
         assert(prepare_environment());
         check(kSegmentDelay, L"37");
+        assert(expected_segment_delay() == 37);
+        assert(SetEnvironmentVariableW(kSegmentDelay, L"-1"));
+        assert(expected_segment_delay() == -1);
+        assert(SetEnvironmentVariableW(kSegmentDelay, L"2147483647"));
+        assert(expected_segment_delay() == INT_MAX);
+        assert(SetEnvironmentVariableW(kSegmentDelay, L"-2147483648"));
+        assert(expected_segment_delay() == INT_MIN);
+        assert(SetEnvironmentVariableW(kSegmentDelay, L"2147483648"));
+        assert(expected_segment_delay() == 100);
+        assert(SetEnvironmentVariableW(kSegmentDelay, L"abc"));
+        assert(expected_segment_delay() == 100);
+        assert(SetEnvironmentVariableW(kSegmentDelay, L""));
+        assert(expected_segment_delay() == 100);
         assert(SetEnvironmentVariableW(L"V3PERF_LOW_MEM", L"1"));
         assert(SetEnvironmentVariableW(L"MIMALLOC_DECOMMIT_DELAY", L"0"));
         assert(SetEnvironmentVariableW(kSegmentDelay, nullptr));
         assert(prepare_environment());
         check(L"MIMALLOC_DECOMMIT_DELAY", L"0");
         check(kSegmentDelay, L"100");
+        assert(expected_segment_delay() == 100);
     }
 
     std::puts("play_test: CLI parsing, paths, FILETIME, .launch_armed token/expiry/skew, post-dowser, SAC, env OK");

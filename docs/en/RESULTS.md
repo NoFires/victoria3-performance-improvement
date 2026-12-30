@@ -2,6 +2,23 @@
 
 [简体中文](../RESULTS.md) | **English** · [Home](../../README.en.md) · [Reproduction guide](BENCHMARKING.md)
 
+## v0.5.3 Tier-1 memory and stability
+
+These single-PC runs used the 32 GiB desktop against `v0.5.2` (`8d25fa9`) with `texture_streaming: false` on disk and no `-debug_mode` (so both `font_map_ro` and compressed `SAV0103` `stream_save` ran). Keep these desktop deltas separate from the earlier 16 GB laptop table below.
+
+- **`-TaskTiming` telemetry (`V3PERF_LOW_MEM=1`, `V3PERF_BUILDING_EVAL_SHADOW=1`, `exit=0`).** `shader_reflect_mini`: `replaced=5039 skipped=0 unexpected=0 cbuffers=19553 vars=436324 mini_bytes=6,618,117` (`6.31 MiB`). `font_map_ro`: `mapped=52 unmapped=52 fallbacks=0 sharing_denied=0 mapped_bytes=188,748,776` (`180.0 MiB`). `tex_share` (before → after SHA-256): `hits 7 → 80`, `bytes 0.43 → 32.92 MiB`, `stored 426 → 4,959`, `full 3,860 → 0`. `building_eval_fast`: `988,696` shadow checks with `0` mismatches. `stream_save`: `78` segments / `221,081,719 B`, `seek_fails=0`. `load_crash_guard`: `hook=1 guarded=0`.
+
+| Desktop clean Release (`V3PERF_LOW_MEM=1`) | 60d time (`d/s`) | `pf60` faults | `Private` med/peak MiB | `allPrivPk` / `peak_pf` MiB | `WS` med/peak MiB | `miCom` med/peak MiB | `GPU` Ded/Shr/Com MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `v0.5.2 (10,0)` | 47.593 s (1.261) | 197,547 | 15,498.7 / 15,544.8 | 16,478.6 / 16,478.6 | 9,367.7 / 9,787.9 | 7,272.6 / 8,275.8 | 6,094 / 198 / 6,601 |
+| Tier-1 `(10,0)` (retired) | 48.493 s (1.237) | 818,231 (4.14×) | 15,069.4 / 15,125.2 | 15,747.3 / 16,039.9 | 8,862.2 / 9,298.2 | 7,027.2 / 8,017.5 | 6,216 / 40 / 6,586 |
+| Revised `(10,25)` | 47.997 s (1.250) | 182,882 (−7.4%) | 15,125.1 / 15,169.0 | 16,076.8 / 16,137.4 | 8,789.7 / 9,266.6 | 7,060.1 / 8,078.3 | 6,342 / 42 / 6,632 |
+| Revised `(10,100)` (default) | 47.891 s (1.253) | 188,303 (−4.7%) | 15,030.3 / 15,078.5 | 15,956.9 / 15,994.4 | 8,825.3 / 9,285.5 | 7,058.7 / 8,029.6 | 6,229 / 42 / 6,554 |
+
+`(10, 100)` eliminates the `4.14×` 32 MiB segment-boundary soft-fault thrashing seen with `(10, 0)` while reducing `Private Bytes` by `468.4 MiB`, `allPrivPk` by `521.7 MiB`, `peak_pf` by `484.2 MiB`, `WS` by `542.4 / 502.4 MiB`, `miCom` by `213.9 / 246.2 MiB` and `GPU Commit` by `46.7 MiB`. Compressed `SAV0103` saves (`50,106,180 B`, `testzip=None`) differed only in `10 B` of volatile timestamp/naval tokens, and `pdx_settings.json` stayed `texture_streaming: false`.
+
+Standard 32 GB VC 1878 60d regression stayed flat (`48.231 s` / `1.244 d/s` vs `48.206 s` / `1.245 d/s`), while `shader_reflect_mini` saved `124.8 MiB` median Private (`16,282.2 → 16,157.4`), `173.5 MiB` `privMax`, `135.1 MiB` `peak_pf` and `316.2 MiB` median WS (`9,734.0 → 9,417.8`), matching `sim=231cc0ab641f` (`err=81,117` vs `81,145`; the first attempt hit exit `0x37d0fe2` after 378 ticks, the retry exited `0`).
+
 ## v0.5.2 memory tests
 
 Four single-player replays per save used a 32 GiB PC with low-memory mode forced on. The comparison build already included earlier memory improvements. The [detailed results](../RESULTS.md#mimalloc-段复用地图边界与并行存档) isolate the last round of changes to the allocator, map and save buffers.
@@ -55,7 +72,7 @@ The 6P+8E laptop used the default `auto` mode with no environment overrides and 
 
 During a compressed autosave, `priv` peaked at 17,155.4 MiB and `pf` at 17,276.0 MiB. The latter remained 1.12 GiB below the earlier steady-state `peak_pf`. The 50,451,669 B `autosave.v3` returned `testzip=null`. After exit, `pdx_settings.json` still held `quality="medium"` and `texture_streaming=false`.
 
-**Allocator settings.** The default uses `MIMALLOC_ABANDONED_PAGE_DECOMMIT=1` and the page and segment delays (`MIMALLOC_DECOMMIT_DELAY`, `MIMALLOC_SEGMENT_DECOMMIT_DELAY`) at `(10,100)` in standard mode and `(10,0)` in low-memory mode. Tests ruled out `(0,0)` after an OOM crash (`0xCA5437`), a crash on exit, 4.1× as many page faults and a 2% slowdown. With `(5,25)`, peak `miCommit` rose by 84 MiB and elapsed time increased by 0.51 s.
+**Allocator settings.** The default keeps `MIMALLOC_ABANDONED_PAGE_DECOMMIT=1`. Wave 2 briefly tried `(10,0)` in low-memory mode; later Tier-1 testing showed `4.14×` soft-fault thrashing on 32 MiB segment boundaries, so **`v0.5.3` unifies both standard and low-memory modes at `(10,100)`** (see [v0.5.3 results](#v053-tier-1-memory-and-stability)). Tests ruled out `(0,0)` (OOM crash `0xCA5437`, exit crash, `4.1×` faults) and `(5,25)` (`+84 MiB` peak `miCommit`, `+0.51 s`).
 
 ### Low-memory mode and autosave peaks
 

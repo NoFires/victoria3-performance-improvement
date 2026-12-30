@@ -2,7 +2,19 @@
 
 [简体中文](../CHANGELOG.md) | **English** · [Home](../../README.en.md)
 
-The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.5.2.
+The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.5.3.
+
+## v0.5.3 · 2026-12-30
+
+For Steam Victoria 3 1.15.3 on Windows x64. Adds five zero-compromise memory and stability optimizations plus six robustness fixes on top of `v0.5.2`, and unifies allocator decommit delays at `(10, 100)`. See [benchmark details](RESULTS.md#v053-tier-1-memory-and-stability) and [architecture notes](ARCHITECTURE.md#peak-memory-on-16-gb-systems).
+
+- **`shader_reflect_mini` (SP+MP, `V3PERF_SHADER_REFLECT_MINI=0`).** Replaces D3D11 shader reflection objects at `0x3c9c5f0` with a single-allocation COM stub keeping only descriptor, input parameters and sorted binding lookups (`5,039` shaders replaced, `19,553` dead cbuffers / `436,324` variables dropped, `6.31 MiB` retained, `unexpected=0`).
+- **`font_map_ro` (low-memory, non-`-debug_mode`, `V3PERF_FONT_MAP_RO=0|1`).** Maps loose font files at `0x3ab0cd8` with `FILE_SHARE_READ` write denial and `PAGE_READONLY` / `FILE_MAP_READ` (`52/52` fonts / `180.0 MiB` mapped, `fallbacks=0`), unmapping via a custom allocator and falling back cleanly on sharing violations, archives or size mismatches.
+- **SHA-256 `tex_share` (low-memory, `V3PERF_TEX_SHARE=0`).** Replaces the 64 MiB copy pool with scalar FIPS 180-4 SHA-256 and an `8,192`-slot table (`< 2 MiB`), deduplicating identical immutable SRV textures including `count==2` pairs (`80` hits / `32.92 MiB`, `full=0`).
+- **`load_crash_guard` (SP+MP, `V3PERF_LOAD_CRASH_GUARD=0`).** Guards `0x1925d40` when `app`, `logic` or `[logic+0x120]` is null by returning the engine's sentinel `[0x5ca72f8]`.
+- **`building_eval_fast` (SP+MP, `V3PERF_BUILDING_EVAL_FAST=0`).** Halves redundant `shared_ptr` atomic ops at `0x1868f70` (`4 → 2`, `988,696` shadow checks with `0` mismatches).
+- **Allocator and Track A fixes.** Standard and low-memory modes now both default to `(10, 100)` (`MIMALLOC_DECOMMIT_DELAY=10`, `MIMALLOC_SEGMENT_DECOMMIT_DELAY=100`, keeping explicit overrides), fixing `4.14×` soft-fault thrashing observed with `(10, 0)` after memory reductions. Also adds `mesh_share` `close_lock → lock` shutdown sync, decouples `modifier_pool` from `V3PERF_FORCE_TEX_STREAM=0`, parses full signed 32-bit segment delay overrides in `options.hpp`, uses `new (std::nothrow)` in `invest_priority_fast` and `pop_set_fast`, switches `infra_parallel` to `SRWLOCK` (`atexit=0`), and guards `WIN32_LEAN_AND_MEAN`/`NOMINMAX` in `font_map_ro.hpp`.
+- **Desktop checks (not yet re-run on the 16 GB laptop).** With `V3PERF_LOW_MEM=1` (no `-debug_mode`, VC 1878 60d + `SAV0103`), `(10, 100)` reduced `Private Bytes` by `468.4 MiB`, `allPrivPk` by `521.7 MiB`, `peak_pf` by `484.2 MiB`, `WS` by `542.4 MiB`, `GPU Commit` by `46.7 MiB` and `pf60` by `4.7%` (`47.891 s`, `pdx_settings.json` untouched). Standard 32 GB VC 1878 60d stayed flat (`48.231 s` vs `48.206 s`) while saving `124.8 MiB` Private and `316.2 MiB` WS (`sim=231cc0ab641f`).
 
 ## v0.5.2 · 2026-12-30
 
