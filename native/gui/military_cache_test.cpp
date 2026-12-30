@@ -18,6 +18,13 @@ int32_t WINAPI query(const unsigned char*) {
     return calls;
 }
 
+int32_t WINAPI nested_query(const unsigned char* f) {
+    logic[0x114] = 2;
+    const auto result = v3::gui_cache::on_query<1>(f);
+    logic[0x114] = 1;
+    return result;
+}
+
 void test_access_loss() {
     using namespace v3::gui_cache;
     image = base;
@@ -35,12 +42,34 @@ void test_access_loss() {
     base[0x54658c8] = 1;
     assert(on_query<1>(formation) == 3);
     assert(on_query<0>(formation) == 4 && on_query<0>(formation) == 4);
+
+    // A nested query sees version 2 while the outer query returns in version 1.
+    logic[0x114] = 1;
+    orig_query[0] = nested_query;
+    assert(on_query<0>(formation) == 5);
+    // Switching back to 2 before the next lookup cannot revive the nested result.
+    logic[0x114] = 2;
+    assert(on_query<1>(formation) == 6);
+    logic[0x114] = 1;
+    assert(on_query<0>(formation) == 7);
+    orig_query[0] = query;
+    assert(on_query<0>(formation) == 8 && on_query<0>(formation) == 8);
+    v3::session_reset::g_session_gen.fetch_add(1);
+    assert(on_query<0>(formation) == 9);
+    orig_query[1] = [](const unsigned char*) -> int32_t {
+        logic[0x114] = 2;
+        return ++calls;
+    };
+    assert(on_query<1>(formation) == 10);
+    logic[0x114] = 1;
+    assert(on_query<0>(formation) == 11);
 }
 } // namespace
 
 int main() {
     test_access_loss();
     v3::gui_cache::MilitaryQueryCache cache;
+    static_assert(sizeof(cache) <= 24 * cache.kSize + 24);
     int32_t out = -1;
 
     assert(!cache.lookup(0x1000, 7, 0, 100, 1, 2, out));
@@ -54,6 +83,13 @@ int main() {
     assert(!cache.lookup(0x1000, 7, 0, 101, 1, 2, out));
     assert(!cache.lookup(0x1000, 7, 0, 100, 2, 2, out));
     assert(!cache.lookup(0x1000, 7, 0, 100, 1, 3, out));
+    assert(!cache.lookup(0x1000, 7, 0, 100, 1, 2, out));
+    for (uint32_t i = 0; i < 1000; ++i) {
+        cache.store(0x1000, 7, 0, 100, i, 2, 111);
+        assert(cache.lookup(0x1000, 7, 0, 100, i, 2, out) && out == 111);
+        assert(!cache.lookup(0x1000, 7, 0, 100, i + 1, 2, out));
+        assert(!cache.lookup(0x1000, 7, 0, 100, i, 2, out));
+    }
 
     // Overwrite and collision eviction remain correct
     for (uint32_t i = 0; i < 4096; ++i) {

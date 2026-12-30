@@ -1,24 +1,25 @@
 #pragma once
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <vector>
 
 namespace v3::astar_fast {
 
-struct Node40 {
+// Internal open set only. The game receives Seg80, never a heap node.
+struct HeapNode {
     int32_t id;
-    uint32_t pad0;
+    uint8_t flag;
     const unsigned char* node;
     int64_t g;
     int64_t f;
-    uint8_t flag;
-    uint8_t pad1[7];
 };
-static_assert(sizeof(Node40) == 40);
+static_assert(sizeof(HeapNode) == 32);
 
 struct Seg80 {
     int64_t from_pos[2];
@@ -36,15 +37,19 @@ static_assert(sizeof(Seg80) == 80);
 
 // Exact native priority order matching 0xCEE370 & 0xCEAAE0 / 0xD02DC0.
 // Returns true iff `a` has strictly lower priority (worse) than `b`.
-inline bool node_worse(const Node40& a, const Node40& b) noexcept {
+inline bool node_worse(const HeapNode& a, const HeapNode& b) noexcept {
     if (a.flag != b.flag) return a.flag == 1;
     if (a.f != b.f) return a.f > b.f;
     return a.id > b.id;
 }
 
-inline void heap_push(std::vector<Node40>& h, const Node40& v) {
+[[nodiscard]] inline bool heap_push(std::vector<HeapNode>& h, const HeapNode& v) noexcept {
     size_t idx = h.size();
-    h.push_back(v);
+    try {
+        h.push_back(v);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
     while (idx > 0) {
         const size_t parent = (idx - 1) >> 1;
         if (!node_worse(h[parent], v)) break;
@@ -52,12 +57,58 @@ inline void heap_push(std::vector<Node40>& h, const Node40& v) {
         idx = parent;
     }
     h[idx] = v;
+    return true;
 }
 
+struct SearchScratch {
+    std::vector<HeapNode> heap;
+    std::vector<uint16_t> mark;
+    std::vector<int64_t> g_score;
+    std::vector<const unsigned char*> came_from;
+    uint32_t generation = 0;
+
+    bool begin(size_t count, const HeapNode& start) noexcept {
+        if (start.id < 0 || static_cast<size_t>(start.id) >= count) return false;
+        try {
+            if (mark.size() < count) {
+                mark.assign(count, 0u);
+                g_score.assign(count, 0);
+                came_from.assign(count, nullptr);
+                generation = 0;
+            }
+            heap.clear();
+            heap.reserve(1024);
+            heap.push_back(start);
+        } catch (const std::bad_alloc&) {
+            // Never let a partially grown mark table certify shorter score or edge arrays.
+            *this = {};
+            return false;
+        }
+        generation += 2u;
+        if (generation >= 0xfffeu) {
+            std::fill(mark.begin(), mark.end(), 0u);
+            generation = 2u;
+        }
+        g_score[start.id] = 0;
+        came_from[start.id] = nullptr;
+        return true;
+    }
+};
+
+// The two search hooks may call into one another. A nested caller uses the
+// original pathfinder and must never release or invalidate the outer search.
+struct SearchScope {
+    SearchScratch* scratch = nullptr;
+    SearchScope() noexcept;
+    ~SearchScope();
+    SearchScope(const SearchScope&) = delete;
+    SearchScope& operator=(const SearchScope&) = delete;
+};
+
 // Matches MSVC _Pop_heap_hole_by_index: sift-down picks right child on ties.
-inline Node40 heap_pop(std::vector<Node40>& h) noexcept {
-    const Node40 top = h[0];
-    const Node40 val = h.back();
+inline HeapNode heap_pop(std::vector<HeapNode>& h) noexcept {
+    const HeapNode top = h[0];
+    const HeapNode val = h.back();
     h.pop_back();
     const size_t bottom = h.size();
     if (bottom > 0) {
@@ -202,16 +253,20 @@ struct EpochStatePassCache {
     static constexpr uint32_t kMaxProbe = 32;
 
     struct Entry {
-        uint64_t epoch;
         const void* land_country;
         const void* sea_country;
         uint32_t state_id;
+        uint16_t stamp;
         uint8_t is_sea;
         uint8_t result;
-        uint16_t pad;
     };
+    static_assert(sizeof(Entry) == 24);
 
     Entry entries[kSize]{};
+    // One active UpdateAI epoch per worker. Never truncate its identity to
+    // the local slot stamp, even when a session reuses the same epoch.
+    uint64_t current = 0;
+    uint16_t stamp = 0;
 
     static uint32_t slot_hash(const void* land_c, const void* sea_c,
                               uint32_t state_id, uint8_t is_sea) noexcept {
@@ -226,11 +281,11 @@ struct EpochStatePassCache {
 
     bool lookup(uint64_t epoch, const void* land_c, const void* sea_c,
                 uint32_t state_id, uint8_t is_sea, bool& out) const noexcept {
-        if (epoch == 0) return false;
+        if (!epoch || current != epoch) return false;
         uint32_t idx = slot_hash(land_c, sea_c, state_id, is_sea);
         for (uint32_t p = 0; p < kMaxProbe; ++p) {
             const Entry& e = entries[idx];
-            if (e.epoch != epoch) return false;
+            if (e.stamp != stamp) return false;
             if (e.land_country == land_c && e.sea_country == sea_c &&
                 e.state_id == state_id && e.is_sea == is_sea) {
                 out = e.result != 0;
@@ -244,13 +299,20 @@ struct EpochStatePassCache {
     void insert(uint64_t epoch, const void* land_c, const void* sea_c,
                 uint32_t state_id, uint8_t is_sea, bool res) noexcept {
         if (epoch == 0) return;
+        if (current != epoch) {
+            current = epoch;
+            if (++stamp == 0) {
+                for (auto& entry : entries) entry.stamp = 0;
+                stamp = 1;
+            }
+        }
         uint32_t idx = slot_hash(land_c, sea_c, state_id, is_sea);
         for (uint32_t p = 0; p < kMaxProbe; ++p) {
             Entry& e = entries[idx];
-            if (e.epoch != epoch ||
+            if (e.stamp != stamp ||
                 (e.land_country == land_c && e.sea_country == sea_c &&
                  e.state_id == state_id && e.is_sea == is_sea)) {
-                e.epoch = epoch;
+                e.stamp = stamp;
                 e.land_country = land_c;
                 e.sea_country = sea_c;
                 e.state_id = state_id;
@@ -268,6 +330,7 @@ using EpochQueryFn = uint64_t (*)() noexcept;
 void set_updateai_epoch_fn(EpochQueryFn fn) noexcept;
 void enable_epoch_pass_cache(bool enabled) noexcept;
 uint64_t current_updateai_epoch() noexcept;
-EpochStatePassCache& tls_epoch_pass_cache() noexcept;
+EpochStatePassCache* tls_epoch_pass_cache() noexcept;
+StatePassCache* tls_search_pass_cache() noexcept;
 
 } // namespace v3::astar_fast

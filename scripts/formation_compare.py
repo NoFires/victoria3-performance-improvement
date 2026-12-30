@@ -75,11 +75,13 @@ def validate_parallel(events):
                 fields[-7:]!=[0x56a4,0x57cd,0x6048,0x63f5,0x63d3,0x63ca,0x5610]):
             raise ValueError("invalid parallel cache object fields")
 
+MAX_FRAMES = 129  # 128 regular captures plus one explicitly targeted late hour.
+
 def parse(data, role):
     if len(data) < HEADER.size:
         raise ValueError("short header")
     magic, side, hour, seq, gen, n, cached, db, overflow = HEADER.unpack_from(data)
-    if magic != 0x31354656 or side != role or overflow or not 1 <= n <= 65536 or not 1 <= seq <= 128:
+    if magic != 0x31354656 or side != role or overflow or not 1 <= n <= 65536 or not 1 <= seq <= MAX_FRAMES:
         raise ValueError("schema, role, row count, sequence or overflow")
     if HEADER.size+n*ROW.size != len(data):
         raise ValueError("incomplete payload")
@@ -155,7 +157,7 @@ def pop_frames(folder, role, generation):
     frames = {}
     for seq, path in enumerate(sorted(folder.glob(f"pops-{role}-*.bin")), 1):
         if (path.name != f"pops-{role}-{seq:04d}.bin" or path.is_symlink() or
-                not path.is_file() or seq > 128):
+                not path.is_file() or seq > MAX_FRAMES):
             raise ValueError("missing or invalid population frame")
         with path.open("rb") as f:
             data = f.read(HEADER.size + 4096*POP_BLOCK.size + 1)
@@ -314,10 +316,7 @@ def compare_witness(a, b):
         windows.append(dict(start=a[start][0], end=a[start+12][0], first_observed=first))
     return dict(block=a[0][1], windows=windows)
 
-def compare_ticks(host, client, host_generation, client_generation, first_window=False):
-    a, b = tick_rows(host, 2, host_generation), tick_rows(client, 1, client_generation)
-    x = witness_rows(host,2,host_generation,a,first_window)
-    y = witness_rows(client,1,client_generation,b,first_window)
+def _compare_counts(a, b):
     if not a and not b:
         return None
     common = sorted(a.keys() & b.keys())
@@ -326,14 +325,25 @@ def compare_ticks(host, client, host_generation, client_generation, first_window
     fields = ("command", "seed_count", "fully_executed_commands", "fully_executed_non_ai_commands")
     out = dict(aligned_ticks=len(common), first_hour=common[0], last_hour=common[-1],
                equal_prefix=0, first_observed=None)
-    if x or y:
-        out["pop_witness"] = compare_witness(x,y)
     for h in common:
         delta = {k:y-x for k,x,y in zip(fields,a[h][1],b[h][1]) if x != y}
         if delta:
             out["first_observed"] = dict(logic_hour=h, tick=a[h][0], client_minus_host=delta)
             break
         out["equal_prefix"] += 1
+    return out
+
+def compare_tick_counts(host, client, host_generation, client_generation):
+    # An early OOS can stop the run before the second population window.
+    return _compare_counts(tick_rows(host, 2, host_generation), tick_rows(client, 1, client_generation))
+
+def compare_ticks(host, client, host_generation, client_generation, first_window=False):
+    a, b = tick_rows(host, 2, host_generation), tick_rows(client, 1, client_generation)
+    x = witness_rows(host,2,host_generation,a,first_window)
+    y = witness_rows(client,1,client_generation,b,first_window)
+    out = _compare_counts(a, b)
+    if x or y:
+        out["pop_witness"] = compare_witness(x,y)
     if len(x)>26:
         detail = out["pop_witness"]
         h = detail["first_observed_hour"]

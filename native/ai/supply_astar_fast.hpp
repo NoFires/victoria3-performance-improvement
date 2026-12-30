@@ -3,7 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <vector>
+#include <memory>
+#include <new>
 #include "astar_fast.hpp"
 #ifdef V3_PROFILE
 #include "../scheduling/features.hpp"
@@ -101,7 +102,7 @@ struct SearchPassProbe {
             last_key = key;
         }
         const auto& entry = cache.entries[first];
-        if (entry.epoch != epoch) return false;
+        if (cache.current != epoch || entry.stamp != cache.stamp) return false;
         if (entry.land_country != land || entry.sea_country != sea ||
             entry.state_id != state || entry.is_sea != sea_key)
             return cache.lookup(epoch, land, sea, state, sea_key, out);
@@ -233,7 +234,44 @@ inline void replay_supply_route_hdr(unsigned char* dst, const unsigned char* src
     std::memcpy(dst + 0x38, src + 0x38, 0x08); // to_node[8]
 }
 
-// Per-worker TLS open-addressed route cache with flat Seg80 arena (0 heap churn after warmup).
+// Route rows and segments grow in place. Keep the last two epoch sizes so
+// alternating workloads do not free and reallocate pages on every update.
+template<class T, std::size_t Limit, std::size_t Rows>
+class RoutePages {
+    static_assert(Limit % Rows == 0);
+    std::unique_ptr<T[]> pages_[Limit / Rows];
+    std::size_t count_ = 0, previous_ = 0;
+
+    void trim(std::size_t keep) noexcept {
+        while (count_ > keep) pages_[--count_].reset();
+    }
+
+public:
+    bool ensure(std::size_t n) noexcept {
+        if (n > Limit) return false;
+        const auto old = count_;
+        while (count_ * Rows < n) {
+            pages_[count_].reset(new (std::nothrow) T[Rows]);
+            if (!pages_[count_]) {
+                trim(old);
+                return false;
+            }
+            ++count_;
+        }
+        return true;
+    }
+
+    void finish(std::size_t used) noexcept {
+        const auto n = (used + Rows - 1) / Rows;
+        trim(std::max(n, previous_));
+        previous_ = n;
+    }
+
+    T& operator[](std::size_t i) noexcept { return pages_[i / Rows][i % Rows]; }
+    const T& operator[](std::size_t i) const noexcept { return pages_[i / Rows][i % Rows]; }
+};
+
+// Per-worker TLS open-addressed route cache.
 class SupplyRouteCache {
 public:
     static constexpr std::uint32_t kSlots = 4096;
@@ -241,10 +279,12 @@ public:
     static constexpr std::uint32_t kMaxProbe = 32;
     static constexpr std::uint32_t kMaxEntries = 2048;
     static constexpr std::size_t kMaxArenaSegs = 65536;
+    static constexpr std::size_t kSegmentPage = 256;
+    static_assert(kSlots <= UINT16_MAX && kMaxEntries <= UINT16_MAX);
 
     struct Slot {
-        std::uint64_t epoch = 0;
         SupplyRouteKey key{};
+        std::uint16_t bucket = 0;
         bool found = false;
         unsigned char out_hdr[0x40]{};  // exact out[0x00..0x3f] written by 0x0cc14c0
         std::int64_t f58 = 0;
@@ -255,25 +295,29 @@ public:
 
     void begin_epoch(std::uint64_t epoch) noexcept {
         if (cur_epoch_ != epoch) {
+            slots_.finish(entry_count_);
+            seg_arena_.finish(seg_count_);
             cur_epoch_ = epoch;
             entry_count_ = 0;
-            seg_arena_.clear();
+            seg_count_ = 0;
         }
     }
 
     void reset_session() noexcept {
         // The session can change before UpdateAI advances its epoch.
-        begin_epoch(0);
-        for (auto& slot : slots_) slot.epoch = 0;
+        cur_epoch_ = 0;
+        entry_count_ = seg_count_ = 0;
+        slots_ = {};
+        seg_arena_ = {};
     }
 
     const Slot* lookup(std::uint64_t epoch, const SupplyRouteKey& key) const noexcept {
         if (epoch == 0 || epoch != cur_epoch_) return nullptr;
         std::uint32_t idx = static_cast<std::uint32_t>(key.hash()) & kMask;
         for (std::uint32_t p = 0; p < kMaxProbe; ++p) {
-            const Slot& s = slots_[idx];
-            if (s.epoch != epoch) return nullptr;
-            if (s.key.equals(key)) return &s;
+            const Slot* s = slot_at(idx);
+            if (!s) return nullptr;
+            if (s->key.equals(key)) return s;
             idx = (idx + 1u) & kMask;
         }
         return nullptr;
@@ -282,47 +326,75 @@ public:
     bool insert(std::uint64_t epoch, const SupplyRouteKey& key, bool found,
                 const unsigned char* out_hdr_64,
                 const v3::astar_fast::Seg80* segs, std::uint32_t seg_count,
-                std::int64_t f58, std::int64_t f60) {
+                std::int64_t f58, std::int64_t f60) noexcept {
         if (epoch == 0) return false;
         begin_epoch(epoch);
         if (entry_count_ >= kMaxEntries) return false;
-        if (found && seg_count > 0 && (!segs || seg_arena_.size() + seg_count > kMaxArenaSegs)) {
+        if (!found) seg_count = 0;
+        if (seg_count > 0 && (!segs || seg_count > kMaxArenaSegs - seg_count_)) {
             return false;
         }
         std::uint32_t idx = static_cast<std::uint32_t>(key.hash()) & kMask;
         for (std::uint32_t p = 0; p < kMaxProbe; ++p) {
-            Slot& s = slots_[idx];
-            if (s.epoch != epoch) {
-                const std::uint32_t off = static_cast<std::uint32_t>(seg_arena_.size());
-                if (found && seg_count > 0) {
-                    seg_arena_.insert(seg_arena_.end(), segs, segs + seg_count);
+            const Slot* occupied = slot_at(idx);
+            if (!occupied) {
+                // Reserve both ranges before publishing a bucket or touching a segment.
+                if (!slots_.ensure(entry_count_ + 1) || !seg_arena_.ensure(seg_count_ + seg_count))
+                    return false;
+                for (std::size_t i = 0; i < seg_count;) {
+                    const auto pos = seg_count_ + i;
+                    const auto n = std::min(seg_count - i, kSegmentPage - pos % kSegmentPage);
+                    std::memcpy(&seg_arena_[pos], segs + i, n * sizeof(*segs));
+                    i += n;
                 }
-                s.epoch = epoch;
+                Slot& s = slots_[entry_count_];
+                buckets_[idx] = static_cast<std::uint16_t>(entry_count_);
+                s.bucket = static_cast<std::uint16_t>(idx);
                 s.key = key;
                 s.found = found;
                 std::memcpy(s.out_hdr, out_hdr_64, 0x40);
                 s.f58 = f58;
                 s.f60 = f60;
-                s.seg_offset = off;
-                s.seg_count = found ? seg_count : 0u;
+                s.seg_offset = seg_count_;
+                s.seg_count = seg_count;
+                seg_count_ += seg_count;
                 ++entry_count_;
                 return true;
             }
-            if (s.key.equals(key)) return false;
+            if (occupied->key.equals(key)) return false;
             idx = (idx + 1u) & kMask;
         }
         return false;
     }
 
-    const v3::astar_fast::Seg80* arena_data() const noexcept { return seg_arena_.data(); }
+    template<class Push>
+    void replay(const Slot& hit, Push push) const {
+        std::size_t pos = hit.seg_offset;
+        const auto end = pos + hit.seg_count;
+        while (pos < end) {
+            const auto n = std::min(end - pos, kSegmentPage - pos % kSegmentPage);
+            const auto* first = &seg_arena_[pos];
+            for (std::size_t i = 0; i < n; ++i) push(first + i);
+            pos += n;
+        }
+    }
+
     std::uint32_t entry_count() const noexcept { return entry_count_; }
-    std::size_t arena_size() const noexcept { return seg_arena_.size(); }
+    std::size_t arena_size() const noexcept { return seg_count_; }
 
 private:
+    // A stale bucket cannot match a row reused by a different bucket after an epoch reset.
+    const Slot* slot_at(std::uint32_t idx) const noexcept {
+        const auto row = buckets_[idx];
+        return row < entry_count_ && slots_[row].bucket == idx ? &slots_[row] : nullptr;
+    }
+
     std::uint64_t cur_epoch_ = 0;
     std::uint32_t entry_count_ = 0;
-    std::vector<Slot> slots_ = std::vector<Slot>(kSlots);
-    std::vector<v3::astar_fast::Seg80> seg_arena_{};
+    std::uint32_t seg_count_ = 0;
+    std::uint16_t buckets_[kSlots]{};
+    RoutePages<Slot, kMaxEntries, 128> slots_;
+    RoutePages<v3::astar_fast::Seg80, kMaxArenaSegs, kSegmentPage> seg_arena_;
 };
 
 // Runtime hook lifecycle (implemented in supply_astar_fast.cpp).

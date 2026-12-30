@@ -14,7 +14,11 @@ Successful launches also produce log entries. If the current session is missing,
 
 For the [optional plugin built from source](CONTRIBUTING.md), also look for `bootstrap=plugin_entry` in the same `session_active` record. If you only see an error with `stage=plugin_entry`, use its `reason` to check the launch token or core module. For launcher records alone, verify that your host loads `plugins\V3PerformanceLoader.dll` early in the game process and keeps it loaded. Leave the existing third-party `version.dll` in place.
 
+When using [built-in chain forwarding](../../README.en.md#chain-forwarding), find a second record with the same `pid` and `stage=version_chain` (`reason=chain_ready`, or `reason=chain_loaded_no_overrides` if the partner exports none of the 17 APIs). If only `session_active` appears, check `version_orig.dll` or `V3Performance\chain_dll.txt`. If only `version_chain` appears, check how you launched the game. Disabling optimizations still loads the partner DLL.
+
 ## Verify the download and installation
+
+[Identify your installation](../../README.en.md#choose-one-installation) first. This ZIP example applies only to the standard release. [Remove a prior installation](../../README.en.md#upgrading-and-uninstalling) using its original method before switching.
 
 - Close the game. Download the Windows ZIP and `SHA256SUMS.txt` from the [same release](https://github.com/NoFires/victoria3-performance-improvement/releases). Open PowerShell in the download folder and substitute the actual filename below.
 
@@ -35,10 +39,13 @@ For the [optional plugin built from source](CONTRIBUTING.md), also look for `boo
 | `size_mismatch` or `sha256_mismatch` | The game executable differs from the supported build. Check the Steam branch, game version and plugins that modify the executable. |
 | `open_failed` or `hash_failed` | Check read permissions. Close the game and any programs holding the file open, then retry. |
 | `smart_app_control_blocked` or `0xc0e90002` | Review Protection History in Windows Security. Verify the download source and checksums. If the block persists, leave protection enabled and report the filename and error code. |
-| `dll_corrupt_or_blocked`, `load_v3performance_failed` or `missing_v3run_export` | Check `dll_name`, `dll_subreason` and `dll_win32_error` if present. Look for missing, quarantined or mixed-version files. Verify the archive and extract the entire matching release. |
+| `dll_corrupt_or_blocked`, `load_v3performance_failed` or `missing_v3run_export` | Check `dll_name`, `dll_subreason` and `dll_win32_error` if present. Look for missing, quarantined or mixed-version files. Verify the standard ZIP outside the game directory. Repair the plugin entry with its matching build. |
+| `chain_config_invalid`, `partner_missing` or `partner_load_failed` | Verify `V3Performance\chain_dll.txt` contains a single UTF-8 `.dll` filename without paths, `..` or reserved names, and confirm the target x64 DLL exists and loads. Chain errors do not block `V3Performance`. |
+| `receipt_invalid` (legacy chain install) | If an older `V3Performance\.chain-install` remains, uninstall with that older chain package first before switching to the unified standard release. |
 | `armed_token_invalid_or_expired` | Close the launcher, run `Play.exe` again and enter the game within 15 minutes. |
 | `write_armed_token_failed` or `steam_uri_launch_failed` | Check that the patch folder is writable and Steam is running. Use the direct-launch option if offered. |
 | `armed_token_cleanup_failed` | A token may remain valid after a failed launch. Close the launcher and wait until more than 15 minutes have passed since token creation before testing with the patch off. |
+| `infra_sync_fix_skipped` | Only the multiplayer infrastructure fix was skipped. Other optimizations remain active. Compare the updated `V3TaskQueue.dll` checksum and startup logs on all PCs. This cause of `4:Counters` desyncs remains possible if any PC skipped the fix. |
 | `prepare_*`, `mh_*` or `v3start_tasks_failed` | Find the first failure for this launch. Check the game version and other DLL plugins. Include the failed module and surrounding log lines in your report. |
 
 ## In-game problems

@@ -202,25 +202,18 @@ bool build_commit_env(CommitEnv& env) noexcept {
 
 int WINAPI on_market_walk(void* country, void** wrap_pp) {
     if (!image ||
-        __atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE) != 0 ||
+        __atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE) > 2 ||
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) - image_base != rva_market_walk_ret ||
         tls_cache.active) {
         return orig_market_walk(country, wrap_pp);
     }
 
-    if (session_reset::changed(tls_session)) {
-        // begin_market invalidates the lookup tables without freeing scratch capacity.
-        tls_cache.emig_pops.clear();
-        tls_cache.culture_targets.clear();
-        tls_cache.sorted_dsts.clear();
-        tls_cache.dst_shares_scratch.clear();
-        tls_cache.sort_scratch.clear();
-    }
+    if (session_reset::changed(tls_session)) tls_cache = {};
     struct MarketScopeGuard {
         MarketCache& mc;
-        explicit MarketScopeGuard(MarketCache& c) : mc(c) { mc.begin_market(); }
         ~MarketScopeGuard() noexcept { mc.end_market(); }
-    } scope(tls_cache);
+    } scope{tls_cache};
+    tls_cache.begin_market();
 
     return orig_market_walk(country, wrap_pp);
 }
@@ -228,7 +221,7 @@ int WINAPI on_market_walk(void* country, void** wrap_pp) {
 void WINAPI on_state_commit(const unsigned char* src_state, unsigned char* ctx,
                             unsigned char* out_vec) {
     if (!image || !tls_cache.active || tls_in_ecae0 || tls_session != session_reset::generation() ||
-        __atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE) != 0 ||
+        __atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE) > 2 ||
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) - image_base != rva_state_commit_ret ||
         !src_state || !ctx || !out_vec) {
         fallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -249,6 +242,7 @@ void WINAPI on_state_commit(const unsigned char* src_state, unsigned char* ctx,
         ~ReentryGuard() noexcept { flag = false; }
     } guard(tls_in_ecae0);
 
+    env.single_player = __atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE) == 0;
     std::uint64_t moves_done = 0;
     std::uint64_t ef070_calls = 0;
     if (run_ecae0_fast(env, tls_cache, src_state, ctx, out_vec, moves_done, ef070_calls)) {
@@ -266,8 +260,8 @@ void WINAPI on_calc_shares(const unsigned char* culture, const unsigned char* sr
                            std::int64_t rem_emig, const unsigned char* dst_vec,
                            const unsigned char* accept_map, std::int64_t* total_out,
                            unsigned char* dst_shares) {
-    if (!image || !tls_cache.active || tls_in_ef070 || tls_session != session_reset::generation() ||
-        __atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE) != 0 ||
+    if (!image || !tls_cache.active || tls_in_ef070 || tls_in_ecae0 || tls_session != session_reset::generation() ||
+        __atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE) > 2 ||
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) - image_base != rva_calc_shares_ret) {
         orig_calc_shares(culture, src_state, rem_emig, dst_vec, accept_map, total_out, dst_shares);
         return;
@@ -422,6 +416,12 @@ bool prepare(unsigned char* base, bool enabled) {
 }
 
 #ifdef V3_PROFILE
+unsigned long long skipped_rows() noexcept {
+    return rows_skipped.load(std::memory_order_relaxed);
+}
+unsigned long long sort_batches() noexcept {
+    return parallel_sorts.load(std::memory_order_relaxed);
+}
 unsigned long long schedule_skips() noexcept {
     return sorted_skips.load(std::memory_order_relaxed);
 }

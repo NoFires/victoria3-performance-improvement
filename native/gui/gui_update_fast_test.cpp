@@ -262,6 +262,81 @@ int main() {
     assert(ctx.stamp == 71);
     assert(!h.cache.valid);
 
-    std::puts("PASS gui_update_fast U1a-v2 guards, #105 +16-tick warmup grace, U1a/U1b cadence, stamp preservation, and wrap-around");
+    // Multiplayer wall-clock skip (role 1 & 2, ignores tick_date, requires tt_cnt & cmd_epoch & all guards)
+    {
+        constexpr long long hz = 10'000'000LL;
+        constexpr long long ms = hz / 1000LL;
+        constexpr long long mp50 = 50 * ms;
+        GuiUpdateInput mp_base{
+            false, // single_player
+            true,  // in_game
+            true,  // running
+            false, // first_start_pending
+            false, // recent_input (150 ms)
+            false, // dirty_150
+            true,  // focus_same
+            true,  // past_startup_grace
+            4,     // speed
+            0x22220000ULL,
+            60258576,
+            1u,    // mp_role = client
+            3u,    // tt_cnt
+            11u,   // cmd_epoch
+            hz * 20
+        };
+        GuiUpdateCache mc{};
+        assert(!should_skip_widget_walk_mp(mp_base, mc, mp50));
+        assert(should_record_after_run_mp(mp_base, 2u, 1u, 11u));
+        assert(!should_record_after_run_mp(mp_base, 1u, 1u, 11u));
+        assert(!should_record_after_run_mp(mp_base, 2u, 2u, 11u));
+        assert(!should_record_after_run_mp(mp_base, 2u, 1u, 10u));
+        mc.record(mp_base.gui_ctx, mp_base.tick_date, mp_base.mp_role,
+                  mp_base.tt_cnt, mp_base.cmd_epoch, mp_base.now_qpc);
+
+        // Within 50ms wall-clock window skips even when tick_date advances across a full game day!
+        auto mt = mp_base;
+        mt.tick_date += 4 * kH;
+        mt.now_qpc = mp_base.now_qpc + 49 * ms;
+        assert(should_skip_widget_walk_mp(mt, mc, mp50));
+        // SP cache must never leak into MP, and MP cache must never leak into SP.
+        auto sp_probe = base;
+        assert(!should_skip_widget_walk(sp_probe, mc, 4u));
+        GuiUpdateCache sc{};
+        sc.record(mp_base.gui_ctx, mp_base.tick_date);
+        assert(!should_skip_widget_walk_mp(mt, sc, mp50));
+
+        // Exact 50ms boundary runs full walk.
+        mt = mp_base; mt.now_qpc = mp_base.now_qpc + 50 * ms;
+        assert(!should_skip_widget_walk_mp(mt, mc, mp50));
+        // Every individual guard blocks MP skip.
+        mt = mp_base; mt.mp_role = 0u; assert(!should_skip_widget_walk_mp(mt, mc, mp50));
+        mt = mp_base; mt.mp_role = 2u; assert(!should_skip_widget_walk_mp(mt, mc, mp50)); // role mismatch
+        mt = mp_base; mt.mp_role = 3u; assert(!should_skip_widget_walk_mp(mt, mc, mp50));
+        mt = mp_base; mt.mp_role = 255u; assert(!should_skip_widget_walk_mp(mt, mc, mp50));
+        mt = mp_base; mt.in_game = false; assert(!should_skip_widget_walk_mp(mt, mc, mp50));
+        mt = mp_base; mt.running = false; assert(!should_skip_widget_walk_mp(mt, mc, mp50));
+        mt = mp_base; mt.first_start_pending = true; assert(!should_skip_widget_walk_mp(mt, mc, mp50));
+        mt = mp_base; mt.past_startup_grace = false; assert(!should_skip_widget_walk_mp(mt, mc, mp50));
+        mt = mp_base; mt.speed = 3; assert(!should_skip_widget_walk_mp(mt, mc, mp50));
+        mt = mp_base; mt.recent_input = true; assert(!should_skip_widget_walk_mp(mt, mc, mp50));
+        mt = mp_base; mt.dirty_150 = true; assert(!should_skip_widget_walk_mp(mt, mc, mp50));
+        mt = mp_base; mt.focus_same = false; assert(!should_skip_widget_walk_mp(mt, mc, mp50));
+        mt = mp_base; mt.tt_cnt = 4u; assert(!should_skip_widget_walk_mp(mt, mc, mp50));
+        mt = mp_base; mt.cmd_epoch = 12u; assert(!should_skip_widget_walk_mp(mt, mc, mp50));
+        mt = mp_base; mt.gui_ctx = 0x33330000ULL; assert(!should_skip_widget_walk_mp(mt, mc, mp50));
+        mt = mp_base; mt.now_qpc = mp_base.now_qpc - 1; assert(!should_skip_widget_walk_mp(mt, mc, mp50));
+        // V3PERF_MP_PACE_MS=0 disables MP skipping completely.
+        assert(!should_skip_widget_walk_mp(mp_base, mc, 0));
+
+        // Host role=2 works identically when recorded with role=2.
+        auto host_in = mp_base; host_in.mp_role = 2u;
+        mc.record(host_in.gui_ctx, host_in.tick_date, 2u, host_in.tt_cnt, host_in.cmd_epoch, host_in.now_qpc);
+        host_in.now_qpc += 20 * ms;
+        assert(should_skip_widget_walk_mp(host_in, mc, mp50));
+        mc.invalidate();
+        assert(!should_skip_widget_walk_mp(host_in, mc, mp50));
+    }
+
+    std::puts("PASS gui_update_fast U1a-v2 guards, #105 +16-tick warmup grace, U1a/U1b cadence, stamp preservation, wrap-around, and MP wall-clock pacing");
     return 0;
 }

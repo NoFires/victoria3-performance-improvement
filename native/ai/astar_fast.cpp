@@ -2,16 +2,14 @@
 #define NOMINMAX
 #include <windows.h>
 #include <MinHook.h>
-#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
-#include <vector>
+#include <new>
 #include "../scheduling/features.hpp"
 #include "../scheduling/session_reset.hpp"
 #include "../diag/mp_gui_diag.hpp"
 #include "astar_fast.hpp"
-#include "mp_unlock.hpp"
 
 namespace v3::astar_fast {
 namespace {
@@ -79,41 +77,38 @@ inline const unsigned char* edge_other(const unsigned char* edge,
     return (b == cur) ? a : nullptr;
 }
 
-thread_local StatePassCache tl_cache{};
-thread_local std::vector<Node40> tl_heap{};
-thread_local std::vector<uint32_t> tl_mark{};
-thread_local std::vector<int64_t> tl_g_score{};
-thread_local std::vector<const unsigned char*> tl_came_from{};
-thread_local uint32_t tl_search_gen = 0;
-thread_local bool tl_in_astar = false;
+template <typename T>
+__attribute__((noinline)) T* alloc_tls_once() noexcept {
+    struct Holder {
+        T* p = nullptr;
+        ~Holder() noexcept { delete p; }
+    };
+    thread_local Holder h{};
+    if (!h.p) h.p = new (std::nothrow) T();
+    return h.p;
+}
 
-struct ReentryGuard {
-    ReentryGuard() noexcept { tl_in_astar = true; }
-    ~ReentryGuard() noexcept { tl_in_astar = false; }
-};
+thread_local bool tl_in_astar = false;
 
 bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
     const auto role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
-    if (role && !v3::mp_unlock::enabled_for_role(v3::mp_unlock::kUnlockAstar, role)) {
+    if (role > 2) {
         mp_gui_diag::on_mp_astar_bypass();
         return orig_astar(self, query);
     }
     const uintptr_t base_addr = reinterpret_cast<uintptr_t>(image);
     const uintptr_t ret_rva = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - base_addr;
-    if (tl_in_astar || ret_rva != 0xCC1743u || !self || !query ||
+    if (ret_rva != 0xCC1743u || !self || !query ||
         load<uintptr_t>(self) != base_addr + 0x478FEF0u) {
         astar_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return orig_astar(self, query);
     }
-    ReentryGuard guard;
-    thread_local uint64_t seen = 1;
-    if (session_reset::changed(seen)) {
-        tl_cache.reset();
-        tl_heap.clear();
-        tl_mark.clear();
-        tl_g_score.clear();
-        tl_came_from.clear();
+    SearchScope guard;
+    if (!guard.scratch) {
+        astar_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return orig_astar(self, query);
     }
+    auto& tl_search = *guard.scratch;
 
     const auto* self_8 = load<const unsigned char*>(self + 8);
     const auto* graph = load<const unsigned char*>(self + 0x10);
@@ -221,21 +216,6 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
     const bool sea_valid = (sea_country == land_country) ? land_valid : call_is_valid(sea_country);
     const bool same_country = (sea_country == land_country);
 
-    // O(1) generation-stamped scratch arrays replace native CBEA40 alloc + memset.
-    if (tl_mark.size() < static_cast<size_t>(total)) {
-        tl_mark.assign(static_cast<size_t>(total), 0u);
-        tl_g_score.resize(static_cast<size_t>(total));
-        tl_came_from.resize(static_cast<size_t>(total));
-        tl_search_gen = 0u;
-    }
-    tl_search_gen += 2u;
-    if (tl_search_gen == 0u || tl_search_gen >= 0xfffffffcu) {
-        std::fill(tl_mark.begin(), tl_mark.end(), 0u);
-        tl_search_gen = 2u;
-    }
-    const uint32_t open_mark = tl_search_gen;
-    const uint32_t closed_mark = tl_search_gen + 1u;
-
     const int64_t max_cost = load<int64_t>(self + 0x30);
     const int64_t land_mult = load<int64_t>(image + 0x5c40610);
     const bool wrap = load<uint8_t>(self_8 + 0x10) != 0;
@@ -254,11 +234,8 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
 
     const uint64_t ai_epoch =
         g_epoch_pass_cache_enabled.load(std::memory_order_acquire) ? current_updateai_epoch() : 0ULL;
-    EpochStatePassCache* ep_cache = (ai_epoch != 0ULL) ? &tls_epoch_pass_cache() : nullptr;
-    if (!ep_cache) tl_cache.reset();
-    if (tl_heap.capacity() < 1024) tl_heap.reserve(1024);
-    tl_heap.clear();
-
+    EpochStatePassCache* ep_cache = ai_epoch ? tls_epoch_pass_cache() : nullptr;
+    StatePassCache* local_cache = ep_cache ? nullptr : tls_search_pass_cache();
     const auto prov_state_id = [&](uint16_t prov_id) noexcept -> uint32_t {
         const unsigned char* prov = (static_cast<int32_t>(prov_id) < prov_count)
             ? prov_data[prov_id]
@@ -272,15 +249,15 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
         if (ep_cache) {
             if (ep_cache->lookup(ai_epoch, land_country, sea_country, state_id, sea_key, cached))
                 return cached;
-        } else if (tl_cache.lookup(state_id, sea_key, cached)) {
+        } else if (local_cache && local_cache->lookup(state_id, sea_key, cached)) {
             return cached;
         }
         const void* st = native_state_get(&state_id);
         const bool res = native_state_pass(cache_map, war_mgr, is_sea ? sea_country : land_country, st);
         if (ep_cache) {
             ep_cache->insert(ai_epoch, land_country, sea_country, state_id, sea_key, res);
-        } else {
-            tl_cache.insert(state_id, sea_key, res);
+        } else if (local_cache) {
+            local_cache->insert(state_id, sea_key, res);
         }
         return res;
     };
@@ -309,31 +286,30 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
     };
 
     const int32_t start_id = node_index(start, land_count);
-    if (start_id < 0 || start_id >= total) {
-        astar_fallbacks.fetch_add(1, std::memory_order_relaxed);
-        return orig_astar(self, query);
-    }
-    tl_g_score[start_id] = 0;
-    tl_came_from[start_id] = nullptr;
     const int64_t h0 = heuristic_exact(load<int64_t>(start_meta + 0x10),
                                        load<int64_t>(start_meta + 0x18),
                                        goal_x, goal_y, wrap,
                                        half_w_scaled, neg_half_w_scaled, full_w_scaled);
-    heap_push(tl_heap, Node40{start_id, 0, start, 0, h0, 0, {}});
-
-    while (!tl_heap.empty()) {
-        const Node40 cur = heap_pop(tl_heap);
+    if (!tl_search.begin(total, HeapNode{start_id, 0, start, 0, h0})) {
+        astar_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return orig_astar(self, query);
+    }
+    const uint32_t open_mark = tl_search.generation;
+    const uint32_t closed_mark = open_mark + 1u;
+    const auto initial_visited = load<int32_t>(self + 0x28);
+    while (!tl_search.heap.empty()) {
+        const HeapNode cur = heap_pop(tl_search.heap);
         if (cur.g > max_cost) {
             astar_fast_hits.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        if (tl_mark[cur.id] == closed_mark) continue;
+        if (tl_search.mark[cur.id] == closed_mark) continue;
         if (cur.node == goal) {
             const int64_t init_count = load<int32_t>(query + 0x4c);
             const unsigned char* walk = goal;
             while (walk != start) {
                 const int32_t wid = node_index(walk, land_count);
-                const unsigned char* e = tl_came_from[wid];
+                const unsigned char* e = tl_search.came_from[wid];
                 if (!e) break;
                 const unsigned char* prev = edge_other(e, walk);
                 if (!prev) break;
@@ -369,7 +345,7 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
             return true;
         }
 
-        tl_mark[cur.id] = closed_mark;
+        tl_search.mark[cur.id] = closed_mark;
         store<int32_t>(self + 0x28, load<int32_t>(self + 0x28) + 1);
 
         const auto* const* edges = load<const unsigned char* const*>(cur.node + 0x18);
@@ -388,24 +364,29 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
             }
             const int32_t nbr_id = node_index(nbr, land_count);
             if (nbr_id < 0 || nbr_id >= total) continue;
-            if (tl_mark[nbr_id] == closed_mark) continue;
+            if (tl_search.mark[nbr_id] == closed_mark) continue;
 
             const int64_t edge_cost = load<int64_t>(edge + 0x20);
             const int64_t step = is_sea_edge ? edge_cost : mul_div_100000_exact(edge_cost, land_mult);
             const int64_t new_g = cur.g + step;
-            if (tl_mark[nbr_id] == open_mark && tl_g_score[nbr_id] <= new_g) continue;
+            if (tl_search.mark[nbr_id] == open_mark && tl_search.g_score[nbr_id] <= new_g) continue;
             if (!can_pass_fast(edge, nbr, edge_type)) continue;
 
-            tl_mark[nbr_id] = open_mark;
-            tl_g_score[nbr_id] = new_g;
-            tl_came_from[nbr_id] = edge;
+            tl_search.mark[nbr_id] = open_mark;
+            tl_search.g_score[nbr_id] = new_g;
+            tl_search.came_from[nbr_id] = edge;
             const auto* nbr_meta = load<const unsigned char*>(nbr + 8);
             const int64_t h = heuristic_exact(load<int64_t>(nbr_meta + 0x10),
                                               load<int64_t>(nbr_meta + 0x18),
                                               goal_x, goal_y, wrap,
                                               half_w_scaled, neg_half_w_scaled, full_w_scaled);
             const uint8_t next_flag = (both_land && (cur.flag == 1 || edge_type == 6)) ? 1u : 0u;
-            heap_push(tl_heap, Node40{nbr_id, 0, nbr, new_g, new_g + h, next_flag, {}});
+            if (!heap_push(tl_search.heap, HeapNode{nbr_id, next_flag, nbr, new_g, new_g + h})) {
+                store(self + 0x28, initial_visited);
+                tl_search = {};
+                astar_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                return orig_astar(self, query);
+            }
         }
     }
     astar_fast_hits.fetch_add(1, std::memory_order_relaxed);
@@ -465,12 +446,33 @@ uint64_t current_updateai_epoch() noexcept {
     return fn ? fn() : 0ULL;
 }
 
-EpochStatePassCache& tls_epoch_pass_cache() noexcept {
-    thread_local EpochStatePassCache tl_epoch_cache{};
+SearchScope::SearchScope() noexcept {
+    if (tl_in_astar) return;
+    tl_in_astar = true;
+    thread_local SearchScratch shared;
     thread_local uint64_t seen = 1;
-    if (session_reset::changed(seen)) {
-        for (auto& entry : tl_epoch_cache.entries) entry.epoch = 0;
+    if (session_reset::changed(seen)) shared = {};
+    scratch = &shared;
+}
+
+SearchScope::~SearchScope() {
+    if (scratch) tl_in_astar = false;
+}
+
+StatePassCache* tls_search_pass_cache() noexcept {
+    auto* cache = alloc_tls_once<StatePassCache>();
+    if (cache) cache->reset();
+    return cache;
+}
+
+EpochStatePassCache* tls_epoch_pass_cache() noexcept {
+    thread_local EpochStatePassCache* tl_epoch_cache = nullptr;
+    thread_local uint64_t seen = 1;
+    if (!tl_epoch_cache) {
+        tl_epoch_cache = alloc_tls_once<EpochStatePassCache>();
+        if (!tl_epoch_cache) return nullptr;
     }
+    if (session_reset::changed(seen)) tl_epoch_cache->current = 0;
     return tl_epoch_cache;
 }
 

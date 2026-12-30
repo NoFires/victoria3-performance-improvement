@@ -7,6 +7,7 @@ import ctypes
 import datetime as dt
 import hashlib
 import json
+import math
 import mmap
 import os
 from pathlib import Path
@@ -18,9 +19,11 @@ import time
 import psutil
 
 import scope_chains
-from benchmark_errors import ErrorHistory
-from benchmark_install import resolve_exe, verify_install
+from benchmark_config import REPORT_FIELDS, capture_observations, input_config
+from benchmark_install import diagnostic_build, resolve_exe, verify_install
 from benchmark_save import custom_window, read_date
+from benchmark_startup import BenchmarkHistory
+from benchmark_threads import THREAD_FIELDS, thread_evidence, thread_plan
 from v3 import ALLOCATOR, EXE_HASH, LOCAL, TASK_MODE, check_game, digest, launch
 
 INPUT_HASH = 'd2f452420f2614053acde7f2a2fd8181d83923050d000a1b78e6f1ec807aee39'
@@ -107,6 +110,40 @@ def custom_plan(date):
     return start, end, f'{year}.{month}.1', f'{year}.{month}.2'
 
 
+def week_window(year, month=1, *, custom_save=False):
+    """Return a half-open interval in engine hours since year -5000."""
+    # A custom save in October 1878 still gets the full 120 days.
+    if custom_save:
+        start, _, _ = custom_window(dt.datetime(year, month, 1), DAYS)
+        days = DAYS
+    else:
+        start = window(year, month)[0]
+        days = window_days(year, month)
+    first = (start.year + 5000) * 365 + (start.replace(year=1) - dt.datetime.min).days
+    return first * 24, (first + days) * 24
+
+
+def week_file_names(investment_timing=False, task_timing=False):
+    if type(investment_timing) is not bool or type(task_timing) is not bool:
+        raise ValueError('Invalid diagnostic timing marker')
+    names = ('week-clock.txt', 'engine.csv.weekly', 'ticks.csv')
+    if investment_timing:
+        names += ('engine.csv.weekly.valuation',)
+    if task_timing:
+        names += ('engine.csv.timings',)
+    return names
+
+
+def week_file_hashes(folder, investment_timing=False, task_timing=False):
+    # Capture and offline analysis must accept exactly the same set of traces.
+    names = week_file_names(investment_timing, task_timing)
+    if (any(not (folder / name).is_file() for name in names)
+            or any(p.name not in names for pattern in ('engine.csv.weekly*', 'engine.csv.timings*')
+                   for p in folder.glob(pattern))):
+        raise ValueError('Weekly timing files missing or mixed with unrelated diagnostic files')
+    return {name: digest(folder / name) for name in names}
+
+
 def user_directory():
     path = ctypes.create_unicode_buffer(260)
     if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, path) != 0:
@@ -128,14 +165,16 @@ def mod_digest(content):
 
 
 # Section length and full normalized save digest, each verified on two stock runs.
+NAVAL_1902 = ('1902.7.1', 1511392)
 WAR_STATE = {
-    '1879.1.1': (16215511, 'f059a4d1ea625eedd35e8f37adf33bf19b584e9694ab8e3e7f92668b8aac7a8d'),
-    '1902.7.1': (1550681, '18cc9aad35b7cce8c44a9e21e8d2985e730b3cb2794ec568454802b9c2702720'),
-    '1908.7.1': (830101, 'bb8146108b43a42f5f71c4feac6cede16a7135b335ab6485e404d529dd081551'),
-    '1921.1.1': (1578322, 'f0704832a8a343b6fa3ead11ab5afb163a85ddf86989f001ae7013b8e4f16f68'),
+    ('1879.1.1', 16215511): 'f059a4d1ea625eedd35e8f37adf33bf19b584e9694ab8e3e7f92668b8aac7a8d',
+    ('1902.7.1', 1550681): '18cc9aad35b7cce8c44a9e21e8d2985e730b3cb2794ec568454802b9c2702720',
+    ('1908.7.1', 830101): 'bb8146108b43a42f5f71c4feac6cede16a7135b335ab6485e404d529dd081551',
+    ('1921.1.1', 1578322): 'f0704832a8a343b6fa3ead11ab5afb163a85ddf86989f001ae7013b8e4f16f68',
+    NAVAL_1902: '211c1efbf18e4716759e58a3ce14b5d1fa947d0aacb769cb832719d7f4056abe',
 }
 SHIP_TOKEN = re.compile(rb'(\n\t\t\tend_ships_breakdown="\x16ships!\x15v; [0-9]+\x15!\x15tooltippable_concept '
-                        rb'\x15tooltip:dw_1813705710,)(cD[A-Za-z0-9+/]{6}AAA=)'
+                        rb'\x15tooltip:dw_1813705710,)(c[DN][A-Za-z0-9+/]{6}AAA=)'
                         rb'(?=,DATA_GAME_CONCEPT_TYPE_NAME_TOOLTIP,GameConceptTypeTooltip )')
 
 
@@ -146,13 +185,16 @@ def war_section(block, date='1902.7.1'):
         '1908.7.1': (92, 62, 1),
         '1921.1.1': (128, 128, 1),
     }
-    if date not in WAR_STATE:
+    if date not in expected:
         raise ValueError('未验证的战争存档')
     # Keep the tooltip tokens inherited from the input save, including their positions.
     inherited = b'cDP/B8gCAAA=' if date == '1908.7.1' else (b'cDP/EcEDAAA=' if date == '1879.1.1' else None)
     tokens = [m[2] for m in SHIP_TOKEN.finditer(block)]
     current = [t for t in tokens if t != inherited]
-    if (len(tokens), len(current), len(set(current))) != expected[date]:
+    recent = (date, len(block)) == NAVAL_1902
+    counts = (110, 110, 1) if recent else expected[date]
+    if ((len(tokens), len(current), len(set(current))) != counts or
+            not current[0].startswith(b'cN' if recent else b'cD')):
         raise ValueError('海战提示令牌数量或值与校验样本不符')
     return SHIP_TOKEN.sub(lambda m: m[0] if m[2] == inherited else m[1] + b'------------', block)
 
@@ -177,13 +219,14 @@ def state_digest(save, date='1894.7.1', *, war_check=False):
             with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
                 lo = data.find(b'\nnaval_battle_manager={\n\tdatabase={\n', 4096)
                 hi = data.find(b'\nnaval_mission_manager={\n\tdatabase={\n', lo)
-                if date not in WAR_STATE or lo < 4096 or hi - lo != WAR_STATE[date][0]:
+                expected = WAR_STATE.get((date, hi - lo))
+                if lo < 4096 or expected is None:
                     raise ValueError('未验证的战争存档')
                 with memoryview(data) as view:
                     result.update(view[4096:lo])
                     result.update(war_section(data[lo:hi], date))
                     result.update(view[hi:])
-            if result.hexdigest() != WAR_STATE[date][1]:
+            if result.hexdigest() != expected:
                 raise ValueError('战争存档包含提示令牌之外的变化')
             return result.hexdigest()
         for block in iter(lambda: stream.read(1024 * 1024), b''):
@@ -191,7 +234,7 @@ def state_digest(save, date='1894.7.1', *, war_check=False):
     return result.hexdigest()
 
 
-def measure(folder, start=START, days=DAYS):
+def tick_times(folder, start, days):
     if (folder / 'overlap.txt').exists():
         raise ValueError('另一 V3 实例与本轮重叠')
     ticks = []
@@ -216,10 +259,27 @@ def measure(folder, start=START, days=DAYS):
         raise ValueError('测量区间存在缺失、重复或乱序 tick')
     # Several complete lines can arrive in one poll. Only the two endpoints are timed.
     times = [t for _, t in window]
-    if times[-1] <= times[0] or any(b < a for a, b in zip(times, times[1:])):
+    if (not all(map(math.isfinite, times)) or times[-1] <= times[0] or
+            any(b < a for a, b in zip(times, times[1:]))):
         raise ValueError('采样时间未单调递增')
+    return times
+
+
+def measure(folder, start=START, days=DAYS):
+    times = tick_times(folder, start, days)
+    samples = []
+    peak_private = peak_working_set = 0
     with (folder / 'data.csv').open() as file:
-        samples = [row for row in csv.reader(file) if times[0] <= float(row[0]) < times[-1]]
+        for row in csv.reader(file):
+            t = float(row[0])
+            if times[0] <= t < times[-1]:
+                samples.append(row)
+            # Windows high-water marks can advance during loading or after the last timed tick.
+            if len(row) >= 6:
+                private, working = int(row[4]), int(row[5])
+                if private > peak_private:
+                    peak_private, peak_at = private, t
+                peak_working_set = max(peak_working_set, working)
     boundaries = [times[0], *(float(row[0]) for row in samples), times[-1]]
     if len(samples) < 2 or any(b < a or b - a > 1 for a, b in zip(boundaries, boundaries[1:])):
         raise ValueError('内存采样不完整')
@@ -228,6 +288,10 @@ def measure(folder, start=START, days=DAYS):
                   private_mib=round(statistics.median(int(row[2]) for row in samples) / 2**20, 1),
                   working_set_mib=round(statistics.median(int(row[3]) for row in samples) / 2**20, 1),
                   samples=len(samples))
+    if peak_private and peak_working_set:
+        result.update(peak_private_mib=round(peak_private / 2**20, 1),
+                      peak_working_set_mib=round(peak_working_set / 2**20, 1),
+                      peak_private_observed_s=peak_at)
     if len({len(row) for row in samples}) != 1:
         raise ValueError('采样列不完整')
     if len(samples[0]) >= 7:
@@ -241,6 +305,14 @@ def measure(folder, start=START, days=DAYS):
             if any(a > b for a, b in zip(cycles, cycles[1:])) or cycles[-1] == cycles[0]:
                 raise ValueError('进程周期计数不连续')
             result['process_cycles_per_second'] = round((cycles[-1] - cycles[0]) / span)
+    if len(samples[0]) >= 10:
+        faults = [int(row[8]) for row in samples]
+        if faults[0] < 0 or any(a > b for a, b in zip(faults, faults[1:])):
+            raise ValueError('进程缺页计数不连续')
+        result['page_faults'] = faults[-1] - faults[0]
+        private_ws = [int(row[9]) for row in samples]
+        if min(private_ws) > 0:
+            result['private_working_set_mib'] = round(statistics.median(private_ws) / 2**20, 1)
     return result
 
 
@@ -262,15 +334,26 @@ def read_ticks(log, offset, ticks, began):
     return offset
 
 
-def collect(game, folder, history, *, timeout=360):
+def collect(game, folder, history, *, timeout=360, week_timing=False):
     log = folder / 'logs/dedicated_server.log'
     offset = 0
+    if week_timing:
+        # Pair the native QPC clock with the origin used for ticks.csv.
+        frequency, counter = ctypes.c_int64(), ctypes.c_int64()
+        if (not ctypes.windll.kernel32.QueryPerformanceFrequency(ctypes.byref(frequency))
+                or frequency.value <= 0 or not ctypes.windll.kernel32.QueryPerformanceCounter(ctypes.byref(counter))):
+            raise OSError('无法校准周任务计时器')
     began = time.perf_counter()
+    if week_timing:
+        (folder / 'week-clock.txt').write_text(repr(counter.value / frequency.value), encoding='ascii')
     previous = set()
     sample_at = check_at = 0
     cycles = ctypes.c_uint64()
     handle = ctypes.c_void_p(int(game._handle))
     query_cycles = ctypes.windll.kernel32.QueryProcessCycleTime
+    # PROCESS_MEMORY_COUNTERS_EX2 on Win64. Older systems may only populate the EX prefix.
+    counters = (ctypes.c_uint64 * 12)()
+    query_memory = ctypes.windll.kernel32.K32GetProcessMemoryInfo
     with (folder / 'ticks.csv').open('w') as ticks, (folder / 'data.csv').open('w') as data:
         while game.poll() is None:
             now = time.perf_counter() - began
@@ -294,6 +377,8 @@ def collect(game, folder, history, *, timeout=360):
                 check_at = now + 1
             if now >= sample_at:
                 m = game.memory_info()
+                counters[10] = 0
+                private_ws = counters[10] if query_memory(handle, counters, ctypes.sizeof(counters)) else 0
                 cpu = game.cpu_times()
                 if not query_cycles(handle, ctypes.byref(cycles)):
                     if game.poll() is not None:
@@ -301,7 +386,7 @@ def collect(game, folder, history, *, timeout=360):
                     cycles.value = 0
                 sampled = time.perf_counter() - began
                 print(f'{sampled:.4f},{time.time():.4f},{m.private},{m.rss},{m.peak_pagefile},{m.peak_wset},'
-                      f'{cpu.user + cpu.system:.7f},{cycles.value}', file=data)
+                      f'{cpu.user + cpu.system:.7f},{cycles.value},{m.num_page_faults},{private_ws}', file=data)
                 sample_at = sampled + .2
             time.sleep(.01)
 
@@ -412,6 +497,10 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
     exe = resolve_exe(game_dir)
     check_game(exe)
     install = verify_install(exe, tuned=tuned)
+    diagnostic = bool(install) and diagnostic_build(exe, require_scope=scope_test is not None)
+    if diagnostic and profile != 'tuned':
+        raise ValueError('诊断版仅支持 tuned 回放，请恢复正式构建后测速')
+    plan = thread_plan(None)
     folder = LOCAL / (profile + dt.datetime.now().strftime('_%Y%m%d_%H%M%S_%f'))
     if save is not None:
         meta, content = prepare_custom(save, user_dir, folder)
@@ -422,10 +511,16 @@ def replay(profile, navy_copy=False, *, vulkan=False, late=False, war=None, year
     else:
         meta, content = prepare_fixture(folder, preparing, navy_copy, late, war, year)
         fixture = LOCAL / 'warm'
+        shutil.copyfile(folder / 'pdx_settings.json', folder / 'input_settings.json')
+    meta.update(plan)
+    meta.update(input_config(folder, tuned=tuned, vulkan=vulkan))
     if 'mods_sha256' not in meta:
         meta['mods_sha256'] = mod_digest(content)
     meta.update(files_verified=install, profile=profile, visible=visible,
                 settings_sha256=digest(folder / 'pdx_settings.json'))
+    if diagnostic:
+        # Keep the archive schema shared with older, partial captures.
+        meta.update(week_timing=True, investment_timing=True, task_timing=True, wave3='on')
     with exclusive_run():
         return run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing)
 
@@ -507,6 +602,9 @@ def session_evidence(snapshot, pid):
 
 def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
     until = meta['until']
+    hours = None
+    if meta.get('week_timing'):
+        hours = week_window(meta['year'], meta['month'], custom_save=meta.get('custom_save', False))
     args = ['-userdir=' + folder.as_posix(), '-debug_mode', '-handsoff', '-run_until=' + until,
             '-loadsave=input', '-no_notifications', '-no_crash_reporter', '-only_log_asserts',
             '-noaudio', '-nofilewatcher']
@@ -519,7 +617,7 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
         cache.mkdir(exist_ok=True)
     logs = [exe.parent / 'V3Performance/v3perf_error.log', LOCAL / 'v3perf_error.log']
     snapshot = session_log_snapshot(logs)
-    history = ErrorHistory(folder)
+    history = BenchmarkHistory(folder)
     cache.rename(folder / 'shadercache')
     game = None
     try:
@@ -527,7 +625,7 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
         if meta['files_verified'] != verify_install(exe, tuned=tuned):
             raise RuntimeError('准备期间安装文件有变动')
         game = launch(exe, tuned=tuned, test_args=args, trace=folder / 'engine.csv',
-                      visible=meta['visible'], scope_test=meta.get('scope_test'),
+                      visible=meta['visible'], week_window=hours, scope_test=meta.get('scope_test'),
                       scope_window=scope_chains.window(meta) if meta.get('scope_test') else None)
         meta.update(pid=game.pid, exit_code=None, error_log_sha256=[])
         print(folder, game.pid, flush=True)
@@ -543,14 +641,14 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
                         queue_sha256=meta['files_verified'][str(Path('V3Performance/V3TaskQueue.dll'))])
         (folder / 'run.json').write_text(json.dumps(meta, indent=2))
         try:
+            capture = {'week_timing': True} if hours else {}
             if preparing:
-                collect(game, folder, history, timeout=5400)
+                capture['timeout'] = 5400
             elif meta.get('custom_save') or meta['year'] == 1878:
-                collect(game, folder, history, timeout=900)
+                capture['timeout'] = 900
             elif meta['year'] == 1920:
-                collect(game, folder, history, timeout=600)
-            else:
-                collect(game, folder, history)
+                capture['timeout'] = 600
+            collect(game, folder, history, **capture)
         except psutil.NoSuchProcess:
             if game.poll() is None:
                 raise
@@ -559,6 +657,8 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
             # Preserve the exit code even if the session log cannot be read.
             record_exit(folder, meta, history, exit_code)
         meta['session_active'] = session_evidence(snapshot, game.pid)
+        history.seal_startup(meta)
+        thread_evidence(meta, folder / 'logs', capture=True)
         if meta['mods_sha256'] != mod_digest(content):
             (folder / 'mods-changed.txt').write_text('Content changed during measurement.')
             raise RuntimeError('测试期间 Mod 文件有变动')
@@ -569,6 +669,17 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
         if tuned and not (folder / 'engine.csv').is_file():
             raise RuntimeError('游戏没有生成原生调度记录')
         scope_chains.evidence(folder, meta, capture=True)
+        if 'scheduler_requested' in meta:
+            capture_observations(folder, meta)
+        if hours:
+            from investment_report import check_header
+            try:
+                files = week_file_hashes(folder, investment_timing=True, task_timing=True)
+                with (folder / 'engine.csv.weekly.valuation').open(encoding='ascii') as stream:
+                    check_header(stream.readline(), pid=meta['pid'], start=hours[0], end=hours[1], wave3='on')
+                meta['week_files'] = files
+            except ValueError as exc:
+                raise RuntimeError(f'诊断计时文件缺失或与本轮配置不符，请检查构建和启动参数。{exc}') from exc
         # Only seal a successful run once all post-run checks have passed.
         record_exit(folder, meta, history, exit_code)
     except BaseException as error:
@@ -589,6 +700,13 @@ def run_game(folder, exe, fixture, content, meta, vulkan, tuned, preparing):
 def run_and_measure(options):
     directory = replay(**vars(options))
     meta = json.loads((directory / 'run.json').read_text())
+    if meta.get('week_timing'):
+        from weekly_tasks import report
+        weekly = report(directory, meta)
+        path = directory / 'weekly.json'
+        path.write_text(json.dumps(weekly, indent=2))
+        print('diagnostic_only:', path)
+        return
     if meta.get('custom_save'):
         start = dt.datetime.fromisoformat(meta['start'])
         checkpoint = meta['checkpoint']
@@ -597,6 +715,7 @@ def run_and_measure(options):
         start, checkpoint, _ = window(meta['year'], meta['month'])
         days = window_days(meta['year'], meta['month'])
     stats = measure(directory, start, days=days)
+    stats.update({key: meta[key] for key in (*THREAD_FIELDS, *REPORT_FIELDS) if key in meta})
     stats['state_sha256'] = state_digest(directory / 'save games/autosave.v3', checkpoint)
     if meta.get('scope_test'):
         stats.update(scope_chains.evidence(directory, meta), diagnostic_only=meta['scope_test'] == 'check')

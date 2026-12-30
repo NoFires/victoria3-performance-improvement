@@ -85,16 +85,16 @@ int main() {
             const std::uint32_t op = rng() % 10u;
             if (op < 5u) {
                 const std::uint32_t v = static_cast<std::uint32_t>(step);
-                const bool ok_fm = fm.insert_unique(k, v);
+                const bool ok_fm = fm.insert_unique(k, v, nullptr);
                 const bool ok_ref = ref.emplace(k, v).second;
                 assert(ok_fm == ok_ref);
             } else if (op < 8u) {
-                const bool ok_fm = fm.erase(k);
+                const bool ok_fm = fm.erase(k, nullptr);
                 const bool ok_ref = ref.erase(k) > 0;
                 assert(ok_fm == ok_ref);
             } else {
                 const std::uint32_t nv = static_cast<std::uint32_t>(step ^ 0x5555u);
-                const bool ok_fm = fm.assign_existing(k, nv);
+                const bool ok_fm = fm.assign_existing(k, nv, nullptr);
                 auto it = ref.find(k);
                 const bool ok_ref = (it != ref.end());
                 if (ok_ref) it->second = nv;
@@ -104,7 +104,7 @@ int main() {
                 assert(fm.size() == ref.size());
                 for (std::uint32_t probe = 0; probe < 512u; ++probe) {
                     std::uint32_t got = 0;
-                    const bool found = fm.find(probe, got);
+                    const bool found = fm.find(probe, got, nullptr);
                     auto it = ref.find(probe);
                     assert(found == (it != ref.end()));
                     if (found) assert(got == it->second);
@@ -113,11 +113,11 @@ int main() {
         }
     }
 
-    // 3. Bit-exact equivalence: ShadowIndex O(1) swap-with-back + Robin-Hood erase vs vanilla on >64 & <=64.
-    {
+    // 3. All layouts must give the same array and bucket order after every edit.
+    auto stress = []<class Index>() {
         MockHashSet hs_fast(1024), hs_van(1024);
         std::vector<std::uint32_t> arr_fast, arr_van;
-        ShadowIndex shadow{};
+        Index shadow{};
         std::mt19937 rng(0x5E760u);
 
         // Populate 200 unique pops (well above kSmallArrayLimit = 64).
@@ -173,6 +173,73 @@ int main() {
             assert(std::memcmp(hs_fast.buckets.data(), hs_van.buckets.data(),
                                hs_fast.buckets.size() * sizeof(Bucket8)) == 0);
         }
+    };
+    stress.operator()<ShadowIndex>();
+    stress.operator()<OffsetIndex>();
+    stress.operator()<NarrowIndex>();
+
+    // The last usable narrow row is 65534. Never truncate the full population ID.
+    {
+        std::vector<std::uint32_t> ids(UINT16_MAX);
+        for (std::uint32_t i = 0; i < ids.size(); ++i) ids[i] = i;
+        ids.back() = 0x01000000;
+        NarrowIndex small;
+        int len = UINT16_MAX;
+        assert(small.rebuild(17, ids.data(), len));
+        assert(small.pos.bytes() == 131072 * sizeof(std::uint16_t));
+        assert(small.remove_o1(17, ids.data(), len, 0));
+        assert(ids[0] == 0x01000000);
+        ids[len] = 0;
+        small.on_post_add(17, ids.data(), len, len + 1);
+        assert(small.valid);
+        ++len;
+        ids.push_back(0x02000000);
+        small.on_post_add(17, ids.data(), len, len + 1);
+        assert(!small.valid);
+        ++len;
+        assert(!small.remove_o1(17, ids.data(), len, 0x01000000));
+        assert(len == 65536 && ids[0] == 0x01000000);
+        OffsetIndex wide;
+        assert(wide.remove_o1(17, ids.data(), len, 0x01000000));
+        assert(len == 65535 && ids[0] == 0x02000000);
+        while (len > 16384) assert(wide.remove_o1(17, ids.data(), len, ids[len - 1]));
+        assert(!wide.pos.oversized());
+        assert(wide.remove_o1(17, ids.data(), len, ids[len - 1]));
+        assert(wide.pos.oversized());
+    }
+
+    // Full ID generation, native reallocation, shrink and lookup failure without a partial write.
+    {
+        std::vector<std::uint32_t> ids;
+        for (std::uint32_t i = 0; i < 8192; ++i) ids.push_back(i);
+        OffsetIndex s;
+        assert(s.rebuild(17, ids.data(), 8192));
+        assert(s.pos.bytes() == 16384 * sizeof(std::uint32_t));
+        ids.resize(80);
+        ids[1] = 0x01000000;
+        assert(s.rebuild(17, ids.data(), 80));
+        assert(s.pos.bytes() == 128 * sizeof(std::uint32_t));
+        auto len = 80;
+        for (std::uint32_t i = 0; i < 512; ++i) {
+            std::vector<std::uint32_t> moved(ids);
+            moved.push_back(0x02000000 + i);
+            ids.swap(moved);
+            s.on_post_add(17, ids.data(), len, len + 1);
+            ++len;
+            assert(s.valid && s.len == len);
+        }
+        assert(s.remove_o1(17, ids.data(), len, 0x01000000));
+        assert(ids[0] == 0 && ids[1] == 0x020001ff);
+        ids.resize(len);
+        const auto before = ids;
+        assert(!s.remove_o1(17, ids.data(), len, 0x01000000));
+        assert(!s.valid && ids == before && len == int(before.size()));
+        assert(s.rebuild(17, ids.data(), len));
+        ids.back() = ids.front();
+        const auto duplicate_tail = ids;
+        assert(!s.remove_o1(17, ids.data(), len, ids[7]));
+        assert(!s.valid && ids == duplicate_tail && len == int(duplicate_tail.size()));
+        assert(!s.rebuild(17, ids.data(), len));
     }
 
     // 4. Safety guards: duplicate detection, id_lo save-reload invalidation, stale arr_data/len mismatch.

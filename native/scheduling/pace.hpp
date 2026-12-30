@@ -86,8 +86,62 @@ struct WarmupTracker {
     }
 };
 
+constexpr uint32_t kDefaultMpPaceMs = 50u;
+constexpr uint32_t kSpInputGraceMs = 250u;
+constexpr uint32_t kMpInputGraceMs = 150u;
+
 constexpr unsigned clamp_pace_ms(unsigned long long raw) noexcept {
     return raw > 100ULL ? 100u : static_cast<unsigned>(raw);
+}
+
+constexpr unsigned clamp_mp_pace_ms(unsigned long long raw) noexcept {
+    if (raw == 0ULL) return 0u;
+    if (raw < 25ULL) return 25u;
+    return raw > 100ULL ? 100u : static_cast<unsigned>(raw);
+}
+
+struct MpPaceState {
+    uint8_t mp_role = 0;
+    bool in_game = false;
+    bool running = false;
+    bool first_start_pending = false;
+    bool past_startup_grace = false;
+    bool recent_user_input = false;
+    bool force_render_next = false;
+    int speed = -1;
+    uint64_t cmd_epoch = 0;
+    uint64_t last_render_cmd_epoch = 0;
+    long long now_qpc = 0;
+    long long last_render_qpc = 0;
+    long long mp_pace_ticks = 0;
+};
+
+constexpr bool should_pace_mp(const MpPaceState& s) noexcept {
+    return (s.mp_role == 1u || s.mp_role == 2u) &&
+           s.mp_pace_ticks > 0 &&
+           s.in_game &&
+           s.running &&
+           !s.first_start_pending &&
+           s.past_startup_grace &&
+           s.speed == 4 &&
+           !s.recent_user_input &&
+           !s.force_render_next &&
+           s.cmd_epoch == s.last_render_cmd_epoch &&
+           s.last_render_qpc > 0 &&
+           s.now_qpc >= s.last_render_qpc &&
+           (s.now_qpc - s.last_render_qpc) < s.mp_pace_ticks;
+}
+
+constexpr unsigned compute_mp_wait_ms(long long now_qpc, long long last_render_qpc,
+                                      long long mp_pace_ticks, long long hz) noexcept {
+    if (hz <= 0 || mp_pace_ticks <= 0 || now_qpc < last_render_qpc) return 0u;
+    const long long deadline = last_render_qpc + mp_pace_ticks;
+    if (now_qpc >= deadline) return 0u;
+    const long long remaining = deadline - now_qpc;
+    const long long rem_ms = (remaining * 1000LL + hz - 1LL) / hz;
+    const long long cap_ms = (mp_pace_ticks * 1000LL + hz - 1LL) / hz;
+    if (rem_ms <= 0LL) return 0u;
+    return static_cast<unsigned>(rem_ms > cap_ms ? cap_ms : rem_ms);
 }
 
 constexpr unsigned clamp_pace_max_ms(unsigned long long raw, unsigned base_ms) noexcept {
@@ -181,7 +235,17 @@ constexpr bool is_voluntary_yield_site(uintptr_t rva) noexcept {
     }
 }
 
+// Idea adapted from MIT-licensed Victoria 3 frame-limiter spin-yield (10 MHz QPC -> ns).
+constexpr bool should_frame_pacer_yield(uint32_t call_index) noexcept {
+    return (call_index & 0xFFu) == 0u;
+}
+
+constexpr int64_t qpc_10mhz_to_ns(int64_t qpc) noexcept {
+    return qpc * 100LL;
+}
+
 uint64_t command_epoch() noexcept;
+unsigned mp_pace_ms() noexcept;
 unsigned long long fast_skip_count() noexcept;
 bool is_past_startup_grace() noexcept;
 

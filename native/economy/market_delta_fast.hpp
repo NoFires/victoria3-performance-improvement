@@ -39,7 +39,7 @@ inline void store_pod(void* p, T value) noexcept {
 inline bool gate_10434d0(std::uint8_t mp_flag, std::uintptr_t ret_rva,
                          const void* out, const void* good, const void* need,
                          const void* delta, const void* orig, const void* state_s) noexcept {
-    return mp_flag == 0 && ret_rva == kRet10434d0Site &&
+    return mp_flag <= 2 && ret_rva == kRet10434d0Site &&
            out != nullptr && good != nullptr && need != nullptr &&
            delta != nullptr && orig != nullptr && state_s != nullptr;
 }
@@ -47,7 +47,7 @@ inline bool gate_10434d0(std::uint8_t mp_flag, std::uintptr_t ret_rva,
 inline bool gate_c89450(std::uint8_t mp_flag, std::uintptr_t ret_rva,
                         const void* out, const void* good,
                         const void* state_or_tc, const void* maps) noexcept {
-    return mp_flag == 0 && ret_rva == kRetC89450Site &&
+    return mp_flag <= 2 && ret_rva == kRetC89450Site &&
            out != nullptr && good != nullptr &&
            state_or_tc != nullptr && maps != nullptr;
 }
@@ -72,17 +72,19 @@ inline std::int64_t fixed_mul_100k(std::int64_t a, std::int64_t b) noexcept {
         static_cast<std::uint64_t>(rem_prod / kFixedScale) + uq * ulo);
 }
 
+template <bool Simplified = false>
 inline std::int64_t price_product(std::int64_t diff, std::int16_t base_price) noexcept {
 #ifdef V3_PROFILE
-    // 0x1043404..0x10434a1 scales an integer price by 100000. In the split path
-    // either its remainder is zero or the remainder product is <= 99999*32767*100000.
-    const auto price = static_cast<std::uint64_t>(base_price > 0 ? base_price : 1);
-    return static_cast<std::int64_t>(static_cast<std::uint64_t>(diff) * price);
-#else
+    if constexpr (Simplified) {
+        // 0x1043404..0x10434a1 scales an integer price by 100000. In the split path
+        // either its remainder is zero or the remainder product is <= 99999*32767*100000.
+        const auto price = static_cast<std::uint64_t>(base_price > 0 ? base_price : 1);
+        return static_cast<std::int64_t>(static_cast<std::uint64_t>(diff) * price);
+    }
+#endif
     const std::int64_t price_scale =
         (base_price > 0) ? (static_cast<std::int64_t>(base_price) * kFixedScale) : kFixedScale;
     return (diff == 0) ? 0LL : fixed_mul_100k(diff, price_scale);
-#endif
 }
 
 // Exact bit-for-bit replica of Paradox CFixedPoint divide-by-100k-scaled
@@ -273,7 +275,7 @@ inline bool eval_previous_need(NeedDeltaOut* out, const unsigned char* good,
             const auto term = input.state == 0 && divisor != 0 ? 0 : fixed_div_100k(input.state, divisor);
             const auto diff = static_cast<std::uint64_t>(input.orig) - static_cast<std::uint64_t>(term);
             const auto weight = [&](std::uint64_t v) {
-                const auto p = price_product(static_cast<std::int64_t>(v), input.price);
+                const auto p = price_product<true>(static_cast<std::int64_t>(v), input.price);
                 return p > 0 ? p : 0;
             };
             row.orig = weight(diff);
@@ -439,7 +441,7 @@ inline bool eval_10434d0_fast(NeedDeltaOut* out,
                 (state_v == 0 && global_div != 0) ? 0LL : fixed_div_100k(state_v, global_div);
             const std::int64_t diff_orig = static_cast<std::int64_t>(
                 static_cast<std::uint64_t>(orig_v) - static_cast<std::uint64_t>(state_term));
-            const std::int64_t prod_orig = price_product(diff_orig, base_price);
+            const std::int64_t prod_orig = price_product<Sparse>(diff_orig, base_price);
             orig_w = (prod_orig > 0) ? prod_orig : 0LL;
 
             if (delta_nonempty && delta_view.has_bit(g)) {
@@ -449,7 +451,7 @@ inline bool eval_10434d0_fast(NeedDeltaOut* out,
                         static_cast<std::uint64_t>(orig_v) + static_cast<std::uint64_t>(dv));
                     const std::int64_t diff_new = static_cast<std::int64_t>(
                         static_cast<std::uint64_t>(new_v) - static_cast<std::uint64_t>(state_term));
-                    const std::int64_t prod_new = price_product(diff_new, base_price);
+                    const std::int64_t prod_new = price_product<Sparse>(diff_new, base_price);
                     new_w = (prod_new > 0) ? prod_new : 0LL;
                     if (new_w != orig_w) {
                         if constexpr (Sparse) {
@@ -475,7 +477,7 @@ inline bool eval_10434d0_fast(NeedDeltaOut* out,
                 (global_div != 0) ? 0LL : fixed_div_100k(0LL, global_div);
             const std::int64_t diff = static_cast<std::int64_t>(
                 0ULL - static_cast<std::uint64_t>(state_term));
-            const std::int64_t prod = price_product(diff, base_price);
+            const std::int64_t prod = price_product<Sparse>(diff, base_price);
             orig_w = (prod > 0) ? prod : 0LL;
             new_w = orig_w;
         }

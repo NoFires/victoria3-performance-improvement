@@ -35,6 +35,7 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(args[0], [str(v3.EXE)])
         self.assertEqual(kw['env']['V3PERF_ACTIVE'], '1')
         self.assertEqual(kw['env']['MIMALLOC_EAGER_COMMIT'], '0')
+        self.assertEqual(kw['env']['MIMALLOC_ABANDONED_PAGE_DECOMMIT'], '1')
         self.assertEqual(before, v3.os.environ)
         v3.launch(v3.EXE, tuned=False)
         self.assertEqual(start.call_args.args[0], [str(v3.EXE)])
@@ -704,6 +705,20 @@ class MeasureTest(unittest.TestCase):
                           proof75_qev['qev_owner_scans'], proof75_qev['qev_dda_memo_hits'],
                           proof75_qev['qev_1867_hits'], proof75_qev['qev_valid_flips']),
                          (3816307413915568132, 500000, 14000, 12000, 480000, 95))
+        text_run = meta | dict(command=['-debug_mode'])
+        saved = row75_qev.copy()
+        saved[9:12] = ['1', '229339008', '158040064']
+        sizes = (153843521 + (6 << 20), 153843521)
+        for files in (sizes, sizes[1:]):
+            proof = compare.engine_proof(text_run, [saved], text_save_bytes=files)
+            self.assertEqual(proof['buffer_bytes_avoided'], 71298944)
+        for files in ((), sizes[:1], (153843521 - 4096,)):
+            with self.assertRaises(ValueError):
+                compare.engine_proof(text_run, [saved], text_save_bytes=files)
+        saved[9:12] = ['2', '458678016', str(2 * 158040064 + (6 << 20))]
+        compare.engine_proof(text_run, [saved], text_save_bytes=sizes)
+        with self.assertRaises(ValueError):
+            compare.engine_proof(text_run, [saved], text_save_bytes=sizes[1:])
         with self.assertRaises(ValueError):
             compare.engine_proof(meta, [row70_player[:8] + [str(v3.TASK_MODE)] + row70_player[9:]])
         bad75_qev = row75_qev.copy()
@@ -772,6 +787,17 @@ class MeasureTest(unittest.TestCase):
         for bad in (line * 105, line * 105 + other, line.replace(b'ships!', b'other!') * 106):
             with self.assertRaises(ValueError):
                 benchmark.war_section(bad)
+        # The second 1902 fixture has its own exact size, token prefix and count.
+        current = line.replace(b'cD', b'cN')
+        current_b = other.replace(b'cD', b'cN')
+        def sample(rows):
+            return rows.ljust(1511392, b' ')
+        self.assertEqual(benchmark.war_section(sample(current * 110)),
+                         benchmark.war_section(sample(current_b * 110)))
+        for bad in (current * 110, sample(current * 109), sample(current * 109 + current_b),
+                    sample(line * 110), sample(line * 106)):
+            with self.assertRaises(ValueError):
+                benchmark.war_section(bad)
         retained = line.replace(b'VWwD', b'B8gC')
         late = lambda block: benchmark.war_section(block, '1908.7.1')
         self.assertEqual(late(retained * 30 + line * 62), late(retained * 30 + other * 62))
@@ -821,6 +847,25 @@ class MeasureTest(unittest.TestCase):
             save.write_bytes(sample.replace(b'1894', b'1914'))
             self.assertNotEqual(benchmark.state_digest(save, '1914.7.1'), original)
 
+    def test_process_peaks_include_load_and_checkpoint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            ticks = ['0,Changing game speed to: 4']
+            for i in range(5):
+                date = benchmark.START + dt.timedelta(hours=6*i)
+                ticks.append(f'{i+1},Processing Tick: {date:%Y.%m.%d.%H}')
+            (folder / 'ticks.csv').write_text('\n'.join(ticks))
+            mib = 2**20
+            data = folder / 'data.csv'
+            # Loading sets the working set peak. A later save raises commit after timing ends.
+            rows = [(0, 6, 5, 6, 5)] + [(i, 3, 2, 6, 5) for i in range(1, 5)]
+            rows += [(6, 4, 2, 9, 5), (7, 3, 2, 9, 5)]
+            data.write_text(''.join(f'{t},0,{x*mib},{y*mib},{p*mib},{w*mib}\n' for t, x, y, p, w in rows))
+            stats = benchmark.measure(folder, days=1)
+            self.assertEqual((stats['samples'], stats['private_mib'], stats['working_set_mib']), (4, 3, 2))
+            self.assertEqual((stats['peak_private_mib'], stats['peak_working_set_mib']), (9, 5))
+            self.assertEqual(stats['peak_private_observed_s'], 6)
+
     def test_measure(self):
         v3.LOCAL.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=v3.LOCAL) as temp:
@@ -834,6 +879,7 @@ class MeasureTest(unittest.TestCase):
             (folder / 'data.csv').write_text(''.join(f'{i},0,1048576,2097152\n' for i in range(120)))
             stats = benchmark.measure(folder)
             self.assertEqual((stats['seconds'], stats['private_mib'], stats['working_set_mib']), (120, 1, 2))
+            self.assertNotIn('peak_private_mib', stats)
             ticks.write_text('\n'.join(rows).replace('1894.', '1914.'))
             self.assertEqual(benchmark.measure(folder, dt.datetime(1914, 2, 1)), stats)
             ticks.write_text('\n'.join(rows).replace('1894.', '1908.'))
@@ -863,6 +909,17 @@ class MeasureTest(unittest.TestCase):
             extended = ''.join(f'{line},{i*10**10}\n' for i, line in enumerate(samples.splitlines()))
             data.write_text(extended)
             self.assertEqual(benchmark.measure(folder)['process_cycles_per_second'], 10**10)
+            self.assertNotIn('page_faults', benchmark.measure(folder))
+            with_faults = ''.join(f'{line},{i * 2},524288\n' for i, line in enumerate(extended.splitlines()))
+            data.write_text(with_faults)
+            result = benchmark.measure(folder)
+            self.assertEqual(result['page_faults'], 238)
+            self.assertEqual(result['private_working_set_mib'], 0.5)
+            data.write_text(with_faults.replace(',238,524288\n', ',238,0\n'))
+            self.assertNotIn('private_working_set_mib', benchmark.measure(folder))
+            data.write_text(with_faults.replace(',238,524288\n', ',1,524288\n'))
+            with self.assertRaises(ValueError):
+                benchmark.measure(folder)
             for bad in (extended.replace(',1190000000000\n', ',1\n'), extended.replace(',10000000000\n', '\n')):
                 data.write_text(bad)
                 with self.assertRaises(ValueError):

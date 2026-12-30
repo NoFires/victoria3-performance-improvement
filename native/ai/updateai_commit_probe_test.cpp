@@ -90,9 +90,15 @@ void mock_orig(void*, void*, const std::int32_t* r8, std::uint8_t r9b) noexcept 
 #ifdef V3_PROFILE
 void test_original_phases() {
     constexpr auto mode = 16140901068790824960ULL;
+    constexpr auto full = v3::feature::player | v3::feature::mp_resync_guard | v3::feature::mp_join_fast;
     static_assert(phase::selected(mode, 32, false));
-    static_assert(!phase::selected(mode | 4, 32, false) && !phase::selected(mode, 32, true));
-    static_assert(!phase::selected(mode, 0, false) && !phase::selected(mode, 96, false));
+    static_assert(phase::selected(mode, 96, false));
+    static_assert(!phase::selected(mode | 4, 32, false));
+    static_assert(!phase::selected(mode | v3::feature::supply_astar_fast, 96, false));
+    static_assert(!phase::selected(full, 96, false));
+    static_assert(!phase::selected(mode, 32, true));
+    static_assert(!phase::selected(mode, 0, false) && !phase::selected(mode, 64, false));
+    static_assert(!phase::selected(mode ^ (1ULL << 62), 32, false));
 
     g_env.reset();
     g_env.clock_us = 100;

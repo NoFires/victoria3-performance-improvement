@@ -244,6 +244,10 @@ static u32 WINAPI parallel_check(const void*,u32 id) {
 static void test_parallel_objects() {
     assert(object_target(L"60259056,16,81,109"));
     assert(object_target(L"60259056,0,1,2"));
+    assert(capture_frame(127,object_hour-6));
+    assert(!capture_frame(128,object_hour-6));
+    assert(capture_frame(128,object_hour));
+    assert(!capture_frame(129,object_hour));
     put(logic,8,object_hour);
     std::memset(slot_data,0xff,sizeof slot_data);
     put(slot_data,5*0x58+8,0x3000fffu);
@@ -253,10 +257,11 @@ static void test_parallel_objects() {
     original_token=parallel_token;
     for(unsigned role : {2u,1u}) {
         base[0x5c9d578]=role;
+        pop_serial=128;
         object_saved=object_failed=0;
         object_reason="none";
         assert(on_check(logic,6)==938 && GetLastError()==992);
-        assert(!active && !object_context && object_saved==3 && !object_failed);
+        assert(!active && !object_context && pop_serial==129 && object_saved==3 && !object_failed);
         for(unsigned i=0;i<3;++i) {
             wchar_t path[MAX_PATH];
             std::swprintf(path,MAX_PATH,L"%ls\\objects-%u-%04u-%04u.bin",directory,role,pop_serial.load(),i);

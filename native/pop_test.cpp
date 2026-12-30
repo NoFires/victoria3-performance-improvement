@@ -1,12 +1,18 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include "pop_batch.hpp"
+#include "population/offset_snapshot.hpp"
 
 #include <bit>
 #include <charconv>
 #include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <string_view>
+#include <windows.h>
+#include <wincrypt.h>
 
 using namespace v3;
 using Rows = std::vector<Pop>;
@@ -57,7 +63,31 @@ void allocation_test() {
     check(batch.update(rows) == reference(rows), "failed batch leaked partial results");
 }
 
+void snapshot_test() {
+    // Two groups share a high-generation state. The state with ID zero has no population.
+    std::vector<uint32_t> data(20);
+    std::memcpy(data.data(), "V3C2", 4);
+    data[1] = 2; data[2] = 1; data[3] = 2;
+    data.insert(data.end(), {112, UINT32_MAX, 1, 4, 112, 1, 2, 1, 0x1000000, 0,
+                             3, 112, 7, 4, 1u << 16, 5, 0});
+    const auto run = [&] {
+        return snapshot_totals({reinterpret_cast<const uint8_t*>(data.data()), data.size() * 4});
+    };
+    check(run() == Output{{0, 0, 0, 0}, {0x1000000, 1ull << 32, (1ull << 32) + 3, 5}},
+          "wrong offset totals");
+    for (auto [pos, value] : {std::pair{20, 113u}, {20, 120u}, {31, 116u}, {34, 2u << 16}, {27, 2u}}) {
+        auto original = data[pos];
+        data[pos] = value;
+        try {
+            run();
+            throw std::runtime_error("accepted invalid offset snapshot");
+        } catch (const std::invalid_argument&) {}
+        data[pos] = original;
+    }
+}
+
 void self_test() {
+    snapshot_test();
     allocation_test();
     for (size_t threads : {1, 2, 4}) {
         PopBatch batch(threads);
@@ -222,8 +252,35 @@ void benchmark(const Rows& a, size_t threads, size_t rounds) {
     std::cout << '\n';
 }
 
+void read_snapshot(const char* path, std::string_view expected) {
+    HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(file != INVALID_HANDLE_VALUE, "cannot open snapshot");
+    LARGE_INTEGER size{};
+    HANDLE mapping = GetFileSizeEx(file, &size) && size.QuadPart >= 80 && size.QuadPart <= UINT32_MAX
+        ? CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
+    CloseHandle(file);
+    check(mapping, "cannot map snapshot");
+    const auto data = static_cast<const BYTE*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
+    CloseHandle(mapping);
+    check(data, "cannot read snapshot");
+    struct View { const BYTE* p; ~View() { UnmapViewOfFile(p); } } view{data};
+    BYTE digest[32];
+    DWORD length = sizeof digest;
+    check(CryptHashCertificate2(L"SHA256", 0, nullptr, data, size.LowPart, digest, &length)
+          && length == sizeof digest, "cannot hash snapshot");
+    char hex[65]{};
+    for (size_t i = 0; i < length; ++i) std::snprintf(hex + i * 2, 3, "%02x", unsigned(digest[i]));
+    check(expected == hex, "unexpected snapshot hash");
+    for (const auto& t : snapshot_totals({data, size.LowPart}))
+        std::cout << t.state << ' ' << t.workforce << ' ' << t.population << ' ' << t.literate << '\n';
+}
+
 int main(int argc, char** argv) try {
     if (argc == 1) self_test();
+    else if (std::string_view(argv[1]) == "--snapshot") {
+        check(argc == 4, "usage: pop_test --snapshot file.v3c sha256");
+        read_snapshot(argv[2], argv[3]);
+    }
     else {
         check(argc <= 4, "usage: pop_test [pops.bin [threads [rounds]]]");
         benchmark(read_rows(argv[1]), argc > 2 ? number(argv[2], 64) : 4,

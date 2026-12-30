@@ -200,7 +200,23 @@ int main() {
         assert(!is_v3perf_module_name("d3d11.dll"));
         assert(!is_v3perf_module_name(nullptr));
 
-        assert(std::strcmp(kPatchVersion, "v0.4.3") == 0);
+        assert(std::strcmp(kPatchVersion, "v0.5.3") == 0);
+
+        // Auto -taskthreads command-line helper checks
+        {
+            wchar_t cmd[128]{};
+            assert(format_taskthreads_cmdline(L"\"C:\\Game\\victoria3.exe\" -noaudio", 12u, cmd, 128));
+            assert(std::wcscmp(cmd, L"\"C:\\Game\\victoria3.exe\" -noaudio -taskthreads=12") == 0);
+            assert(format_taskthreads_cmdline(L"\"C:\\foo-taskthreads\\victoria3.exe\"", 12u, cmd, 128));
+            assert(std::wcscmp(cmd, L"\"C:\\foo-taskthreads\\victoria3.exe\" -taskthreads=12") == 0);
+            assert(!format_taskthreads_cmdline(L"victoria3.exe -taskthreads=15", 12u, cmd, 128));
+            assert(!format_taskthreads_cmdline(L"victoria3.exe -TaskThreads 14", 12u, cmd, 128));
+            assert(!format_taskthreads_cmdline(L"victoria3.exe --taskthreads=10", 12u, cmd, 128));
+            assert(!format_taskthreads_cmdline(L"victoria3.exe", 3u, cmd, 128));
+            assert(!format_taskthreads_cmdline(L"victoria3.exe -noaudio", 12u, cmd, 20));
+            assert(!format_taskthreads_cmdline(nullptr, 12u, cmd, 128));
+            assert(!format_taskthreads_cmdline(L"victoria3.exe", 12u, nullptr, 128));
+        }
 
         unsigned long long task[19]{};
         unsigned long long extra[43]{};
@@ -237,10 +253,6 @@ int main() {
         assert(module_basename_utf8(L"version.dll") == "version.dll");
         assert(module_basename_utf8(nullptr).empty());
 
-        const BuildCheck missing = check_build(L"Z:\\nonexistent_v3perf_dir\\victoria3.exe");
-        assert(!missing.ok);
-        assert(std::strcmp(missing.reason, "exe_not_found") == 0);
-
         wchar_t tmp[MAX_PATH]{};
         const DWORD n = GetTempPathW(MAX_PATH, tmp);
         assert(n > 0 && n < MAX_PATH);
@@ -248,6 +260,11 @@ int main() {
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
         std::filesystem::create_directories(dir);
+
+        // A fixed drive letter can be a network share or an inaccessible volume.
+        const BuildCheck missing = check_build((dir / L"victoria3.exe").c_str());
+        assert(!missing.ok);
+        assert(std::strcmp(missing.reason, "exe_not_found") == 0);
 
         const auto empty_exe = dir / L"empty.exe";
         {
@@ -321,7 +338,7 @@ int main() {
         std::stringstream ss;
         ss << ifs.rdbuf();
         const std::string text = ss.str();
-        assert(text.find("(v0.4.3)") != std::string::npos);
+        assert(text.find("(v0.5.3)") != std::string::npos);
         assert(text.find("reason=session_active") != std::string::npos);
         assert(text.find("activate_via=token") != std::string::npos);
         assert(text.find("mimalloc_opts=0,10,100") != std::string::npos);

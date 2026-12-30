@@ -16,10 +16,14 @@ if __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import v3
 from benchmark import mod_digest
+from benchmark_config import DISPLAY_MODES, FPS_CAPS
+from benchmark_install import diagnostic_build
+from benchmark_threads import (native_cpu_count, parse_cpu_sets_hybrid_taskthreads, parse_taskthreads, query_cpu_sets_raw,
+                               recommended_hybrid_taskthreads, resolve_hybrid_taskthreads, worker_counts)
 if __package__:
-    from .mp_compare import region_counters, valid_pop_trace, valid_witness
+    from .mp_compare import DLLS, region_counters, valid_pop_trace, valid_witness
 else:
-    from mp_compare import region_counters, valid_pop_trace, valid_witness
+    from mp_compare import DLLS, region_counters, valid_pop_trace, valid_witness
 
 RESET = 1 << 62
 JOIN = 3 << 62
@@ -30,8 +34,6 @@ FULL = v3.TASK_MODE | THREE
 QUICK = (FULL ^ 4) | (1 << 14)
 MODES = (0, RESET, RESET | PACE, JOIN, THREE, THREE | (1 << 60), QUEUE_RESET, QUEUE_RESET | PACE,
          QUEUE_RESET | THREE, v3.TASK_MODE | RESET, FULL, QUICK)
-DLLS = ('V3Performance.dll', 'V3Memory.dll', 'V3Scheduler.dll', 'V3TaskQueue.dll')
-WORKERS = re.compile(rb'(?m)^\[\d\d:\d\d:\d\d\]\[[\w.]+:\d+\]: Spawning (\d+) (normal|below normal) worker threads\r?$')
 
 
 def parse(argv=None):
@@ -48,14 +50,29 @@ def parse(argv=None):
     room.add_argument('--manual-client', action='store_true', help='Allow a visible client for manual joining')
     p.add_argument('--delay', type=int, help='Host auto-start delay in seconds (default 120)')
     p.add_argument('--mod', type=Path, action='append', default=[], help='Required mod directory, in load order')
-    p.add_argument('--taskthreads', type=int, help='Native worker basis, omit for the game default')
+    p.add_argument('--taskthreads', type=parse_taskthreads,
+                   help='Native worker basis (integer >= 4 or "auto" for hybrid P+E sizing); omit for game default')
+    vsync = p.add_mutually_exclusive_group()
+    vsync.add_argument('--vsync', action='store_const', const=True, default=None,
+                       help='Set Graphics.vsync=true in pdx_settings.json')
+    vsync.add_argument('--no-vsync', dest='vsync', action='store_const', const=False,
+                       help='Set Graphics.vsync=false in pdx_settings.json')
+    p.add_argument('--fps-cap', choices=FPS_CAPS,
+                   help='Set verified Graphics.setting_framerate_cap enum in pdx_settings.json')
     p.add_argument('--scheduler', action='store_true', help='Enable the experimental ideal-core hints')
-    p.add_argument('--mp-unlock', choices=('32', '64', '96'), help='32 ships, 64 host combat rebuild, 96 both in VC mode')
+    p.add_argument('--mp-unlock', choices=('32', '64', '96'), help='32 ships, 64 host combat rebuild, 96 both in VC or FULL mode')
     p.add_argument('--formation-trace', action='store_true', help='Record formation diagnostics in this run only')
     p.add_argument('--pop-object-trace', metavar='HOUR,BLOCKS', help='Trace one or three increasing population blocks at a logic hour')
     p.add_argument('--pop-witness', metavar='FIRST,SECOND,BLOCKS', help='Observe one or three increasing blocks in two 72-hour windows')
     p.add_argument('--region-order', action='store_true', help='Test travel region ordering with --formation-trace')
+    p.add_argument('--infra-parallel', action='store_true', help='Test parallel infrastructure updates on both TaskTiming endpoints')
     p.add_argument('--check-resync', action='store_true', help='Host only. Check state links after OOS without requesting a full reload')
+    cache = p.add_mutually_exclusive_group()
+    cache.add_argument('--shadercache', type=Path, help='Shared shadercache directory to junction into userdir')
+    cache.add_argument('--no-shared-shadercache', action='store_true', help='Disable shared shadercache junction')
+    p.add_argument('--display-mode', choices=DISPLAY_MODES,
+                   default='borderless_fullscreen',
+                   help='Display mode written to pdx_settings.json (default borderless_fullscreen)')
     p.add_argument('--start', action='store_true', help='Actually launch and wait for natural exit (Windows, pywin32)')
     a, extra = p.parse_known_args(argv)
     if extra:
@@ -83,6 +100,8 @@ def parse(argv=None):
             p.error('--pop-object-trace requires --formation-trace and valid HOUR,BLOCKS')
     if a.region_order and not a.formation_trace:
         p.error('--region-order requires --formation-trace on both endpoints')
+    if a.infra_parallel and not a.mode:
+        p.error('--infra-parallel requires a nonzero TaskTiming mode')
     if a.pop_witness is not None and (not a.region_order or not valid_witness(a.pop_witness)):
         p.error('--pop-witness requires --region-order and valid FIRST,SECOND,BLOCKS')
     if a.check_resync and (a.role != 'host' or not a.mode & RESET):
@@ -92,9 +111,11 @@ def parse(argv=None):
         p.error('--mp-unlock 32 requires mode bits 61 and 62')
     if a.mp_unlock == 64 and a.mode & JOIN != JOIN:
         p.error('--mp-unlock 64 requires mode bits 62 and 63')
-    if a.mp_unlock == 96 and a.mode != (QUEUE_RESET | THREE):
-        p.error('--mp-unlock 96 requires exactly mode bits 32, 61, 62, 63')
-    if a.taskthreads is not None and not 4 <= a.taskthreads <= 2147483647:
+    if a.mp_unlock == 96 and a.mode not in (QUEUE_RESET | THREE, FULL):
+        p.error('--mp-unlock 96 requires paired VC mode (bits 32, 61, 62, 63) or FULL mode')
+    if a.taskthreads == 'auto':
+        a.taskthreads = resolve_hybrid_taskthreads()
+    elif a.taskthreads is not None and not 4 <= a.taskthreads <= 2147483647:
         p.error('explicit taskthreads must be at least 4')
     return a
 
@@ -141,6 +162,8 @@ def child_env(a, run):
                     env['V3PERF_POP_WITNESS'] = a.pop_witness
         if a.mp_unlock:
             env['V3PERF_MP_UNLOCK'] = str(a.mp_unlock)
+        if a.infra_parallel:
+            env['V3PERF_INFRA_PARALLEL'] = '1'
         if a.check_resync:
             env['V3PERF_CHECK_RESYNC'] = '1'
     return env
@@ -150,6 +173,55 @@ def save_json(path, data):
     tmp = path.with_suffix('.tmp')
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf8')
     tmp.replace(path)
+
+
+def has_entries(path):
+    try:
+        return path.is_dir() and any(path.iterdir())
+    except OSError:
+        return False
+
+
+def resolve_shadercache(a, run):
+    if os.name != 'nt' or a.no_shared_shadercache:
+        return None
+    if a.shadercache is not None:
+        return a.shadercache.resolve()
+    if run.parent != v3.LOCAL / 'mp':
+        return None
+    local_cache = v3.LOCAL / 'shadercache'
+    if has_entries(local_cache):
+        return local_cache.resolve()
+    docs_cache = Path.home() / 'Documents' / 'Paradox Interactive' / 'Victoria 3' / 'shadercache'
+    if has_entries(docs_cache):
+        return docs_cache.resolve()
+    return local_cache.resolve()
+
+
+def attach_shadercache(a, run):
+    target = resolve_shadercache(a, run)
+    if target is None:
+        return False
+    link = run / 'shadercache'
+    try:
+        run_resolved = run.resolve()
+        if target.is_relative_to(run_resolved) or run_resolved.is_relative_to(target):
+            return False
+        target.mkdir(parents=True, exist_ok=True)
+        if not target.is_dir():
+            return False
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+        if link.is_junction() and link.is_dir():
+            return True
+    except OSError:
+        pass
+    try:
+        if not link.exists() and not link.is_symlink() and not link.is_junction():
+            link.mkdir(exist_ok=True)
+    except OSError:
+        pass
+    return False
 
 
 def prepare(a, run):
@@ -163,12 +235,20 @@ def prepare(a, run):
     run.mkdir(parents=True, exist_ok=False)
     if trace:
         trace.mkdir()
+    shared_shadercache = attach_shadercache(a, run)
     save_json(run / 'content_load.json', content)
+    graphics = {'display_mode': a.display_mode}
+    if a.vsync is not None:
+        graphics['vsync'] = a.vsync
+    if a.fps_cap is not None:
+        graphics['setting_framerate_cap'] = a.fps_cap
     save_json(run / 'pdx_settings.json', {'game': {'autosave': 'never', 'save_on_exit': False},
-                                         'Graphics': {'display_mode': 'windowed'}})
-    meta = dict(role=a.role, mode=a.mode, test_scheduler=int(a.scheduler), taskthreads=a.taskthreads, cpus=os.cpu_count(),
+                                         'Graphics': graphics})
+    meta = dict(role=a.role, mode=a.mode, test_scheduler=int(a.scheduler), taskthreads=a.taskthreads, cpus=native_cpu_count(),
+                vsync=a.vsync, fps_cap=a.fps_cap,
                 formation_trace=a.formation_trace, region_order=int(a.region_order), pop_object_trace=a.pop_object_trace,
                 new_game=a.new_game, mp_unlock=a.mp_unlock, check_resync=a.check_resync, pop_witness=a.pop_witness,
+                infra_parallel=a.infra_parallel, shared_shadercache=shared_shadercache,
                 delay=a.delay, mod_hashes=[mod_digest(dict(enabledMods=[m])) for m in content['enabledMods']])
     if a.save:
         target = run / 'save games/input.v3'
@@ -186,17 +266,6 @@ def region_order_evidence(raw, meta):
 def has_batch_order(task):
     return (b'[diag_formation] enabled=' in task and b'[diag_region_order] enabled=' in task and
             b'failed=%u ticks=%u batches=%u blocked=%u busy=%u' in task)
-
-
-def worker_counts(logs):
-    found = {}
-    for path in logs.glob('debug*.log'):
-        if re.fullmatch(r'debug(?:\.\d+)?\.log', path.name):
-            with path.open('rb') as f:
-                for n, label in WORKERS.findall(f.read(65536)):
-                    if found.setdefault(label.decode().replace(' ', '_'), int(n)) != int(n):
-                        return None
-    return found if len(found) == 2 else None
 
 
 # Read-only Restart Manager resource checks restricted to this installation of the mod.
@@ -230,6 +299,29 @@ def in_use(paths, pid):
         rm.RmEndSession(session)
 
 
+def check_modules(a):
+    mod = a.exe.parent / 'V3Performance'
+    if (mod / '.launch_armed').exists():
+        raise ValueError('Unconsumed launch token, no test started')
+    paths = [a.exe.parent / 'version.dll', *(mod / name for name in DLLS)]
+    if not all(p.is_file() for p in paths):
+        raise ValueError('Expected a complete five-DLL installation, including proxy-only runs')
+    diagnostic_build(a.exe, require_snapshot=bool(a.mode))
+    if a.region_order or a.pop_object_trace or a.infra_parallel:
+        task = (mod / 'V3TaskQueue.dll').read_bytes()
+        if a.infra_parallel and b'[diag_infra_parallel]' not in task:
+            raise ValueError('TaskTiming with parallel infrastructure diagnostics required')
+        if a.region_order and not has_batch_order(task):
+            raise ValueError('TaskTiming with batch region ordering and formation diagnostics required')
+        if a.pop_witness and b'[diag_pop_witness]' not in task:
+            raise ValueError('TaskTiming with population witness diagnostics required')
+        if ((a.pop_witness and a.pop_witness.count(',')==4) or
+                (a.pop_object_trace and a.pop_object_trace.count(',')==3)):
+            if '%04u-%04u.bin'.encode('utf-16le') not in task:
+                raise ValueError('TaskTiming with three-block population diagnostics required')
+    return paths
+
+
 def start(a, run):
     import pywintypes
     import win32con
@@ -240,23 +332,7 @@ def start(a, run):
     a.exe = a.exe.resolve(strict=True)
     v3.check_game(a.exe)
     mod = a.exe.parent / 'V3Performance'
-    if (mod / '.launch_armed').exists():
-        raise ValueError('Unconsumed launch token, no test started')
-    paths = [a.exe.parent / 'version.dll', *(mod / name for name in DLLS)]
-    if not all(p.is_file() for p in paths):
-        raise ValueError('Expected a complete five-DLL installation, including proxy-only runs')
-    if a.mode and b'mp_snapshot' not in paths[1].read_bytes():
-        raise ValueError('A matching TaskTiming installation with MP snapshots is required')
-    if a.region_order or a.pop_object_trace:
-        task = (mod / 'V3TaskQueue.dll').read_bytes()
-        if a.region_order and not has_batch_order(task):
-            raise ValueError('TaskTiming with batch region ordering and formation diagnostics required')
-        if a.pop_witness and b'[diag_pop_witness]' not in task:
-            raise ValueError('TaskTiming with population witness diagnostics required')
-        if ((a.pop_witness and a.pop_witness.count(',')==4) or
-                (a.pop_object_trace and a.pop_object_trace.count(',')==3)):
-            if '%04u-%04u.bin'.encode('utf-16le') not in task:
-                raise ValueError('TaskTiming with three-block population diagnostics required')
+    paths = check_modules(a)
     meta = prepare(a, run)
     meta['active'] = int(bool(a.mode))
     meta['modules'] = {p.name: v3.digest(p) for p in paths if p.is_file()}
@@ -282,7 +358,7 @@ def start(a, run):
     meta['pid'] = pid
     save_json(run / 'pid.json', meta)
     print(json.dumps(dict(run=run.name, pid=pid, role=a.role, mode=a.mode, mp_unlock=a.mp_unlock,
-                          region_order=meta['region_order'])), flush=True)
+                          region_order=meta['region_order'], infra_parallel=meta['infra_parallel'])), flush=True)
     try:
         clock = ctypes.WinDLL('kernel32').GetTickCount64
         clock.restype = ctypes.c_ulonglong
@@ -341,8 +417,8 @@ def main():
     a = parse()
     if not a.start:
         print(json.dumps(dict(preview=True, role=a.role, mode=a.mode, new_game=a.new_game, mods=len(a.mod), delay=a.delay,
-                              taskthreads=a.taskthreads, scheduler=a.scheduler, mp_unlock=a.mp_unlock,
-                              formation_trace=a.formation_trace, region_order=a.region_order,
+                              taskthreads=a.taskthreads, vsync=a.vsync, fps_cap=a.fps_cap, scheduler=a.scheduler, mp_unlock=a.mp_unlock,
+                              formation_trace=a.formation_trace, region_order=a.region_order, infra_parallel=a.infra_parallel,
                               pop_object_trace=a.pop_object_trace, pop_witness=a.pop_witness, check_resync=a.check_resync)))
         return
     base = v3.LOCAL / 'mp'

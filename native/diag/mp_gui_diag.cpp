@@ -12,6 +12,8 @@
 #include "../economy/queue_eval_fast.hpp"
 #include "../scheduling/features.hpp"
 #ifdef V3_PROFILE
+#include "../profiling/weekly_cost.hpp"
+#include "../profiling/valuation.hpp"
 #include "formation_trace.hpp"
 #include "region_order.hpp"
 #include "../scheduling/join_transfer.hpp"
@@ -100,6 +102,16 @@ void WINAPI hook_oos_detected(void* ctx) {
 char pop_run[33]{};
 std::atomic_flag pop_signalled{};
 
+// One empty table is a length mismatch. Two empty tables provide no comparison.
+constexpr bool has_sync_sample(std::int32_t local, bool have_local,
+                               std::int32_t remote, bool have_remote) noexcept {
+    return (local || remote) && (local == 0 || (local > 0 && have_local)) &&
+           (remote == 0 || (remote > 0 && have_remote));
+}
+static_assert(has_sync_sample(0, false, 1, true) && has_sync_sample(1, true, 0, false));
+static_assert(!has_sync_sample(0, true, 0, true) && !has_sync_sample(1, false, 2, true) &&
+              !has_sync_sample(-1, true, 2, true));
+
 // Local logic clock at the callback, not a packet timestamp or the graphics frame.
 std::optional<std::int32_t> sync_hour(std::uint64_t generation, unsigned role=1) noexcept {
     const auto app_slot = reinterpret_cast<const std::uintptr_t*>(g_image + 0x5c70d70);
@@ -183,11 +195,11 @@ void WINAPI hook_oos_dump(void* mgr_v, const void* remote_v, const void* meta) {
             }
 
 #ifdef V3_PROFILE
-            if (track && local_cnt > 0 && remote_cnt > 0 && local_u32 && remote_u32) {
+            if (track && has_sync_sample(local_cnt, local_u32, remote_cnt, remote_u32)) {
                 const auto now = qpc_now();
                 const auto hour = sync_hour(generation);
                 g_state.on_sync_check(true, !differs, sync_tick, now, g_qpf, hour);
-                if (differs && pop_run[0]) {
+                if (differs && local_cnt && remote_cnt && pop_run[0]) {
                     event.emplace();
                     event->generation = generation;
                     event->role = 1;
@@ -342,10 +354,17 @@ std::uint8_t WINAPI hook_steam_send(void* ctx, const void* peer, const void* dat
 }
 
 std::uintptr_t WINAPI hook_inv_score_167(void* pool, std::int32_t mode) {
+#ifdef V3_PROFILE
+    v3::weekly::Child cost;
+    v3::valuation::Pass pass(cost.parent && mode == 2, pool);
+#endif
     const std::uint64_t t0 = qpc_now();
     const std::uintptr_t res = orig_inv_score_167(pool, mode);
     const std::uint64_t t1 = qpc_now();
     g_state.on_inv_score_167(t1 > t0 ? (t1 - t0) : 0ULL);
+#ifdef V3_PROFILE
+    cost.score(mode, t1 > t0 ? (t1 - t0) : 0ULL);
+#endif
     return res;
 }
 

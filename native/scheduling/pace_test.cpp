@@ -286,5 +286,60 @@ int main() {
         assert(!wt.update_and_ready(true, true, false, -2147483648));
         assert(wt.update_and_ready(true, true, false, 100));
     }
-    std::puts("PASS pace guards, lock gate, yield sites, input wrap-around, wait scheduling, post-render stamp, adaptive pace, and startup warmup");
+
+    // Frame-limiter spin-yield cadence (1 yield per 256 calls) and 10 MHz QPC -> ns conversion
+    {
+        unsigned yields = 0;
+        for (uint32_t i = 1; i <= 1024; ++i) {
+            if (should_frame_pacer_yield(i)) {
+                assert(i % 256u == 0u);
+                ++yields;
+            }
+        }
+        assert(yields == 4u);
+        assert(qpc_10mhz_to_ns(0) == 0LL);
+        assert(qpc_10mhz_to_ns(123456789LL) == 12345678900LL);
+    }
+
+    // Multiplayer idle render pacing (wall-clock 25..100ms, 0 disables, <1ms wakeup guards)
+    {
+        constexpr long long ms = hz / 1000LL;
+        assert(kDefaultMpPaceMs == 50u && kMpInputGraceMs == 150u);
+        assert(clamp_mp_pace_ms(0) == 0u);
+        assert(clamp_mp_pace_ms(1) == 25u);
+        assert(clamp_mp_pace_ms(24) == 25u);
+        assert(clamp_mp_pace_ms(25) == 25u);
+        assert(clamp_mp_pace_ms(50) == 50u);
+        assert(clamp_mp_pace_ms(100) == 100u);
+        assert(clamp_mp_pace_ms(250) == 100u);
+
+        MpPaceState mb{1u, true, true, false, true, false, false, 4, 7u, 7u,
+                       hz * 10 + 20 * ms, hz * 10, 50 * ms};
+        assert(should_pace_mp(mb));
+        auto m = mb; m.mp_role = 2u; assert(should_pace_mp(m));
+        m = mb; m.mp_role = 0u; assert(!should_pace_mp(m));
+        m = mb; m.mp_role = 3u; assert(!should_pace_mp(m));
+        m = mb; m.mp_role = 255u; assert(!should_pace_mp(m));
+        m = mb; m.mp_pace_ticks = 0; assert(!should_pace_mp(m));
+        m = mb; m.in_game = false; assert(!should_pace_mp(m));
+        m = mb; m.running = false; assert(!should_pace_mp(m));
+        m = mb; m.first_start_pending = true; assert(!should_pace_mp(m));
+        m = mb; m.past_startup_grace = false; assert(!should_pace_mp(m));
+        m = mb; m.recent_user_input = true; assert(!should_pace_mp(m));
+        m = mb; m.force_render_next = true; assert(!should_pace_mp(m)); // QS_ALLINPUT wakeup
+        m = mb; m.speed = 3; assert(!should_pace_mp(m));
+        m = mb; m.cmd_epoch = 8u; assert(!should_pace_mp(m));
+        m = mb; m.last_render_qpc = 0; assert(!should_pace_mp(m));
+        m = mb; m.now_qpc = m.last_render_qpc - 1; assert(!should_pace_mp(m));
+        m = mb; m.now_qpc = m.last_render_qpc + 50 * ms; assert(!should_pace_mp(m));
+
+        assert(compute_mp_wait_ms(hz * 10, hz * 10, 50 * ms, hz) == 50u);
+        assert(compute_mp_wait_ms(hz * 10 + 20 * ms, hz * 10, 50 * ms, hz) == 30u);
+        assert(compute_mp_wait_ms(hz * 10 + 50 * ms, hz * 10, 50 * ms, hz) == 0u);
+        assert(compute_mp_wait_ms(hz * 10 + 1, hz * 10, 50 * ms, 0) == 0u);
+        // 150ms MP input grace vs 250ms SP input grace
+        assert(input_is_recent(1000u, 851u, kMpInputGraceMs));
+        assert(!input_is_recent(1000u, 850u, kMpInputGraceMs));
+    }
+    std::puts("PASS pace guards, lock gate, yield sites, input wrap-around, wait scheduling, post-render stamp, adaptive pace, startup warmup, frame-pacer yield, and MP render pacing");
 }

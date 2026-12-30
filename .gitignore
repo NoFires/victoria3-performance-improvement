@@ -3,6 +3,8 @@
 .codex/
 dist/
 dist-plugin/
+dist-chain/
+release_out/*-chain-win64-*.zip
 handoff/
 __pycache__/
 *.pyc

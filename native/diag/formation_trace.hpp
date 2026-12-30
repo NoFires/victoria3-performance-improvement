@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cwchar>
 #include "../scheduling/session_reset.hpp"
+#include "../memory/oos_checksum_fast.hpp"
 
 namespace v3::formation_trace {
 using u32 = std::uint32_t;
@@ -122,6 +123,11 @@ struct ObjectHeader {
 };
 struct ObjectRow { u32 slot, token, endpoint; };
 inline u32 object_hour{}, object_blocks[3]{}, object_count{};
+
+// Keep one matching population and formation frame for a late object trace.
+inline bool capture_frame(u32 used, u32 hour) noexcept {
+    return used < 128 || (used == 128 && object_hour && hour == object_hour);
+}
 inline std::atomic<unsigned> object_claimed{};
 inline std::atomic<unsigned> object_saved{}, object_failed{};
 inline std::atomic<const char*> object_reason{"none"};
@@ -207,7 +213,7 @@ struct ObjectContext {
             closed = true;
         } else if (caller==0xebb6ae) {
             if (!closed || depth || id!=16) objects.reject("terminator");
-            auto result = original_token(stream.writer,id);
+            auto result = v3::oos_checksum_fast::write_token_fast(stream.writer, id, original_token);
             add(2,stream.state());
             ++slot;
             kind = field = candidate = required = 0;
@@ -224,7 +230,7 @@ struct ObjectContext {
             candidate = id>=0x1b && id<=0x6fff ? id : 0;
             if (candidate) before = stream.state();
         }
-        return original_token(stream.writer,id);
+        return v3::oos_checksum_fast::write_token_fast(stream.writer, id, original_token);
     }
 };
 inline thread_local ObjectContext* object_context{};
@@ -237,12 +243,12 @@ inline thread_local ObjectContext* object_context{};
                                         reinterpret_cast<std::uintptr_t>(image));
     if ((mask & formation_bit) && context && w == context->writer && context->field)
         context->on_token(id);
-    return original_token(w, id);
+    return v3::oos_checksum_fast::write_token_fast(w, id, original_token);
 }
 
 inline std::uintptr_t WINAPI on_token(const void* w, u32 id) {
     const auto mask = active.load(std::memory_order_relaxed);
-    if (!mask) return original_token(w, id);
+    if (!mask) return v3::oos_checksum_fast::write_token_fast(w, id, original_token);
     return trace_token(w,id,mask,__builtin_return_address(0));
 }
 
@@ -439,7 +445,7 @@ inline u32 pop_check(CheckTimer& timer) {
             pop_owner.clear(std::memory_order_release);
         }
     } guard;
-    if (pop_serial.load() >= 128) {
+    if (!capture_frame(pop_serial.load(),timer.hour)) {
         ++pop_skipped;
         return timer.call();
     }
@@ -525,7 +531,7 @@ inline u32 WINAPI on_check(const void* logic, u32 category) {
         ++skipped;
         return timer.call();
     }
-    if (serial.load(std::memory_order_relaxed) >= 128 || owner.test_and_set(std::memory_order_acquire)) {
+    if (owner.test_and_set(std::memory_order_acquire)) {
         ++skipped;
         return timer.call();
     }
@@ -539,6 +545,10 @@ inline u32 WINAPI on_check(const void* logic, u32 category) {
             owner.clear(std::memory_order_release);
         }
     } guard;
+    if (!capture_frame(serial.load(std::memory_order_relaxed),timer.hour)) {
+        ++skipped;
+        return timer.call();
+    }
     Context c;
     batch.h = {};
     auto& h = batch.h;

@@ -41,12 +41,14 @@ void reset_all_caches(Reset why) noexcept {
 }
 
 void WINAPI on_destroyed() {
+    resync_pending.store(false, std::memory_order_release);
     reset_all_caches(Reset::destroyed);
     orig_destroyed();
 }
 
 void WINAPI on_initialized() {
     orig_initialized();
+    resync_pending.store(false, std::memory_order_release);
     reset_all_caches(Reset::initialized);
 }
 
@@ -80,6 +82,7 @@ struct Transition {
 };
 
 bool WINAPI on_load(void* mgr, const void* path, void* cb) {
+    resync_pending.store(false, std::memory_order_release);
     Transition guard(Reset::load);
     const bool ok = orig_load(mgr, path, cb);
     guard.end = ok ? Reset::loaded : Reset::load_failed;
@@ -87,6 +90,7 @@ bool WINAPI on_load(void* mgr, const void* path, void* cb) {
 }
 
 void WINAPI on_resync(void* cmd) {
+    resync_pending.store(true, std::memory_order_release);
     reset_all_caches(Reset::resync);
     orig_resync(cmd);
 }
@@ -95,7 +99,10 @@ void WINAPI on_hotjoin(void* cmd) {
     // Count the whole transition, including both cache resets and exceptional unwinding.
     struct Active {
         Active() { active_hotjoins.fetch_add(1, std::memory_order_acq_rel); }
-        ~Active() { active_hotjoins.fetch_sub(1, std::memory_order_acq_rel); }
+        ~Active() {
+            resync_pending.store(false, std::memory_order_release);
+            active_hotjoins.fetch_sub(1, std::memory_order_acq_rel);
+        }
     } active;
     Transition guard(Reset::hotjoin);
     orig_hotjoin(cmd);

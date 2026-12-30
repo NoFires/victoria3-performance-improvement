@@ -11,12 +11,28 @@
 #include "session_reset.hpp"
 #include "join_transfer.hpp"
 #include "../diag_log.hpp"
+#include "../diag/infra_sync_fix.hpp"
+#include "../diag/load_crash_guard.hpp"
 #include "../diag/mp_gui_diag.hpp"
+#include "../memory/oos_checksum_fast.hpp"
+#include "../memory/low_mem_gfx.hpp"
+#include "../memory/shader_reflect_mini.hpp"
+#include "../memory/font_map_ro.hpp"
+#include "../memory/particle_pages.hpp"
+#include "../map/state_adjacency.hpp"
+#include "../map/border_scratch.hpp"
+#include "../memory/stream_save.hpp"
+#include "../economy/building_eval_fast.hpp"
+#include "../economy/invest_priority_fast.hpp"
+#include "../economy/invest_eval_fast.hpp"
+#include "multicore_boost.hpp"
 #include "../wait/policy.hpp"
 #ifdef V3_SCOPE_CHAINS
 #include "../scripting/scope_type.hpp"
 #endif
 #ifdef V3_PROFILE
+#include "../diag/formation_trace.hpp"
+#include "../diag/seed_trace.hpp"
 #include "../economy/employment_runtime.hpp"
 #include "../profiling/schedule_trace.hpp"
 #endif
@@ -50,6 +66,9 @@ namespace v3::pop_fast {
 bool prepare(unsigned char*, uint64_t);
 void stats(unsigned long long*);
 }
+namespace v3::employment_commit_fast {
+bool prepare(unsigned char*, bool);
+}
 namespace v3::migration {
 bool prepare(unsigned char*, uint64_t, bool);
 void activate_lookup();
@@ -60,6 +79,8 @@ namespace v3::migration_commit {
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
 #ifdef V3_PROFILE
+unsigned long long sort_batches() noexcept;
+unsigned long long skipped_rows() noexcept;
 unsigned long long schedule_skips() noexcept;
 unsigned long long schedule_reuses() noexcept;
 #endif
@@ -70,6 +91,7 @@ void stats(unsigned long long*);
 #ifdef V3_PROFILE
 bool prepare_review(unsigned char*, std::uint64_t, bool);
 std::size_t review_summary(char*, std::size_t);
+std::size_t p1_summary(char*, std::size_t);
 #endif
 }
 namespace v3::map_opt {
@@ -95,6 +117,7 @@ void stats(unsigned long long*);
 void init_schedule(std::uint64_t, bool);
 bool schedule_tracing() noexcept;
 std::size_t pool_summary(char*, std::size_t);
+void filter_stats(unsigned long long*) noexcept;
 #endif
 }
 namespace v3::market_delta_fast {
@@ -105,6 +128,9 @@ unsigned long long schedule_changes() noexcept;
 void sparse_stats(unsigned long long*) noexcept;
 void incremental_stats(unsigned long long*) noexcept;
 #endif
+}
+namespace v3::goods_price_fast {
+bool prepare(unsigned char*, bool);
 }
 namespace v3::supply_astar_fast {
 #ifdef V3_PROFILE
@@ -117,6 +143,9 @@ void stats(unsigned long long*);
 namespace v3::pop_set_fast {
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
+#ifdef V3_PROFILE
+void index_stats(unsigned long long*) noexcept;
+#endif
 }
 namespace v3::queue_eval_fast {
 bool prepare(unsigned char*, bool);
@@ -129,6 +158,10 @@ void stats(unsigned long long*);
 #include "../diag/region_order.hpp"
 #else
 #include "../ai/updateai_commit_probe.hpp"
+namespace v3::weekly {
+bool prepare(unsigned char*, uint64_t);
+bool active() noexcept;
+}
 bool prepare_profile(unsigned char*, unsigned);
 bool prepare_search(unsigned char*, unsigned);
 void search_stats(unsigned long long*);
@@ -298,6 +331,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_scope_type";
 #endif
 #ifdef V3_PROFILE
+    if (!failed_module && record && !v3::weekly::prepare(image, mode))
+        failed_module = "prepare_weekly";
     v3::mp_unlock::init(mode, record != FALSE);
     if (!failed_module && !v3::employment_runtime::prepare(image, mode, record != FALSE))
         failed_module = "prepare_employment_candidates";
@@ -309,7 +344,9 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     const bool hook_inner_stages =
         (mode & (feature::state_trades_fast | feature::migration_commit_fast |
                  feature::cnpm_fast)) == 0;
-    if (!failed_module &&
+    // The window already owns the task and tick sites. It accepts only
+    // the default mask and excludes schedule and manual profiling experiments.
+    if (!failed_module && !v3::weekly::active() &&
         !v3::wall_profile::prepare(image, (mode & feature::wall_profile) != 0,
                                    hook_inner_stages, mode))
         failed_module = "prepare_wall_profile";
@@ -324,6 +361,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     if (!failed_module && !v3::ai::prepare(image, mode, record)) failed_module = "prepare_ai";
     if (!failed_module && !v3::astar_fast::prepare(image, mode)) failed_module = "prepare_astar_fast";
     if (!failed_module && !v3::pop_fast::prepare(image, mode)) failed_module = "prepare_pop_fast";
+    if (!failed_module && !v3::employment_commit_fast::prepare(image, (mode & feature::pop_qual_fast) != 0))
+        failed_module = "prepare_employment_commit_fast";
     if (!failed_module && (mode & (feature::migration | feature::copy_slots | feature::migration_direct_lookup)) &&
         !v3::migration::prepare(image, mode, record)) failed_module = "prepare_migration";
     if (!failed_module && !v3::migration_commit::prepare(image, (mode & feature::migration_commit_fast) != 0))
@@ -340,6 +379,8 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_cnpm_fast";
     if (!failed_module && !v3::market_delta_fast::prepare(image, (mode & feature::market_delta_fast) != 0))
         failed_module = "prepare_market_delta_fast";
+    if (!failed_module && !v3::goods_price_fast::prepare(image, (mode & feature::market_delta_fast) != 0))
+        failed_module = "prepare_goods_price_fast";
     if (!failed_module && ((mode & feature::supply_astar_fast)
 #ifdef V3_PROFILE
                            || v3::mp_unlock::probe_enabled()
@@ -372,6 +413,26 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_pop_set_fast";
     if (!failed_module && !v3::queue_eval_fast::prepare(image, (mode & feature::queue_eval_fast) != 0))
         failed_module = "prepare_queue_eval_fast";
+    if (!failed_module &&
+        !v3::invest_priority_fast::prepare(
+            image, (mode & feature::queue_eval_fast) != 0 && (mode & feature::wall_profile) == 0))
+        failed_module = "prepare_invest_priority_fast";
+    if (!failed_module &&
+        !v3::invest_eval_fast::prepare(
+            image, (mode & feature::queue_eval_fast) != 0 && (mode & feature::wall_profile) == 0))
+        failed_module = "prepare_invest_eval_fast";
+#ifdef V3_PROFILE
+    const bool mcb_combined = v3::feature::combined_schedule();
+    const bool mcb_allow_split = !mcb_combined;
+    const bool mcb_allow_park = !(mcb_combined || (mode & feature::search) != 0);
+#else
+    constexpr bool mcb_allow_split = true;
+    constexpr bool mcb_allow_park = true;
+#endif
+    if (!failed_module &&
+        !v3::multicore_boost::prepare(image, mode != feature::memory_only,
+                                      mcb_allow_split, mcb_allow_park))
+        failed_module = "prepare_multicore_boost";
     if (!failed_module && policy &&
         (hook_st = MH_CreateHook(entry, reinterpret_cast<void*>(notify_batch),
                                  reinterpret_cast<void**>(&original))) != MH_OK)
@@ -388,12 +449,76 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     // M1 probes are optional unless an experiment depends on their observer slots.
     [[maybe_unused]] const auto mask = v3::mp_gui_diag::prepare(image, mode);
 #ifdef V3_PROFILE
+    if (v3::weekly::active() && !v3::mp_gui_diag::is_167fca0_hooked()) {
+        log_task_fail("prepare_weekly_score", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    const bool formation_hooked_token =
+        v3::formation_trace::enabled.load(std::memory_order_acquire) != 0;
+#else
+    constexpr bool formation_hooked_token = false;
+#endif
+    if (!v3::oos_checksum_fast::prepare(image, true, formation_hooked_token)) {
+        log_task_fail("prepare_oos_checksum_fast", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+#ifdef V3_PROFILE
+    const bool exec_hooked =
+        (mode & feature::timing) != 0 || (mode & feature::wall_profile) != 0 ||
+        v3::schedule_trace::enabled || v3::weekly::active() || v3::mp_gui_diag::week_tasks_enabled(mode);
+    if (!v3::seed_trace::prepare(image, !exec_hooked)) {
+        log_task_fail("prepare_seed_trace", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
     if ((mode & feature::mp_join_fast) && !v3::join_transfer::prepare(image, mask)) {
         log_task_fail("prepare_mp_join_fast", mode);
         MH_Uninitialize();
         return FALSE;
     }
 #endif
+    if (!v3::low_mem_gfx::prepare(image, mode != feature::memory_only, mode & feature::smart_pace)) {
+        log_task_fail("prepare_low_mem_gfx", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (!v3::load_crash_guard::prepare(image, mode != feature::memory_only)) {
+        log_task_fail("prepare_load_crash_guard", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (!v3::building_eval_fast::prepare(image, mode != feature::memory_only)) {
+        log_task_fail("prepare_building_eval_fast", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (!v3::shader_reflect_mini::prepare(image, mode != feature::memory_only)) {
+        log_task_fail("prepare_shader_reflect_mini", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (!v3::font_map_ro::prepare(image, v3::low_mem_gfx::active())) {
+        log_task_fail("prepare_font_map_ro", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+#ifdef V3_PROFILE
+    const bool stream_hook_zip = (mode & feature::mp_join_fast) == 0;
+#else
+    constexpr bool stream_hook_zip = true;
+#endif
+    if (!v3::stream_save::prepare(image, (mode & feature::compact_save) != 0, stream_hook_zip)) {
+        log_task_fail("prepare_stream_save", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (v3::low_mem_gfx::active()) {
+        v3::particle::prepare(image);
+        v3::state_adjacency::prepare(image);
+        v3::border_scratch::prepare(image);
+    }
     const MH_STATUS enable_st = MH_EnableHook(MH_ALL_HOOKS);
     if (enable_st != MH_OK) {
         const DWORD error = GetLastError();
@@ -403,6 +528,10 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         log_task_fail("mh_enable_failed", mode, static_cast<int>(enable_st), error, rollback, retry);
         return FALSE;
     }
+    v3::particle::activate();
+    // Install separately so an incompatible infrastructure hook cannot disable the core batch.
+    if (!v3::infra_sync_fix::install(image, true))
+        log_task_fail("infra_sync_fix_skipped", mode);
     active_extensions.store(extensions, std::memory_order_release);
     v3::migration::activate_lookup();
     if (mode & feature::pool) pool_active.store(true, std::memory_order_release);
@@ -507,7 +636,25 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
     n += v3::cnpm_fast::pool_summary(buf + n, cap - n);
     n += v3::employment_runtime::summary(buf + n, cap - n);
     n += v3::state_trades_fast::review_summary(buf + n, cap - n);
+    n += v3::state_trades_fast::p1_summary(buf + n, cap - n);
+    n += v3::invest_priority_fast::summary(buf + n, cap - n);
+    n += v3::invest_eval_fast::summary(buf + n, cap - n);
     n += v3::schedule_trace::format(buf + n, cap - n);
+    unsigned long long indices[5]{}, filter[4]{};
+    v3::pop_set_fast::index_stats(indices);
+    v3::cnpm_fast::filter_stats(filter);
+    wrote = std::snprintf(buf + n, cap - n,
+        "[diag_migration] parallel_sorts=%llu skipped_rows=%llu\n"
+        "[diag_pop_index] rows=%llu slot_bytes=%llu builds=%llu edits=%llu alloc_fallbacks=%llu\n"
+        "[diag_cnpm_filter] calls=%llu borrowed_rows=%llu copied_rows=%llu alloc_fallbacks=%llu\n",
+        v3::migration_commit::sort_batches(), v3::migration_commit::skipped_rows(),
+        indices[0], indices[1], indices[2], indices[3], indices[4],
+        filter[0], filter[1], filter[2], filter[3]);
+    if (wrote < 0 || static_cast<size_t>(wrote) >= cap - n) {
+        buf[n] = '\0';
+        return n;
+    }
+    n += static_cast<size_t>(wrote);
     if (v3::feature::combined_schedule()) {
         unsigned long long search[3]{}, sparse[4]{}, incremental[5]{}, groups[4]{};
         search_stats(search);
@@ -547,6 +694,152 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
             buf[n] = '\0';
         }
         n += v3::updateai_commit_probe::format_summary(buf + n, cap - n);
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::oos_checksum_fast::summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::infra_sync_fix::summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::seed_trace::dump_recent(buf + n, cap - n, 32, true);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::multicore_boost::format_summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::low_mem_gfx::format_summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        unsigned long long ss[6]{};
+        v3::stream_save::stats(ss);
+        const int ss_w = std::snprintf(
+            buf + n, cap - n,
+            "[stream_save] saves_streamed=%llu fallbacks=%llu segs_freed=%llu "
+            "bytes_streamed=%llu peak_bytes_saved=%llu seek_fails=%llu\n",
+            ss[0], ss[1], ss[2], ss[3], ss[4], ss[5]);
+        if (ss_w <= 0 || static_cast<std::size_t>(ss_w) >= cap - n) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += static_cast<std::size_t>(ss_w);
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::shader_reflect_mini::format_summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::font_map_ro::format_summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::load_crash_guard::format_summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::building_eval_fast::summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
     }
 #endif
     return n;

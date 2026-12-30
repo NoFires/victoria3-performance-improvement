@@ -1,0 +1,15 @@
+v0.5.3
+支持单机与多人联机。工坊订阅仅提供说明，补丁需手动安装。
+下载最新补丁 https://github.com/NoFires/victoria3-performance-improvement/releases/latest
+标准包内置链式转发。若已有 version.dll，请先查看安装指南，保留原文件。
+
+- 新增着色器反射精简（单机/联机），释放大量闲置常量缓冲与变量元数据（5,039 着色器仅占 6.31 MiB）。
+- 低内存模式下（非 -debug_mode）以内核拒写只读映射 52 个字体文件（180.0 MiB），冲突或归档自动回退原生加载。
+- 不可变 DX11 纹理去重改用标量 SHA-256 与紧凑索引表，消除 64 MiB 载入暂存池并覆盖成对重复纹理。
+- 新增读档期空指针守卫与建筑估价去冗余原子锁（988,696 次影子校验 0 失配），并包含 6 项健壮性修复。
+- 常规与低内存模式统一回收延迟为 (10, 100)，消除低内存 (10, 0) 段边界引发的 4.14× 软缺页震荡。
+- 32 GiB 台式机低内存实测（VC 1878 60 天 + 压缩存档，相对 v0.5.2）：Private Bytes -468.4 MiB、峰值提交 -484.2 MiB、WS -542.4 MiB、GPU 提交 -46.7 MiB。常规 32 GiB 模式同样降低 Private 124.8 MiB 与 WS 316.2 MiB，速度持平。
+- 尚未在 16 GB 物理笔记本上复测本版变更。
+
+Victorian Century (VC)
+https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272

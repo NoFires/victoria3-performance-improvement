@@ -1,5 +1,6 @@
 // Offline unit tests for Play.exe CLI parsing, path resolution, and .launch_armed token logic.
-#include "play_launch.hpp"
+#include "play_env.hpp"
+#include "memory/options.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -165,6 +166,79 @@ int main() {
         assert(!is_smart_app_control_error(225u));
     }
 
-    std::puts("play_test: CLI parsing, paths, FILETIME, .launch_armed token/expiry/skew, post-dowser, SAC OK");
+    // 6. A player launch keeps UI and thread preferences, never simulation overrides.
+    {
+        const wchar_t* removed[] = {L"V3PERF_TEST_TRACE", L"V3PERF_TASK_TEST", L"v3perf_infra_serial",
+                                    L"V3PERF_WAVE3", L"V3PERF_OOS_CHECKSUM_FAST", L"V3PERF_ACTIVE",
+                                    L"V3PERF_PACE_MS_EXTRA"};
+        const wchar_t* kept[] = {L"v3perf_pace_ms", L"V3PERF_PACE_MAX_MS", L"V3PERF_MP_PACE_MS",
+                                 L"V3PERF_GUI_TICKS", L"V3PERF_AUTO_TASKTHREADS", L"V3PERF_LOW_MEM", L"SteamAppId"};
+        for (auto name : removed) assert(SetEnvironmentVariableW(name, L"0"));
+        for (auto name : kept) assert(SetEnvironmentVariableW(name, L"0"));
+        assert(clear_experiment_env() == ERROR_SUCCESS);
+        for (auto name : removed) {
+            assert(!GetEnvironmentVariableW(name, nullptr, 0) && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+        }
+        for (auto name : kept) {
+            wchar_t value[2]{};
+            assert(GetEnvironmentVariableW(name, value, 2) == 1 && value[0] == L'0');
+        }
+    }
+
+    // Unified (10, 100) mimalloc delay policy across standard and low-memory modes,
+    // while preserving explicit environment overrides and integer parsing.
+    {
+        using namespace v3::memory;
+        const auto check = [](const wchar_t* name, const wchar_t* expected) {
+            wchar_t value[16]{};
+            assert(GetEnvironmentVariableW(name, value, 16) == std::wcslen(expected));
+            assert(std::wcscmp(value, expected) == 0);
+        };
+        SetEnvironmentVariableW(L"MIMALLOC_DECOMMIT_DELAY", nullptr);
+        SetEnvironmentVariableW(kSegmentDelay, nullptr);
+        assert(SetEnvironmentVariableW(L"V3PERF_LOW_MEM", L"1"));
+        assert(prepare_environment());
+        check(L"MIMALLOC_DECOMMIT_DELAY", L"10");
+        check(kSegmentDelay, L"100");
+        assert(expected_segment_delay() == 100);
+        assert(SetEnvironmentVariableW(kSegmentDelay, L"0"));
+        assert(prepare_environment());
+        check(kSegmentDelay, L"0");
+        assert(expected_segment_delay() == 0);
+        assert(SetEnvironmentVariableW(kSegmentDelay, L"25"));
+        assert(prepare_environment());
+        check(kSegmentDelay, L"25");
+        assert(expected_segment_delay() == 25);
+        assert(SetEnvironmentVariableW(kSegmentDelay, nullptr));
+        assert(SetEnvironmentVariableW(L"V3PERF_LOW_MEM", L"0"));
+        assert(prepare_environment());
+        check(kSegmentDelay, L"100");
+        assert(expected_segment_delay() == 100);
+        assert(SetEnvironmentVariableW(kSegmentDelay, L"37"));
+        assert(prepare_environment());
+        check(kSegmentDelay, L"37");
+        assert(expected_segment_delay() == 37);
+        assert(SetEnvironmentVariableW(kSegmentDelay, L"-1"));
+        assert(expected_segment_delay() == -1);
+        assert(SetEnvironmentVariableW(kSegmentDelay, L"2147483647"));
+        assert(expected_segment_delay() == INT_MAX);
+        assert(SetEnvironmentVariableW(kSegmentDelay, L"-2147483648"));
+        assert(expected_segment_delay() == INT_MIN);
+        assert(SetEnvironmentVariableW(kSegmentDelay, L"2147483648"));
+        assert(expected_segment_delay() == 100);
+        assert(SetEnvironmentVariableW(kSegmentDelay, L"abc"));
+        assert(expected_segment_delay() == 100);
+        assert(SetEnvironmentVariableW(kSegmentDelay, L""));
+        assert(expected_segment_delay() == 100);
+        assert(SetEnvironmentVariableW(L"V3PERF_LOW_MEM", L"1"));
+        assert(SetEnvironmentVariableW(L"MIMALLOC_DECOMMIT_DELAY", L"0"));
+        assert(SetEnvironmentVariableW(kSegmentDelay, nullptr));
+        assert(prepare_environment());
+        check(L"MIMALLOC_DECOMMIT_DELAY", L"0");
+        check(kSegmentDelay, L"100");
+        assert(expected_segment_delay() == 100);
+    }
+
+    std::puts("play_test: CLI parsing, paths, FILETIME, .launch_armed token/expiry/skew, post-dowser, SAC, env OK");
     return 0;
 }

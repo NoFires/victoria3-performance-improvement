@@ -85,7 +85,7 @@ struct MapFrameGuard {
 };
 
 UiLogic map_owner() noexcept {
-    return __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0 ? live_logic(image) : UiLogic{};
+    return __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) <= 2 ? live_logic(image) : UiLogic{};
 }
 
 bool live_frame() noexcept {

@@ -1,6 +1,7 @@
 #include "build_id.hpp"
 #include "diag_log.hpp"
 #include "runtime_diag.hpp"
+#include "memory/options.hpp"
 #include "scheduling/features.hpp"
 #include <atomic>
 #include <cerrno>
@@ -9,7 +10,7 @@
 #include <cwchar>
 #include <string>
 #ifdef V3_PROFILE
-extern "C" __declspec(dllimport) void WINAPI V3FlushProfile(const wchar_t*);
+extern "C" __declspec(dllimport) void WINAPI V3FlushDiagnostics(const wchar_t*, uint64_t);
 #endif
 #ifdef V3_SCOPE_CHAINS
 extern "C" __declspec(dllimport) void WINAPI V3FlushScopeType(const wchar_t*);
@@ -42,6 +43,14 @@ uint64_t snapshot_fingerprint(const unsigned long long task[19],
     for (int i = 24; i <= 42; ++i) mix_u64(extra[i]);
     return h;
 }
+void signal_tasks_ready_event() noexcept {
+    wchar_t name[64]{};
+    if (!v3::low_mem_gfx::format_tasks_ready_event_name(GetCurrentProcessId(), name, 64)) return;
+    if (HANDLE h = OpenEventW(EVENT_MODIFY_STATE, FALSE, name)) {
+        SetEvent(h);
+        CloseHandle(h);
+    }
+}
 } // namespace
 
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
@@ -70,6 +79,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
         details += v3::diag::read_launcher_settings_fields(exe_dir);
         details += format_build_check(check);
         v3::diag::append_error_log(log_dir, "v3run", check.reason, check.win32_error, details);
+        signal_tasks_ready_event();
         return;
     }
     wchar_t trace[32768]{};
@@ -80,12 +90,14 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
     const DWORD length = record ? GetEnvironmentVariableW(L"V3PERF_TASK_TEST", test, sizeof(test) / sizeof(*test)) : 0;
     if (length >= sizeof(test) / sizeof(*test)) {
         v3::diag::append_error_log(log_dir, "v3run", "task_test_env_too_long", 0, {});
+        signal_tasks_ready_event();
         return;
     }
     if (length) {
         if (std::wcsspn(test, L"0123456789") != length) {
             v3::diag::append_error_log(log_dir, "v3run", "task_test_env_non_numeric", 0,
                                        "V3PERF_TASK_TEST=" + v3::diag::wide_to_utf8(test) + "\n");
+            signal_tasks_ready_event();
             return;
         }
         wchar_t* end;
@@ -94,6 +106,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
         if (errno || *end || !v3::feature::valid(mode)) {
             v3::diag::append_error_log(log_dir, "v3run", "task_test_mode_invalid", 0,
                                        "V3PERF_TASK_TEST=" + v3::diag::wide_to_utf8(test) + "\n");
+            signal_tasks_ready_event();
             return;
         }
     }
@@ -103,23 +116,23 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
         std::snprintf(buf, sizeof(buf), "mode=%llu\nrecord=%d\n",
                       static_cast<unsigned long long>(mode), record ? 1 : 0);
         v3::diag::append_error_log(log_dir, "v3run", "v3start_tasks_failed", GetLastError(), buf);
+        signal_tasks_ready_event();
         return;
     }
+    signal_tasks_ready_event();
     if (mode != v3::feature::memory_only) v3::diag::runtime::mark_tasks_ready();
     bool run_scheduler = !length;
     if (record && length && (mode & v3::feature::mp_resync_guard)) {
         wchar_t opt[2]{};
         run_scheduler = GetEnvironmentVariableW(L"V3PERF_TEST_SCHEDULER", opt, 2) == 1 && opt[0] == L'1';
     }
-#ifdef V3_PROFILE
-    const auto profile = std::wstring(trace) + L".timings";
-#endif
 #ifdef V3_SCOPE_CHAINS
     const auto scope_path = std::wstring(trace) + L".timings.scope_type";
 #endif
     bool logged_session = false;
     bool logged_mem_warn = false;
     bool logged_zero_cores = false;
+    const int segment_delay = v3::memory::expected_segment_delay();
     bool logged_astar_fb = false;
     unsigned zero_core_streak = 0;
     unsigned sample_tick = 0;
@@ -134,7 +147,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
             v3::diag::runtime::log_session_active(
                 static_cast<void*>(GetModuleHandleW(nullptr)), active,
                 init_ready != FALSE, init_vals, exe_dir);
-            if (!init_ready || init_vals[0] != 0 || init_vals[1] != 10 || init_vals[2] != 100) {
+            if (!init_ready || init_vals[0] != 0 || init_vals[1] != 10 || init_vals[2] != segment_delay) {
                 char wbuf[128]{};
                 std::snprintf(wbuf, sizeof(wbuf), "mem_ready=%d\nmimalloc_opts=%d,%d,%d\n",
                               init_ready ? 1 : 0, init_vals[0], init_vals[1], init_vals[2]);
@@ -170,7 +183,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
             if (!logged_mem_warn && sample_tick == 11u) {
                 int chk[3]{};
                 const BOOL ok = V3MemorySnapshot(chk);
-                if (!ok || chk[0] != 0 || chk[1] != 10 || chk[2] != 100) {
+                if (!ok || chk[0] != 0 || chk[1] != 10 || chk[2] != segment_delay) {
                     char wbuf[128]{};
                     std::snprintf(wbuf, sizeof(wbuf), "mem_ready=%d\nmimalloc_opts=%d,%d,%d\n",
                                   ok ? 1 : 0, chk[0], chk[1], chk[2]);
@@ -216,8 +229,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
 #ifdef V3_PROFILE
             if ((mode & v3::feature::mp_resync_guard) && sample_tick % 60u == 0u)
                 v3::diag::runtime::log_diag_snapshot("mp_snapshot", FALSE);
-            if (mode & (v3::feature::timing | v3::feature::opt_probe | v3::feature::wall_profile))
-                V3FlushProfile(profile.c_str());
+            V3FlushDiagnostics(trace, mode);
 #endif
             int values[3]{};
             const BOOL ready = V3MemorySnapshot(values);

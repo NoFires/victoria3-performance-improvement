@@ -21,6 +21,27 @@ class ScopeLaunch(unittest.TestCase):
             with self.subTest(profile=profile, mode=mode), self.assertRaisesRegex(ValueError, '--scope-test'):
                 benchmark.replay(profile, save=save, scope_test=mode)
 
+    def test_require_scope_build_before_preparing_inputs(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        folder = root / 'V3Performance'
+        folder.mkdir()
+        entry = b'V3FlushScopeType\0'
+        profile = entry + b'V3FlushDiagnostics\0valuation,3,'
+        with (patch('benchmark.resolve_exe', return_value=root / 'victoria3.exe'),
+              patch('benchmark.check_game'), patch('benchmark.verify_install', return_value={'files': True}),
+              patch('benchmark.prepare_custom', side_effect=RuntimeError('reached inputs')) as prepare):
+            for core, queue in [(b'normal', b'normal'), (entry, b'normal'), (b'normal', entry),
+                                (profile, profile), (entry, b'V3FlushScopeTypeExtra\0')]:
+                (folder / 'V3Performance.dll').write_bytes(core)
+                (folder / 'V3TaskQueue.dll').write_bytes(queue)
+                with self.subTest(core=core, queue=queue), self.assertRaisesRegex(ValueError, 'ScopeChains'):
+                    benchmark.replay('tuned', save=root / 'test.v3', scope_test='check')
+            prepare.assert_not_called()
+            (folder / 'V3TaskQueue.dll').write_bytes(entry)
+            with self.assertRaisesRegex(RuntimeError, 'reached inputs'):
+                benchmark.replay('tuned', save=root / 'test.v3', scope_test='fast')
+            prepare.assert_called_once()
+
     @patch('v3.check_game')
     @patch('v3.psutil.Popen')
     def test_explicit_child_environment(self, start, _):
@@ -39,7 +60,7 @@ class ScopeLaunch(unittest.TestCase):
             self.assertEqual(child['V3PERF_SCOPE_TEST'], 'check')
             self.assertEqual(child['V3PERF_SCOPE_WINDOW'], '61412688,61415568')
             self.assertEqual(os.environ['V3PERF_SCOPE_TEST'], 'fast')
-            for change in (dict(tuned=False), dict(test_args=[]), dict(trace=None),
+            for change in (dict(tuned=False), dict(test_args=[]), dict(trace=None), dict(week_window=span),
                            dict(scope_test=None), dict(scope_window=None), dict(scope_window=(begin, end - 6))):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     v3.launch(v3.EXE, **(dict(args, scope_test='fast', scope_window=span) | change))
@@ -109,6 +130,24 @@ class ScopeEvidence(unittest.TestCase):
                        dict(groups='0,0,1', applied=0), dict(groups='0,0,1', calls=1)):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.write('fast', **change)
+
+    def test_no_mixed_weekly_or_unverified_timing_evidence(self):
+        self.write('fast', '0,0,1')
+        with self.assertRaisesRegex(ValueError, 'mutually exclusive'):
+            compare.inspect_run(self.run, self.meta, weekly=True)
+        with self.assertRaisesRegex(ValueError, 'Unexpected scope evidence'):
+            compare.inspect_run(self.run, self.meta | dict(scope_test=None))
+        for name in ('engine.csv.timings', 'engine.csv.timings.scope_type.tmp',
+                     'engine.csv.timings.dispatch', 'engine.csv.weekly', 'engine.csv.weekly.valuation',
+                     'week-clock.txt', 'weekly.json'):
+            path = self.run / name
+            path.touch()
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                compare.inspect_run(self.run, self.meta)
+            path.unlink()
+        for name in ('week_timing', 'investment_timing', 'task_timing', 'week_files', 'wave3'):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'diagnostic only'):
+                compare.inspect_run(self.run, self.meta | {name: False})
 
     def test_counters_and_window(self):
         for change in (dict(start_hour=60462265), dict(entry_start=60462264), dict(entry_stop=60465144),

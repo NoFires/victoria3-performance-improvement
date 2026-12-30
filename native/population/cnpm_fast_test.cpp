@@ -1,6 +1,7 @@
 // Offline unit & concurrency test for cnpm_fast.hpp (no game process or DLL loaded).
 #include "cnpm_fast.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -115,14 +116,15 @@ int main() {
         for (auto& fp : fps) ptrs.push_back(&fp);
 
         int cult_lookups = 0;
-        std::vector<void*> out;
+        FilterScratch filtered;
+        auto& out = filtered.copied;
         // Both p_cult and p_rel false -> empty, zero lookups.
         filter_pops_by_flag(
             ptrs.data(), ptrs.size(), false, false, &rel_a,
             [](void* p) { return static_cast<const FakePop*>(p)->cid; },
             [&](std::int32_t cid) { ++cult_lookups; return cid == 10; },
             [](void* p) { return static_cast<const FakePop*>(p)->rel; },
-            out);
+            filtered, false);
         assert(out.empty() && cult_lookups == 0);
 
         // p_cult=true (matches cid==10), p_rel=true (matches &rel_a):
@@ -132,7 +134,7 @@ int main() {
             [](void* p) { return static_cast<const FakePop*>(p)->cid; },
             [&](std::int32_t cid) { ++cult_lookups; return cid == 10; },
             [](void* p) { return static_cast<const FakePop*>(p)->rel; },
-            out);
+            filtered, false);
         assert(cult_lookups == 3);
         assert(out.size() == 5);
         assert(out[0] == ptrs[0] && out[1] == ptrs[1] && out[2] == ptrs[2] &&
@@ -145,9 +147,58 @@ int main() {
             [](void* p) { return static_cast<const FakePop*>(p)->cid; },
             [&](std::int32_t) { ++cult_lookups; return true; },
             [](void* p) { return static_cast<const FakePop*>(p)->rel; },
-            out);
+            filtered, false);
         assert(cult_lookups == 0 && out.size() == 3);
         assert(out[0] == ptrs[0] && out[1] == ptrs[3] && out[2] == ptrs[5]);
+
+        FilterScratch scratch;
+        auto contiguous = filter_pops_by_flag(
+            ptrs.data(), ptrs.size(), true, false, nullptr,
+            [](void* p) { return static_cast<const FakePop*>(p)->cid; },
+            [&](std::int32_t cid) { ++cult_lookups; return cid == 20; },
+            [](void* p) { return static_cast<const FakePop*>(p)->rel; },
+            scratch, true);
+        assert(cult_lookups == 3 && !scratch.indices.capacity() && !scratch.copied.capacity());
+        assert(contiguous.pops == ptrs.data() + 3 && contiguous.count == 2 && !contiguous.indices);
+
+        // Every possible run pattern, including empty, leading gaps and fragmented tails.
+        for (unsigned mask = 0; mask < 1u << ptrs.size(); ++mask) {
+            std::vector<void*> expected;
+            std::size_t first = 0, prefix = 0;
+            for (size_t i = 0; i < ptrs.size(); ++i) {
+                if (!(mask & (1u << i))) continue;
+                if (expected.empty()) first = i;
+                if (i == first + prefix) ++prefix;
+                expected.push_back(ptrs[i]);
+            }
+            for (bool borrow : {false, true}) {
+                size_t i = 0;
+                auto result = filter_pops_by_flag(
+                    ptrs.data(), ptrs.size(), false, true, &rel_a,
+                    [](void*) { return 0; }, [](std::int32_t) { return false; },
+                    [&](void*) { return mask & (1u << i++) ? &rel_a : &rel_b; },
+                    scratch, borrow);
+                assert(i == ptrs.size() && result.count == expected.size());
+                assert(scratch.indices.size() == (borrow ? expected.size() - prefix : 0));
+                assert(scratch.copied.size() == (borrow ? 0 : expected.size()));
+                for (std::size_t split = 0; split <= result.count; ++split) {
+                    std::size_t j = 0;
+                    auto verify = [&](void* p) { assert(j < expected.size() && p == expected[j++]); };
+                    result.each(0, split, verify);
+                    result.each(split, result.count, verify);
+                    assert(j == expected.size());
+                }
+            }
+        }
+        // Repeated pointers beyond 16-bit range must be visited in source order.
+        std::vector<void*> sparse(131072, &fps[3]);
+        sparse[2] = sparse[70000] = sparse.back() = &fps[0];
+        auto result = filter_pops_by_flag(sparse.data(), sparse.size(), true, false, nullptr,
+            [](void* p) { return static_cast<const FakePop*>(p)->cid; },
+            [](int id) { return id == 10; }, [](void*) { return nullptr; }, scratch, true);
+        assert(result.count == 3 && result.prefix == 1 && result.pops == sparse.data() + 2);
+        assert(scratch.indices[0] == 69998 && scratch.indices[1] == 131069);
+        result.each(0, result.count, [&](void* p) { assert(p == &fps[0]); });
     }
 
     // 5. TlsBindGuard exact bind/restore & TLS[0x86b0] upper-bit preservation.

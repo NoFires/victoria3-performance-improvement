@@ -1,12 +1,10 @@
-#include <windows.h>
+#include "options.hpp"
 #include <cstring>
 
 // The helper calls this in its own process before creating the game. A DLL
 // initialized after engine startup cannot reliably change allocator defaults.
 extern "C" __declspec(dllexport) BOOL WINAPI V3PrepareMemory() {
-    return SetEnvironmentVariableW(L"MIMALLOC_EAGER_COMMIT", L"0") &&
-           SetEnvironmentVariableW(L"MIMALLOC_DECOMMIT_DELAY", L"10") &&
-           SetEnvironmentVariableW(L"MIMALLOC_SEGMENT_DECOMMIT_DELAY", L"100");
+    return v3::memory::prepare_environment();
 }
 
 // Read back only after the host has verified the executable. No allocator writes.

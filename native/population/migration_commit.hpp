@@ -6,9 +6,11 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <vector>
 #ifdef V3_PROFILE
 #include <iterator>
+#include <windows.h>
 #include "../scheduling/features.hpp"
 #endif
 
@@ -17,6 +19,8 @@ namespace v3::migration_commit {
 #ifdef V3_PROFILE
 inline std::atomic<unsigned long long> sorted_skips{};
 inline std::atomic<unsigned long long> order_reuses{};
+inline std::atomic<unsigned long long> parallel_sorts{};
+inline std::atomic<unsigned long long> rows_skipped{};
 #endif
 
 // Victoria 3 1.15.3 RVAs and layout constants (base 0x140000000).
@@ -192,23 +196,73 @@ struct EmigPop {
     const unsigned char* pop;
     std::int64_t avail;
     std::uint32_t culture_id;
-    std::uint32_t pop_id;
-    std::int8_t mig_state; // 0 = unchecked, 1 = allowed, -1 = blocked (0xe805a0 < 0)
+    // The ID is only a sort key. After the sort joins, each row caches its eligibility.
+    union {
+        std::uint32_t pop_id;
+        std::int32_t mig_state; // 0 = unchecked, 1 = allowed, -1 = blocked (0xe805a0 < 0)
+    };
 };
+static_assert(sizeof(EmigPop) == 24);
+
+// Exact 0x14ecdd7..0x14ecdee order. Compare copied values only, never the game objects.
+inline constexpr auto emigrant_less = [](const EmigPop& a, const EmigPop& b) noexcept {
+    if (a.culture_id != b.culture_id) return a.culture_id < b.culture_id;
+    if (a.avail != b.avail) return a.avail < b.avail;
+    return a.pop_id < b.pop_id;
+};
+
+#ifdef V3_PROFILE
+constexpr std::size_t parallel_sort_min = 2048;
+inline std::atomic_flag sorting{};
+
+inline bool try_parallel_sort(std::vector<EmigPop>& rows) {
+    // Markets can already run concurrently. Admit at most one extra worker.
+    if (rows.size() < parallel_sort_min || sorting.test_and_set(std::memory_order_acquire)) return false;
+    struct Release { ~Release() { sorting.clear(std::memory_order_release); } } release;
+    struct Half {
+        EmigPop* first;
+        EmigPop* last;
+        bool failed = false;
+        void sort() noexcept {
+            try { std::stable_sort(first, last, emigrant_less); }
+            catch (const std::bad_alloc&) { failed = true; }
+        }
+    };
+    auto* first = rows.data();
+    auto* mid = first + rows.size() / 2;
+    auto* last = first + rows.size();
+    Half left{first, mid}, right{mid, last};
+    auto work = CreateThreadpoolWork([](PTP_CALLBACK_INSTANCE, void* arg, PTP_WORK) {
+        static_cast<Half*>(arg)->sort();
+    }, &right, nullptr);
+    if (!work) return false;
+    SubmitThreadpoolWork(work);
+    left.sort();
+    WaitForThreadpoolWorkCallbacks(work, FALSE);
+    CloseThreadpoolWork(work);
+    // Let the caller restore the original PRNG before retrying the native path.
+    if (left.failed || right.failed) throw std::bad_alloc{};
+    if (emigrant_less(*mid, mid[-1])) std::inplace_merge(first, mid, last, emigrant_less);
+    parallel_sorts.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+#endif
 
 struct CultureRange {
     std::uint32_t begin = 0;
     std::uint32_t end = 0;
+#ifdef V3_PROFILE
+    std::uint32_t first = begin;
+#endif
 };
 
 struct SortedDst {
     const unsigned char* dst;
-    std::int64_t score;
+    std::int64_t score_or_share;
     std::uint32_t dst_id;
-#ifdef V3_PROFILE
-    std::uint32_t input_index = 0;
-#endif
+    std::uint32_t input_index;
 };
+static_assert(sizeof(SortedDst) == 24);
 
 #ifdef V3_PROFILE
 struct DstOrder {
@@ -466,13 +520,13 @@ inline bool validate_accept_map_full(const unsigned char* accept_map,
 template<typename Key, typename Val, std::size_t InitialCap = 256>
 struct GenFlatMap {
     struct Entry {
-        std::uint32_t gen = 0;
         Key key{};
+        std::uint32_t gen = 0;
         Val val{};
     };
 
     std::vector<Entry> table;
-    std::uint32_t gen = 0;
+    std::uint32_t gen = 1;
     std::size_t size = 0;
 
     static std::size_t mix_key(std::uint32_t k) noexcept {
@@ -488,8 +542,7 @@ struct GenFlatMap {
         return static_cast<std::size_t>(x);
     }
 
-    void reset() {
-        if (table.empty()) table.resize(InitialCap);
+    void reset() noexcept {
         ++gen;
         if (gen == 0) {
             for (auto& e : table) e.gen = 0;
@@ -499,16 +552,15 @@ struct GenFlatMap {
     }
 
     void rehash(std::size_t new_cap) {
-        std::vector<Entry> old;
-        old.swap(table);
-        table.resize(new_cap);
+        std::vector<Entry> next(new_cap);
         const std::size_t mask = new_cap - 1;
-        for (const auto& e : old) {
+        for (const auto& e : table) {
             if (e.gen != gen) continue;
             std::size_t i = mix_key(e.key) & mask;
-            while (table[i].gen == gen) i = (i + 1) & mask;
-            table[i] = e;
+            while (next[i].gen == gen) i = (i + 1) & mask;
+            next[i] = e;
         }
+        table.swap(next);
     }
 
     Val* find(Key k) noexcept {
@@ -526,6 +578,10 @@ struct GenFlatMap {
     Val& get_or_insert(Key k, bool& inserted) {
         if (table.empty()) table.resize(InitialCap);
         if ((size + 1) * 10 > table.size() * 7) {
+            if (auto* existing = find(k)) {
+                inserted = false;
+                return *existing;
+            }
             rehash(table.size() * 2);
         }
         const std::size_t mask = table.size() - 1;
@@ -566,17 +622,15 @@ struct MarketCache {
     // Reusable per-state scratch buffers (zero steady-state heap churn).
     std::vector<EmigPop> emig_pops;
     GenFlatMap<std::uint32_t, CultureRange, 256> culture_ranges;
-    GenFlatMap<std::uint32_t, std::uint8_t, 256> target_culture_set;
     std::vector<CultureTarget> culture_targets;
     std::vector<SortedDst> sorted_dsts;
 #ifdef V3_PROFILE
     DstOrder dst_orders[8]{};
 #endif
-    std::vector<DstShare> dst_shares_scratch;
     std::vector<MigRec32> sort_scratch;
 
-    void begin_market() {
-        active = true;
+    void begin_market() noexcept {
+        active = false;
         validated_accept_map = nullptr;
         accept_hdr = {};
         country_min_accept.reset();
@@ -589,6 +643,7 @@ struct MarketCache {
         state_90_cache.reset();
         homeland_cache.reset();
         pop_block_cache.reset();
+        active = true;
     }
 
     void end_market() noexcept {
@@ -610,6 +665,7 @@ struct CommitGlobals {
 };
 
 struct CommitEnv {
+    bool single_player = false;
     const void* cultures_tbl = nullptr;
     const void* null_culture = nullptr;
     const void* countries_tbl = nullptr;
@@ -646,12 +702,14 @@ struct CommitEnv {
     void* user = nullptr;
 };
 
-inline void* alloc_via_vtable(const CommitEnv& env, void* alloc_obj, std::size_t bytes) {
+inline void* alloc_via_vtable(const CommitEnv& env, void* alloc_obj, std::size_t bytes) try {
     if (env.native_alloc) return env.native_alloc(alloc_obj, bytes, 8, env.user);
     if (!alloc_obj) return nullptr;
     auto* vtbl = load_u<const AllocVtable*>(alloc_obj);
     if (!vtbl || !vtbl->alloc) return nullptr;
     return vtbl->alloc(alloc_obj, bytes, 8);
+} catch (const std::bad_alloc&) {
+    return nullptr;
 }
 
 inline void free_via_vtable(const CommitEnv& env, void* alloc_obj, void* ptr) {
@@ -704,7 +762,13 @@ inline std::int64_t compute_pair_share_math(std::int64_t src_attr, std::int64_t 
 
 inline bool ensure_accept_map_validated(MarketCache& mc, const unsigned char* accept_map,
                                         std::uintptr_t expected_alloc) noexcept {
-    if (mc.validated_accept_map == accept_map) return true;
+    if (accept_map && mc.validated_accept_map == accept_map &&
+        mc.accept_hdr.allocator == expected_alloc &&
+        std::memcmp(&mc.accept_hdr, accept_map + 8, sizeof(MapHeader)) == 0) return true;
+    // Both caches depend on the backing table. Only reset populated maps here (no allocation).
+    mc.validated_accept_map = nullptr;
+    if (mc.country_inner_map.size) mc.country_inner_map.reset();
+    if (mc.discrim_cache.size) mc.discrim_cache.reset();
     MapHeader hdr{};
     if (!validate_accept_map_full(accept_map, expected_alloc, hdr)) return false;
     mc.validated_accept_map = accept_map;
@@ -769,16 +833,15 @@ inline bool cached_has_homeland(const CommitEnv& env, MarketCache& mc,
     return ok;
 }
 
-// Fast exact implementation of 0x14ef070 writing into a caller-supplied vector<DstShare>.
-// Returns false ONLY on upfront validation failure.
+// 0x14ef070: each surviving destination reuses its score slot for the final share.
+// Failure leaves native output untouched. A partial cache entry invalidates this market.
 inline bool compute_ef070_into_vec(const CommitEnv& env, MarketCache& mc,
                                    const unsigned char* culture,
                                    const unsigned char* src_state,
                                    std::int64_t rem_emig,
                                    const unsigned char* dst_vec_ptr,
                                    const unsigned char* accept_map,
-                                   std::int64_t& total_out,
-                                   std::vector<DstShare>& shares_out) {
+                                   std::int64_t& total_out) try {
     if (!culture || !src_state || !dst_vec_ptr || !accept_map) return false;
     const auto* dst_data = load_u<const unsigned char* const*>(dst_vec_ptr);
     const auto dst_count = load_u<std::int32_t>(dst_vec_ptr + 12);
@@ -786,16 +849,17 @@ inline bool compute_ef070_into_vec(const CommitEnv& env, MarketCache& mc,
     if (!ensure_accept_map_validated(mc, accept_map, env.expected_alloc)) return false;
 
     total_out = 0;
-    shares_out.clear();
+    mc.sorted_dsts.clear();
     if (dst_count == 0) return true;
 
     const auto culture_id = load_u<std::uint32_t>(culture + off_culture_id);
     const auto src_attr = load_u<std::int64_t>(src_state + off_state_attraction);
 
-    // Exact 0x14ef3c5..0x14ef3d6 stable-sort order: (score > signed, dst_id < unsigned).
+    // The input index preserves the stable order of ties without a temporary sort buffer.
     const auto precedes = [](const SortedDst& a, const SortedDst& b) noexcept {
-        if (a.score != b.score) return a.score > b.score;
-        return a.dst_id < b.dst_id;
+        if (a.score_or_share != b.score_or_share) return a.score_or_share > b.score_or_share;
+        if (a.dst_id != b.dst_id) return a.dst_id < b.dst_id;
+        return a.input_index < b.input_index;
     };
 #ifdef V3_PROFILE
     bool ordered = feature::combined_schedule();
@@ -805,8 +869,6 @@ inline bool compute_ef070_into_vec(const CommitEnv& env, MarketCache& mc,
     std::uint64_t included = 0;
 #endif
     // Precompute sort score ONCE per unique (dst_id, culture_id) across the entire market.
-    mc.sorted_dsts.clear();
-    mc.sorted_dsts.reserve(static_cast<std::size_t>(dst_count));
     for (std::int32_t i = 0; i < dst_count; ++i) {
         const auto* dst = dst_data[i];
         const auto dst_id = load_u<std::uint32_t>(dst + off_state_id);
@@ -820,10 +882,9 @@ inline bool compute_ef070_into_vec(const CommitEnv& env, MarketCache& mc,
         }
         // Preserve score-cache insertions. Stable sorting a subsequence keeps every surviving tie.
         if (dst_attr <= src_attr) continue;
-        SortedDst item{dst, score, dst_id};
+        SortedDst item{dst, score, dst_id, static_cast<std::uint32_t>(i)};
 #ifdef V3_PROFILE
         if (order) {
-            item.input_index = static_cast<std::uint32_t>(i);
             const auto bit = 1ULL << i;
             included |= bit;
             if (reuse && (!(order->included & bit) || order->ids[i] != dst_id || order->scores[i] != score))
@@ -851,7 +912,7 @@ inline bool compute_ef070_into_vec(const CommitEnv& env, MarketCache& mc,
     } else
 #endif
     {
-        std::stable_sort(mc.sorted_dsts.begin(), mc.sorted_dsts.end(), precedes);
+        std::sort(mc.sorted_dsts.begin(), mc.sorted_dsts.end(), precedes);
 #ifdef V3_PROFILE
         if (order) {
             order->included = included;
@@ -861,7 +922,7 @@ inline bool compute_ef070_into_vec(const CommitEnv& env, MarketCache& mc,
             for (const auto& row : mc.sorted_dsts) {
                 const auto i = row.input_index;
                 order->ids[i] = row.dst_id;
-                order->scores[i] = row.score;
+                order->scores[i] = row.score_or_share;
                 order->indices[rank++] = static_cast<std::uint8_t>(i);
             }
         }
@@ -874,7 +935,7 @@ inline bool compute_ef070_into_vec(const CommitEnv& env, MarketCache& mc,
     std::int64_t src_cult_pop = 0;
     std::int64_t total_unscaled = 0;
 
-    for (const auto& sd : mc.sorted_dsts) {
+    for (auto& sd : mc.sorted_dsts) {
         const auto dst_attr = load_u<std::int64_t>(sd.dst + off_state_attraction);
         if (!have_src_meta) {
             src_discrim = cached_is_discriminated(env, mc, src_state, culture_id);
@@ -887,7 +948,7 @@ inline bool compute_ef070_into_vec(const CommitEnv& env, MarketCache& mc,
         const std::int64_t share = compute_pair_share_math(
             src_attr, dst_attr, src_discrim, dst_discrim, src_homeland, dst_homeland,
             src_cult_pop, env.g);
-        shares_out.push_back(DstShare{sd.dst, share});
+        sd.score_or_share = share;
         total_unscaled = wrap_add_i64(total_unscaled, share);
     }
 
@@ -901,13 +962,16 @@ inline bool compute_ef070_into_vec(const CommitEnv& env, MarketCache& mc,
     }
 
     std::int64_t out_sum = 0;
-    for (auto& item : shares_out) {
-        const std::int64_t scaled = floor_div_100000(wrap_mul_i64(scale, item.share));
-        item.share = scaled;
+    for (auto& item : mc.sorted_dsts) {
+        const std::int64_t scaled = floor_div_100000(wrap_mul_i64(scale, item.score_or_share));
+        item.score_or_share = scaled;
         out_sum = wrap_add_i64(out_sum, scaled);
     }
     total_out = out_sum;
     return true;
+} catch (const std::bad_alloc&) {
+    mc.end_market();
+    return false;
 }
 
 // Standalone 0x14ef070 fast path writing into native dst_shares vector via its allocator vtable.
@@ -925,42 +989,46 @@ inline bool run_ef070_fast(const CommitEnv& env, MarketCache& mc,
 
     std::int64_t total = 0;
     if (!compute_ef070_into_vec(env, mc, culture, src_state, rem_emig, dst_vec_ptr,
-                                accept_map, total, mc.dst_shares_scratch)) {
+                                accept_map, total)) {
         return false;
     }
 
-    const std::size_t n = mc.dst_shares_scratch.size();
+    const std::size_t n = mc.sorted_dsts.size();
     if (n > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) return false;
     const auto n32 = static_cast<std::int32_t>(n);
 
+    void* data = dst_vec->data;
+    if (n32 > dst_vec->cap) data = alloc_via_vtable(env, dst_vec->alloc, n * sizeof(DstShare));
+    if (n && !data) return false;
+    auto* out = static_cast<unsigned char*>(data);
+    for (const auto& row : mc.sorted_dsts) {
+        const DstShare share{row.dst, row.score_or_share};
+        std::memcpy(out, &share, sizeof(share));
+        out += sizeof(share);
+    }
     if (n32 > dst_vec->cap) {
-        const std::size_t bytes = n * sizeof(DstShare);
-        void* new_buf = alloc_via_vtable(env, dst_vec->alloc, bytes);
-        if (!new_buf) return false;
-        std::memcpy(new_buf, mc.dst_shares_scratch.data(), bytes);
         dst_vec->count = 0;
         if (dst_vec->data) free_via_vtable(env, dst_vec->alloc, dst_vec->data);
-        dst_vec->data = new_buf;
+        dst_vec->data = data;
         dst_vec->cap = n32;
-        dst_vec->count = n32;
-    } else {
-        if (n > 0) {
-            if (!dst_vec->data) return false;
-            std::memcpy(dst_vec->data, mc.dst_shares_scratch.data(), n * sizeof(DstShare));
-        }
-        dst_vec->count = n32;
     }
+    dst_vec->count = n32;
     *total_out_ptr = total;
     return true;
 }
 
+inline std::int32_t grown_capacity(std::int32_t cap, std::int32_t required) noexcept {
+    const auto grown = static_cast<std::int64_t>(static_cast<float>(cap) * 1.5f);
+    if (grown > std::numeric_limits<std::int32_t>::max()) return 0;
+    return std::max(required, static_cast<std::int32_t>(grown));
+}
+
 inline bool append_move_item24(const CommitEnv& env, NativeVec* vec, const MoveItem24& item) {
-    if (!vec) return false;
-    if (vec->count >= vec->cap) {
-        if (!vec->alloc) return false;
-        const std::int32_t grown = static_cast<std::int32_t>(static_cast<float>(vec->cap) * 1.5f);
-        const std::int32_t new_cap = (vec->count + 1 > grown) ? (vec->count + 1) : grown;
-        if (new_cap <= vec->cap) return false;
+    if (!vec || vec->count < 0 || vec->count > vec->cap || (vec->cap && !vec->data)) return false;
+    if (vec->count == vec->cap) {
+        if (!vec->alloc || vec->count == std::numeric_limits<std::int32_t>::max()) return false;
+        const auto new_cap = grown_capacity(vec->cap, vec->count + 1);
+        if (!new_cap) return false;
         const std::size_t new_bytes = static_cast<std::size_t>(new_cap) * sizeof(MoveItem24);
         void* new_buf = alloc_via_vtable(env, vec->alloc, new_bytes);
         if (!new_buf) return false;
@@ -977,14 +1045,108 @@ inline bool append_move_item24(const CommitEnv& env, NativeVec* vec, const MoveI
         vec->count = next_count;
         return true;
     }
-    if (!vec->data) return false;
     static_cast<MoveItem24*>(vec->data)[vec->count] = item;
     ++vec->count;
     return true;
 }
 
+inline void collect_emigrants(const CommitEnv& env, MarketCache& mc, const unsigned char* src_state,
+                              const unsigned char* market, const MapHeader& dst_hdr, std::uint32_t* prng,
+                              const std::uint32_t* cult_list_data, std::int32_t cult_list_count) {
+    // Step 1 (0x14ecfbe..0x14ed26a): Build & stable-sort culture_targets with EXACT 0x14edcf0 PRNG.
+    mc.emig_pops.clear();
+    mc.culture_targets.clear();
+    // Empty ranges mark target cultures until the sorted population fills them.
+    mc.culture_ranges.reset();
+    for (std::int32_t i = 0; i < cult_list_count; ++i) {
+        const auto* link = lookup_id_table(env.a218c0_tbl, cult_list_data[i], env.null_a218c0);
+        const auto st_id = load_u<std::uint32_t>(link + off_a218c0_state_id);
+        const auto cult_id = load_u<std::uint32_t>(link + off_a218c0_culture_id);
+        const auto* st = lookup_id_table(env.states_tbl, st_id, env.null_state);
+        const auto country_id = load_u<std::uint32_t>(st + off_state_owner_id);
+        const std::uint32_t key8[2] = {cult_id, country_id};
+        if (probe_map28(dst_hdr, key8) != nullptr) {
+            const std::int32_t tb = next_prng_tiebreak(prng);
+            mc.culture_targets.push_back(CultureTarget{cult_id, country_id, tb});
+            const auto* culture_ptr = lookup_id_table(env.cultures_tbl, cult_id, env.null_culture);
+            const auto map_key = load_u<std::uint32_t>(culture_ptr + off_culture_id);
+            bool ins = false;
+            mc.culture_ranges.get_or_insert(map_key, ins);
+        }
+    }
+    if (mc.culture_targets.empty()) return;
+
+    // Exact 0x14ed077..0x14ed085 stable-sort: (tiebreak < signed, culture_id < unsigned).
+    std::stable_sort(mc.culture_targets.begin(), mc.culture_targets.end(),
+                     [](const CultureTarget& a, const CultureTarget& b) noexcept {
+                         if (a.tiebreak != b.tiebreak) return a.tiebreak < b.tiebreak;
+                         return a.culture_id < b.culture_id;
+                     });
+
+    // Step 2 (0x14eccfc..0x14ecece + hoisted 0x14ed629..0x14ed6a8):
+    // Build, filter ONCE per pop (only target cultures!), stable-sort emig_pops, and index [begin, end).
+    const auto* groups_vec = env.get_pop_groups(market + off_market_pop_index, src_state, env.user);
+    if (groups_vec) {
+        const auto* groups_data = load_u<const unsigned char*>(groups_vec);
+        const auto groups_count = load_u<std::int32_t>(groups_vec + 12);
+        for (std::int32_t gi = 0; gi < groups_count; ++gi) {
+            const auto* inner = groups_data + static_cast<std::size_t>(gi) * 0x18u;
+            const auto* pops = load_u<const unsigned char* const*>(inner);
+            const auto pop_count = load_u<std::int32_t>(inner + 12);
+            for (std::int32_t pi = 0; pi < pop_count; ++pi) {
+                const auto* pop = pops[pi];
+                const auto pop_cult = load_u<std::uint32_t>(pop + off_pop_culture_id);
+                if (!mc.culture_ranges.find(pop_cult)) continue;
+
+                const auto* pop_type = load_u<const unsigned char*>(pop + off_pop_type);
+                if ((pop_type[off_pop_type_flags] >> 1) & 1u) continue;
+
+                std::int64_t pa = 0, pb = 0;
+                env.get_pop_size_pair(pop, pa, pb, env.user);
+                const std::int64_t avail = wrap_add_i64(pa, pb);
+                if (avail <= 0) continue;
+
+                const auto pop_st_id = load_u<std::uint32_t>(pop + off_pop_state_id);
+                const auto pop_type_idx = load_u<std::uint32_t>(pop_type + off_pop_type_idx);
+                const std::uint64_t blk_key = (static_cast<std::uint64_t>(pop_st_id) << 32) | pop_type_idx;
+                bool blk_ins = false;
+                auto& blocked = mc.pop_block_cache.get_or_insert(blk_key, blk_ins);
+                if (blk_ins) {
+                    const auto* pop_st = lookup_id_table(env.states_tbl, pop_st_id, env.null_state);
+                    const auto mod_key = env.get_pop_type_mod_key(pop_type, env.user);
+                    const auto* mod_obj = load_u<const unsigned char*>(pop_st + off_state_mod_obj);
+                    const std::int64_t v = mod_obj ? env.read_modifier(mod_obj + 0x10, mod_key, env.user) : 0;
+                    blocked = (v > 0) ? 1u : 0u;
+                }
+                if (blocked) continue;
+
+                const auto pop_id = load_u<std::uint32_t>(pop + off_pop_id);
+                mc.emig_pops.push_back(EmigPop{pop, avail, pop_cult, pop_id});
+            }
+        }
+    }
+
+    if (mc.emig_pops.empty()) return;
+
+#ifdef V3_PROFILE
+    if (!env.single_player || !try_parallel_sort(mc.emig_pops))
+#endif
+        std::stable_sort(mc.emig_pops.begin(), mc.emig_pops.end(), emigrant_less);
+
+    const auto count = static_cast<std::uint32_t>(mc.emig_pops.size());
+    for (std::uint32_t i = 0; i < count; ) {
+        const std::uint32_t cid = mc.emig_pops[i].culture_id;
+        std::uint32_t j = i;
+        do {
+            mc.emig_pops[j++].mig_state = 0;
+        } while (j < count && mc.emig_pops[j].culture_id == cid);
+        *mc.culture_ranges.find(cid) = CultureRange{i, j};
+        i = j;
+    }
+}
+
 // Fast exact implementation of 0x14ecae0(src_state, ctx, out_vec).
-// Returns false ONLY on upfront validation failure (zero mutations to PRNG, budgets, or out_vec).
+// On false, the native caller must see the original PRNG, budgets and output.
 inline bool run_ecae0_fast(const CommitEnv& env, MarketCache& mc,
                            const unsigned char* src_state,
                            unsigned char* ctx,
@@ -1012,7 +1174,7 @@ inline bool run_ecae0_fast(const CommitEnv& env, MarketCache& mc,
 
     auto* out_vec = reinterpret_cast<NativeVec*>(out_vec_ptr);
     if (out_vec->count < 0 || out_vec->cap < out_vec->count || !out_vec->alloc ||
-        (out_vec->count > 0 && !out_vec->data)) {
+        (out_vec->cap > 0 && !out_vec->data)) {
         return false;
     }
 
@@ -1033,101 +1195,15 @@ inline bool run_ecae0_fast(const CommitEnv& env, MarketCache& mc,
     if (cult_list_count < 0 || (cult_list_count > 0 && !cult_list_data)) return false;
     if (cult_list_count == 0) return true;
 
-    // Step 1 (0x14ecfbe..0x14ed26a): Build & stable-sort culture_targets with EXACT 0x14edcf0 PRNG.
-    mc.culture_targets.clear();
-    mc.target_culture_set.reset();
-    for (std::int32_t i = 0; i < cult_list_count; ++i) {
-        const auto* link = lookup_id_table(env.a218c0_tbl, cult_list_data[i], env.null_a218c0);
-        const auto st_id = load_u<std::uint32_t>(link + off_a218c0_state_id);
-        const auto cult_id = load_u<std::uint32_t>(link + off_a218c0_culture_id);
-        const auto* st = lookup_id_table(env.states_tbl, st_id, env.null_state);
-        const auto country_id = load_u<std::uint32_t>(st + off_state_owner_id);
-        const std::uint32_t key8[2] = {cult_id, country_id};
-        if (probe_map28(dst_hdr, key8) != nullptr) {
-            const std::int32_t tb = next_prng_tiebreak(prng);
-            mc.culture_targets.push_back(CultureTarget{cult_id, country_id, tb});
-            const auto* culture_ptr = lookup_id_table(env.cultures_tbl, cult_id, env.null_culture);
-            const auto map_key = load_u<std::uint32_t>(culture_ptr + off_culture_id);
-            bool ins = false;
-            mc.target_culture_set.get_or_insert(map_key, ins) = 1u;
-        }
+    const auto initial_prng = prng[0];
+    try {
+        collect_emigrants(env, mc, src_state, market, dst_hdr, prng, cult_list_data, cult_list_count);
+    } catch (const std::bad_alloc&) {
+        prng[0] = initial_prng;
+        mc.end_market();
+        return false;
     }
-    if (mc.culture_targets.empty()) return true;
-
-    // Exact 0x14ed077..0x14ed085 stable-sort: (tiebreak < signed, culture_id < unsigned).
-    std::stable_sort(mc.culture_targets.begin(), mc.culture_targets.end(),
-                     [](const CultureTarget& a, const CultureTarget& b) noexcept {
-                         if (a.tiebreak != b.tiebreak) return a.tiebreak < b.tiebreak;
-                         return a.culture_id < b.culture_id;
-                     });
-
-    // Step 2 (0x14eccfc..0x14ecece + hoisted 0x14ed629..0x14ed6a8):
-    // Build, filter ONCE per pop (only target cultures!), stable-sort emig_pops, and index [begin, end).
-    mc.emig_pops.clear();
-    const auto* groups_vec = env.get_pop_groups(market + off_market_pop_index, src_state, env.user);
-    if (groups_vec) {
-        const auto* groups_data = load_u<const unsigned char*>(groups_vec);
-        const auto groups_count = load_u<std::int32_t>(groups_vec + 12);
-        for (std::int32_t gi = 0; gi < groups_count; ++gi) {
-            const auto* inner = groups_data + static_cast<std::size_t>(gi) * 0x18u;
-            const auto* pops = load_u<const unsigned char* const*>(inner);
-            const auto pop_count = load_u<std::int32_t>(inner + 12);
-            for (std::int32_t pi = 0; pi < pop_count; ++pi) {
-                const auto* pop = pops[pi];
-                const auto pop_cult = load_u<std::uint32_t>(pop + off_pop_culture_id);
-                if (!mc.target_culture_set.find(pop_cult)) continue;
-
-                const auto* pop_type = load_u<const unsigned char*>(pop + off_pop_type);
-                if ((pop_type[off_pop_type_flags] >> 1) & 1u) continue;
-
-                std::int64_t pa = 0, pb = 0;
-                env.get_pop_size_pair(pop, pa, pb, env.user);
-                const std::int64_t avail = wrap_add_i64(pa, pb);
-                if (avail <= 0) continue;
-
-                const auto pop_st_id = load_u<std::uint32_t>(pop + off_pop_state_id);
-                const auto pop_type_idx = load_u<std::uint32_t>(pop_type + off_pop_type_idx);
-                const std::uint64_t blk_key = (static_cast<std::uint64_t>(pop_st_id) << 32) | pop_type_idx;
-                bool blk_ins = false;
-                auto& blocked = mc.pop_block_cache.get_or_insert(blk_key, blk_ins);
-                if (blk_ins) {
-                    const auto* pop_st = lookup_id_table(env.states_tbl, pop_st_id, env.null_state);
-                    const auto mod_key = env.get_pop_type_mod_key(pop_type, env.user);
-                    const auto* mod_obj = load_u<const unsigned char*>(pop_st + off_state_mod_obj);
-                    const std::int64_t v = mod_obj ? env.read_modifier(mod_obj + 0x10, mod_key, env.user) : 0;
-                    blocked = (v > 0) ? 1u : 0u;
-                }
-                if (blocked) continue;
-
-                const auto pop_id = load_u<std::uint32_t>(pop + off_pop_id);
-                mc.emig_pops.push_back(EmigPop{pop, avail, pop_cult, pop_id, 0});
-            }
-        }
-    }
-
     if (mc.emig_pops.empty()) return true;
-
-    // Exact 0x14ecdd7..0x14ecdee stable-sort:
-    // (culture_id < unsigned, avail < signed, pop_id < unsigned).
-    std::stable_sort(mc.emig_pops.begin(), mc.emig_pops.end(),
-                     [](const EmigPop& a, const EmigPop& b) noexcept {
-                         if (a.culture_id != b.culture_id) return a.culture_id < b.culture_id;
-                         if (a.avail != b.avail) return a.avail < b.avail;
-                         return a.pop_id < b.pop_id;
-                     });
-
-    mc.culture_ranges.reset();
-    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(mc.emig_pops.size()); ) {
-        const std::uint32_t cid = mc.emig_pops[i].culture_id;
-        std::uint32_t j = i + 1;
-        while (j < static_cast<std::uint32_t>(mc.emig_pops.size()) &&
-               mc.emig_pops[j].culture_id == cid) {
-            ++j;
-        }
-        bool ins = false;
-        mc.culture_ranges.get_or_insert(cid, ins) = CultureRange{i, j};
-        i = j;
-    }
 
     // Step 3 (0x14eced4..0x14ed962): Native local_map (rbp-0x18), keyed by culture_id [culture+8].
     alignas(8) unsigned char local_map[0x28]{};
@@ -1147,37 +1223,68 @@ inline bool run_ecae0_fast(const CommitEnv& env, MarketCache& mc,
         ~LocalMapGuard() { env.destroy_local_map(map, env.user); }
     } local_map_guard{env, local_map};
 
+    const auto for_each_move = [&](auto visit) {
+        const MapHeader lh = load_u<MapHeader>(local_map + 8);
+        const auto* slots = reinterpret_cast<const unsigned char*>(lh.slots);
+        const auto end = static_cast<std::size_t>(lh.mask) + lh.probe + 1u;
+        for (std::size_t i = 0; i < end; ++i) {
+            const auto* s = slots + i * stride_map28;
+            if (s[4] == 0xff) break;
+            if (s[4] == 0) continue;
+            const auto* items = load_u<const MoveItem24*>(s + 0x10);
+            const auto count = load_u<std::int32_t>(s + 0x1c);
+            for (std::int32_t k = 0; k < count; ++k) visit(items[k]);
+        }
+    };
+    // Each successful append below has exactly one matching pair of budget debits.
+    const auto rollback = [&]() {
+        if (moves_done) for_each_move([&](const MoveItem24& item) {
+            auto* dst = probe_map20(budget_hdr, item.dst_id);
+            dst[0] = wrap_add_i64(dst[0], item.move_amt);
+            src_budget[1] = wrap_add_i64(src_budget[1], item.move_amt);
+        });
+        prng[0] = initial_prng;
+        moves_done = ef070_calls = 0;
+        return false;
+    };
+
     for (const auto& ct : mc.culture_targets) {
         if (src_budget[1] <= 0) break;
         const auto* culture_ptr = lookup_id_table(env.cultures_tbl, ct.culture_id, env.null_culture);
         const auto map_key = load_u<std::uint32_t>(culture_ptr + off_culture_id);
-        const CultureRange* range = mc.culture_ranges.find(map_key);
-        if (!range) continue; // 0 eligible pops -> skip 0x14ef070 & 0x15b1700 (both pure/no-op!)
+        auto* range = mc.culture_ranges.find(map_key);
+        if (!range || !range->end) continue; // No eligible pop at collection time.
 
         const std::uint32_t key8[2] = {ct.culture_id, ct.country_id};
         const auto* dst_slot = probe_map28(dst_hdr, key8);
         if (!dst_slot) continue;
         const auto* dst_vec_ptr = dst_slot + 0x10;
-        if (load_u<std::int32_t>(dst_vec_ptr + 12) <= 0) continue;
+        if (load_u<std::int32_t>(dst_vec_ptr + 12) == 0) continue;
 
         std::int64_t total_shares = 0;
         ++ef070_calls;
         if (!compute_ef070_into_vec(env, mc, culture_ptr, src_state, src_budget[1],
                                     dst_vec_ptr, ctx + off_ctx_accept_map,
-                                    total_shares, mc.dst_shares_scratch)) {
-            continue;
+                                    total_shares)) {
+            return rollback();
         }
-        if (total_shares <= 0 || mc.dst_shares_scratch.empty()) continue;
+        if (total_shares <= 0 || mc.sorted_dsts.empty()) continue;
 
         NativeVec* culture_bucket = nullptr;
 
-        for (const auto& ds : mc.dst_shares_scratch) {
+        for (const auto& ds : mc.sorted_dsts) {
             const auto dst_id = load_u<std::uint32_t>(ds.dst + off_state_id);
             std::int64_t* dst_budget = probe_map20(budget_hdr, dst_id);
             if (!dst_budget) continue;
-            std::int64_t rem_want = (ds.share < dst_budget[0]) ? ds.share : dst_budget[0];
+            std::int64_t rem_want = std::min(ds.score_or_share, dst_budget[0]);
             if (rem_want <= 0) continue;
 
+#ifdef V3_PROFILE
+            if (range->begin != range->first)
+                rows_skipped.fetch_add(range->begin - range->first, std::memory_order_relaxed);
+#endif
+            // Only depleted or permanently blocked rows can leave this state's prefix.
+            // A fractional transfer or threshold break must revisit the same pop next time.
             for (std::uint32_t idx = range->begin; idx < range->end; ++idx) {
                 if (rem_want <= 0) break;
                 auto& pe = mc.emig_pops[idx];
@@ -1185,7 +1292,10 @@ inline bool run_ecae0_fast(const CommitEnv& env, MarketCache& mc,
                 if (pe.mig_state == 0) {
                     pe.mig_state = (env.pop_can_migrate(pe.pop, env.user) >= 0) ? 1 : -1;
                 }
-                if (pe.mig_state < 0) continue;
+                if (pe.mig_state < 0) {
+                    if (env.single_player) range->begin = idx + 1;
+                    continue;
+                }
 
                 // Exact 0x14ed6b2..0x14ed6fb per-j early-break check.
                 if (pe.avail > rem_want) {
@@ -1200,17 +1310,22 @@ inline bool run_ecae0_fast(const CommitEnv& env, MarketCache& mc,
                     // exact 0x15b1700 insertion/rehash/bucket order!).
                     NativeVec empty24{nullptr, 0, 0, reinterpret_cast<void*>(env.expected_alloc)};
                     InsertResult res{};
-                    env.insert_b1700(local_map, &res, fnv1a_4(map_key), &map_key, &empty24, env.user);
-                    if (!res.slot) break;
+                    try {
+                        env.insert_b1700(local_map, &res, fnv1a_4(map_key), &map_key, &empty24, env.user);
+                    } catch (const std::bad_alloc&) {
+                        return rollback();
+                    }
+                    if (!res.slot) return rollback();
                     culture_bucket = reinterpret_cast<NativeVec*>(res.slot + 0x10);
                 }
 
                 if (!append_move_item24(env, culture_bucket,
                                         MoveItem24{pe.pop, move_amt, dst_id, 0u})) {
-                    break;
+                    return rollback();
                 }
                 rem_want = wrap_sub_i64(rem_want, move_amt);
                 pe.avail = wrap_sub_i64(pe.avail, move_amt);
+                if (env.single_player && pe.avail == 0) range->begin = idx + 1;
                 src_budget[1] = wrap_sub_i64(src_budget[1], move_amt);
                 dst_budget[0] = wrap_sub_i64(dst_budget[0], move_amt);
                 ++moves_done;
@@ -1219,66 +1334,45 @@ inline bool run_ecae0_fast(const CommitEnv& env, MarketCache& mc,
     }
 
     // Step 4 (0x14ed968..0x14edb95): Drain local_map in exact bucket order into out_vec & sort.
-    const MapHeader lh = load_u<MapHeader>(local_map + 8);
-    if (lh.count > 0) {
-        const auto* slot_base = reinterpret_cast<const unsigned char*>(lh.slots);
-        const std::size_t end_idx = static_cast<std::size_t>(lh.mask) + lh.probe + 1u;
-
-        std::int64_t total_new = 0;
-        for (std::size_t i = 0; i < end_idx; ++i) {
-            const auto* s = slot_base + i * stride_map28;
-            if (s[4] == 0xff) break;
-            if (s[4] == 0) continue;
-            total_new += load_u<std::int32_t>(s + 0x1c);
+    if (!moves_done) return true;
+    const auto room = std::numeric_limits<std::int32_t>::max() - out_vec->count;
+    if (moves_done > static_cast<std::uint64_t>(room)) return rollback();
+    const auto final_count = out_vec->count + static_cast<std::int32_t>(moves_done);
+    const auto new_cap = final_count > out_vec->cap ? grown_capacity(out_vec->cap, final_count) : out_vec->cap;
+    if (!new_cap) return rollback();
+    const auto half = (static_cast<std::size_t>(final_count) + 1) / 2;
+    if (final_count > 32 && mc.sort_scratch.size() < half) {
+        try {
+            mc.sort_scratch.resize(half);
+        } catch (const std::bad_alloc&) {
+            return rollback();
         }
-
-        if (total_new > 0) {
-            const std::int64_t final_count64 = static_cast<std::int64_t>(out_vec->count) + total_new;
-            if (final_count64 > std::numeric_limits<std::int32_t>::max()) return true;
-            const auto final_count = static_cast<std::int32_t>(final_count64);
-            if (final_count > out_vec->cap) {
-                const std::int32_t grown = static_cast<std::int32_t>(static_cast<float>(out_vec->cap) * 1.5f);
-                const std::int32_t new_cap = (final_count > grown) ? final_count : grown;
-                const std::size_t new_bytes = static_cast<std::size_t>(new_cap) * sizeof(MigRec32);
-                void* new_buf = alloc_via_vtable(env, out_vec->alloc, new_bytes);
-                if (!new_buf) return true;
-                if (out_vec->count > 0 && out_vec->data) {
-                    std::memcpy(new_buf, out_vec->data,
-                                static_cast<std::size_t>(out_vec->count) * sizeof(MigRec32));
-                }
-                const std::int32_t saved_count = out_vec->count;
-                out_vec->count = 0;
-                if (out_vec->data) free_via_vtable(env, out_vec->alloc, out_vec->data);
-                out_vec->data = new_buf;
-                out_vec->cap = new_cap;
-                out_vec->count = saved_count;
-            }
-
-            auto* dst_rec = static_cast<MigRec32*>(out_vec->data) + out_vec->count;
-            for (std::size_t i = 0; i < end_idx; ++i) {
-                const auto* s = slot_base + i * stride_map28;
-                if (s[4] == 0xff) break;
-                if (s[4] == 0) continue;
-                const auto* items = load_u<const MoveItem24*>(s + 0x10);
-                const auto cnt = load_u<std::int32_t>(s + 0x1c);
-                for (std::int32_t k = 0; k < cnt; ++k) {
-                    const auto pid = load_u<std::uint32_t>(items[k].pop + off_pop_id);
-                    *dst_rec++ = MigRec32{pid, src_state_id, items[k].dst_id, 0u,
-                                          items[k].move_amt, 0u, 0u};
-                }
-            }
-            out_vec->count = final_count;
-
-            if (final_count > 1) {
-                const std::int64_t half = (static_cast<std::int64_t>(final_count) + 1) / 2;
-                if (final_count > 32 && mc.sort_scratch.size() < static_cast<std::size_t>(half)) {
-                    mc.sort_scratch.resize(static_cast<std::size_t>(half));
-                }
-                env.sort_out_records(static_cast<MigRec32*>(out_vec->data), final_count,
-                                     mc.sort_scratch.empty() ? nullptr : mc.sort_scratch.data(),
-                                     static_cast<std::int64_t>(mc.sort_scratch.size()), env.user);
-            }
+    }
+    if (new_cap > out_vec->cap) {
+        const std::size_t new_bytes = static_cast<std::size_t>(new_cap) * sizeof(MigRec32);
+        void* new_buf = alloc_via_vtable(env, out_vec->alloc, new_bytes);
+        if (!new_buf) return rollback();
+        if (out_vec->count > 0) {
+            std::memcpy(new_buf, out_vec->data, static_cast<std::size_t>(out_vec->count) * sizeof(MigRec32));
         }
+        const std::int32_t saved_count = out_vec->count;
+        out_vec->count = 0;
+        if (out_vec->data) free_via_vtable(env, out_vec->alloc, out_vec->data);
+        out_vec->data = new_buf;
+        out_vec->cap = new_cap;
+        out_vec->count = saved_count;
+    }
+
+    auto* dst_rec = static_cast<MigRec32*>(out_vec->data) + out_vec->count;
+    for_each_move([&](const MoveItem24& item) {
+        const auto pid = load_u<std::uint32_t>(item.pop + off_pop_id);
+        *dst_rec++ = MigRec32{pid, src_state_id, item.dst_id, 0u, item.move_amt, 0u, 0u};
+    });
+    out_vec->count = final_count;
+    if (final_count > 1) {
+        env.sort_out_records(static_cast<MigRec32*>(out_vec->data), final_count,
+                             mc.sort_scratch.empty() ? nullptr : mc.sort_scratch.data(),
+                             static_cast<std::int64_t>(mc.sort_scratch.size()), env.user);
     }
 
     return true;
@@ -1286,6 +1380,9 @@ inline bool run_ecae0_fast(const CommitEnv& env, MarketCache& mc,
 
 // Runtime hook lifecycle (implemented in migration_commit.cpp).
 bool prepare(unsigned char* base, bool enabled);
+#ifdef V3_PROFILE
+unsigned long long skipped_rows() noexcept;
+#endif
 // Writes: out[0]=states_fast, out[1]=fallbacks, out[2]=moves_fast, out[3]=ef070_fast.
 void stats(unsigned long long* out);
 

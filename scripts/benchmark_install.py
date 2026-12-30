@@ -52,6 +52,32 @@ def _check_launch_token(folder):
         raise ValueError('检测到 V3Performance/.launch_armed，已取消基准测试以免误激活或消耗启动凭证')
 
 
+def diagnostic_build(exe: Path, *, require_snapshot=False, require_scope=False) -> bool:
+    """Check the core import and task export together without loading game DLLs."""
+    folder = exe.parent / 'V3Performance'
+    core = (folder / 'V3Performance.dll').read_bytes()
+    queue = (folder / 'V3TaskQueue.dll').read_bytes()
+    entry = b'V3FlushDiagnostics\0'
+    unified = entry in core
+    if unified != (entry in queue):
+        raise ValueError('V3Performance.dll 与 V3TaskQueue.dll 诊断接口不匹配，请完整部署同一构建')
+    if unified:
+        if b'valuation,3,' not in queue:
+            raise ValueError('V3TaskQueue.dll 缺少 Wave 3 估价诊断，请完整部署新版 -TaskTiming 构建')
+        # Earlier review builds exported the same symbol but needed separate
+        # opt-ins. A window alone would silently omit two required files.
+        if 'V3PERF_INVESTMENT_TIMING\0'.encode('utf-16le') in queue:
+            raise ValueError('旧诊断版需要单独选择采集项，请完整部署新版 -TaskTiming 构建')
+    elif any(symbol in module for module in (core, queue)
+             for symbol in (b'V3FlushWeekly\0', b'V3FlushProfile\0')):
+        raise ValueError('旧诊断版不支持统一采集，请完整部署新版 -TaskTiming 构建')
+    if require_snapshot and (not unified or b'mp_snapshot' not in core):
+        raise ValueError('A matching TaskTiming installation with MP snapshots is required')
+    if require_scope and (unified or any(b'V3FlushScopeType\0' not in module for module in (core, queue))):
+        raise ValueError('--scope-test 需要配套的 -ScopeChains 构建，不能与 -TaskTiming 合用')
+    return unified
+
+
 def verify_install(exe: Path, *, tuned: bool) -> dict:
     """Allow an unmodified game only for the baseline. Never consume a pending token."""
     folder = exe.parent

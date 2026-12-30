@@ -1,10 +1,21 @@
-"""Compare a host and a client userdir offline. Observations do not certify OOS safety."""
+"""Compare a host and a client userdir offline. Observations do not certify OOS safety.
+For infra_parallel, shared_updates=false means no shared update was observed in that process.
+Even two positive totals cannot establish shared updates at matching logic hours."""
 import argparse
 import csv
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import re
+
+if __package__:
+    from . import formation_compare
+    from .benchmark_threads import expected_workers
+else:
+    import formation_compare
+    from benchmark_threads import expected_workers
+
+DLLS = ('V3Performance.dll', 'V3Memory.dll', 'V3Scheduler.dll', 'V3TaskQueue.dll')
 
 COUNTERS = {13: 'waits', 34: 'frames', 39: 'yield_skips', 49: 'trade_treaty_hits', 50: 'trade_cap_hits'}
 COUNTERS.update(enumerate(('mc_states', 'mc_fallbacks', 'mc_moves', 'mc_ef070', 'gui_upd_skips', 'gui_upd_runs',
@@ -106,6 +117,10 @@ def timeline(folder, meta, role, info):
     return ticks if times else [], times
 
 
+PAIRED_UNLOCK_MODE = (1 << 32) | (7 << 61)
+FULL_UNLOCK_MODE = 17651365469197731844  # v3.TASK_MODE | (1 << 32) | (3 << 62)
+
+
 def unlock_evidence(parts, meta, active):
     mask = meta.get('mp_unlock')
     if 'mp_unlock' not in meta and not any('[diag_mp_unlock]' in s for s in parts):
@@ -114,7 +129,7 @@ def unlock_evidence(parts, meta, active):
         return 'unknown'
     if not meta['mode']:
         return 0 if not mask and not parts and active == 'disabled' else 'unknown'
-    if mask == 96 and meta['mode'] != ((1 << 32) | (7 << 61)):
+    if mask == 96 and meta['mode'] not in (PAIRED_UNLOCK_MODE, FULL_UNLOCK_MODE):
         return 'unknown'
     need = (3 << 62) if mask == 64 else ((1 << 61) | (1 << 62))
     if active != 'active' or (mask and meta['mode'] & need != need):
@@ -233,7 +248,7 @@ def diagnostics(parts, meta, role, info):
     if not parts or 'reason=session_exit\n' not in parts[-1]:
         issues.append('no_session_exit')
     role_samples, slow, slow_counts = [], {}, {}
-    first_diffs, categories = set(), set()
+    first_diffs, categories, generations = set(), set(), set()
     expected = '2' if role == 'host' else '1'
     for s in parts:
         if 'reason=session_exit\n' not in s and 'reason=mp_snapshot\n' not in s:
@@ -242,6 +257,9 @@ def diagnostics(parts, meta, role, info):
         diag = {line.split()[0]: fields(line) for line in lines if line.startswith('[diag_')}
         runtime = diag.get('[diag_runtime]', {})
         mp = diag.get('[diag_mp]', {})
+        check = diag.get('[diag_check_time]', {})
+        if check.get('role') == expected and number(check.get('gen')):
+            generations.add(int(check['gen']))
         if runtime.get('active_mode') != str(meta['mode']) or runtime.get('hooks_mask') != '0xfff':
             issues.append('bad_runtime')
         if 'reason=session_exit\n' in s and runtime.get('max_mp') != expected:
@@ -281,7 +299,7 @@ def diagnostics(parts, meta, role, info):
                         and checks - equal == 1 and mp.get('snapshot_ok') == '1' and sync.get('lost') == '0'
                         and errors.get('oos_detail_lost') == '0' and mp.get('oos', '').startswith('1/')):
                     detail = [line for line in lines if line.startswith('oos_diff:')]
-                    if len(detail) == 1 and re.fullmatch(r'oos_diff:(?: \[\d+:\w+\]){1,8}', detail[0]):
+                    if len(detail) == 1 and re.fullmatch(r'oos_diff:(?: \[\d+:\w+\]){1,96}', detail[0]):
                         pairs = tuple(re.findall(r'\[(\d+):(\w+)\]', detail[0]))
                         if len(dict(pairs)) == len(pairs) == number(mp.get('mis')):
                             categories.add(pairs)
@@ -319,6 +337,8 @@ def diagnostics(parts, meta, role, info):
                 info['week_totals'], info['tasks'] = phases, tasks
     profile_totals(parts, expected, info)
     info['slow'] = [slow[k] for k in sorted(slow)]
+    if len(generations) == 1:
+        info['tick_generation'] = generations.pop()
     count = number(slow_counts.get('count'))
     lost = number(slow_counts.get('lost'))
     info['slow_summary'] = dict(count=count, lost=lost, missing=count - len(slow) if count is not None else None)
@@ -400,8 +420,9 @@ def endpoint(folder, role):
         info['issues'].append('wrong_endpoint')
     if meta.get('exit_code') != 0:
         info['issues'].append('no_clean_exit')
-    modules = meta.get('modules') or {}
-    if len(modules) != 5 or not all(re.fullmatch(r'[a-f0-9]{64}', v) for v in modules.values()):
+    modules = meta.get('modules')
+    if (not isinstance(modules, dict) or modules.keys() != {'version.dll', *DLLS} or
+            not all(isinstance(v, str) and re.fullmatch(r'[a-f0-9]{64}', v) for v in modules.values())):
         info['issues'].append('missing_module_hashes')
     if not info['workers']:
         evidence = read(folder / 'workers.json')
@@ -409,13 +430,8 @@ def endpoint(folder, role):
             info['workers'] = workers.get('observed')
     if not info['workers']:
         info['issues'].append('missing_workers')
-    elif meta.get('cpus'):
-        cpus = max(4, meta['cpus'])
-        basis = min(cpus, meta.get('taskthreads') or cpus - 1)
-        normal = min(64, cpus, max(4, (4 * basis + 4) // 5))
-        below = min(64, cpus, max(4, 2 * basis // 5))
-        if info['workers'] != dict(normal=normal, below_normal=below):
-            info['issues'].append('worker_mismatch')
+    elif meta.get('cpus') and info['workers'] != expected_workers(meta['cpus'], meta.get('taskthreads')):
+        info['issues'].append('worker_mismatch')
     ticks, times = timeline(folder, meta, role, info)
     raw = read(folder / 'diagnostics.log')
     parts = [s for s in raw.split('===== V3Performance ') if f"\npid={meta['pid']}\n" in s]
@@ -428,6 +444,21 @@ def endpoint(folder, role):
     info['region_order'] = region_order(parts, meta, role, info)
     if info['region_order'] not in ('disabled', 'batch'):
         info['issues'].append('unverified_region_order')
+    if meta.get('infra_parallel') is True:
+        # Snapshots repeat process totals. Only the matching PID's final record is authoritative.
+        lines = [s for s in parts[-1].splitlines() if s.startswith('[diag_infra_parallel]')] if parts else []
+        keys = ('ready', 'batches', 'states', 'queued', 'committed', 'fallback', 'bad',
+                'overlapped', 'work_us', 'commit_us')
+        pattern = r'\[diag_infra_parallel\] ' + ' '.join(k + r'=([0-9]{1,20})' for k in keys)
+        match = re.fullmatch(pattern, lines[0]) if len(lines) == 1 else None
+        c = dict(zip(keys, map(int, match.groups()))) if match else {}
+        if (info['activation'] == 'active' and c and max(c.values()) < 1 << 64 and
+                c['ready'] == 1 and 0 < c['overlapped'] <= c['batches'] and
+                c['batches'] + c['overlapped'] <= c['states'] and
+                c['queued'] == c['committed'] <= c['states'] and not c['fallback'] and not c['bad']):
+            info['infra_parallel'] = dict(c, scope='process', shared_updates=bool(c['committed']))
+        else:
+            info['issues'].append('unverified_infra_parallel')
     spec = meta.get('pop_object_trace')
     if spec is not None:
         evidence = [l for l in parts[-1].splitlines() if l.startswith('[diag_pop_objects]')] if parts else []
@@ -471,6 +502,8 @@ def compare(host, client, *, before_hour=None):
         warnings.append('unverified_pop_witness')
     if a.get('pop_object_trace') != b.get('pop_object_trace'):
         warnings.append('unverified_pop_object_trace')
+    if (a.get('infra_parallel') is True) != (b.get('infra_parallel') is True):
+        warnings.append('unverified_infra_parallel')
     if a.get('mp_unlock') != b.get('mp_unlock') or sides[0][1]['mp_unlock'] != sides[1][1]['mp_unlock']:
         warnings.append('unverified_mp_unlock')
     for key in ('mode', 'test_scheduler', 'taskthreads', 'mod_hashes', 'modules'):
@@ -490,6 +523,20 @@ def compare(host, client, *, before_hour=None):
             warnings.append('missing_first_diff_hour')
             common = []
         else:
+            # The region join can observe an RNG divergence before the client sync callback.
+            if all(m.get('formation_trace') and m.get('region_order') == 1 for m in (a, b)):
+                try:
+                    ticks = formation_compare.compare_tick_counts(
+                        Path(host) / 'formation', Path(client) / 'formation',
+                        reports[0]['tick_generation'], reports[1]['tick_generation'])
+                    first = ticks and ticks['first_observed']
+                    if not ticks:
+                        warnings.append('unverified_tick_counts')
+                    elif first and first['logic_hour'] < hour:
+                        reports[1]['first_diff']['earlier_counters'] = first
+                        hour = first['logic_hour']
+                except (KeyError, OSError, ValueError):
+                    warnings.append('unverified_tick_counts')
             common = [d for d in raw if game_hour(d) < hour]
     if before_hour is not None:
         common = [d for d in common if game_hour(d) < before_hour]

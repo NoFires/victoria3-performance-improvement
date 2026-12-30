@@ -7,7 +7,6 @@
 #include <cstring>
 #include "../scheduling/features.hpp"
 #include "fast_paths.hpp"
-#include "mp_unlock.hpp"
 
 namespace v3::ai {
 namespace {
@@ -48,7 +47,7 @@ void WINAPI on_diplomacy(const void* action, void* actor, void* target,
                                       reinterpret_cast<uintptr_t>(image));
     const auto role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
     if (ret == 0x15ebc00u && !text && action && actor && target && out &&
-        (!role || v3::mp_unlock::enabled_for_role(v3::mp_unlock::kUnlockDiplomacy, role)) &&
+        role <= 2 &&
         out->priority == 0 && out->reason == 0) {
         std::uint64_t bits = 0;
         std::memcpy(&bits, static_cast<const unsigned char*>(action) + 0x70, sizeof(bits));

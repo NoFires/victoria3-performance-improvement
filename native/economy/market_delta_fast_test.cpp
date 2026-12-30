@@ -307,6 +307,9 @@ void test_fixed_math() {
         const auto scale = (p > 0 ? p : 1) * 100000LL;
         for (std::int64_t diff : edges) {
             assert(price_product(diff, base_price) == asm_fixed_mul(diff, scale));
+#ifdef V3_PROFILE
+            assert(price_product<true>(diff, base_price) == asm_fixed_mul(diff, scale));
+#endif
         }
     }
 
@@ -342,6 +345,9 @@ void test_fixed_math() {
         assert(fixed_div_100k(a, b) == asm_fixed_div(a, b));
         const auto price = static_cast<std::int16_t>(b);
         assert(price_product(a, price) == asm_fixed_mul(a, (price > 0 ? price : 1) * 100000LL));
+#ifdef V3_PROFILE
+        assert(price_product<true>(a, price) == asm_fixed_mul(a, (price > 0 ? price : 1) * 100000LL));
+#endif
     }
 }
 
@@ -969,14 +975,18 @@ void test_c89450_fast() {
 
 void test_gates_and_concurrency() {
     int dummy = 0;
-    assert(gate_10434d0(0, kRet10434d0Site, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy));
-    assert(!gate_10434d0(1, kRet10434d0Site, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy));
+    for (std::uint8_t role : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{2}}) {
+        assert(gate_10434d0(role, kRet10434d0Site, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy));
+        assert(gate_c89450(role, kRetC89450Site, &dummy, &dummy, &dummy, &dummy));
+    }
+    assert(!gate_10434d0(3, kRet10434d0Site, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy));
+    assert(!gate_10434d0(255, kRet10434d0Site, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy));
     assert(!gate_10434d0(0, 0x1043dfdu, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy));
     assert(!gate_10434d0(0, 0x1044621u, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy));
     assert(!gate_10434d0(0, kRet10434d0Site, nullptr, &dummy, &dummy, &dummy, &dummy, &dummy));
 
-    assert(gate_c89450(0, kRetC89450Site, &dummy, &dummy, &dummy, &dummy));
-    assert(!gate_c89450(1, kRetC89450Site, &dummy, &dummy, &dummy, &dummy));
+    assert(!gate_c89450(3, kRetC89450Site, &dummy, &dummy, &dummy, &dummy));
+    assert(!gate_c89450(255, kRetC89450Site, &dummy, &dummy, &dummy, &dummy));
     assert(!gate_c89450(0, 0xc8c293u, &dummy, &dummy, &dummy, &dummy));
     assert(!gate_c89450(0, kRetC89450Site, &dummy, nullptr, &dummy, &dummy));
 

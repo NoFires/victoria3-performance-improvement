@@ -10,6 +10,7 @@
 #ifdef V3_PROFILE
 #include <wincrypt.h>
 #include "save_capacity.hpp"
+#include "stream_save.hpp"
 #include "../ai/mp_unlock.hpp"
 #endif
 #include "combat_join.hpp"
@@ -53,6 +54,7 @@ struct Rebuild {
     uint64_t resync{};
     unsigned small[16];
     std::unique_ptr<unsigned[]> storage;
+    int storage_cap{};
     StateList view{};
     bool busy{};
     Rebuild() noexcept { current = this; }
@@ -73,7 +75,12 @@ uint8_t role() noexcept {
 // A resync also issues a hotjoin command. Keep its rebuild on the original combat path.
 bool ordinary_join(uint64_t gen, Rebuild* frame = nullptr) noexcept {
     using namespace session_reset;
+    if (resync_pending.load(std::memory_order_acquire)) {
+        if (frame) frame->resync = gen;
+        return false;
+    }
     const auto previous = history[(gen-1) % history_size].load(std::memory_order_acquire);
+    if (gen == 2 && !previous) return true;
     if (!previous || (previous >> 40) != gen-1) return false;
     if (static_cast<Reset>(previous) != Reset::resync) return true;
     if (frame) frame->resync = gen;
@@ -95,28 +102,36 @@ const StateList* travel_view(const Byte* mgr, const StateList* list, const void*
         load_u<DWORD>(app+0x5d8) != GetCurrentThreadId() || load_u<int>(app+0x5dc) <= 0 ||
         db != mgr+16 || !load_u<const void*>(db+0x20) || !sentinel ||
         !list->ids || list->size <= 0 || list->size > list->capacity) return list;
-    auto* ids = f->small;
+    const int small = static_cast<int>(std::size(f->small));
+    unsigned* ids = nullptr;
     int kept = 0;
     for (int i = 0; i < list->size; ++i) {
         const auto id = list->ids[i];
-        if (lookup_id_table(db,id,sentinel) == sentinel) {
-            if (kept == i) {
-                if (static_cast<size_t>(list->size) > std::size(f->small)) {
-                    if (list->size > f->view.capacity) {
-                        f->storage.reset(new (std::nothrow) unsigned[list->size]);
-                        if (!f->storage) { f->view = {}; return list; }
+        if (lookup_id_table(db,id,sentinel) == sentinel) continue;
+        if (kept != i) {
+            // An invalid suffix needs only a shorter view. Materialize the
+            // prefix on the first gap, spilling only on the 17th live ID.
+            if (!ids || (ids == f->small && kept == small)) {
+                const auto* prefix = ids ? ids : list->ids;
+                ids = f->small;
+                if (kept >= small) {
+                    const int limit = kept + (list->size - i);
+                    if (limit > f->storage_cap) {
+                        f->storage.reset();
+                        f->storage.reset(new (std::nothrow) unsigned[limit]);
+                        if (!f->storage) { f->storage_cap = 0; f->view = {}; return list; }
+                        f->storage_cap = limit;
                     }
                     ids = f->storage.get();
                 }
-                std::memcpy(ids, list->ids, i*sizeof(unsigned));
+                std::memcpy(ids, prefix, kept*sizeof(unsigned));
             }
-        } else {
-            if (kept != i) ids[kept] = id;
-            ++kept;
+            ids[kept] = id;
         }
+        ++kept;
     }
     if (kept == list->size) return list;
-    f->view = {ids, list->size, kept};
+    f->view = {ids ? ids : list->ids, kept, kept};
     return &f->view;
 }
 
@@ -363,6 +378,10 @@ bool fresh_input(Byte* input, uint64_t gen, const char*& reason) noexcept {
 
 bool WINAPI on_zip(Byte* archive, Byte* input, const void* name, int method, int level) {
     const auto ret = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - reinterpret_cast<uintptr_t>(image);
+    // Avoid double-hooking 0x3ba8dd0 in V3_PROFILE: forward format 2/3 saves to stream_save.
+    if (ret == 0x36868bdu) {
+        return v3::stream_save::dispatch_zip(archive, input, name, method, level, orig_zip);
+    }
     if (!zip_site(ret)) return orig_zip(archive, input, name, method, level);
     const auto r = role();
     const auto gen = session_reset::generation();

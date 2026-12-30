@@ -90,6 +90,7 @@ struct Pop {
 };
 
 WorkerPool* active_pool;
+unsigned char movement_data[2][0x180]{};
 HANDLE offloaded, caller_started;
 HANDLE stalled, rescued;
 bool stall_caller, hold_until_join;
@@ -100,6 +101,7 @@ constexpr std::int64_t wealth[]{120000, 30000};
 std::int64_t strength = 70000;
 
 std::uint8_t WINAPI can_pol(void* p) {
+    if (!caller) assert(in_eval);
     static thread_local unsigned seen;
     if (seen != generation) {
         seen = generation;
@@ -132,10 +134,11 @@ std::uint8_t WINAPI can_pol(void* p) {
 void check(unsigned mode, unsigned n, unsigned expected = 0, bool heavy = false, unsigned hw = 8) {
     static Pop rows[513]{};
     static unsigned char type[0x41]{};
-    void* pops[513];
+    void* pops[515]{};
+    const bool fragmented = heavy || n == 513;
     Accum6 ref{};
     for (unsigned i = 0; i < n; ++i) {
-        pops[i] = &rows[i];
+        pops[i + 1 + (fragmented && i >= 5)] = &rows[i];
         rows[i].support_calls = 0;
         store_u<const unsigned char*>(rows[i].data + 0x10, type);
         store_u<std::int32_t>(rows[i].data + 0x50, i + 1);
@@ -145,6 +148,8 @@ void check(unsigned mode, unsigned n, unsigned expected = 0, bool heavy = false,
 
     HoistedEvalCtx hc{};
     OtherMovSlot movements[2]{};
+    movements[0].movement = movement_data[0];
+    movements[1].movement = movement_data[1];
     movements[0].id_190 = 1;
     movements[1].id_190 = 2;
     hc.others = movements;
@@ -157,7 +162,15 @@ void check(unsigned mode, unsigned n, unsigned expected = 0, bool heavy = false,
     const unsigned requested = batch_workers(n, stalled ? 2 : hw, hc.other_count);
     assert(active_pool->try_acquire());
     assert(active_pool->ensure_started(requested));
-    const auto got = active_pool->run(pops, n, hc, snap, requested);
+    FilterScratch scratch;
+    auto selected = filter_pops_by_flag(
+        pops, n + 2, true, false, nullptr,
+        [](void* p) { return p ? 1 : 0; }, [](int i) { return i == 1; },
+        [](void*) { return nullptr; }, scratch, true);
+    assert(selected.pops == pops + 1 && selected.count == n && !scratch.copied.capacity());
+    if (fragmented) assert(selected.prefix == 5 && scratch.indices.size() == n - 5);
+    else assert(!selected.indices && !scratch.indices.capacity());
+    const auto got = active_pool->run(selected, hc, snap, requested);
     active_pool->release();
 
     for (unsigned i = 0; i < n; ++i) {
@@ -225,6 +238,31 @@ void check_selection() {
 
 int main() {
     using namespace v3::cnpm_fast;
+    ThreadScratch scratch;
+    try {
+        EvalGuard guard{&scratch};
+        assert(in_eval);
+        scratch.filtered_pops.copied.push_back(&scratch);
+        scratch.filtered_pops.indices.push_back(1);
+        scratch.other_slots.push_back({});
+        throw std::bad_alloc{};
+    } catch (const std::bad_alloc&) {}
+    assert(!in_eval && scratch.filtered_pops.copied.empty() &&
+           scratch.filtered_pops.indices.empty() && scratch.other_slots.empty());
+    for (unsigned i = 1; i <= 16; ++i) {
+        scratch.reserve_movements(i, true);
+        assert(scratch.other_slots.capacity() >= i && scratch.other_slots.capacity() * sizeof(OtherMovSlot) <= i * 40);
+    }
+    auto& indices = scratch.filtered_pops.indices;
+    indices.resize(65536);
+    auto* large = indices.data();
+    scratch.finish();
+    indices.resize(65536);
+    assert(indices.data() == large);
+    scratch.finish();
+    indices.push_back(1);
+    scratch.finish();
+    assert(!indices.capacity());
     check_selection();
     caller = true;
     native_pop_can_pol = can_pol;
@@ -233,8 +271,13 @@ int main() {
     };
     native_pop_wealth = [](void*) { return wealth; };
     native_pop_pol_str = [](void*) -> const std::int64_t* { return &strength; };
-    native_calc_support = [](void*, std::int64_t* out, void* p, void*, std::int32_t id, void**, void*, void*) {
+    native_calc_support = [](void*, std::int64_t* out, void* p, void* type, std::int32_t id,
+                             void**, void* chars, void*) {
         assert(static_cast<Pop*>(p)->support_calls++ == static_cast<unsigned>(id));
+        if (id) {
+            assert(type == movement_data[id - 1] + 0x178);
+            assert(chars == movement_data[id - 1] + 0x148);
+        }
         *out = 100000;
         return out;
     };

@@ -32,14 +32,18 @@ void topology_test() {
     sets.selected.clear();
     SYSTEM_CPU_SET_INFORMATION info{};
     auto& cpu = info.CpuSet;
-    cpu.Parked = 1;
-    v3::include_cpu(cores, info);
-    cpu.Parked = 0;
     cpu.Allocated = 1;
     v3::include_cpu(cores, info);
     check(cores.empty(), "unavailable CPU accepted");
+    cpu.Allocated = 0;
+    cpu.Parked = 1;
+    v3::include_cpu(cores, info);
+    check(cores.size() == 1, "parked CPU must stay included");
+    cpu.Parked = 0;
+    cpu.Allocated = 1;
     cpu.AllocatedToTargetProcess = 1;
     v3::include_cpu(cores, info);
+    check(cores.size() == 1, "core deduplication failed");
     cpu.LogicalProcessorIndex = 1;
     v3::include_cpu(cores, info);
     cpu.LogicalProcessorIndex = 2;
@@ -68,6 +72,13 @@ void topology_test() {
           target.Group == 1 && target.Number == 31, "processor group collision");
     allowed.Mask = 0;
     check(!v3::choose_core(cores, allowed, target) && sets.budget(allowed) == 1, "empty affinity accepted");
+    // Exact formula: min(p + e - 1, ((p + e/2) * 5 - 1) / 4) for p >= 4 && e >= 4, else 0.
+    static_assert(v3::recommended_hybrid_taskthreads(6, 8) == 12u);
+    static_assert(v3::recommended_hybrid_taskthreads(8, 8) == 14u);
+    static_assert(v3::recommended_hybrid_taskthreads(8, 16) == 19u);
+    static_assert(v3::recommended_hybrid_taskthreads(8, 0) == 0u);
+    static_assert(v3::recommended_hybrid_taskthreads(2, 8) == 0u);
+    static_assert(v3::recommended_hybrid_taskthreads(6, 2) == 0u);
     std::puts("PASS simulated SMT, hybrid, parked, reserved, 96 cores in two groups");
 }
 
@@ -181,6 +192,14 @@ int main() try {
     V3ScheduleStop();
     for (HANDLE thread : test.workers)
         check(ideal(thread) == first, "stop did not restore the original hint");
+    DWORD before = 0, after = 0;
+    check(GetProcessHandleCount(GetCurrentProcess(), &before), "cannot count process handles");
+    for (int i = 0; i < 4; ++i) {
+        check(V3ScheduleSample() == 0, "rediscovery must establish a new baseline");
+        V3ScheduleStop();
+    }
+    check(GetProcessHandleCount(GetCurrentProcess(), &after) && after <= before,
+          "thread discovery leaked handles");
     std::printf("PASS allowed=%d physical=%u hints=%u/%u/%u budget=%u/%u/%u restored=yes\n",
                 std::popcount(test.original), cores, initial, narrow, expanded,
                 initial_budget, narrow_budget, expanded_budget);

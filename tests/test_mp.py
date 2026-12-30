@@ -7,8 +7,9 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import formation_compare as formation
 import mp_run as run
 import mp_compare as report
 
@@ -19,6 +20,32 @@ class MPTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
         self.host, self.client = self.base / 'host', self.base / 'client'
+
+    def test_module_pair_before_mp_preparation(self):
+        mod = self.base / 'V3Performance'
+        mod.mkdir()
+        (self.base / 'version.dll').write_bytes(b'proxy')
+        for name in run.DLLS:
+            (mod / name).write_bytes(b'production')
+        a = run.parse(['client', '--mode', '0'])
+        a.exe = self.base / 'victoria3.exe'
+        self.assertEqual(len(run.check_modules(a)), 5)
+        core, queue = mod / 'V3Performance.dll', mod / 'V3TaskQueue.dll'
+        entry = b'V3FlushDiagnostics\0'
+        for mode in (0, run.RESET):
+            a.mode = mode
+            for old, new in ((b'production', entry), (b'V3FlushProfile\0', entry),
+                             (entry, b'V3FlushProfile\0'), (entry, b'production')):
+                core.write_bytes(b'mp_snapshot\0' + old)
+                queue.write_bytes(new + b'valuation,3,')
+                with self.subTest(mode=mode, core=old, queue=new), self.assertRaisesRegex(ValueError, '接口'):
+                    run.check_modules(a)
+        queue.write_bytes(entry + b'valuation,3,')
+        core.write_bytes(entry)
+        with self.assertRaisesRegex(ValueError, 'MP snapshots'):
+            run.check_modules(a)
+        core.write_bytes(entry + b'mp_snapshot\0')
+        self.assertEqual(len(run.check_modules(a)), 5)
 
     def test_args(self):
         a = run.parse(['host', '--room', 'Test Room', '--save', 'example.v3',
@@ -33,6 +60,52 @@ class MPTests(unittest.TestCase):
         self.assertEqual(env['V3PERF_TASK_TEST'], '17651365469197748224')
         self.assertEqual(env['V3PERF_TEST_SCHEDULER'], '1')
         self.assertEqual(Path(env['V3PERF_TEST_TRACE']).parent, self.host)
+
+    def test_infra_parallel_explicit_per_endpoint(self):
+        key = 'V3PERF_INFRA_PARALLEL'
+        for role, folder in (('host', self.host), ('client', self.client)):
+            args = [role, '--room', 'Test', '--no-shared-shadercache']
+            if role == 'host':
+                args.append('--new-game')
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                run.parse(args + ['--mode', '0', '--infra-parallel'])
+            args += ['--mode', str(run.RESET)]
+            with patch.object(run.os, 'environ', {key: '1'}):
+                self.assertNotIn(key, run.child_env(run.parse(args), folder))
+            args.append('--infra-parallel')
+            opt = run.parse(args)
+            self.assertEqual(run.child_env(opt, folder)[key], '1')
+            self.assertTrue(run.prepare(opt, folder)['infra_parallel'])
+            with patch.object(run.sys, 'argv', ['mp_run.py', *args]), redirect_stdout(StringIO()) as out:
+                run.main()
+            self.assertTrue(json.loads(out.getvalue())['infra_parallel'])
+
+    def test_infra_parallel_start_requires_task_diagnostics(self):
+        exe = self.base / 'mock.exe'
+        exe.touch()
+        (self.base / 'version.dll').touch()
+        mod = self.base / 'V3Performance'
+        mod.mkdir()
+        for name in run.DLLS:
+            (mod / name).touch()
+        entry = b'V3FlushDiagnostics\0'
+        (mod / 'V3Performance.dll').write_bytes(entry + b'mp_snapshot\0')
+        queue = mod / 'V3TaskQueue.dll'
+        queue.write_bytes(entry + b'valuation,3,')
+        a = run.parse(['client', '--exe', str(exe), '--room', 'Test', '--mode', str(run.RESET),
+                       '--no-shared-shadercache', '--infra-parallel', '--start'])
+        win = {n: Mock() for n in ('pywintypes', 'win32con', 'win32event', 'win32process', 'win32service')}
+        win['win32event'].WaitForSingleObject.return_value = win['win32event'].WAIT_OBJECT_0
+        win['win32process'].CreateProcess.return_value = (Mock(), Mock(), 7, 0)
+        win['win32process'].GetExitCodeProcess.return_value = 0
+        with patch.dict(run.sys.modules, win), patch.object(run.v3, 'check_game'), \
+                patch.object(run, 'subprocess'), patch.object(run, 'ctypes'), redirect_stdout(StringIO()) as out:
+            with self.assertRaisesRegex(ValueError, 'infrastructure'):
+                run.start(a, self.client)
+            win['win32process'].CreateProcess.assert_not_called()
+            queue.write_bytes(queue.read_bytes() + b'[diag_infra_parallel]')
+            run.start(a, self.client)
+        self.assertTrue(json.loads(out.getvalue())['infra_parallel'])
 
     def test_check_resync_never_requests_full_reload(self):
         args = ['host', '--room', 'Test', '--new-game', '--mode', str(run.RESET)]
@@ -52,7 +125,8 @@ class MPTests(unittest.TestCase):
     def test_control(self):
         a = run.parse(['client', '--mode', '0'])
         with patch.dict(os.environ, {'V3PERF_TASK_TEST': '1', 'V3PERF_TEST_TRACE': 'stale',
-                                     'MIMALLOC_EAGER_COMMIT': '1'}):
+                                     'MIMALLOC_EAGER_COMMIT': '1',
+                                     'MIMALLOC_ABANDONED_PAGE_DECOMMIT': '0'}):
             env = run.child_env(a, self.client)
             self.assertEqual({k: v for k, v in env.items() if k.upper().startswith(('V3PERF_', 'MIMALLOC_'))},
                              {'V3PERF_ACTIVE': '0'})
@@ -320,20 +394,23 @@ class MPTests(unittest.TestCase):
 
     def test_ship_join_only(self):
         mode = run.QUEUE_RESET | run.THREE
-        for role in ('host', 'client'):
-            flags = ['--new-game', '--room', 'Test'] if role == 'host' else []
-            a = run.parse([role, '--mode', str(mode), '--mp-unlock', '96', *flags])
-            self.assertEqual(run.child_env(a, self.client)['V3PERF_MP_UNLOCK'], '96')
+        for m in (mode, run.FULL):
+            for role in ('host', 'client'):
+                flags = ['--new-game', '--room', 'Test'] if role == 'host' else []
+                a = run.parse([role, '--mode', str(m), '--mp-unlock', '96', *flags])
+                self.assertEqual(run.child_env(a, self.client)['V3PERF_MP_UNLOCK'], '96')
         meta = dict(mode=mode, mp_unlock=96)
         line = 'reason=session_exit\n[diag_mp_unlock] mask=0x60 ship_hook=1\n'
         self.assertEqual(report.unlock_evidence([line], meta, 'active'), 96)
+        self.assertEqual(report.unlock_evidence([line], dict(meta, mode=run.FULL), 'active'), 96)
         for bad in ('', line.replace('ship_hook=1','ship_hook=0'), line.replace('0x60','0x40'),
                     line.replace('session_exit','snapshot')):
             self.assertEqual(report.unlock_evidence([bad], meta, 'active'), 'unknown')
-        for other in (*[mode ^ (1 << bit) for bit in (32,61,62,63)], run.FULL):
+        for other in [mode ^ (1 << bit) for bit in (32,61,62,63)]:
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 run.parse(['client', '--mode', str(other), '--mp-unlock', '96'])
             self.assertEqual(report.unlock_evidence([line], dict(meta,mode=other), 'active'), 'unknown')
+        self.assertEqual(report.unlock_evidence([line], dict(meta, mode=run.QUICK), 'active'), 'unknown')
 
     def test_join_combat_opt_in(self):
         args = run.parse(['client', '--mode', str(run.THREE), '--mp-unlock', '64'])
@@ -342,7 +419,7 @@ class MPTests(unittest.TestCase):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 run.parse(['client', '--mode', str(case), '--mp-unlock', '64'])
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
-            run.parse(['client', '--mode', str(run.FULL), '--mp-unlock', '96'])
+            run.parse(['client', '--mode', str(run.QUICK), '--mp-unlock', '96'])
         meta = dict(mode=run.THREE, mp_unlock=64)
         sample = 'reason=session_exit\n[diag_mp_unlock] mask=0x40 ship_hook=0\n'
         self.assertEqual(report.unlock_evidence([sample], meta, 'active'), 64)
@@ -424,6 +501,21 @@ class MPTests(unittest.TestCase):
                           '[diag_slow] count=1 lost=0',
                           f'tasks_slow=1 role={2 if host else 1} h=12 span_ms=100..2200 wall_ms=2100.0 n=3 lost=0']
             (p / 'diagnostics.log').write_text('\n'.join(lines) + '\n')
+
+    def test_identical_invalid_module_manifests_do_not_verify(self):
+        self.pair()
+        files = {'version.dll': 'a'*64, **{dll: 'b'*64 for dll in run.DLLS}}
+        wrong = dict(files)
+        wrong['Play.exe'] = wrong.pop('V3TaskQueue.dll')
+        for modules in (wrong, {**files, 'version.dll': None}, list(files)):
+            with self.subTest(modules=modules):
+                for p in (self.host, self.client):
+                    path = p / 'pid.json'
+                    run.save_json(path, dict(json.loads(path.read_text()), modules=modules))
+                result = report.compare(self.host, self.client)
+                self.assertEqual(result['status'], 'incomplete')
+                for side in ('host', 'client'):
+                    self.assertIn('missing_module_hashes', result[side]['issues'])
 
     def test_join_window(self):
         self.pair()
@@ -550,6 +642,47 @@ class MPTests(unittest.TestCase):
             h = report.compare(self.host,self.client)['host']
             self.assertIn('unverified_check_time', h['issues'])
             self.assertNotIn('check_time', h)
+
+    def test_infra_parallel_pair(self):
+        self.pair()
+        line = ('[diag_infra_parallel] ready=1 batches=3 states=3000 queued=2 committed=2 '
+                'fallback=0 bad=0 overlapped=1 work_us=300 commit_us=5\n')
+        host = self.host / 'diagnostics.log'
+        host.write_text(host.read_text().replace('[diag_sync]', line + '[diag_sync]'))
+        self.assertEqual(report.compare(self.host, self.client)['status'], 'observed')
+        for folder in (self.host, self.client):
+            pid = folder / 'pid.json'
+            run.save_json(pid, dict(json.loads(pid.read_text()), infra_parallel=True))
+            r = report.compare(self.host, self.client)
+            self.assertEqual(r['status'], 'incomplete')
+            if folder == self.host:
+                self.assertIn('unverified_infra_parallel', r['issues'])
+            else:
+                self.assertIn('unverified_infra_parallel', r['client']['issues'])
+        log = self.client / 'diagnostics.log'
+        initial = log.read_text()
+        zero = line.replace('batches=3', 'batches=4').replace('queued=2 committed=2', 'queued=0 committed=0')
+        log.write_text(initial + zero)
+        r = report.compare(self.host, self.client)
+        self.assertEqual(r['status'], 'observed')
+        self.assertTrue(r['host']['infra_parallel']['shared_updates'])
+        self.assertFalse(r['client']['infra_parallel']['shared_updates'])
+        self.assertEqual(r['client']['infra_parallel']['batches'], 4)
+        log.write_text(initial + line.replace('batches=3 states=3000', 'batches=2 states=3'))
+        r = report.compare(self.host, self.client)
+        self.assertEqual(r['status'], 'observed')
+        for role in ('host', 'client'):
+            self.assertEqual(r[role]['infra_parallel']['scope'], 'process')
+        for bad in ('ready=0', 'batches=0', 'batches=3001', 'states=0', 'committed=1', 'fallback=1', 'bad=1',
+                    'overlapped=0', 'overlapped=4', 'states=3', 'work_us=-1', 'commit_us=x'):
+            field = bad.split('=')[0]
+            item = next(s for s in line.split() if s.startswith(field + '='))
+            log.write_text(initial + line.replace(item, bad))
+            self.assertEqual(report.compare(self.host, self.client)['status'], 'incomplete', bad)
+        for invalid in (line + line, '===== V3Performance Test\npid=8\n' + line,
+                        line.replace('batches=3 states=3000', 'batches=1 states=1')):
+            log.write_text(initial + invalid)
+            self.assertIn('unverified_infra_parallel', report.compare(self.host, self.client)['client']['issues'])
 
     def test_witness_evidence(self):
         self.ordered_pair()
@@ -749,6 +882,41 @@ class MPTests(unittest.TestCase):
         later = report.compare(self.host, self.client, before_hour=60258000)
         self.assertEqual(later['common'], r['common'])
 
+    def test_earlier_tick_counter_difference_limits_pace(self):
+        dates = [f'1878.10.{d}.{h}' for d in range(1, 5) for h in (0, 6, 12, 18)]
+        self.pair(dates=dates)
+        start = report.game_hour(report.stamp(dates[0]))
+        for p, role in ((self.host, 2), (self.client, 1)):
+            meta = json.loads((p / 'pid.json').read_text())
+            run.save_json(p / 'pid.json', dict(meta, formation_trace=True, region_order=1,
+                                               pop_witness=f'{start},{start+108},16,81,109'))
+            path = p / 'diagnostics.log'
+            raw = path.read_text().replace('[diag_join]', f'[diag_check_time] role={role} gen={role+7}\n[diag_join]')
+            if role == 1:
+                raw = raw.replace('equal=3', f'equal=2 first_diff_tick=14 first_diff_hour={start+84}')
+            path.write_text(raw + '[diag_pop_witness] recorded=39 saved=39 rejected=0 dropped=0 failed=0\n')
+            (p / 'formation').mkdir()
+            (p / 'formation/tick-counts-0000.bin').write_bytes(b''.join(
+                formation.TICK.pack(role+7, start+6*i, role, 20+i, i, 500-(194 if i==13 and role==1 else 0), i, 1, i)
+                for i in range(15)))
+            # OOS before the second witness window must not hide the earlier counter difference.
+            (p / 'formation/pop-witness-0000.bin').write_bytes(b''.join(
+                formation.WITNESS.pack(role+7, role, start+6*i, block, 3*i+j, 0, 998, 6, 20, 99, 123, 456)
+                for i in range(13) for j, block in enumerate((16, 81, 109))))
+        r = report.compare(self.host, self.client)
+        self.assertEqual(r['status'], 'oos')
+        self.assertIn('incomplete_pop_witness', r['client']['issues'])
+        self.assertNotIn('unverified_tick_counts', r['issues'])
+        self.assertEqual(r['client']['first_diff']['hour'], start+84)
+        self.assertEqual(r['intervals'], 11)
+        self.assertEqual(r['client']['first_diff']['earlier_counters'],
+                         dict(logic_hour=start+78, tick=33, client_minus_host={'seed_count': -194}))
+        self.assertEqual(report.compare(self.host, self.client, before_hour=start+24)['intervals'], 2)
+        (self.client / 'formation/tick-counts-0000.bin').write_bytes(b'short')
+        bad = report.compare(self.host, self.client)
+        self.assertIn('unverified_tick_counts', bad['issues'])
+        self.assertNotIn('earlier_counters', bad['client']['first_diff'])
+
     def test_first_diff_after_february(self):
         self.pair(dates=('1836.2.28.12', '1836.2.28.18', '1836.3.1', '1836.3.1.6', '1836.3.1.12'))
         path = self.client / 'diagnostics.log'
@@ -782,6 +950,20 @@ class MPTests(unittest.TestCase):
         client = report.compare(self.host, self.client)['client']
         self.assertIn('inconsistent_first_diff_categories', client['issues'])
         self.assertNotIn('categories', client['first_diff'])
+
+    def test_first_diff_many_categories(self):
+        self.pair()
+        path = self.client / 'diagnostics.log'
+        raw = path.read_text().replace('equal=3', 'equal=2 first_diff_tick=3324 first_diff_hour=60277782')
+        raw = raw.replace('oos=0/', 'oos=1/').replace('dump=0 sync=0 mis=0', 'dump=1 sync=3324 mis=COUNT')
+        for count, shown in ((9, 9), (16, 16), (17, 17), (24, 24), (96, 96),
+                             (16, 8), (24, 16), (97, 96), (97, 97)):
+            with self.subTest(count=count, shown=shown):
+                labels = {'0': 'RANDOM_COUNT', **{str(i): f'cat_{i}' for i in range(1, shown)}}
+                detail = 'oos_diff:' + ''.join(f' [{i}:{name}]' for i, name in labels.items())
+                path.write_text(raw.replace('mis=COUNT', f'mis={count}').replace('[diag_join]', detail + '\n[diag_join]'))
+                first = report.compare(self.host, self.client)['client']['first_diff']
+                self.assertEqual(first.get('categories'), labels if count == shown <= 96 else None)
 
     def test_inconsistent_first_diff_hour(self):
         self.pair()
@@ -868,6 +1050,167 @@ class MPTests(unittest.TestCase):
         log.write_bytes(b'[12:00:00][abc.cpp:123]: Spawning 12 normal worker threads\r\n'
                         b'[12:00:00][abc.cpp:124]: Spawning 6 below normal worker threads\r\n')
         self.assertEqual(run.worker_counts(self.base), {'normal': 12, 'below_normal': 6})
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows NTFS junction')
+    def test_shared_shadercache_junction(self):
+        import shutil
+        cache = self.base / 'shared shader cache'
+        cache.mkdir()
+        seed = cache / 'seed.bin'
+        seed.write_bytes(b'compiled')
+
+        # Mutually exclusive flags.
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            run.parse(['client', '--mode', '0', '--shadercache', str(cache), '--no-shared-shadercache'])
+
+        # Disabled mode creates no junction and records no local path.
+        a_off = run.parse(['client', '--mode', '0', '--no-shared-shadercache'])
+        meta_off = run.prepare(a_off, self.client)
+        self.assertIs(meta_off['shared_shadercache'], False)
+        self.assertFalse((self.client / 'shadercache').exists())
+        self.assertNotIn(str(self.base), json.dumps(meta_off))
+
+        # Explicit shared cache creates junction, passes writes through, and survives run cleanup.
+        target_run = self.base / 'host run'
+        a_on = run.parse(['host', '--room', 'Test', '--new-game', '--mode', '0', '--shadercache', str(cache)])
+        meta_on = run.prepare(a_on, target_run)
+        self.assertIs(meta_on['shared_shadercache'], True)
+        self.assertNotIn(str(cache), json.dumps(meta_on))
+        self.assertNotIn(str(self.base), json.dumps(meta_on))
+        link = target_run / 'shadercache'
+        self.assertTrue(link.is_dir())
+        self.assertTrue(link.is_junction())
+        self.assertEqual((link / 'seed.bin').read_bytes(), b'compiled')
+        (link / 'written.bin').write_bytes(b'ok')
+        self.assertEqual((cache / 'written.bin').read_bytes(), b'ok')
+        shutil.rmtree(target_run)
+        self.assertFalse(target_run.exists())
+        self.assertEqual(seed.read_bytes(), b'compiled')
+        self.assertEqual((cache / 'written.bin').read_bytes(), b'ok')
+
+        # Reject target nested inside run directory or pointing to an ancestor of run.
+        nested_run = self.base / 'nested_run'
+        nested_cache = nested_run / 'inner_cache'
+        a_nested = run.parse(['client', '--mode', '0', '--shadercache', str(nested_cache)])
+        meta_nested = run.prepare(a_nested, nested_run)
+        self.assertIs(meta_nested['shared_shadercache'], False)
+        self.assertFalse((nested_run / 'shadercache').is_junction())
+        self.assertFalse(nested_cache.exists())
+
+        anc_run = self.base / 'ancestor_run'
+        a_anc = run.parse(['client', '--mode', '0', '--shadercache', str(self.base)])
+        meta_anc = run.prepare(a_anc, anc_run)
+        self.assertIs(meta_anc['shared_shadercache'], False)
+        self.assertFalse((anc_run / 'shadercache').is_junction())
+
+        # Special shell metacharacters without spaces (no cmd.exe invocation).
+        amp_cache = self.base / 'cache&1'
+        amp_run = self.base / 'run&1'
+        a_amp = run.parse(['client', '--mode', '0', '--shadercache', str(amp_cache)])
+        meta_amp = run.prepare(a_amp, amp_run)
+        self.assertIs(meta_amp['shared_shadercache'], True)
+        self.assertTrue((amp_run / 'shadercache').is_junction())
+        (amp_run / 'shadercache' / 'amp.bin').write_bytes(b'safe')
+        self.assertEqual((amp_cache / 'amp.bin').read_bytes(), b'safe')
+        shutil.rmtree(amp_run)
+        self.assertEqual((amp_cache / 'amp.bin').read_bytes(), b'safe')
+
+    def test_display_mode_default_and_override(self):
+        a_default = run.parse(['client', '--mode', '0', '--no-shared-shadercache'])
+        run.prepare(a_default, self.client)
+        cfg = json.loads((self.client / 'pdx_settings.json').read_text(encoding='utf8'))
+        self.assertEqual(cfg['Graphics']['display_mode'], 'borderless_fullscreen')
+
+        a_win = run.parse(['host', '--room', 'Test', '--new-game', '--mode', '0',
+                           '--no-shared-shadercache', '--display-mode', 'windowed'])
+        run.prepare(a_win, self.host)
+        cfg_win = json.loads((self.host / 'pdx_settings.json').read_text(encoding='utf8'))
+        self.assertEqual(cfg_win['Graphics']['display_mode'], 'windowed')
+
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            run.parse(['client', '--mode', '0', '--display-mode', 'invalid'])
+
+    def test_hybrid_taskthreads_and_frame_options(self):
+        self.assertEqual(run.recommended_hybrid_taskthreads(6, 8), 12)
+        self.assertEqual(run.recommended_hybrid_taskthreads(8, 8), 14)
+        self.assertEqual(run.recommended_hybrid_taskthreads(8, 16), 19)
+        self.assertEqual(run.recommended_hybrid_taskthreads(8, 0), 0)
+        self.assertEqual(run.recommended_hybrid_taskthreads(2, 8), 0)
+
+        with patch.object(run, 'resolve_hybrid_taskthreads', return_value=12):
+            a_hyb = run.parse(['client', '--mode', '0', '--no-shared-shadercache',
+                               '--taskthreads', 'auto', '--vsync', '--fps-cap', '60'])
+        self.assertEqual(a_hyb.taskthreads, 12)
+        self.assertIn('-taskthreads=12', run.command(a_hyb, self.client))
+        meta = run.prepare(a_hyb, self.client)
+        self.assertIs(meta['vsync'], True)
+        self.assertEqual(meta['fps_cap'], '60')
+        cfg = json.loads((self.client / 'pdx_settings.json').read_text(encoding='utf8'))
+        self.assertIs(cfg['Graphics']['vsync'], True)
+        self.assertEqual(cfg['Graphics']['setting_framerate_cap'], '60')
+
+        a_off = run.parse(['client', '--mode', '0', '--no-shared-shadercache',
+                           '--no-vsync', '--fps-cap', 'off'])
+        meta_off = run.prepare(a_off, self.base / 'client_off')
+        self.assertIs(meta_off['vsync'], False)
+        self.assertEqual(meta_off['fps_cap'], 'off')
+        cfg_off = json.loads((self.base / 'client_off' / 'pdx_settings.json').read_text(encoding='utf8'))
+        self.assertIs(cfg_off['Graphics']['vsync'], False)
+        self.assertEqual(cfg_off['Graphics']['setting_framerate_cap'], 'off')
+
+        with patch.object(run, 'resolve_hybrid_taskthreads', return_value=None):
+            a_uni = run.parse(['host', '--room', 'Test', '--new-game', '--mode', '0',
+                               '--no-shared-shadercache', '--taskthreads', 'auto'])
+        self.assertIsNone(a_uni.taskthreads)
+        self.assertFalse(any(s.startswith('-taskthreads=') for s in run.command(a_uni, self.host)))
+        meta_uni = run.prepare(a_uni, self.host)
+        self.assertIsNone(meta_uni['vsync'])
+        self.assertIsNone(meta_uni['fps_cap'])
+        cfg_uni = json.loads((self.host / 'pdx_settings.json').read_text(encoding='utf8'))
+        self.assertNotIn('vsync', cfg_uni['Graphics'])
+        self.assertNotIn('setting_framerate_cap', cfg_uni['Graphics'])
+
+        for bad in (['--taskthreads', '3'], ['--taskthreads', 'bad'],
+                    ['--fps-cap', '0'], ['--fps-cap', '240'], ['--vsync', '--no-vsync']):
+            with self.subTest(bad=bad), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                run.parse(['client', '--mode', '0', *bad])
+
+    def test_parse_and_query_cpu_sets(self):
+        def rec(group, logical, core, eff, flags=0, rec_type=0, size=32):
+            b = bytearray(size)
+            b[0:4] = size.to_bytes(4, 'little')
+            b[4:8] = rec_type.to_bytes(4, 'little')
+            b[12:14] = group.to_bytes(2, 'little')
+            b[14] = logical
+            b[15] = core
+            b[18] = eff
+            b[19] = flags
+            return bytes(b)
+
+        # Synthetic 12700H at idle: 6P x 2HT (eff=1) + 8E (eff=0), 18/20 LPs Parked=1!
+        # Only foreign-allocated (flags=0x2) cores are excluded; parked cores remain counted.
+        chunks = []
+        lp = 0
+        for core in range(6):
+            for _ht in range(2):
+                parked = 0x0 if lp in (4, 6) else 0x1
+                chunks.append(rec(0, lp, core, 1, flags=parked)); lp += 1
+        for core in range(6, 14):
+            chunks.append(rec(0, lp, core, 0, flags=0x1)); lp += 1
+        chunks.append(rec(0, lp, 14, 1, flags=0x2)); lp += 1  # allocated to another process -> excluded
+        # Exact 6P+8E with 18/20 parked -> still returns 12.
+        self.assertEqual(run.parse_cpu_sets_hybrid_taskthreads(b''.join(chunks)), 12)
+        # Adding one core allocated to us (flags=0x6) -> 7P+8E -> min(14, ((7+4)*5-1)//4) = 13.
+        chunks.append(rec(0, lp, 15, 1, flags=0x6))
+        self.assertEqual(run.parse_cpu_sets_hybrid_taskthreads(b''.join(chunks)), 13)
+        # Uniform efficiency class and truncated buffer return None.
+        uniform = b''.join(rec(0, i, i, 0) for i in range(8))
+        self.assertIsNone(run.parse_cpu_sets_hybrid_taskthreads(uniform))
+        self.assertIsNone(run.parse_cpu_sets_hybrid_taskthreads(uniform[:-5]))
+        if os.name == 'nt':
+            raw = run.query_cpu_sets_raw()
+            self.assertIsInstance(raw, bytes)
+            self.assertGreaterEqual(len(raw), 20)
 
 
 if __name__ == '__main__':

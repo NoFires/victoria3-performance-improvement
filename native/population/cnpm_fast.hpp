@@ -191,11 +191,11 @@ static_assert(sizeof(PopIterCtx) == 0x60 && offsetof(PopIterCtx, f48_np) == 0x48
 // Pre-resolved existing political movement entry hoisted out of 0xe5f5b0..0xe5f5ef.
 struct OtherMovSlot {
     void* type_def = nullptr;   // *(void**)(other_mov + 0x178)
-    void* type_ptr = nullptr;   // other_mov + 0x178
+    unsigned char* movement = nullptr; // base for +0x178 and +0x148
     std::int32_t id_190 = 0;    // *(int32_t*)(other_mov + 0x190)
     void* ctrl = nullptr;       // *(void**)(other_mov + 0x2f8), pinned once for whole call
-    void* chars_vec = nullptr;  // other_mov + 0x148
 };
+static_assert(sizeof(OtherMovSlot) == 32);
 
 // Snapshot of the 4 read-only game-context TLS fields read under 0xe5f440 (0x7d2800 & 0x35bb480).
 // Note: TLS[0x44] is MSVC __dyn_tls_init (== 1 on every started thread via PE callback 0x4415344).
@@ -281,22 +281,43 @@ inline void accumulate_pop_exact(Accum6& acc, bool can_pol, std::int64_t pop_sz,
     }
 }
 
+struct FilterScratch {
+    std::vector<void*> copied;
+    std::vector<std::uint32_t> indices;
+    void clear() noexcept {
+        copied.clear();
+        indices.clear();
+    }
+};
+
+// One contiguous range, optionally followed by indices relative to that range.
+// The input and indices stay live until every admitted helper has joined.
+struct FilteredRows {
+    void* const* pops = nullptr;
+    std::size_t count = 0;
+    const std::uint32_t* indices = nullptr;
+    std::size_t prefix = 0;
+
+    template<class Fn>
+    void each(std::size_t begin, std::size_t end, Fn&& visit) const {
+        const auto split = indices && prefix < end ? prefix : end;
+        for (; begin < split; ++begin) visit(pops[begin]);
+        for (; begin < end; ++begin) visit(pops[indices[begin - prefix]]);
+    }
+};
+
 // Exact replica of 0xe5f454..0xe5f49c pop pre-filter when flag != 0, with 1-entry culture cache.
 template<typename PopCultIdFn, typename CultMatchFn, typename PopRelPtrFn>
-inline void filter_pops_by_flag(void* const* pops, std::size_t n,
-                                bool p_cult, bool p_rel, const void* want_rel,
-                                PopCultIdFn&& pop_cult_id,
-                                CultMatchFn&& cult_matches,
-                                PopRelPtrFn&& pop_rel_ptr,
-                                std::vector<void*>& out) {
+inline FilteredRows filter_pops_by_flag(
+        void* const* pops, std::size_t n, bool p_cult, bool p_rel, const void* want_rel,
+        PopCultIdFn&& pop_cult_id, CultMatchFn&& cult_matches, PopRelPtrFn&& pop_rel_ptr,
+        FilterScratch& out, bool borrow) {
     out.clear();
-    if (!pops || n == 0 || (!p_cult && !p_rel)) return;
+    if (!pops || n == 0 || (!p_cult && !p_rel)) return {};
     bool have_last = false;
     std::int32_t last_cid = 0;
     bool last_match = false;
-    for (std::size_t i = 0; i < n; ++i) {
-        void* pop = pops[i];
-        bool match = false;
+    auto matches = [&](void* pop) {
         if (p_cult) {
             const std::int32_t cid = pop_cult_id(pop);
             if (!have_last || cid != last_cid) {
@@ -304,13 +325,33 @@ inline void filter_pops_by_flag(void* const* pops, std::size_t n,
                 last_match = cult_matches(cid);
                 have_last = true;
             }
-            match = last_match;
+            if (last_match) return true;
         }
-        if (!match && p_rel) {
-            match = (pop_rel_ptr(pop) == want_rel);
-        }
-        if (match) out.push_back(pop);
+        return p_rel && pop_rel_ptr(pop) == want_rel;
+    };
+    std::size_t i = 0;
+    if (borrow && n <= UINT32_MAX) {
+        while (i < n && !matches(pops[i])) ++i;
+        if (i == n) return {};
+        const auto first = i++;
+        while (i < n && matches(pops[i])) ++i;
+        const auto end = i;
+        if (i < n) ++i;
+        while (i < n && !matches(pops[i])) ++i;
+        if (i == n) return {pops + first, end - first};
+        // Only the tail needs storage. The native row count is a positive int32_t.
+        auto& selected = out.indices;
+        if (!selected.capacity()) selected.reserve(16);
+        selected.push_back(static_cast<std::uint32_t>(i++ - first));
+        for (; i < n; ++i)
+            if (matches(pops[i])) selected.push_back(static_cast<std::uint32_t>(i - first));
+        return {pops + first, end - first + selected.size(), selected.data(), end - first};
     }
+    for (; i < n; ++i) {
+        void* pop = pops[i];
+        if (matches(pop)) out.copied.push_back(pop);
+    }
+    return {out.copied.data(), out.copied.size()};
 }
 
 inline std::int64_t compute_final_support(const Accum6& a, std::int64_t w_pop,

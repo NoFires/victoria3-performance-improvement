@@ -2,6 +2,8 @@
 #ifdef V3_PROFILE
 #include "pop_witness.hpp"
 #include "../pop_batch.hpp"
+#include <memory>
+#include <new>
 
 namespace v3::pop_runtime {
 namespace pw = pop_witness;
@@ -10,11 +12,17 @@ using pw::Attributes;
 // One fixed slot per witness. Only values, never game pointers, cross the
 // recorded.store(release) -> flush.load(acquire) boundary.
 struct Frame {
-    Attributes attrs[1024];
+    std::unique_ptr<Attributes[]> full;
+    Attributes values[PopBatch::patch_limit];
+    uint16_t edits[PopBatch::patch_limit];
+    unsigned changes;
     DWORD producer;
 };
 inline Frame frames[pw::max_rows]{};
 inline pw::Row output[pw::max_rows]{};
+// Only the non-reentrant producer sees game pointers or these scratch buffers.
+inline pw::Pop page[1024];
+inline Attributes current[1024], previous[3][1024];
 inline bool enabled{};
 inline std::atomic<unsigned> pages{}, fallback{}, reduced{}, reused{}, patched{}, off_thread{};
 
@@ -24,18 +32,48 @@ inline void prepare() noexcept {
               mode[0]==L'1';
 }
 
-template<auto Read = pw::checked>
+inline Attributes* allocate(unsigned count) noexcept {
+    return new (std::nothrow) Attributes[count];
+}
+
+template<auto Read = pw::checked, auto Allocate = allocate>
 inline unsigned capture(const unsigned char* base, const unsigned char* state, pw::Row& row) noexcept {
     if (!enabled) return pw::capture<Read>(base,state,row);
-    // The non-reentrant owner alone accesses this scratch page.
-    static pw::Pop page[1024];
-    auto& frame = frames[row.sequence];
-    frame.producer = GetCurrentThreadId();
-    pw::Copy copy{page,frame.attrs};
+    pw::Copy copy{page,current};
     const auto error = pw::capture<Read>(base,state,row,&copy);
     SecureZeroMemory(page,sizeof page);
-    if (!error) ++(copy.whole ? pages : fallback);
-    return error;
+    if (error) return error;
+    ++(copy.whole ? pages : fallback);
+    const auto i = row.sequence, width = pw::config.count;
+    auto* prior = previous[i%width];
+    auto& frame = frames[i];
+    frame.producer = GetCurrentThreadId();
+    frame.changes = PopBatch::patch_limit+1;
+    if ((i/width)%13) {
+        const auto& prev = pw::rows[i-width];
+        if (!prev.error && frames[i-width].producer && prev.role==row.role &&
+            prev.generation==row.generation && prev.block==row.block && prev.hour+6==row.hour)
+            frame.changes = PopBatch::changed_rows<Attributes>({prior,prev.live},{current,row.live},frame.edits);
+    }
+    if (frame.changes<=PopBatch::patch_limit) {
+        for (unsigned k=0; k<frame.changes; ++k) {
+            const auto j = frame.edits[k];
+            frame.values[k] = prior[j] = current[j];
+        }
+        return 0;
+    }
+    frame.full.reset(row.live>PopBatch::patch_limit ? Allocate(row.live) : nullptr);
+    if (row.live>PopBatch::patch_limit && !frame.full) {
+        // Never wait for the consumer or reread the game on allocation failure.
+        frame.producer = 0;
+        for (unsigned j=0; j<row.live; ++j) pw::mix(row.ordered,current[j]);
+        std::sort(current,current+row.live);
+        for (unsigned j=0; j<row.live; ++j) pw::mix(row.bag,current[j]);
+        return 0;
+    }
+    std::copy_n(current,row.live,frame.full ? frame.full.get() : frame.values);
+    std::copy_n(current,row.live,prior);
+    return 0;
 }
 
 // Replace one occurrence of each old tuple, preserving multiplicity even
@@ -59,35 +97,33 @@ inline bool patch(Attributes* first, Attributes* last, Attributes before, Attrib
 // of the file writer's retry point and never advances beyond acquired rows.
 inline unsigned cursor{};
 inline void reduce(unsigned end) noexcept {
-    static Attributes cache[3][1024];
+    static Attributes ordered[3][1024], cache[3][1024];
     const auto width = pw::config.count;
     for (; cursor<end; ++cursor) {
         const auto i = cursor;
+        auto& frame = frames[i];
+        auto full = std::move(frame.full);
         auto& row = output[i];
         row = pw::rows[i];
         if (row.error) continue;
-        const auto* attrs = frames[i].attrs;
+        if (!frame.producer) { ++reduced; continue; }
+        auto* attrs = ordered[i%width];
         auto* sorted = cache[i%width];
-        if (frames[i].producer!=GetCurrentThreadId()) ++off_thread;
-        uint16_t edits[PopBatch::patch_limit];
-        auto n = PopBatch::patch_limit+1;
-        if ((i/width)%13) {
+        if (frame.producer!=GetCurrentThreadId()) ++off_thread;
+        if (!frame.changes) {
             const auto& prev = output[i-width];
-            if (!prev.error && prev.role==row.role && prev.generation==row.generation &&
-                prev.block==row.block && prev.hour+6==row.hour)
-                n = PopBatch::changed_rows<Attributes>({frames[i-width].attrs,prev.live},{attrs,row.live},edits);
-            if (!n) {
-                row.ordered = prev.ordered;
-                row.bag = prev.bag;
-                ++reused;
-                ++reduced;
-                continue;
-            }
+            row.ordered = prev.ordered;
+            row.bag = prev.bag;
+            ++reused;
+            ++reduced;
+            continue;
         }
-        bool updated = n<=PopBatch::patch_limit;
-        for (size_t k=0; updated && k<n; ++k) {
-            const auto j = edits[k];
-            updated = patch(sorted,sorted+row.live,frames[i-width].attrs[j],attrs[j]);
+        bool updated = frame.changes<=PopBatch::patch_limit;
+        if (!updated) std::copy_n(full ? full.get() : frame.values,row.live,attrs);
+        else for (unsigned k=0; k<frame.changes; ++k) {
+            const auto j = frame.edits[k];
+            updated = updated && patch(sorted,sorted+row.live,attrs[j],frame.values[k]);
+            attrs[j] = frame.values[k];
         }
         if (updated) ++patched;
         else {

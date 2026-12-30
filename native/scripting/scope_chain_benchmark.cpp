@@ -15,10 +15,15 @@
 namespace {
 using namespace v3::scope_type;
 
-// Marginal counts per 10,000 visited children, rounded from the port/check row
-// of docs/data/scope-chains.csv. No script order or game data is replayed.
+// Marginal counts per 10,000 visited children. No script order or game data
+// is replayed. See docs/RESULTS.md for the two source distributions.
+#ifdef V3_SCOPE_BENCH_1920
+constexpr unsigned visits = 10000, groups = 7901, empty = 3646, fallback = 94;
+constexpr unsigned mixed = 1127, repeats = 256;
+#else
 constexpr unsigned visits = 10000, groups = 7739, empty = 3332, fallback = 15;
 constexpr unsigned mixed = 1482, repeats = 256;
+#endif
 constexpr auto ref = contract::references[0];
 static_assert(ref.kind == 5 && mixed < empty && 2 * groups >= visits + empty);
 

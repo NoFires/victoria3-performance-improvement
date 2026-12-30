@@ -45,6 +45,19 @@ class FormationCompareTests(unittest.TestCase):
     def compare(self, **kw):
         return fc.compare(self.root, self.root, **kw)
 
+    def test_late_object_parent_after_regular_capture_limit(self):
+        for seq in range(1,131):
+            hour = seq*72 if seq <= 128 else seq*144
+            p = self.root / f"pops-2-{seq:04d}.bin"
+            p.write_bytes(fc.HEADER.pack(0x31505056,2,hour,seq,1,1,7,1,0) + fc.POP_BLOCK.pack(1,7))
+            if seq == 129:
+                self.assertEqual(fc.pop_frames(self.root,2,1)[hour][2],seq)
+                self.assertEqual(fc.parse(frame(2,hour,seq),2)[0][:2],(hour,seq))
+        with self.assertRaises(ValueError):
+            fc.pop_frames(self.root,2,1)
+        with self.assertRaises(ValueError):
+            fc.parse(frame(2,hour,130),2)
+
     def test_pop_blocks(self):
         for side in (1, 2):
             for seq in (1, 2):
@@ -186,6 +199,10 @@ class FormationCompareTests(unittest.TestCase):
         self.assertTrue(fc.compare(host,client)['pops']['before_counter_difference'])
         last.unlink()
         (client/'formation-1-0004.bin').unlink()
+        counts = fc.compare_tick_counts(host,client,2,1)
+        self.assertEqual(counts['first_observed'],report['first_observed'])
+        self.assertEqual(counts['equal_prefix'],14)
+        self.assertNotIn('pop_witness',counts)
         with self.assertRaisesRegex(ValueError,'witness'):
             result()
         early = result(first_window=True)['pop_witness']
@@ -268,6 +285,8 @@ class FormationCompareTests(unittest.TestCase):
         result = fc.compare(host, client)["tick_counts"]
         with self.assertRaisesRegex(ValueError, "generation"):
             fc.compare_ticks(host, client, 8, 9)
+        with self.assertRaisesRegex(ValueError, "generation"):
+            fc.compare_tick_counts(host, client, 8, 9)
         self.assertEqual(result["equal_prefix"], 1)
         self.assertEqual(result["first_observed"], dict(logic_hour=108, tick=8, client_minus_host={"seed_count": -1}))
         last = client / "tick-counts-0002.bin"

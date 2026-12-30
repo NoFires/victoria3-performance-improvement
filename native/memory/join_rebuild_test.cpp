@@ -73,11 +73,29 @@ void travel() {
     many[31] = 3;
     src = {many,32,32};
     out = view();
-    assert(out != &src && out->size == 1 && out->ids[0] == 3 && frame->storage);
+    assert(out != &src && out->size == 1 && out->ids[0] == 3 && !frame->storage);
+    for (unsigned i = 0; i < 17; ++i) many[i] = 1;
+    many[31] = 0;
+    out = view();
+    assert(out->size == 17 && out->ids == many && !frame->storage); // Invalid suffix only.
+    many[0] = 0;
+    many[31] = 3;
+    out = view();
+    assert(out->size == 17 && out->ids[16] == 3 && frame->storage && frame->storage_cap == 17);
+    for (unsigned i = 0; i < 16; ++i) assert(out->ids[i] == 1);
+    many[0] = 3;
+    out = view();
+    assert(out->size == 18 && out->ids[0] == 3 && out->ids[17] == 3 && frame->storage_cap == 18);
+    auto* const buf_ptr = frame->storage.get();
     src = {ids, 6, 6};
-    assert(view()->size == 3 && frame->view.ids == frame->small);
+    assert(view()->size == 3 && frame->view.ids == frame->small && frame->storage_cap == 18);
+    unsigned medium[24]{};
+    for (unsigned i = 0; i < 16; ++i) medium[i] = 1;
+    medium[23] = 3;
+    src = {medium, 24, 24};
+    assert(view()->size == 17 && frame->view.ids == buf_ptr && frame->storage_cap == 18);
     src = {many, 32, 32};
-    assert(view()->size == 1 && frame->view.ids == frame->storage.get());
+    assert(view()->size == 18 && frame->view.ids == buf_ptr && frame->storage_cap == 18);
     ++sr::g_session_gen;
     assert(view() == &src);
     --sr::g_session_gen;
@@ -173,6 +191,11 @@ void scope() {
     jd::on_rebuild(base);
     assert(calls == 12 && !jd::Rebuild::current);
     previous = ((gen-1) << 40) | static_cast<unsigned char>(sr::Reset::joined);
+    sr::resync_pending.store(true, std::memory_order_release);
+    assert(!jd::ordinary_join(gen));
+    sr::resync_pending.store(false, std::memory_order_release);
+    sr::history[1 % sr::history_size].store(0, std::memory_order_release);
+    assert(jd::ordinary_join(2));
     expected = nested = true;
     try {
         jd::on_rebuild(base);
