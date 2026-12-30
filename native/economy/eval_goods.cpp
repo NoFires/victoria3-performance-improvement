@@ -107,7 +107,7 @@ Byte* on_prepare(Byte* out, const Byte* args) {
         const auto path = construct(native, trial, args, manager, scratch);
         // An unverified result might alias the original. Quarantine it and
         // stop trials for the whole process rather than releasing its storage.
-        if (normal != out || !equivalent(out, trial, &scratch))
+        if (normal != out || !equivalent(out, trial, &scratch, sizeof(trial)))
             mismatch.store(true, std::memory_order_relaxed);
         else native.destroy(trial);
         prepared[unsigned(path)].fetch_add(1, std::memory_order_relaxed);

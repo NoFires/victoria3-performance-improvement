@@ -280,13 +280,15 @@ inline Path construct(Native& f, Byte* out, const Byte* args, const Byte* manage
     return direct ? Path::direct : Path::supplied;
 }
 
-// Both results are live throughout this comparison. Validate the native
-// ownership layout, then compare active elements, ignoring spare storage.
-inline bool equivalent(const Byte* original, const Byte* trial, const Scratch* scratch = nullptr) noexcept {
-    if (!original || !trial || original == trial) return false;
+// Both results are live throughout this comparison. Reserve the whole trial
+// buffer, including any trailing bytes beyond the native descriptor.
+constexpr std::size_t result_size = 0xb8;
+inline bool equivalent(const Byte* original, const Byte* trial, const Scratch* scratch = nullptr,
+                       std::size_t trial_bytes = result_size) noexcept {
+    if (!original || !trial || original == trial || trial_bytes < result_size) return false;
     constexpr unsigned offsets[]{8, 0x30, 0x58, 0x80, 0xa0};
     constexpr unsigned strides[]{8, 32, 8, 32, 8};
-    constexpr unsigned limits[]{512, 128, 512, 128, 128};
+    constexpr unsigned limits[]{512, 128, 512, 128, 256};
     struct Span { uintptr_t lo, hi; } spans[10];
     unsigned used = 0;
     for (unsigned i = 0; i < 5; ++i) {
@@ -310,11 +312,25 @@ inline bool equivalent(const Byte* original, const Byte* trial, const Scratch* s
             const auto lo = read<uintptr_t>(p);
             if ((!lo && cap) || cap > (UINTPTR_MAX - lo) / strides[i]) return false;
             const auto hi = lo + uintptr_t(cap) * strides[i];
+            auto overlaps = [&](const void* address, std::size_t bytes) {
+                const auto begin = reinterpret_cast<uintptr_t>(address);
+                // A zero-capacity pointer into the object is unsafe to free too.
+                return lo >= begin ? lo - begin < bytes : hi > begin;
+            };
+            if (overlaps(original, result_size) || overlaps(trial, trial_bytes) ||
+                (scratch && (p == a || !scratch->inlined) && overlaps(scratch, sizeof(*scratch))))
+                return false;
             for (unsigned j = 0; j < used; ++j)
                 if (lo && (lo == spans[j].lo || (lo < spans[j].hi && spans[j].lo < hi))) return false;
             spans[used++] = {lo, hi};
         }
-        if (n && std::memcmp(read<const void*>(a), read<const void*>(b), n * strides[i])) return false;
+        const auto* x = read<const Byte*>(a);
+        const auto* y = read<const Byte*>(b);
+        if (strides[i] == 32) {
+            // 0x1489e94 initializes the 16-bit ID and three values, leaving bytes 2..7 unspecified.
+            for (unsigned j = 0; j < n; ++j, x += 32, y += 32)
+                if (read<uint16_t>(x) != read<uint16_t>(y) || std::memcmp(x + 8, y + 8, 24)) return false;
+        } else if (n && std::memcmp(x, y, n * strides[i])) return false;
     }
     for (unsigned off : {0u, 0x50u}) {
         if (std::memcmp(original + off, trial + off, 8) ||

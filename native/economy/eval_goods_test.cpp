@@ -358,7 +358,7 @@ void test_construction() {
 
 constexpr unsigned fields[]{8, 0x30, 0x58, 0x80, 0xa0};
 constexpr unsigned strides[]{8, 32, 8, 32, 8};
-constexpr int limits[]{512, 128, 512, 128, 128};
+constexpr int limits[]{512, 128, 512, 128, 256};
 Byte allocator{};
 
 void test_supplied_inline() {
@@ -519,6 +519,24 @@ void test_equivalence() {
     Result a, b;
     auto equal = [&] { return equivalent(a.raw, b.raw); };
     assert(equal() && !equivalent(a.raw, a.raw));
+    for (unsigned i : {1u, 3u}) {
+        for (unsigned j = 0; j < 32; ++j) {
+            b.data[i][32 + j] = 0xa5;
+            assert(equal() == (j >= 2 && j < 8));
+            b.data[i][32 + j] = 0;
+        }
+    }
+    for (auto* r : {&a, &b}) {
+        put(b.field(0), r->raw + 0x20);
+        assert(!equal());
+    }
+    Scratch s{};
+    put(b.field(0), s.amounts[0].data);
+    assert(!equivalent(a.raw, b.raw, &s));
+    b.set(0, 2, 4);
+    for (auto* r : {&a, &b}) r->set(4, 130, 130);
+    assert(equal()); // 65 goods with two distinct amounts each
+    for (auto* r : {&a, &b}) r->set(4, 2, 4);
     assert(!equivalent(nullptr, b.raw) && !equivalent(a.raw, nullptr));
     for (unsigned i = 0; i < 5; ++i) {
         b.data[i][2 * strides[i]] = 1;
@@ -576,6 +594,17 @@ void test_equivalence() {
         b.set(i, 0, 0);
     }
     assert(equal());
+    for (auto* r : {&a, &b}) {
+        put(r->field(0), r->raw + 0x20);
+        assert(!equal());
+        r->set(0, 0, 0);
+    }
+    alignas(16) Byte trial[0xc0]{};
+    std::memcpy(trial, b.raw, sizeof(b.raw));
+    assert(equivalent(a.raw, trial, &s, sizeof(trial)));
+    assert(!equivalent(a.raw, trial, &s, sizeof(b.raw) - 1));
+    put(trial + fields[0], trial + sizeof(b.raw));
+    assert(!equivalent(a.raw, trial, &s, sizeof(trial)));
 }
 } // namespace
 
