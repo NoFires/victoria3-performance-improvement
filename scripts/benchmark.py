@@ -258,7 +258,7 @@ def tick_times(folder, start, days):
     return times
 
 
-def measure(folder, start=START, days=DAYS):
+def measure(folder, start=START, days=DAYS, *, rss_only=False):
     times = tick_times(folder, start, days)
     with (folder / 'data.csv').open() as file:
         samples = [row for row in csv.reader(file) if times[0] <= float(row[0]) < times[-1]]
@@ -266,10 +266,14 @@ def measure(folder, start=START, days=DAYS):
     if len(samples) < 2 or any(b < a or b - a > 1 for a, b in zip(boundaries, boundaries[1:])):
         raise ValueError('内存采样不完整')
     seconds = times[-1] - times[0]
-    result = dict(seconds=round(seconds, 3), days_per_second=round(days / seconds, 3),
-                  private_mib=round(statistics.median(int(row[2]) for row in samples) / 2**20, 1),
-                  working_set_mib=round(statistics.median(int(row[3]) for row in samples) / 2**20, 1),
-                  samples=len(samples))
+    result = dict(seconds=round(seconds, 3), days_per_second=round(days / seconds, 3))
+    resident = round(statistics.median(int(row[3]) for row in samples) / 2**20, 1)
+    if rss_only:
+        result['rss_mib'] = resident
+    else:
+        result['private_mib'] = round(statistics.median(int(row[2]) for row in samples) / 2**20, 1)
+        result['working_set_mib'] = resident
+    result['samples'] = len(samples)
     if len({len(row) for row in samples}) != 1:
         raise ValueError('采样列不完整')
     if len(samples[0]) >= 7:

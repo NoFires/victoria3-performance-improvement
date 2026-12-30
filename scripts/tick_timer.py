@@ -6,6 +6,7 @@ import datetime as dt
 import json
 from pathlib import Path
 import re
+import sys
 import time
 
 import psutil
@@ -14,6 +15,7 @@ from benchmark import DAYS, measure
 from v3 import LOCAL
 
 
+MACOS = sys.platform == 'darwin'
 CLOCK = re.compile(rb'^\[(\d\d):(\d\d):(\d\d)\]')
 TICK = re.compile(rb'Processing Tick:\s*([0-9.]+)\s*$')
 SPEED = re.compile(rb'Changing game speed to:\s*(\d+)\s*$')
@@ -162,8 +164,9 @@ class Tail:
 
 
 def find_game():
+    name = 'victoria3' if MACOS else 'victoria3.exe'
     games = [p for p in psutil.process_iter(['name'])
-             if (p.info['name'] or '').lower() == 'victoria3.exe']
+             if (p.info['name'] or '').lower() == name]
     if len(games) != 1:
         raise ValueError('实时计时需要且只允许一个已启动的 Victoria 3 进程')
     return games[0]
@@ -187,8 +190,12 @@ def capture(game, tail, window, data, timeout):
             mem, cpu = game.memory_info(), game.cpu_times()
             sampled = time.perf_counter() - began
             # Keep benchmark.measure's column order without storing the local wall clock.
-            print(f'{sampled:.4f},,{mem.private},{mem.rss},'
-                  f'{mem.peak_pagefile},{mem.peak_wset},{cpu.user + cpu.system:.7f}', file=data)
+            # Darwin exposes RSS but no Windows private commit or peak counters.
+            if MACOS:
+                memory = ('', mem.rss, '', '')
+            else:
+                memory = (mem.private, mem.rss, mem.peak_pagefile, mem.peak_wset)
+            print(f'{sampled:.4f}', '', *memory, f'{cpu.user + cpu.system:.7f}', sep=',', file=data)
             sample_at = sampled + .2
         time.sleep(.01)
 
@@ -214,11 +221,13 @@ def live(log, folder, timeout=600):
         print(f'{at:.7f},{speed}', file=ticks)
         for stamp, date in window.points:
             print(f'{stamp:.7f},Processing Tick: {date:%Y.%m.%d.%H}', file=ticks)
-    stats = measure(folder, window.start, window.days)
+    stats = measure(folder, window.start, window.days, rss_only=MACOS)
     return dict(result, **stats, clock='perf_counter')
 
 
 def default_log():
+    if MACOS:
+        return Path.home() / 'Documents/Paradox Interactive/Victoria 3/logs/dedicated_server.log'
     # CSIDL_PERSONAL respects redirected Windows Documents folders.
     path = ctypes.create_unicode_buffer(260)
     if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, path) != 0:
