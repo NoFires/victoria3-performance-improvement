@@ -12,6 +12,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#ifdef V3_PROFILE
+#include "infra_parallel.hpp"
+#endif
 
 namespace v3::infra_sync_fix {
 
@@ -79,6 +82,9 @@ inline void apply_post_setup(const unsigned char* base, std::uint32_t* desc) noe
     bool changed = false;
     const std::uint32_t next = rewrite_flags(role, *desc, &changed);
     if (changed) {
+#ifdef V3_PROFILE
+        if (infra_parallel::eligible(desc)) return;
+#endif
         *desc = next;
 #ifdef V3_PROFILE
         g_serialized.fetch_add(1, std::memory_order_relaxed);
@@ -110,13 +116,17 @@ inline bool install(unsigned char* base, bool enabled) noexcept {
         return false;
     }
     g_enabled.store(true, std::memory_order_release);
+#ifdef V3_PROFILE
+    infra_parallel::install(base);
+#endif
     return true;
 }
 
 inline std::size_t summary(char* buf, std::size_t cap) noexcept {
 #ifdef V3_PROFILE
     if (!buf || !cap || !g_enabled.load(std::memory_order_acquire)) return 0;
-    return format_summary(buf, cap, true, g_serialized.load(std::memory_order_relaxed));
+    const auto n = format_summary(buf, cap, true, g_serialized.load(std::memory_order_relaxed));
+    return n + infra_parallel::summary(buf + n, cap - n);
 #else
     (void)buf;
     (void)cap;

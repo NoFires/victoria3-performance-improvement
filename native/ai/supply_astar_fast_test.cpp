@@ -16,8 +16,10 @@ using v3::astar_fast::Seg80;
 using namespace v3::supply_astar_fast;
 
 static std::size_t alloc_limit = SIZE_MAX;
+static int allocations_left = -1;
 __attribute__((noinline)) void* operator new(std::size_t n) {
-    if (n <= alloc_limit) {
+    if (n <= alloc_limit && allocations_left != 0) {
+        if (allocations_left > 0) --allocations_left;
         if (auto* p = std::malloc(n ? n : 1)) return p;
     }
     throw std::bad_alloc{};
@@ -75,10 +77,10 @@ static_assert(offsetof(FakeNode, prov) == 6 && offsetof(FakeNode, meta) == 8 &&
 int main() {
     // Both A* paths must be able to retry after partial allocation or heap growth failure.
     {
-        using v3::astar_fast::Node40;
+        using v3::astar_fast::HeapNode;
         using v3::astar_fast::SearchScratch;
         using v3::astar_fast::heap_push;
-        const Node40 start{7, 0, nullptr, 0, 4, 0, {}};
+        const HeapNode start{7, 0, nullptr, 0, 4};
         SearchScratch scratch;
         assert(!scratch.begin(7, start));
         for (auto limit : {0u, 256u, 512u}) {
@@ -96,8 +98,9 @@ int main() {
         alloc_limit = 0;
         assert(!heap_push(scratch.heap, start));
         assert(scratch.heap.size() == scratch.heap.capacity());
-        scratch.generation = 0xfffffffau;
+        scratch.generation = 0xfffau;
         scratch.mark[1] = 2;
+        assert(scratch.begin(64, start));
         assert(scratch.begin(64, start));
         assert(scratch.generation == 2 && scratch.mark[1] == 0 && scratch.heap.size() == 1);
         alloc_limit = SIZE_MAX;
@@ -219,6 +222,16 @@ int main() {
         assert(!cache.lookup(2, &c1, &cdef, 100, 0, out));
         cache.insert(2, &c1, &cdef, 100, 0, false);
         assert(cache.lookup(2, &c1, &cdef, 100, 0, out) && out == false);
+        // Equal low bits must not alias even after all short slot stamps wrap.
+        cache.insert(2, &c1, &cdef, 42, 1, true);
+        for (std::uint64_t i = 1; i <= 65536; ++i) {
+            const auto epoch = 2 + (i << 32);
+            cache.insert(epoch, &c1, &cdef, 100, 0, false);
+            assert(cache.lookup(epoch, &c1, &cdef, 100, 0, out) && !out);
+            assert(!cache.lookup(epoch, &c1, &cdef, 42, 1, out));
+        }
+        cache.insert(2, &c1, &cdef, 100, 0, false);
+        assert(!cache.lookup(2, &c1, &cdef, 42, 1, out));
 #ifdef V3_PROFILE
         std::atomic<unsigned long long> total{};
         auto compare = [&](SearchPassProbe& probe, std::uint32_t state, std::uint8_t sea) {
@@ -261,7 +274,7 @@ int main() {
             head.land_country = &c1;
             head.sea_country = &c2;
             compare(probe, UINT32_MAX, 1);
-            head.epoch = 4;
+            head.stamp = 0;
             compare(probe, UINT32_MAX, 1);
             assert(probe.reused == 2);
         }
@@ -357,8 +370,9 @@ int main() {
         const auto* h1 = cache.lookup(1, k_pos);
         assert(h1 && h1->found && h1->seg_count == 2 && h1->f58 == 912 && h1->f60 == 1467);
         assert(std::memcmp(h1->out_hdr, hdr_pos, 0x40) == 0);
-        assert(cache.arena_data()[h1->seg_offset].edge_cost == 123);
-        assert(cache.arena_data()[h1->seg_offset + 1].edge_meta_dist == 1011);
+        unsigned copied = 0;
+        cache.replay(*h1, [&](const Seg80* seg) { assert(!std::memcmp(seg, &segs[copied++], sizeof(*seg))); });
+        assert(copied == 2);
 
         const auto* h2 = cache.lookup(1, k_neg);
         assert(h2 && !h2->found && h2->seg_count == 0);
@@ -414,6 +428,49 @@ int main() {
         alloc_limit = SIZE_MAX;
         assert(cache.arena_size() == limit);
         assert(!cache.insert(5, key, true, hdr_pos, segs, 1, 0, 0));
+    }
+
+    // Grow across page boundaries under a per-allocation ceiling. A partial failure
+    // must keep the old route readable without publishing the new key or offset.
+    {
+        SupplyRouteCache cache;
+        SupplyRouteKey first{}, next{};
+        next.to_prov = 1;
+        unsigned char hdr[64]{};
+        std::vector<Seg80> route(1301);
+        for (unsigned i = 0; i < route.size(); ++i) {
+            route[i].to_prov = i;
+            route[i].edge_cost = -static_cast<std::int64_t>(i);
+            route[i].pad = ~i;
+        }
+        alloc_limit = 0;
+        assert(!cache.insert(1, first, false, hdr, nullptr, 0, 0, 0));
+        assert(!cache.entry_count());
+        alloc_limit = 32 * 1024;
+        assert(cache.insert(1, first, true, hdr, route.data(), 255, 0, 0));
+        allocations_left = 1;
+        assert(!cache.insert(1, next, true, hdr, route.data(), route.size(), 0, 0));
+        assert(cache.entry_count() == 1 && cache.arena_size() == 255);
+        assert(cache.lookup(1, first) && !cache.lookup(1, next));
+        allocations_left = -1;
+        assert(cache.insert(1, next, true, hdr, route.data(), route.size(), 0, 0));
+        const auto* hit = cache.lookup(1, next);
+        assert(hit && hit->seg_offset == 255 && hit->seg_count == route.size());
+        for (const auto* s : {cache.lookup(1, first), hit}) {
+            unsigned copied = 0;
+            cache.replay(*s, [&](const Seg80* seg) {
+                assert(copied < s->seg_count && !std::memcmp(seg, &route[copied++], sizeof(*seg)));
+            });
+            assert(copied == s->seg_count);
+        }
+        alloc_limit = 0;
+        assert(cache.insert(2, next, true, hdr, route.data(), route.size(), 0, 0));
+        for (unsigned epoch = 3; epoch < 6; ++epoch)
+            assert(cache.insert(epoch, first, true, hdr, route.data(), 1, 0, 0));
+        assert(!cache.insert(5, next, true, hdr, route.data(), route.size(), 0, 0));
+        cache.reset_session();
+        assert(!cache.insert(5, first, true, hdr, route.data(), 1, 0, 0));
+        alloc_limit = SIZE_MAX;
     }
 
     // 6. 8-thread independent TLS cache stress test.

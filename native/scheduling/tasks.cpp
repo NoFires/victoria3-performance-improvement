@@ -15,6 +15,9 @@
 #include "../diag/mp_gui_diag.hpp"
 #include "../memory/oos_checksum_fast.hpp"
 #include "../memory/low_mem_gfx.hpp"
+#include "../memory/particle_pages.hpp"
+#include "../map/state_adjacency.hpp"
+#include "../map/border_scratch.hpp"
 #include "../memory/stream_save.hpp"
 #include "../economy/invest_priority_fast.hpp"
 #include "../economy/invest_eval_fast.hpp"
@@ -69,6 +72,8 @@ namespace v3::migration_commit {
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
 #ifdef V3_PROFILE
+unsigned long long sort_batches() noexcept;
+unsigned long long skipped_rows() noexcept;
 unsigned long long schedule_skips() noexcept;
 unsigned long long schedule_reuses() noexcept;
 #endif
@@ -105,6 +110,7 @@ void stats(unsigned long long*);
 void init_schedule(std::uint64_t, bool);
 bool schedule_tracing() noexcept;
 std::size_t pool_summary(char*, std::size_t);
+void filter_stats(unsigned long long*) noexcept;
 #endif
 }
 namespace v3::market_delta_fast {
@@ -130,6 +136,9 @@ void stats(unsigned long long*);
 namespace v3::pop_set_fast {
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
+#ifdef V3_PROFILE
+void index_stats(unsigned long long*) noexcept;
+#endif
 }
 namespace v3::queue_eval_fast {
 bool prepare(unsigned char*, bool);
@@ -459,7 +468,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         return FALSE;
     }
 #endif
-    if (!v3::low_mem_gfx::prepare(image, mode != feature::memory_only)) {
+    if (!v3::low_mem_gfx::prepare(image, mode != feature::memory_only, mode & feature::smart_pace)) {
         log_task_fail("prepare_low_mem_gfx", mode);
         MH_Uninitialize();
         return FALSE;
@@ -474,6 +483,11 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         MH_Uninitialize();
         return FALSE;
     }
+    if (v3::low_mem_gfx::active()) {
+        v3::particle::prepare(image);
+        v3::state_adjacency::prepare(image);
+        v3::border_scratch::prepare(image);
+    }
     const MH_STATUS enable_st = MH_EnableHook(MH_ALL_HOOKS);
     if (enable_st != MH_OK) {
         const DWORD error = GetLastError();
@@ -483,6 +497,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         log_task_fail("mh_enable_failed", mode, static_cast<int>(enable_st), error, rollback, retry);
         return FALSE;
     }
+    v3::particle::activate();
     // Install separately so an incompatible infrastructure hook cannot disable the core batch.
     if (!v3::infra_sync_fix::install(image, true))
         log_task_fail("infra_sync_fix_skipped", mode);
@@ -594,6 +609,21 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
     n += v3::invest_priority_fast::summary(buf + n, cap - n);
     n += v3::invest_eval_fast::summary(buf + n, cap - n);
     n += v3::schedule_trace::format(buf + n, cap - n);
+    unsigned long long indices[5]{}, filter[4]{};
+    v3::pop_set_fast::index_stats(indices);
+    v3::cnpm_fast::filter_stats(filter);
+    wrote = std::snprintf(buf + n, cap - n,
+        "[diag_migration] parallel_sorts=%llu skipped_rows=%llu\n"
+        "[diag_pop_index] rows=%llu slot_bytes=%llu builds=%llu edits=%llu alloc_fallbacks=%llu\n"
+        "[diag_cnpm_filter] calls=%llu borrowed_rows=%llu copied_rows=%llu alloc_fallbacks=%llu\n",
+        v3::migration_commit::sort_batches(), v3::migration_commit::skipped_rows(),
+        indices[0], indices[1], indices[2], indices[3], indices[4],
+        filter[0], filter[1], filter[2], filter[3]);
+    if (wrote < 0 || static_cast<size_t>(wrote) >= cap - n) {
+        buf[n] = '\0';
+        return n;
+    }
+    n += static_cast<size_t>(wrote);
     if (v3::feature::combined_schedule()) {
         unsigned long long search[3]{}, sparse[4]{}, incremental[5]{}, groups[4]{};
         search_stats(search);

@@ -101,11 +101,7 @@ inline int phase_of(std::uint32_t seed, std::uint32_t tick, unsigned count) noex
 }
 
 template<class Period>
-inline bool select(const Layout& layout, const Row& row, bool navy,
-                   Period&& current, Mask& result) noexcept {
-    const Mask allowed=navy ? layout.navy : ~Mask{};
-    result=row.normal & allowed;
-    Mask pending=layout.dynamic & allowed & (row.normal ^ row.alternate);
+inline bool resolve(const Layout& layout, Mask pending, Period& current, Mask& result) noexcept {
     while (pending) {
         unsigned i=std::countr_zero(pending);
         const int period=current(i);
@@ -114,6 +110,14 @@ inline bool select(const Layout& layout, const Row& row, bool navy,
         pending&=pending-1;
     }
     return true;
+}
+
+template<class Period>
+inline bool select(const Layout& layout, const Row& row, bool navy,
+                   Period&& current, Mask& result) noexcept {
+    const Mask allowed=navy ? layout.navy : ~Mask{};
+    result=row.normal & allowed;
+    return resolve(layout,layout.dynamic & allowed & (row.normal ^ row.alternate),current,result);
 }
 
 constexpr bool fits(int used,int capacity,unsigned need) noexcept {
@@ -145,4 +149,40 @@ struct Slot {
         return success;
     }
 };
+
+// A worker may read only the published layout and the caller's copied scalar inputs.
+struct NavyQuery {
+    const Slot* slot{};
+    std::uint64_t generation{};
+    std::uint32_t seed{}, tick{};
+    bool operator==(const NavyQuery&) const = default;
+};
+
+struct NavyPlan {
+    NavyQuery source{};
+    Mask due{}, pending{};
+};
+
+inline NavyPlan prepare_navy(NavyQuery q) noexcept {
+    if (!q.slot || q.slot->state.load(std::memory_order_acquire)!=State::ready) return {};
+    const auto& layout=q.slot->layout;
+    const int phase=phase_of(q.seed,q.tick,layout.count);
+    if (phase<0) return {};
+    const auto& row=q.slot->table.rows[phase];
+    return {q,layout.navy & row.normal,layout.navy & (row.normal ^ row.alternate)};
+}
+
+// Caller rechecks the exact layout and live state in formation order, before any output.
+template<class Period>
+inline bool select_navy(const NavyPlan& plan, NavyQuery now, unsigned role,
+                        std::uintptr_t caller, bool nested, int access, int capacity,
+                        Period&& current, Mask& result) noexcept {
+    if (caller!=0x165be55 || !eligible(role,caller,nested,access) ||
+        !now.slot || plan.source!=now) return false;
+    Mask due=plan.due;
+    if (!resolve(now.slot->layout,plan.pending,current,due) ||
+        !fits(0,capacity,std::popcount(due))) return false;
+    result=due;
+    return true;
+}
 } // namespace v3::action_batch

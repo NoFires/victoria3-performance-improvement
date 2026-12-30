@@ -34,17 +34,17 @@ bool matches(const unsigned char* base, size_t rva, const char (&bytes)[N]) noex
 
 void WINAPI on_qual(unsigned char* a, unsigned char* b,
                     const unsigned char* const* pair, const int64_t* moved_ptr) {
-    if (a && b && pair && moved_ptr && pair[0] && pair[1] &&
-        image && __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) <= 2) {
+    const auto role = image ? __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) : 3;
+    if (a && b && pair && moved_ptr && pair[0] && pair[1] && role <= 2) {
         const auto* const* db_slot = native_db_slot();
         const unsigned char* db = db_slot ? *db_slot : nullptr;
         if (db && load<int32_t>(db + 0xf08) == 0) {
             const qualifications::View a_view{
-                load<const void*>(a + 0), load<int32_t>(a + 8), load<int32_t>(a + 12)};
+                load<void*>(a + 0), load<int32_t>(a + 8), load<int32_t>(a + 12)};
             const qualifications::View b_view{
-                load<const void*>(b + 0), load<int32_t>(b + 8), load<int32_t>(b + 12)};
+                load<void*>(b + 0), load<int32_t>(b + 8), load<int32_t>(b + 12)};
             const qualifications::View types_view{
-                load<const void*>(db + 0x80), load<int32_t>(db + 0x88), load<int32_t>(db + 0x8c)};
+                load<void*>(db + 0x80), load<int32_t>(db + 0x88), load<int32_t>(db + 0x8c)};
             if (a_view.count == types_view.count && b_view.count == types_view.count) {
                 const int64_t* src_ptr = native_pop_size(pair[0]);
                 const int64_t* dst_ptr = native_pop_size(pair[1]);
@@ -58,12 +58,8 @@ void WINAPI on_qual(unsigned char* a, unsigned char* b,
                     const int64_t moved = *moved_ptr;
                     const void* from_occ = load<const void*>(pair[0] + 0x10);
                     const void* to_occ = load<const void*>(pair[1] + 0x10);
-                    qualifications::Result res{};
-                    if (qualifications::predict(res, a_view, b_view, types_view,
-                                                from_occ, to_occ, source, target, moved)) {
-                        const size_t bytes = sizeof(int64_t) * static_cast<size_t>(a_view.count);
-                        std::memcpy(const_cast<void*>(a_view.data), res.left, bytes);
-                        std::memcpy(const_cast<void*>(b_view.data), res.right, bytes);
+                    const auto apply = role == 0 ? qualifications::transfer<true> : qualifications::transfer<false>;
+                    if (apply(a_view, b_view, types_view, from_occ, to_occ, source, target, moved)) {
                         qual_fast_hits.fetch_add(1, std::memory_order_relaxed);
                         return;
                     }

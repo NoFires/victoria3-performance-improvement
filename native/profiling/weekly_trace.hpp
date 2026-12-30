@@ -111,26 +111,28 @@ struct Publication {
     bool timings{}, valuations{}, stopped{};
 
     template<class Tasks, class Values, class Summary>
-    void flush(Window window, const Frame* frames, int count, const profiling::TaskTrace& timeline,
+    void flush(Window window, std::unique_ptr<Frame[]>& frames, int count, profiling::TaskTrace& timeline,
                Tasks write_tasks, Values write_values, Summary write_summary) {
         if (stopped) return;
-        const auto ticks = (window.end - window.start) / 6;
-        if (!frames || count != ticks + 3 || !timeline.ready() || !valuation::ready(ticks)) {
+        const auto stop = [&] {
             stopped = true;
-            return;
+            frames.reset();
+            timeline = {};
+        };
+        const auto ticks = (window.end - window.start) / 6;
+        if (!frames || count != ticks + 3 || (!timings && !timeline.ready()) || !valuation::ready(ticks))
+            return stop();
+        for (int i = 0; i < count; ++i)
+            if (!frames[i].valid()) return stop();
+        if (!timings) {
+            if (!write_tasks()) return;
+            timings = true;
+            timeline = {};
         }
-        for (int i = 0; i < count; ++i) {
-            if (!frames[i].valid()) {
-                stopped = true;
-                return;
-            }
-        }
-        if (!timings) timings = write_tasks();
-        if (!timings) return;
         if (!valuations) valuations = write_values();
         if (!valuations) return;
         // The summary is the completion marker for the whole group.
-        stopped = write_summary();
+        if (write_summary()) stop();
     }
 };
 

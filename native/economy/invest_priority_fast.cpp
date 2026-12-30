@@ -121,11 +121,8 @@ void record_batch_branch_stats(const EvalSlot* slots, std::int32_t count) noexce
 }
 #endif
 
-// Preallocated slot buffers guarded exclusively by g_wave3_busy (zero heap churn per call).
+// Preallocated slots guarded exclusively by g_wave3_busy (zero heap churn per call).
 EvalSlot g_par_slots[kMaxStates]{};
-#ifdef V3_PROFILE
-EvalSlot g_ser_slots[kMaxStates]{};
-#endif
 
 template <std::size_t N>
 bool matches(const unsigned char* base, std::size_t rva, const char (&bytes)[N]) noexcept {
@@ -607,6 +604,7 @@ struct Job {
     std::uint32_t generation = 0;
 #ifdef V3_PROFILE
     wave3::Batch* sample = nullptr;
+    HelperAdmission admission;
 #endif
 };
 
@@ -654,6 +652,7 @@ public:
         AcquireSRWLockExclusive(&lock_);
 #ifdef V3_PROFILE
         job_.sample = sample;
+        job_.admission = {w - 1u};
 #endif
         job_.ctx = ctx;
         job_.orig_cand = orig_cand;
@@ -675,6 +674,11 @@ public:
         if (sample) sample->wait_begin = wave_clock();
 #endif
         AcquireSRWLockExclusive(&lock_);
+#ifdef V3_PROFILE
+        // The caller exhausted the ticket queue. Late helpers must not touch this job.
+        if (auto skipped = job_.admission.close())
+            job_.remaining.fetch_sub(skipped, std::memory_order_acq_rel);
+#endif
         while (job_.remaining.load(std::memory_order_acquire) != 0u) {
             SleepConditionVariableSRW(&done_cv_, &lock_, INFINITE, 0);
         }
@@ -719,11 +723,15 @@ private:
 #endif
         const std::int32_t count = job_.count;
         for (;;) {
+#ifdef V3_PROFILE
+            const auto [lo, hi] = state_chunk(job_.next_idx.fetch_add(1, std::memory_order_relaxed),
+                                              count, job_.workers);
+            if (lo >= count) break;
+            processed += static_cast<unsigned>(hi - lo);
+#else
             const std::int32_t lo = job_.next_idx.fetch_add(kChunkStates, std::memory_order_relaxed);
             if (lo >= count) break;
             const std::int32_t hi = std::min(lo + kChunkStates, count);
-#ifdef V3_PROFILE
-            processed += static_cast<unsigned>(hi - lo);
 #endif
             for (std::int32_t i = lo; i < hi; ++i) {
                 eval_one_state(job_.ctx, job_.orig_cand, job_.country,
@@ -745,7 +753,10 @@ private:
                 SleepConditionVariableSRW(&self->work_cv_, &self->lock_, INFINITE, 0);
             }
             seen_gen = self->job_.generation;
-            const bool assigned = arg->tid < self->job_.workers;
+            bool assigned = arg->tid < self->job_.workers;
+#ifdef V3_PROFILE
+            if (assigned) assigned = self->job_.admission.enter();
+#endif
             ReleaseSRWLockExclusive(&self->lock_);
 
             if (assigned) {
@@ -837,10 +848,10 @@ void WINAPI on_166b2d0(PriorityCtx* ctx, unsigned char* country) {
                         g_par_slots, tls_snap, budget);
         record_batch_branch_stats(g_par_slots, state_count);
         bool ok = true;
+        EvalSlot serial{};
         for (std::int32_t i = 0; i < state_count; ++i) {
-            g_ser_slots[i].computed = 0;
-            eval_one_state(&shadow_ctx, shadow_cand, country, state_ids[i], g_ser_slots[i]);
-            if (!slots_equal(g_par_slots[i], g_ser_slots[i])) {
+            eval_one_state(&shadow_ctx, shadow_cand, country, state_ids[i], serial);
+            if (!slots_equal(g_par_slots[i], serial)) {
                 ok = false;
             }
         }

@@ -164,14 +164,16 @@ def mod_digest(content):
 
 
 # Section length and full normalized save digest, each verified on two stock runs.
+NAVAL_1902 = ('1902.7.1', 1511392)
 WAR_STATE = {
-    '1879.1.1': (16215511, 'f059a4d1ea625eedd35e8f37adf33bf19b584e9694ab8e3e7f92668b8aac7a8d'),
-    '1902.7.1': (1550681, '18cc9aad35b7cce8c44a9e21e8d2985e730b3cb2794ec568454802b9c2702720'),
-    '1908.7.1': (830101, 'bb8146108b43a42f5f71c4feac6cede16a7135b335ab6485e404d529dd081551'),
-    '1921.1.1': (1578322, 'f0704832a8a343b6fa3ead11ab5afb163a85ddf86989f001ae7013b8e4f16f68'),
+    ('1879.1.1', 16215511): 'f059a4d1ea625eedd35e8f37adf33bf19b584e9694ab8e3e7f92668b8aac7a8d',
+    ('1902.7.1', 1550681): '18cc9aad35b7cce8c44a9e21e8d2985e730b3cb2794ec568454802b9c2702720',
+    ('1908.7.1', 830101): 'bb8146108b43a42f5f71c4feac6cede16a7135b335ab6485e404d529dd081551',
+    ('1921.1.1', 1578322): 'f0704832a8a343b6fa3ead11ab5afb163a85ddf86989f001ae7013b8e4f16f68',
+    NAVAL_1902: '211c1efbf18e4716759e58a3ce14b5d1fa947d0aacb769cb832719d7f4056abe',
 }
 SHIP_TOKEN = re.compile(rb'(\n\t\t\tend_ships_breakdown="\x16ships!\x15v; [0-9]+\x15!\x15tooltippable_concept '
-                        rb'\x15tooltip:dw_1813705710,)(cD[A-Za-z0-9+/]{6}AAA=)'
+                        rb'\x15tooltip:dw_1813705710,)(c[DN][A-Za-z0-9+/]{6}AAA=)'
                         rb'(?=,DATA_GAME_CONCEPT_TYPE_NAME_TOOLTIP,GameConceptTypeTooltip )')
 
 
@@ -182,13 +184,16 @@ def war_section(block, date='1902.7.1'):
         '1908.7.1': (92, 62, 1),
         '1921.1.1': (128, 128, 1),
     }
-    if date not in WAR_STATE:
+    if date not in expected:
         raise ValueError('未验证的战争存档')
     # Keep the tooltip tokens inherited from the input save, including their positions.
     inherited = b'cDP/B8gCAAA=' if date == '1908.7.1' else (b'cDP/EcEDAAA=' if date == '1879.1.1' else None)
     tokens = [m[2] for m in SHIP_TOKEN.finditer(block)]
     current = [t for t in tokens if t != inherited]
-    if (len(tokens), len(current), len(set(current))) != expected[date]:
+    recent = (date, len(block)) == NAVAL_1902
+    counts = (110, 110, 1) if recent else expected[date]
+    if ((len(tokens), len(current), len(set(current))) != counts or
+            not current[0].startswith(b'cN' if recent else b'cD')):
         raise ValueError('海战提示令牌数量或值与校验样本不符')
     return SHIP_TOKEN.sub(lambda m: m[0] if m[2] == inherited else m[1] + b'------------', block)
 
@@ -213,13 +218,14 @@ def state_digest(save, date='1894.7.1', *, war_check=False):
             with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
                 lo = data.find(b'\nnaval_battle_manager={\n\tdatabase={\n', 4096)
                 hi = data.find(b'\nnaval_mission_manager={\n\tdatabase={\n', lo)
-                if date not in WAR_STATE or lo < 4096 or hi - lo != WAR_STATE[date][0]:
+                expected = WAR_STATE.get((date, hi - lo))
+                if lo < 4096 or expected is None:
                     raise ValueError('未验证的战争存档')
                 with memoryview(data) as view:
                     result.update(view[4096:lo])
                     result.update(war_section(data[lo:hi], date))
                     result.update(view[hi:])
-            if result.hexdigest() != WAR_STATE[date][1]:
+            if result.hexdigest() != expected:
                 raise ValueError('战争存档包含提示令牌之外的变化')
             return result.hexdigest()
         for block in iter(lambda: stream.read(1024 * 1024), b''):
@@ -260,8 +266,19 @@ def tick_times(folder, start, days):
 
 def measure(folder, start=START, days=DAYS):
     times = tick_times(folder, start, days)
+    samples = []
+    peak_private = peak_working_set = 0
     with (folder / 'data.csv').open() as file:
-        samples = [row for row in csv.reader(file) if times[0] <= float(row[0]) < times[-1]]
+        for row in csv.reader(file):
+            t = float(row[0])
+            if times[0] <= t < times[-1]:
+                samples.append(row)
+            # Windows high-water marks can advance during loading or after the last timed tick.
+            if len(row) >= 6:
+                private, working = int(row[4]), int(row[5])
+                if private > peak_private:
+                    peak_private, peak_at = private, t
+                peak_working_set = max(peak_working_set, working)
     boundaries = [times[0], *(float(row[0]) for row in samples), times[-1]]
     if len(samples) < 2 or any(b < a or b - a > 1 for a, b in zip(boundaries, boundaries[1:])):
         raise ValueError('内存采样不完整')
@@ -270,6 +287,10 @@ def measure(folder, start=START, days=DAYS):
                   private_mib=round(statistics.median(int(row[2]) for row in samples) / 2**20, 1),
                   working_set_mib=round(statistics.median(int(row[3]) for row in samples) / 2**20, 1),
                   samples=len(samples))
+    if peak_private and peak_working_set:
+        result.update(peak_private_mib=round(peak_private / 2**20, 1),
+                      peak_working_set_mib=round(peak_working_set / 2**20, 1),
+                      peak_private_observed_s=peak_at)
     if len({len(row) for row in samples}) != 1:
         raise ValueError('采样列不完整')
     if len(samples[0]) >= 7:
@@ -283,6 +304,14 @@ def measure(folder, start=START, days=DAYS):
             if any(a > b for a, b in zip(cycles, cycles[1:])) or cycles[-1] == cycles[0]:
                 raise ValueError('进程周期计数不连续')
             result['process_cycles_per_second'] = round((cycles[-1] - cycles[0]) / span)
+    if len(samples[0]) >= 10:
+        faults = [int(row[8]) for row in samples]
+        if faults[0] < 0 or any(a > b for a, b in zip(faults, faults[1:])):
+            raise ValueError('进程缺页计数不连续')
+        result['page_faults'] = faults[-1] - faults[0]
+        private_ws = [int(row[9]) for row in samples]
+        if min(private_ws) > 0:
+            result['private_working_set_mib'] = round(statistics.median(private_ws) / 2**20, 1)
     return result
 
 
@@ -321,6 +350,9 @@ def collect(game, folder, history, *, timeout=360, week_timing=False):
     cycles = ctypes.c_uint64()
     handle = ctypes.c_void_p(int(game._handle))
     query_cycles = ctypes.windll.kernel32.QueryProcessCycleTime
+    # PROCESS_MEMORY_COUNTERS_EX2 on Win64. Older systems may only populate the EX prefix.
+    counters = (ctypes.c_uint64 * 12)()
+    query_memory = ctypes.windll.kernel32.K32GetProcessMemoryInfo
     with (folder / 'ticks.csv').open('w') as ticks, (folder / 'data.csv').open('w') as data:
         while game.poll() is None:
             now = time.perf_counter() - began
@@ -344,6 +376,8 @@ def collect(game, folder, history, *, timeout=360, week_timing=False):
                 check_at = now + 1
             if now >= sample_at:
                 m = game.memory_info()
+                counters[10] = 0
+                private_ws = counters[10] if query_memory(handle, counters, ctypes.sizeof(counters)) else 0
                 cpu = game.cpu_times()
                 if not query_cycles(handle, ctypes.byref(cycles)):
                     if game.poll() is not None:
@@ -351,7 +385,7 @@ def collect(game, folder, history, *, timeout=360, week_timing=False):
                     cycles.value = 0
                 sampled = time.perf_counter() - began
                 print(f'{sampled:.4f},{time.time():.4f},{m.private},{m.rss},{m.peak_pagefile},{m.peak_wset},'
-                      f'{cpu.user + cpu.system:.7f},{cycles.value}', file=data)
+                      f'{cpu.user + cpu.system:.7f},{cycles.value},{m.num_page_faults},{private_ws}', file=data)
                 sample_at = sampled + .2
             time.sleep(.01)
 

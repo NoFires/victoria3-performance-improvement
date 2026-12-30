@@ -56,6 +56,8 @@ std::atomic<unsigned long long> g_segs_freed{0};
 std::atomic<unsigned long long> g_bytes_streamed{0};
 std::atomic<unsigned long long> g_peak_bytes_saved{0};
 std::atomic<unsigned long long> g_seek_fails{0};
+// Section writers may run on different threads from on_save_write.
+std::atomic<unsigned> g_binary_writes{0};
 
 template <class T>
 bool safe_read(std::uintptr_t addr, T& out) noexcept {
@@ -206,7 +208,7 @@ const void* const* virtual_ifile_vtable() noexcept {
 extern "C" std::uint8_t stream_save_capture(std::int32_t count, Section* parts,
                                             void* r15_ptr, std::uintptr_t caller_rsp) noexcept {
     CaptureCtx* ctx = get_capture();
-    if (!ctx || !ctx->active || ctx->captured || !g_base) return 0u;
+    if (!ctx || !ctx->active || ctx->captured || !ctx->ring || !g_base) return 0u;
     if (count <= 0 || count > kMaxSegs || !parts || !r15_ptr) return 0u;
     if (__atomic_load_n(g_base + rva_mp_flag, __ATOMIC_RELAXED) != 0) return 0u;
 
@@ -250,30 +252,16 @@ extern "C" std::uint8_t stream_save_capture(std::int32_t count, Section* parts,
 
     const std::uint32_t ucount = static_cast<std::uint32_t>(count);
     VirtualSaveStream::Seg* segs = ctx->inline_segs.data();
-    std::uintptr_t* scratch_ptrs = nullptr;
-    std::array<std::uintptr_t, kInlineSegs> inline_ptrs{};
-    bool heap_segs = false;
-    bool heap_ptrs = false;
-    auto cleanup_temp = [&]() noexcept {
-        if (heap_segs && segs) std::free(segs);
-        if (heap_ptrs && scratch_ptrs) std::free(scratch_ptrs);
-    };
-
+    // The malloc-backed history ring is unused until ZIP starts reading.
+    static_assert(kMaxSegs * sizeof(std::uintptr_t) <= kRingCap);
+    auto* scratch_ptrs = reinterpret_cast<std::uintptr_t*>(ctx->ring);
     if (ucount > kInlineSegs) {
-        segs = static_cast<VirtualSaveStream::Seg*>(
-            std::malloc(ucount * sizeof(VirtualSaveStream::Seg)));
+        segs = static_cast<VirtualSaveStream::Seg*>(std::malloc(ucount * sizeof(*segs)));
         if (!segs) return 0u;
-        heap_segs = true;
-        scratch_ptrs = static_cast<std::uintptr_t*>(
-            std::malloc(ucount * sizeof(std::uintptr_t)));
-        if (!scratch_ptrs) {
-            cleanup_temp();
-            return 0u;
-        }
-        heap_ptrs = true;
-    } else {
-        scratch_ptrs = inline_ptrs.data();
     }
+    auto cleanup_temp = [&]() noexcept {
+        if (segs != ctx->inline_segs.data()) std::free(segs);
+    };
 
     std::uint64_t total = static_cast<std::uint64_t>(meta.size);
     const std::uintptr_t expected_owner = g_image + rva_default_alloc;
@@ -298,6 +286,7 @@ extern "C" std::uint8_t stream_save_capture(std::int32_t count, Section* parts,
             sec.buf,
             reinterpret_cast<const std::uint8_t*>(b.data),
             static_cast<std::uint32_t>(b.size),
+            static_cast<std::uint32_t>(b.capacity),
         };
     }
 
@@ -305,12 +294,6 @@ extern "C" std::uint8_t stream_save_capture(std::int32_t count, Section* parts,
         cleanup_temp();
         return 0u;
     }
-    if (heap_ptrs) {
-        std::free(scratch_ptrs);
-        scratch_ptrs = nullptr;
-        heap_ptrs = false;
-    }
-
     // Point of no return: detach all segment buffers so 0x14735f0 skips them as nullptr.
     for (std::uint32_t i = 0; i < ucount; ++i) {
         parts[i].buf = nullptr;
@@ -368,6 +351,7 @@ struct ScopeGuard {
     CaptureCtx* ctx = nullptr;
     ~ScopeGuard() noexcept {
         if (!ctx) return;
+        if (ctx->format == 3u) g_binary_writes.fetch_sub(1, std::memory_order_relaxed);
         if (ctx->captured && !ctx->zip_used) {
             g_fallbacks.fetch_add(1, std::memory_order_relaxed);
         }
@@ -405,6 +389,7 @@ bool WINAPI on_save_write(void* out, std::uint8_t format, const void* meta,
     cap->format = format;
     cap->save_frame_sp = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
     ScopeGuard guard{cap};
+    if (format == 3u) g_binary_writes.fetch_add(1, std::memory_order_relaxed);
     return g_orig_save_write(out, format, meta, method, level, arg6, ctx_arg);
 }
 
@@ -447,6 +432,10 @@ bool parse_override(const char* name, bool default_value) noexcept {
 }  // namespace
 
 namespace v3::stream_save {
+
+bool writing_binary() noexcept {
+    return g_binary_writes.load(std::memory_order_relaxed) == 1;
+}
 
 bool dispatch_zip(unsigned char* archive, unsigned char* input, const void* name,
                   int method, int level, ZipFn orig_zip) {

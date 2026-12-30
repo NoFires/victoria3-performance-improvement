@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <bitset>
 #include <cstdint>
 #include <cstdio>
 #include "../economy/invest_priority_fast.hpp"
@@ -22,8 +23,10 @@ struct Counts {
 // Publish one pool at a time. A task stolen by another thread cannot
 // rely on thread-local state from the parent scoring call.
 struct Trace {
-    struct alignas(64) Lane { Counts row[capacity]; };
+    struct alignas(64) Lane { Counts row; };
     Lane lanes[max_lanes]{};
+    Counts sums[capacity]{};
+    std::bitset<max_lanes> workers[capacity]{};
     unsigned passes[capacity]{}, serial{};
     std::atomic<unsigned> next{}, running{};
     std::atomic<void*> pool{};
@@ -40,7 +43,22 @@ struct Trace {
         token.store((uint64_t(++serial) << 32) | i);
     }
     void stop() noexcept {
-        if (!token.exchange(0) || running.load()) failed.store(true);
+        const auto id = token.exchange(0);
+        const auto n = next.load();
+        if (!id || running.load() || n > max_lanes) {
+            failed.store(true);
+            return;
+        }
+        // All candidates have joined. A worker can contribute to multiple
+        // passes in one tick, but counts only once in the published total.
+        const auto i = uint32_t(id);
+        for (unsigned j = 0; j < n; ++j) {
+            auto& row = lanes[j].row;
+            if (!row.candidates) continue;
+            sums[i].add(row);
+            workers[i].set(j);
+            row = {};
+        }
     }
     Counts* enter(uint64_t id, void* owner, bool expected, unsigned& lane) noexcept {
         if (!id || owner != pool.load()) return nullptr;
@@ -51,7 +69,7 @@ struct Trace {
             running.fetch_sub(1);
             return nullptr;
         }
-        auto& c = lanes[lane].row[uint32_t(id)];
+        auto& c = lanes[lane].row;
         ++c.candidates;
         return &c;
     }

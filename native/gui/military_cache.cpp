@@ -91,14 +91,18 @@ int32_t WINAPI on_query(const unsigned char* formation) {
         return cached;
     }
     misses.fetch_add(1, std::memory_order_relaxed);
+    const auto generation = tl_cache.generation();
     const int32_t res = fn(formation);
     if (sel_epoch.load(std::memory_order_acquire) != se || v3::pace::command_epoch() != ce) return res;
     if (session != session_reset::generation() || tl_owner != owner || query_owner() != owner) {
         tl_owner = {};
         return res;
     }
-    if (load<uint32_t>(logic + 0x114) == logic_ver) {
+    if (tl_cache.generation() == generation && load<uint32_t>(logic + 0x114) == logic_ver) {
         tl_cache.store(fptr, fid, Mode, logic_ver, ce, se, res);
+    } else {
+        // A nested lookup can leave a different version live even if logic rolled back.
+        tl_cache.clear();
     }
     return res;
 }

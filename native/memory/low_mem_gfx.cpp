@@ -7,7 +7,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include "low_mem_gfx.hpp"
+#include "modifier_pool.hpp"
+#include "segment_reuse.hpp"
+#include "mesh_share.hpp"
+#include "options.hpp"
 
 namespace v3::low_mem_gfx {
 namespace {
@@ -26,7 +29,7 @@ Dx11DtorFn g_orig_dx11_dtor = nullptr;
 bool g_low_mem_active = false;
 bool g_tex_hooked = false;
 bool g_tex_late = false;
-bool g_tex_applied = false;
+std::atomic<bool> g_tex_applied{false};
 unsigned g_tex_cache_mb = kDefaultTexStreamCacheMb;
 std::atomic<bool> g_trim_enabled{false};
 bool g_trim_hooks_ok = false;
@@ -36,6 +39,7 @@ bool g_trim_hooks_ok = false;
 // and cleared again in vtbl[0] dtor for defense-in-depth. No COM ref is held.
 std::atomic<unsigned char*> g_dx11_backend{nullptr};
 std::atomic<unsigned long long> g_trim_calls{0};
+std::atomic<unsigned long long> g_physical_trims{0};
 
 // Owned exclusively by the main/render thread (pace.cpp::on_graphics).
 TrimEdgeTracker g_trim_tracker{};
@@ -53,13 +57,6 @@ bool read_env(const char* name, char* buf, DWORD cap) noexcept {
     buf[0] = '\0';
     const DWORD n = GetEnvironmentVariableA(name, buf, cap);
     return n > 0 && n < cap;
-}
-
-std::uint64_t query_total_phys_bytes() noexcept {
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof(ms);
-    if (!GlobalMemoryStatusEx(&ms)) return 0;
-    return static_cast<std::uint64_t>(ms.ullTotalPhys);
 }
 
 BOOL CALLBACK enum_main_window(HWND hwnd, LPARAM param) noexcept {
@@ -89,8 +86,9 @@ std::uint8_t WINAPI hook_create_render_backend(unsigned char* render_cfg) {
     const auto ret = reinterpret_cast<std::uintptr_t>(__builtin_return_address(0));
     const bool valid_site =
         ret == reinterpret_cast<std::uintptr_t>(g_image) + kRetCreateRenderBackend;
+    if (valid_site && g_low_mem_active) modifier_pool::configure(g_image);
     TexStreamOverrideGuard guard(valid_site ? render_cfg : nullptr, valid_site, g_tex_cache_mb);
-    if (guard.applied) g_tex_applied = true;
+    if (guard.applied) g_tex_applied.store(true, std::memory_order_relaxed);
     return g_orig_create_backend(render_cfg);
 }
 
@@ -101,24 +99,87 @@ std::uint8_t WINAPI hook_dx11_init(unsigned char* self, void* desc, void* a3, vo
             reinterpret_cast<unsigned char* const*>(g_image + kRvaDx11BackendPtr),
             __ATOMIC_ACQUIRE);
         if (live == self) {
-            g_dx11_backend.store(self, std::memory_order_release);
+            auto* previous = g_dx11_backend.exchange(self, std::memory_order_acq_rel);
+            if (previous && previous != self) mesh_share::close();
         }
     }
     return ok;
 }
 
+mesh_share::Byte WINAPI hook_mesh(IUnknown** out, const mesh_share::Desc* desc, unsigned bind,
+                                 const unsigned char* bytes, unsigned n) {
+    if (!mesh_share::done.load(std::memory_order_acquire) &&
+        __builtin_return_address(0) == g_image + 0x3c90f9f &&
+        out && !*out && desc && mesh_share::eligible(*desc, bind, bytes, n)) {
+        auto* backend = g_dx11_backend.load(std::memory_order_acquire);
+        if (backend && backend == __atomic_load_n(
+                reinterpret_cast<unsigned char* const*>(g_image + kRvaDx11BackendPtr), __ATOMIC_ACQUIRE)) {
+            auto* device = __atomic_load_n(reinterpret_cast<void* const*>(backend + kDx11DeviceOff),
+                                           __ATOMIC_ACQUIRE);
+            if (device) return mesh_share::try_share(device, out, desc, bind, bytes, n);
+        }
+    }
+    return mesh_share::original(out, desc, bind, bytes, n);
+}
+
+void prepare_mesh(unsigned char* base) noexcept {
+    // Validate the wrapper, usage mapping, flags and device call before sharing immutable buffers.
+    if (!matches(base, 0x3c8c30c, "\x45\x85\xc9\x74\x1a") ||
+        !matches(base, 0x3c8c2c0, "\x48\x8b\xc4\x48\x89\x58\x08\x48\x89\x70\x10\x48\x89\x78\x18\x55\x48\x8d\x68\xc8\x48\x81\xec\x30") ||
+        !matches(base, 0x3c90f88, "\x8b\x45\x7f\x89\x44\x24\x20\x4d\x8b\xce\x48\x8d\x55\xe7\x48\x8d\x4b\x38\xe8\x21\xb3\xff\xff\x84") ||
+        !matches(base, 0x3c8c372, "\x8b\x4a\x0c\x8b\xc1\xf7\xd8\x1b\xd2\x83\xe2\x40\x89\x55\xa0\x89\x4d\xa4\x41\xf6\x42\x08\x10\x74") ||
+        !matches(base, 0x3c8c3c5, "\x48\x8b\x8b\xc0\x02\x00\x00\x4c\x8d\x45\xd0\x84\xd2\x4c\x0f\x44\xc6\x48\x8b\x01\x4c\x8d\x4d\xa8")) return;
+    if (MH_CreateHook(base + 0x3c8c2c0, reinterpret_cast<void*>(hook_mesh),
+                      reinterpret_cast<void**>(&mesh_share::original)) == MH_OK)
+        mesh_share::done.store(false, std::memory_order_release);
+}
+
+void prepare_city_reuse(unsigned char* base) noexcept {
+    if (!matches(base, 0x4401230, "\x48\x83\xec\x28\x83\xf9\x19\x77\x30\x48\x89\x5c\x24\x20\x48\x63\xd9\x48\x8d\x0d\x68\x59\x03\x01") ||
+        !matches(base, 0x440a7bd, "\xe8\x6e\x1b\x00\x00\x84\xc0\x0f\x84\x6a\x01\x00\x00\x48\x8b\x44\x24\x68\x4c\x89\x64\x24\x60\x4c") ||
+        !matches(base, 0x440a87d, "\xb9\x16\x00\x00\x00\xe8\x59\x6a\xff\xff\x84\xc0\x74\x71\xb9\x17\x00\x00\x00\xe8\x9b\x69\xff\xff") ||
+        !matches(base, 0x440a8ea, "\xe8\x01\xc2\xff\xff\x90\x4c\x8d\x0c\x38\x4e\x89\x8c\x26\x98\x00\x00\x00\x80\xbc\x24\x88\x00\x00") ||
+        !matches(base, 0x4402983, "\x30\x0f\xb6\x47\x09\x88\x44\x24\x28\x48\x89\x4c\x24\x20\x48\x8b\xcf\xe8\x47\x7d\x00\x00\x84\xc0") ||
+        !matches(base, 0x4404846, "\x4c\x8d\x43\x20\x33\xd2\x48\x8b\xcf\xe8\x5c\xd0\xff\xff\x90\x48\x8b\x5c\x24\x30\x48\x83\xc4\x20") ||
+        !matches(base, 0x29596d2, "\x48\x8b\x4d\x20\x48\x8b\x55\x08\x48\x8b\x01\xff\x50\x10\x48\x8b\x7c\x24\x38\x48\x8b\x5c\x24\x48") ||
+        !matches(base, 0x2945655, "\x89\x5d\xd8\x48\x8d\x4c\x24\x40\xe8\xee\x3f\x01\x00\x90\x48\x8d\x4c\x24\x68\xe8\x53\x3f\x01\x00"))
+        return;
+    segment_reuse::image = base;
+    MH_CreateHook(base + 0x4401230, reinterpret_cast<void*>(segment_reuse::get),
+                  reinterpret_cast<void**>(&segment_reuse::original));
+}
+
+void retire_backend(unsigned char* backend) noexcept {
+    // An old device's late destructor must not retire its replacement.
+    if (g_dx11_backend.compare_exchange_strong(backend, nullptr, std::memory_order_release))
+        mesh_share::close();
+}
+
 void WINAPI hook_dx11_shutdown(unsigned char* self) {
-    g_dx11_backend.store(nullptr, std::memory_order_release);
+    retire_backend(self);
     g_orig_dx11_shutdown(self);
 }
 
 void* WINAPI hook_dx11_dtor(unsigned char* self, unsigned flags) {
-    g_dx11_backend.store(nullptr, std::memory_order_release);
+    retire_backend(self);
     return g_orig_dx11_dtor(self, flags);
 }
 
-void invoke_dxgi_trim(unsigned char* backend) noexcept {
-    if (!backend) return;
+bool physical_pressure() noexcept {
+    // Scoped to the once-a-second check. No notification handle spans a
+    // device replacement, session reset or DLL shutdown.
+    const HANDLE signal = CreateMemoryResourceNotification(LowMemoryResourceNotification);
+    if (!signal) return false;
+    BOOL low = FALSE;
+    const BOOL ok = QueryMemoryResourceNotification(signal, &low);
+    CloseHandle(signal);
+    return ok && g_trim_tracker.physical_pressure(low != FALSE);
+}
+
+bool invoke_dxgi_trim(unsigned char* backend, bool physical) noexcept {
+    if (g_dx11_backend.load(std::memory_order_acquire) != backend ||
+        __atomic_load_n(reinterpret_cast<unsigned char* const*>(g_image + kRvaDx11BackendPtr),
+                        __ATOMIC_ACQUIRE) != backend) return false;
     IUnknown* const dxgi_dev = __atomic_load_n(
         reinterpret_cast<IUnknown* const*>(backend + kDx11DxgiDeviceOff),
         __ATOMIC_ACQUIRE);
@@ -126,7 +187,7 @@ void invoke_dxgi_trim(unsigned char* backend) noexcept {
         reinterpret_cast<IUnknown* const*>(backend + kDx11DeviceOff),
         __ATOMIC_ACQUIRE);
     IUnknown* const source = dxgi_dev ? dxgi_dev : d3d_dev;
-    if (!source) return;
+    if (!source) return false;
     // QueryInterface + Trim + immediate Release so no persistent COM ref outlives vtbl[3].
     static constexpr GUID kIidIdxgiDevice3 = {
         0x6007896c, 0x3244, 0x4afd,
@@ -138,7 +199,10 @@ void invoke_dxgi_trim(unsigned char* backend) noexcept {
         dev3->Trim();
         dev3->Release();
         g_trim_calls.fetch_add(1, std::memory_order_relaxed);
+        if (physical) g_physical_trims.fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
+    return false;
 }
 
 void prepare_tex_stream(unsigned char* base, bool want_tex) noexcept {
@@ -199,15 +263,12 @@ void prepare_trim_hooks(unsigned char* base, bool want_trim) noexcept {
 
 } // namespace
 
-bool prepare(unsigned char* base, bool enabled) noexcept {
+bool prepare(unsigned char* base, bool enabled, bool graphics_tick) noexcept {
     if (!enabled || !base) return true;
     g_image = base;
 
     char opt[32]{};
-    const LowMemMode mode = read_env("V3PERF_LOW_MEM", opt, sizeof(opt))
-        ? parse_low_mem_mode(opt)
-        : LowMemMode::auto_detect;
-    g_low_mem_active = is_low_mem_active(mode, query_total_phys_bytes());
+    g_low_mem_active = memory::low_memory_enabled();
 
     const bool has_force = read_env("V3PERF_FORCE_TEX_STREAM", opt, sizeof(opt));
     const bool want_tex = resolve_tex_stream_enabled(g_low_mem_active, has_force ? opt : nullptr);
@@ -222,6 +283,10 @@ bool prepare(unsigned char* base, bool enabled) noexcept {
 
     prepare_tex_stream(base, want_tex);
     prepare_trim_hooks(base, want_trim);
+    if (g_low_mem_active && g_trim_hooks_ok && graphics_tick) {
+        prepare_mesh(base);
+        prepare_city_reuse(base);
+    }
     return true;
 }
 
@@ -229,20 +294,32 @@ bool active() noexcept { return g_low_mem_active; }
 
 void maybe_trim_on_render_thread(bool paused, std::uint64_t now_ms,
                                  std::uint64_t session_gen) noexcept {
+    mesh_share::idle(now_ms);
     if (!g_trim_enabled.load(std::memory_order_relaxed)) return;
     unsigned char* const backend = g_dx11_backend.load(std::memory_order_acquire);
     if (!backend) return;
     const HWND hwnd = find_main_window(now_ms);
     const bool iconic = hwnd != nullptr && IsIconic(hwnd) != FALSE;
-    bool trim = g_trim_tracker.update(iconic, paused, now_ms, session_gen);
+    const bool trim = g_trim_tracker.update(iconic, paused, now_ms, session_gen);
     if (g_low_mem_active && now_ms >= g_next_commit_check_ms) {
         g_next_commit_check_ms = now_ms + 1000;
+        const auto before_pressure = g_trim_tracker;
         MEMORYSTATUSEX ms{};
         ms.dwLength = sizeof(ms);
-        if (GlobalMemoryStatusEx(&ms) && g_trim_tracker.commit_pressure(ms.ullAvailPageFile))
-            trim = true;
+        const bool commit = GlobalMemoryStatusEx(&ms) &&
+                            g_trim_tracker.commit_pressure(ms.ullAvailPageFile);
+        const bool physical = physical_pressure();
+        segment_reuse::sample(now_ms, ms.ullAvailPhys, ms.ullAvailPageFile,
+                              !paused && !iconic && !g_trim_tracker.under_pressure &&
+                              g_trim_tracker.normal_samples == TrimEdgeTracker::rearm_samples);
+        if (commit || physical) {
+            // A retiring backend or failed QueryInterface must not consume a
+            // pressure edge. Retry only if still low at the next timed sample.
+            if (!invoke_dxgi_trim(backend, physical)) g_trim_tracker = before_pressure;
+            return;
+        }
     }
-    if (trim) invoke_dxgi_trim(backend);
+    if (trim) invoke_dxgi_trim(backend, false);
 }
 
 std::size_t format_summary(char* buf, std::size_t cap) noexcept {
@@ -250,14 +327,15 @@ std::size_t format_summary(char* buf, std::size_t cap) noexcept {
     const int n = std::snprintf(
         buf, cap,
         "[low_mem_gfx] active=%u tex_hook=%u tex_stream_late=%u tex_applied=%u cache_mb=%u "
-        "trim_hook=%u trims=%llu\n",
+        "trim_hook=%u trims=%llu physical_trims=%llu\n",
         g_low_mem_active ? 1u : 0u,
         g_tex_hooked ? 1u : 0u,
         g_tex_late ? 1u : 0u,
-        g_tex_applied ? 1u : 0u,
+        g_tex_applied.load(std::memory_order_relaxed) ? 1u : 0u,
         g_tex_cache_mb,
         g_trim_hooks_ok ? 1u : 0u,
-        g_trim_calls.load(std::memory_order_relaxed));
+        g_trim_calls.load(std::memory_order_relaxed),
+        g_physical_trims.load(std::memory_order_relaxed));
     if (n < 0 || static_cast<std::size_t>(n) >= cap) {
         buf[0] = '\0';
         return 0;

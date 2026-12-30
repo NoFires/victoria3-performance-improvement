@@ -308,6 +308,37 @@ static void test_commit_accept_branches() {
     }
 }
 
+static void test_helper_admission() {
+    for (unsigned total = 2; total <= ip::kMaxHelpers + 1; ++total) {
+        for (unsigned arrived = 0; arrived < total; ++arrived) {
+            ip::HelperAdmission gate{total - 1};
+            for (unsigned i = 0; i < arrived; ++i) assert(gate.enter());
+            const unsigned skipped = gate.close();
+            assert(!gate.enter() && !gate.close());
+            for (unsigned done = 0; done <= arrived; ++done) {
+                assert(total - 1 - done - skipped == arrived - done);
+            }
+        }
+    }
+}
+
+static void test_state_chunks() {
+    for (int n = ip::kMinAllowedStates; n <= ip::kMaxStates; ++n) {
+        for (unsigned workers = 2; workers <= ip::kMaxHelpers + 1; ++workers) {
+            int covered = 0;
+            for (int ticket = 0; ; ++ticket) {
+                const auto [lo, hi] = ip::state_chunk(ticket, n, workers);
+                assert(lo == covered);
+                if (lo == n) break;
+                assert(hi > lo && hi <= n);
+                const int left = n - lo;
+                assert(hi - lo == (left / ip::kChunkStates > int(workers) ? ip::kChunkStates : 1));
+                covered = hi;
+            }
+        }
+    }
+}
+
 static void test_slots_equal_and_parallel_determinism() {
     ip::EvalSlot a{}, b{};
     a.ready = b.ready = 0;
@@ -380,7 +411,7 @@ static void test_slots_equal_and_parallel_determinism() {
 
     // 8-thread deterministic parallel Stage 1 vs serial reference across 512 states
     constexpr int kN = ip::kMaxStates;
-    std::vector<ip::EvalSlot> ser(kN), par(kN);
+    std::vector<ip::EvalSlot> par(kN);
     auto fill_slot = [](int i, ip::EvalSlot& s) {
         s.ready = static_cast<std::uint8_t>((i % 3) != 0 ? 1 : 0);
         s.eval_mode = (i & 1) ? 2 : 1;
@@ -389,24 +420,23 @@ static void test_slots_equal_and_parallel_determinism() {
         std::memset(s.eval_result, static_cast<int>((i * 13 + 7) & 0xff), ip::kEvalResultSize);
         s.computed = 1;
     };
-    for (int i = 0; i < kN; ++i) fill_slot(i, ser[i]);
-
     std::atomic<int> next{0};
     std::vector<std::thread> workers;
     for (int t = 0; t < 8; ++t) {
         workers.emplace_back([&]() {
             for (;;) {
-                const int lo = next.fetch_add(ip::kChunkStates, std::memory_order_relaxed);
+                const auto [lo, hi] = ip::state_chunk(next.fetch_add(1, std::memory_order_relaxed), kN, 8);
                 if (lo >= kN) break;
-                const int hi = (lo + ip::kChunkStates < kN) ? (lo + ip::kChunkStates) : kN;
                 for (int i = lo; i < hi; ++i) fill_slot(i, par[i]);
             }
         });
     }
     for (auto& th : workers) th.join();
+    ip::EvalSlot serial{};
     for (int i = 0; i < kN; ++i) {
         assert(par[i].computed == 1);
-        assert(ip::slots_equal(par[i], ser[i]));
+        fill_slot(i, serial);
+        assert(ip::slots_equal(par[i], serial));
     }
 }
 
@@ -429,6 +459,8 @@ int main() {
     test_busy_guard_reentrancy();
     test_prng_and_clamp_math();
     test_commit_accept_branches();
+    test_helper_admission();
+    test_state_chunks();
     test_slots_equal_and_parallel_determinism();
     test_summary_format();
     std::puts("PASS invest_priority_fast env, eligibility, reentrancy, PRNG/clamp, commit branches, shadow/parallel, summary");

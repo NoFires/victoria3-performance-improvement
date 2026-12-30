@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 
 #include "../scheduling/features.hpp"
 #include "../diag/seed_trace.hpp"
@@ -148,18 +149,32 @@ bool prepare(Byte* base, uint64_t mode) {
         !QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return false;
     if (!profiling::tick_signature(base) || !profiling::task_signature(base)) return false;
     capacity = (window.end - window.start) / 6 + 3;
-    frames.reset(new (std::nothrow) Frame[capacity]);
-    if (!frames || !timeline.reserve(capacity * Frame::capacity)) return false;
+    std::unique_ptr<Frame[]> data(new (std::nothrow) Frame[capacity]);
+    profiling::TaskTrace spans;
+    if (!data || !spans.reserve(capacity * Frame::capacity) ||
+        !valuation::prepare(base, window.start, window.end, freq.QuadPart) ||
+        !profiling::install_tick(base, tick, original_tick) ||
+        !profiling::install_task(base, task, original_task)) return false;
+    frames = std::move(data);
+    timeline = std::move(spans);
     frequency = freq.QuadPart;
     image = base;
-    if (!valuation::prepare(base, window.start, window.end, frequency)) return false;
-    return profiling::install_tick(base, tick, original_tick) &&
-           profiling::install_task(base, task, original_task);
+    return true;
 }
 
 void flush(const wchar_t* path) {
     static Publication publication;
-    if (!sealed.load(std::memory_order_acquire) || failed.load()) return;
+    const bool complete = sealed.load(std::memory_order_acquire);
+    if (failed.load()) {
+        // A failed window cannot resume. Only retire the buffers after the
+        // in-flight tick leaves, and keep late callers out of the window.
+        if (!busy.exchange(true)) {
+            frames.reset();
+            timeline = {};
+        }
+        return;
+    }
+    if (!complete) return;
     const auto publish = [](const std::wstring& name, bool (*writer)(FILE*)) {
         const auto tmp = name + L".tmp";
         auto* f = _wfopen(tmp.c_str(), L"w");
@@ -169,7 +184,7 @@ void flush(const wchar_t* path) {
                MoveFileExW(tmp.c_str(), name.c_str(), MOVEFILE_REPLACE_EXISTING);
     };
     const auto write_tasks = [](FILE* f) { return timeline.write(f, frequency); };
-    publication.flush(window, frames.get(), count, timeline,
+    publication.flush(window, frames, count, timeline,
         [&] { return publish(std::wstring(path) + L".timings", write_tasks); },
         [&] { return publish(std::wstring(path) + L".weekly.valuation", valuation::write); },
         [&] { return publish(std::wstring(path) + L".weekly", write); });

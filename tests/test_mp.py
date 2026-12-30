@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import formation_compare as formation
 import mp_run as run
@@ -60,6 +60,52 @@ class MPTests(unittest.TestCase):
         self.assertEqual(env['V3PERF_TASK_TEST'], '17651365469197748224')
         self.assertEqual(env['V3PERF_TEST_SCHEDULER'], '1')
         self.assertEqual(Path(env['V3PERF_TEST_TRACE']).parent, self.host)
+
+    def test_infra_parallel_explicit_per_endpoint(self):
+        key = 'V3PERF_INFRA_PARALLEL'
+        for role, folder in (('host', self.host), ('client', self.client)):
+            args = [role, '--room', 'Test', '--no-shared-shadercache']
+            if role == 'host':
+                args.append('--new-game')
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                run.parse(args + ['--mode', '0', '--infra-parallel'])
+            args += ['--mode', str(run.RESET)]
+            with patch.object(run.os, 'environ', {key: '1'}):
+                self.assertNotIn(key, run.child_env(run.parse(args), folder))
+            args.append('--infra-parallel')
+            opt = run.parse(args)
+            self.assertEqual(run.child_env(opt, folder)[key], '1')
+            self.assertTrue(run.prepare(opt, folder)['infra_parallel'])
+            with patch.object(run.sys, 'argv', ['mp_run.py', *args]), redirect_stdout(StringIO()) as out:
+                run.main()
+            self.assertTrue(json.loads(out.getvalue())['infra_parallel'])
+
+    def test_infra_parallel_start_requires_task_diagnostics(self):
+        exe = self.base / 'mock.exe'
+        exe.touch()
+        (self.base / 'version.dll').touch()
+        mod = self.base / 'V3Performance'
+        mod.mkdir()
+        for name in run.DLLS:
+            (mod / name).touch()
+        entry = b'V3FlushDiagnostics\0'
+        (mod / 'V3Performance.dll').write_bytes(entry + b'mp_snapshot\0')
+        queue = mod / 'V3TaskQueue.dll'
+        queue.write_bytes(entry + b'valuation,3,')
+        a = run.parse(['client', '--exe', str(exe), '--room', 'Test', '--mode', str(run.RESET),
+                       '--no-shared-shadercache', '--infra-parallel', '--start'])
+        win = {n: Mock() for n in ('pywintypes', 'win32con', 'win32event', 'win32process', 'win32service')}
+        win['win32event'].WaitForSingleObject.return_value = win['win32event'].WAIT_OBJECT_0
+        win['win32process'].CreateProcess.return_value = (Mock(), Mock(), 7, 0)
+        win['win32process'].GetExitCodeProcess.return_value = 0
+        with patch.dict(run.sys.modules, win), patch.object(run.v3, 'check_game'), \
+                patch.object(run, 'subprocess'), patch.object(run, 'ctypes'), redirect_stdout(StringIO()) as out:
+            with self.assertRaisesRegex(ValueError, 'infrastructure'):
+                run.start(a, self.client)
+            win['win32process'].CreateProcess.assert_not_called()
+            queue.write_bytes(queue.read_bytes() + b'[diag_infra_parallel]')
+            run.start(a, self.client)
+        self.assertTrue(json.loads(out.getvalue())['infra_parallel'])
 
     def test_check_resync_never_requests_full_reload(self):
         args = ['host', '--room', 'Test', '--new-game', '--mode', str(run.RESET)]
@@ -596,6 +642,47 @@ class MPTests(unittest.TestCase):
             h = report.compare(self.host,self.client)['host']
             self.assertIn('unverified_check_time', h['issues'])
             self.assertNotIn('check_time', h)
+
+    def test_infra_parallel_pair(self):
+        self.pair()
+        line = ('[diag_infra_parallel] ready=1 batches=3 states=3000 queued=2 committed=2 '
+                'fallback=0 bad=0 overlapped=1 work_us=300 commit_us=5\n')
+        host = self.host / 'diagnostics.log'
+        host.write_text(host.read_text().replace('[diag_sync]', line + '[diag_sync]'))
+        self.assertEqual(report.compare(self.host, self.client)['status'], 'observed')
+        for folder in (self.host, self.client):
+            pid = folder / 'pid.json'
+            run.save_json(pid, dict(json.loads(pid.read_text()), infra_parallel=True))
+            r = report.compare(self.host, self.client)
+            self.assertEqual(r['status'], 'incomplete')
+            if folder == self.host:
+                self.assertIn('unverified_infra_parallel', r['issues'])
+            else:
+                self.assertIn('unverified_infra_parallel', r['client']['issues'])
+        log = self.client / 'diagnostics.log'
+        initial = log.read_text()
+        zero = line.replace('batches=3', 'batches=4').replace('queued=2 committed=2', 'queued=0 committed=0')
+        log.write_text(initial + zero)
+        r = report.compare(self.host, self.client)
+        self.assertEqual(r['status'], 'observed')
+        self.assertTrue(r['host']['infra_parallel']['shared_updates'])
+        self.assertFalse(r['client']['infra_parallel']['shared_updates'])
+        self.assertEqual(r['client']['infra_parallel']['batches'], 4)
+        log.write_text(initial + line.replace('batches=3 states=3000', 'batches=2 states=3'))
+        r = report.compare(self.host, self.client)
+        self.assertEqual(r['status'], 'observed')
+        for role in ('host', 'client'):
+            self.assertEqual(r[role]['infra_parallel']['scope'], 'process')
+        for bad in ('ready=0', 'batches=0', 'batches=3001', 'states=0', 'committed=1', 'fallback=1', 'bad=1',
+                    'overlapped=0', 'overlapped=4', 'states=3', 'work_us=-1', 'commit_us=x'):
+            field = bad.split('=')[0]
+            item = next(s for s in line.split() if s.startswith(field + '='))
+            log.write_text(initial + line.replace(item, bad))
+            self.assertEqual(report.compare(self.host, self.client)['status'], 'incomplete', bad)
+        for invalid in (line + line, '===== V3Performance Test\npid=8\n' + line,
+                        line.replace('batches=3 states=3000', 'batches=1 states=1')):
+            log.write_text(initial + invalid)
+            self.assertIn('unverified_infra_parallel', report.compare(self.host, self.client)['client']['issues'])
 
     def test_witness_evidence(self):
         self.ordered_pair()

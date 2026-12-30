@@ -102,29 +102,36 @@ const StateList* travel_view(const Byte* mgr, const StateList* list, const void*
         load_u<DWORD>(app+0x5d8) != GetCurrentThreadId() || load_u<int>(app+0x5dc) <= 0 ||
         db != mgr+16 || !load_u<const void*>(db+0x20) || !sentinel ||
         !list->ids || list->size <= 0 || list->size > list->capacity) return list;
-    auto* ids = f->small;
+    const int small = static_cast<int>(std::size(f->small));
+    unsigned* ids = nullptr;
     int kept = 0;
     for (int i = 0; i < list->size; ++i) {
         const auto id = list->ids[i];
-        if (lookup_id_table(db,id,sentinel) == sentinel) {
-            if (kept == i) {
-                if (static_cast<size_t>(list->size) > std::size(f->small)) {
-                    if (list->size > f->storage_cap) {
-                        f->storage.reset(new (std::nothrow) unsigned[list->size]);
+        if (lookup_id_table(db,id,sentinel) == sentinel) continue;
+        if (kept != i) {
+            // An invalid suffix needs only a shorter view. Materialize the
+            // prefix on the first gap, spilling only on the 17th live ID.
+            if (!ids || (ids == f->small && kept == small)) {
+                const auto* prefix = ids ? ids : list->ids;
+                ids = f->small;
+                if (kept >= small) {
+                    const int limit = kept + (list->size - i);
+                    if (limit > f->storage_cap) {
+                        f->storage.reset();
+                        f->storage.reset(new (std::nothrow) unsigned[limit]);
                         if (!f->storage) { f->storage_cap = 0; f->view = {}; return list; }
-                        f->storage_cap = list->size;
+                        f->storage_cap = limit;
                     }
                     ids = f->storage.get();
                 }
-                std::memcpy(ids, list->ids, i*sizeof(unsigned));
+                std::memcpy(ids, prefix, kept*sizeof(unsigned));
             }
-        } else {
-            if (kept != i) ids[kept] = id;
-            ++kept;
+            ids[kept] = id;
         }
+        ++kept;
     }
     if (kept == list->size) return list;
-    f->view = {ids, list->size, kept};
+    f->view = {ids ? ids : list->ids, kept, kept};
     return &f->view;
 }
 

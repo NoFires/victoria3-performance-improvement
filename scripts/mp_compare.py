@@ -1,4 +1,6 @@
-"""Compare a host and a client userdir offline. Observations do not certify OOS safety."""
+"""Compare a host and a client userdir offline. Observations do not certify OOS safety.
+For infra_parallel, shared_updates=false means no shared update was observed in that process.
+Even two positive totals cannot establish shared updates at matching logic hours."""
 import argparse
 import csv
 from datetime import datetime, timedelta
@@ -442,6 +444,21 @@ def endpoint(folder, role):
     info['region_order'] = region_order(parts, meta, role, info)
     if info['region_order'] not in ('disabled', 'batch'):
         info['issues'].append('unverified_region_order')
+    if meta.get('infra_parallel') is True:
+        # Snapshots repeat process totals. Only the matching PID's final record is authoritative.
+        lines = [s for s in parts[-1].splitlines() if s.startswith('[diag_infra_parallel]')] if parts else []
+        keys = ('ready', 'batches', 'states', 'queued', 'committed', 'fallback', 'bad',
+                'overlapped', 'work_us', 'commit_us')
+        pattern = r'\[diag_infra_parallel\] ' + ' '.join(k + r'=([0-9]{1,20})' for k in keys)
+        match = re.fullmatch(pattern, lines[0]) if len(lines) == 1 else None
+        c = dict(zip(keys, map(int, match.groups()))) if match else {}
+        if (info['activation'] == 'active' and c and max(c.values()) < 1 << 64 and
+                c['ready'] == 1 and 0 < c['overlapped'] <= c['batches'] and
+                c['batches'] + c['overlapped'] <= c['states'] and
+                c['queued'] == c['committed'] <= c['states'] and not c['fallback'] and not c['bad']):
+            info['infra_parallel'] = dict(c, scope='process', shared_updates=bool(c['committed']))
+        else:
+            info['issues'].append('unverified_infra_parallel')
     spec = meta.get('pop_object_trace')
     if spec is not None:
         evidence = [l for l in parts[-1].splitlines() if l.startswith('[diag_pop_objects]')] if parts else []
@@ -485,6 +502,8 @@ def compare(host, client, *, before_hour=None):
         warnings.append('unverified_pop_witness')
     if a.get('pop_object_trace') != b.get('pop_object_trace'):
         warnings.append('unverified_pop_object_trace')
+    if (a.get('infra_parallel') is True) != (b.get('infra_parallel') is True):
+        warnings.append('unverified_infra_parallel')
     if a.get('mp_unlock') != b.get('mp_unlock') or sides[0][1]['mp_unlock'] != sides[1][1]['mp_unlock']:
         warnings.append('unverified_mp_unlock')
     for key in ('mode', 'test_scheduler', 'taskthreads', 'mod_hashes', 'modules'):

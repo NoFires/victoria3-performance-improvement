@@ -177,12 +177,12 @@ DX11 driver allocations, terrain and loading buffers still account for much of t
 
 ## Optimizations
 
-**Changes in `v0.5.1` since `v0.5.0`** ([test results and conditions](docs/en/RESULTS.md))
+**Changes in `v0.5.2`** ([test results and conditions](docs/en/RESULTS.md#v052-memory-tests))
 
-- **Waves 1 and 2.** In single-player, `invest_priority_fast` skips branches that cannot be selected and `invest_eval_fast` speeds up order calculations while preserving the order of random draws. The scheduler uses CPU Sets to favor performance cores, splits three state trade batches into smaller jobs, starts longer `UpdateAI` jobs first and rebalances normal and below-normal priority workers.
-- **Memory and saves.** On systems with up to 17 GiB of RAM, low-memory mode temporarily enables a 2048 MiB texture cache if streaming was off. It requests DX11 trimming on minimize, long pauses, save changes or when available commit drops to 2 GiB. Single-player uncompressed saves reserve space based on actual data size. Compressed saves release segments as they are read.
+- Low-memory mode reduces temporary storage for single-player saves and map borders. When memory allows, city rendering can briefly reuse one idle segment. This mode is automatic on systems with up to 17 GiB of RAM.
+- Pathfinding, construction scoring, population updates and migration sorting use less temporary memory. Multiplayer keeps the v0.5.1 infrastructure fix.
 
-There is one `v0.5.1` release package with built-in chain forwarding. Run `Play.exe` as usual. The [original mask](native/scheduling/features.hpp) still selects **27 features**, alongside automatic role-based optimizations:
+There is one `v0.5.2` release package with built-in chain forwarding. Run `Play.exe` as usual. The [original mask](native/scheduling/features.hpp) still selects **27 features**, alongside automatic role-based optimizations:
 
 - **Lock-free OOS checksum acceleration (`oos_checksum_fast`).** Hooks `0x3e4b180` (skips the global RWLock with inline 2B Fletcher-16) and `0x3de69f0` (`<= 8 B` unrolled path plus `4096 B` chunked folding preserving `0xffff`) as zero-frame leaf functions, cutting client `check6_ms` compared with `v0.4.4` from `589.4 ms` to **`136.4 ms`** (`4.32×`) and host from `223.6 ms` to **`67.8 ms`** (`3.30×`) while also speeding up binary saves.
 - **Wave 3 autonomous investment parallelism (`invest_priority_fast`).** Hooks `0x166b2d0` (with `queue_eval_fast`, deferred under `wall_profile`, now single-player only in source) to precompute `64–512`-state countries in parallel and commit PRNG-bearing state serially in original order, cutting single-player VC 1878 60-day runtime from `55.26 s` in `v0.4.2` to **`51.17 s`** (**`3.06×`** vs vanilla).

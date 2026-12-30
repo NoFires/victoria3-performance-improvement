@@ -192,6 +192,14 @@ int main() try {
     V3ScheduleStop();
     for (HANDLE thread : test.workers)
         check(ideal(thread) == first, "stop did not restore the original hint");
+    DWORD before = 0, after = 0;
+    check(GetProcessHandleCount(GetCurrentProcess(), &before), "cannot count process handles");
+    for (int i = 0; i < 4; ++i) {
+        check(V3ScheduleSample() == 0, "rediscovery must establish a new baseline");
+        V3ScheduleStop();
+    }
+    check(GetProcessHandleCount(GetCurrentProcess(), &after) && after <= before,
+          "thread discovery leaked handles");
     std::printf("PASS allowed=%d physical=%u hints=%u/%u/%u budget=%u/%u/%u restored=yes\n",
                 std::popcount(test.original), cores, initial, narrow, expanded,
                 initial_budget, narrow_budget, expanded_budget);

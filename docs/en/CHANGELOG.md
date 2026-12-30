@@ -2,7 +2,13 @@
 
 [简体中文](../CHANGELOG.md) | **English** · [Home](../../README.en.md)
 
-The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.5.1.
+The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.5.2.
+
+## v0.5.2 · 2026-12-30
+
+For Steam Victoria 3 1.15.3 on Windows x64. Low-memory mode is automatic on 16 GB PCs. Single-player saves reserve space by task, map workers allocate border buffers on demand, and city rendering can briefly reuse one idle allocator slot when memory allows. Pathfinding, construction scoring and population updates also use less temporary storage. The multiplayer infrastructure fix remains unchanged.
+
+[Single-player tests](RESULTS.md#v052-memory-tests) showed lower peak private commit, with little change in private working set. Page faults fell on the 1894 save and rose slightly on the larger 1878 save. Long-term stability on a physical 16 GB PC and two-machine multiplayer remain unverified.
 
 ## v0.5.1 · 2026-12-29
 

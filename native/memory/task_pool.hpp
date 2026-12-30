@@ -30,40 +30,83 @@ class TaskPool {
         uintptr_t start = 0;
         size_t capacity = 0;
         std::atomic<size_t> committed{0};
+        // Slots outside the global list include live objects and FLS caches.
+        // Reserve a whole batch before touching the list, even on a cold miss.
+        std::atomic<size_t> held{0};
+        static constexpr size_t trimming = SIZE_MAX;
 
+        static Node* make_batch(uintptr_t address, size_t stride) {
+            Node* head = nullptr;
+            for (size_t i = 0; i < batch; ++i) {
+                auto* n = new (reinterpret_cast<void*>(address + i * stride)) Node;
+                n->next = head;
+                n->owner = nullptr;
+                n->consumed = stride;
+                n->alignment = n->offset = 64;
+                head = n;
+            }
+            head->count = batch;
+            return head;
+        }
+        Node* pop() {
+            auto* head = reinterpret_cast<Node*>(InterlockedPopEntrySList(&batches));
+            if (head && head->count < batch)
+                held.fetch_sub(batch - head->count, std::memory_order_release);
+            return head;
+        }
+        bool hold(size_t count) {
+            size_t n = held.load(std::memory_order_relaxed);
+            do {
+                if (n == trimming) return false;
+            } while (!held.compare_exchange_weak(n, n + count, std::memory_order_acquire));
+            return true;
+        }
         Node* take(size_t stride) {
-            if (auto* p = InterlockedPopEntrySList(&batches)) return reinterpret_cast<Node*>(p);
+            if (!hold(batch)) return nullptr; // Native fallback during retirement.
+            if (auto* head = pop()) return head;
             // Only the cold commit path needs a lock. Both batch sizes are page multiples.
             AcquireSRWLockExclusive(&lock);
             const size_t used = committed.load(std::memory_order_relaxed);
             const size_t bytes = batch * stride;
-            Node* head = nullptr;
-            if (used < capacity && VirtualAlloc(reinterpret_cast<void*>(start + used),
-                                                bytes, MEM_COMMIT, PAGE_READWRITE)) {
-                for (size_t i = 0; i < batch; ++i) {
-                    auto* n = new (reinterpret_cast<void*>(start + used + i * stride)) Node;
-                    n->next = head;
-                    n->owner = nullptr;
-                    n->consumed = stride;
-                    n->alignment = n->offset = 64;
-                    head = n;
-                }
-                head->count = batch;
+            auto* head = pop(); // A worker may have returned a batch while we waited.
+            if (!head && used < capacity && VirtualAlloc(reinterpret_cast<void*>(start + used),
+                                                        bytes, MEM_COMMIT, PAGE_READWRITE)) {
+                head = make_batch(start + used, stride);
                 committed.store(used + bytes, std::memory_order_release);
             }
             ReleaseSRWLockExclusive(&lock);
+            if (!head) held.fetch_sub(batch, std::memory_order_release);
             return head;
         }
         void give(Node* head, size_t count) {
             head->count = count;
             InterlockedPushEntrySList(&batches, &head->link);
+            held.fetch_sub(count, std::memory_order_release);
+        }
+        void retire(size_t stride) {
+            // FLS teardown must not wait on other workers. Keep one warm batch
+            // and preserve the entire reservation for private pointer checks.
+            const size_t warm = batch * stride;
+            if (committed.load(std::memory_order_relaxed) <= warm) return;
+            size_t idle = 0;
+            if (!held.compare_exchange_strong(idle, trimming, std::memory_order_acquire)) return;
+            const auto bytes = committed.load(std::memory_order_relaxed);
+            if (bytes > warm && VirtualFree(reinterpret_cast<void*>(start + warm),
+                                            bytes - warm, MEM_DECOMMIT)) {
+                InitializeSListHead(&batches);
+                auto* head = make_batch(start, stride);
+                InterlockedPushEntrySList(&batches, &head->link);
+                committed.store(warm, std::memory_order_release);
+            }
+            held.store(0, std::memory_order_release);
         }
     } regions[2]{};
 
     struct Bin {
         Node* head;
         Node* spare;
-        size_t count;
+        uint32_t count;
+        bool borrowed;
     };
     struct Cache {
         Region* regions;
@@ -79,12 +122,12 @@ class TaskPool {
             auto& b = c->bins[i];
             if (b.head) c->regions[i].give(b.head, b.count);
             if (b.spare) c->regions[i].give(b.spare, batch);
+            c->regions[i].retire(i ? 192 : 128);
         }
         HeapFree(GetProcessHeap(), 0, c);
     }
 
-    Cache* cache() {
-        if (auto* c = FlsGetValue(key)) return static_cast<Cache*>(c);
+    Cache* create_cache() {
         auto* mem = HeapAlloc(GetProcessHeap(), 0, sizeof(Cache));
         if (!mem) return nullptr;
         auto* c = new (mem) Cache{regions, {}};
@@ -123,7 +166,8 @@ public:
         if (vt != vtable) return nullptr;
         std::memcpy(&capacity, static_cast<unsigned char*>(owner) + 0x20, sizeof(capacity));
         if (capacity != 0x140000 && capacity != 0x280000) return nullptr;
-        auto* c = cache();
+        auto* c = static_cast<Cache*>(FlsGetValue(key));
+        if (!c) c = create_cache();
         if (!c) return nullptr;
         const size_t i = size == 128;
         auto& b = c->bins[i];
@@ -132,6 +176,7 @@ public:
             if (!b.head) return nullptr;
             b.spare = nullptr;
             b.count = b.head->count;
+            b.borrowed = true;
         }
         auto* n = b.head;
         b.head = n->next;
@@ -147,12 +192,18 @@ public:
         auto& r = regions[i];
         const size_t delta = address - r.start;
         if (delta >= r.capacity) return false;
-        if (!owner || delta < sizeof(Node) || (delta - sizeof(Node)) % (i ? 192 : 128) ||
-            delta >= r.committed.load(std::memory_order_acquire)) return true;
+        if (!owner || delta < sizeof(Node) || (delta - sizeof(Node)) % (i ? 192 : 128)) return true;
+        auto* c = static_cast<Cache*>(FlsGetValue(key));
+        // Stale addresses may race decommit. A non-empty local list already
+        // pins this region. Otherwise pin it before checking the prefix.
+        const bool pinned = c && (c->bins[i].head || c->bins[i].spare);
+        if (!pinned && !r.hold(1)) return true;
         auto* n = reinterpret_cast<Node*>(address - sizeof(Node));
-        if (n->owner != owner) return true;
+        const bool owned = delta < r.committed.load(std::memory_order_acquire) && n->owner == owner;
+        if (!pinned) r.held.fetch_sub(1, std::memory_order_release);
+        if (!owned) return true;
         n->owner = nullptr;
-        auto* c = cache();
+        if (!c) c = create_cache();
         if (!c) {
             n->next = nullptr;
             r.give(n, 1);
@@ -162,7 +213,8 @@ public:
         n->next = b.head;
         b.head = n;
         if (++b.count == batch) {
-            if (b.spare) r.give(n, batch);
+            // Release-only workers should not trap an entire spare batch.
+            if (b.spare || !b.borrowed) r.give(n, batch);
             else {
                 n->count = batch;
                 b.spare = n;

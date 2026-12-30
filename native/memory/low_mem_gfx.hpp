@@ -126,7 +126,7 @@ struct TexStreamOverrideGuard {
 };
 
 // Render-thread edge detector for IDXGIDevice3::Trim():
-// Coalesce minimize, long pause, post-load and low commit headroom events.
+// Coalesce minimize, long pause, post-load and memory pressure events.
 struct TrimEdgeTracker {
     bool initialized = false;
     bool was_iconic = false;
@@ -134,6 +134,8 @@ struct TrimEdgeTracker {
     std::uint64_t pause_start_ms = 0;
     std::uint64_t last_gen = 0;
     bool under_pressure = false;
+    static constexpr unsigned rearm_samples = 30;
+    unsigned normal_samples = rearm_samples;
 
     // Allow for a ~1.5 GiB autosave spike. Re-arm only after another GiB is available.
     bool commit_pressure(std::uint64_t available) noexcept {
@@ -141,6 +143,18 @@ struct TrimEdgeTracker {
         if (under_pressure || available > (2ULL << 30)) return false;
         under_pressure = true;
         return true;
+    }
+
+    // A successful OS sample at most once per second. Avoid repeated trims
+    // when available physical memory fluctuates around the Windows threshold.
+    bool physical_pressure(bool low) noexcept {
+        if (!low) {
+            if (normal_samples < rearm_samples) ++normal_samples;
+            return false;
+        }
+        const bool trigger = normal_samples == rearm_samples && !under_pressure;
+        normal_samples = 0;
+        return trigger;
     }
 
     bool update(bool iconic, bool paused, std::uint64_t now_ms,
@@ -201,7 +215,7 @@ inline bool format_tasks_ready_event_name(unsigned long pid, wchar_t* out,
     return true;
 }
 
-bool prepare(unsigned char* base, bool enabled) noexcept;
+bool prepare(unsigned char* base, bool enabled, bool graphics_tick) noexcept;
 bool active() noexcept;
 void maybe_trim_on_render_thread(bool paused, std::uint64_t now_ms,
                                  std::uint64_t session_gen) noexcept;

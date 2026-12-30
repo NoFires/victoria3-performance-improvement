@@ -7,10 +7,18 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <type_traits>
 #include <vector>
 
 namespace qe = v3::queue_eval_fast;
+
+static bool refuse_arrays = false;
+void* operator new[](std::size_t bytes, const std::nothrow_t&) noexcept {
+    if (refuse_arrays) return nullptr;
+    try { return ::operator new[](bytes); }
+    catch (const std::bad_alloc&) { return nullptr; }
+}
 
 namespace {
 
@@ -675,6 +683,84 @@ void test_domestic_sum_across_queue_eviction() {
     assert(evaluate() && count == 3u && scans == 2u);
 }
 
+void test_sparse_queue_indices() {
+    static_assert(sizeof(qe::MultiOwnerCountIndex) + sizeof(qe::QueueCountIndex) +
+                  sizeof(qe::ForeignBucketIndex) < 8192);
+    qe::MultiOwnerCountIndex owners;
+    qe::QueueCountIndex queues;
+    qe::ForeignBucketIndex foreign;
+    FakeCountry a, b;
+    FakeBType bt;
+    a.govt.resize(1);
+    a.govt[0].init(0xffffffffu, bt.raw, 1);
+    a.finalize();
+    bool built = false;
+    refuse_arrays = true;
+    assert(!queues.ensure_queue(1, 1, a.raw + 0xb28, built) && !built);
+    assert(!owners.ensure_owner(1, 1, a.raw, fake_env::get_country, built) && !built);
+    foreign.reset_for_epoch(1, 1);
+    assert(!foreign.add_one(a.raw, 7, 9, bt.raw));
+    refuse_arrays = false;
+    assert(queues.ensure_queue(1, 1, a.raw + 0xb28, built) && built);
+    assert(owners.ensure_owner(1, 1, a.raw, fake_env::get_country, built) && built);
+    assert(owners.lookup_count(a.raw, 0xffffffffu, bt.raw) == 1);
+    assert(queues.lookup_count(a.raw + 0xb28, 0xffffffffu, bt.raw) == 1);
+
+    // Repeated queue spans must survive growth. A failed scan invalidates
+    // the epoch, and a retry must see the original multiplicity exactly once.
+    b.foreign_ids.assign(128, 0);
+    b.finalize();
+    auto resolve = [&](const std::uint32_t*) { return a.raw; };
+    refuse_arrays = true;
+    assert(!owners.ensure_owner(2, 2, b.raw, resolve, built) && !built);
+    assert(!owners.matches_epoch(2, 2));
+    refuse_arrays = false;
+    assert(owners.ensure_owner(2, 2, b.raw, resolve, built) && built);
+    assert(owners.lookup_count(b.raw, 0xffffffffu, bt.raw) == 128);
+    assert(owners.apply_entry_flip(2, 2, a.govt[0].raw, false));
+    assert(owners.lookup_count(b.raw, 0xffffffffu, bt.raw) == 0);
+    assert(owners.apply_entry_flip(2, 2, a.govt[0].raw, true));
+    assert(owners.lookup_count(b.raw, 0xffffffffu, bt.raw) == 128);
+
+    // Partial builds cannot publish stale keys or lose existing counts on a failed resize.
+    queues.reset_for_epoch(2, 2);
+    refuse_arrays = true;
+    unsigned n = 0;
+    while (n < qe::kQueueMapMaxLoad && queues.add_count(a.raw, n, bt.raw, 1)) ++n;
+    assert(n && n < qe::kQueueMapMaxLoad);
+    assert(queues.lookup_count(a.raw, n, bt.raw) == 0);
+    for (unsigned i = 0; i < n; ++i) assert(queues.lookup_count(a.raw, i, bt.raw) == 1);
+    assert(queues.add_count(a.raw, 0, bt.raw, -1));
+    assert(!queues.add_count(a.raw, 0, bt.raw, -1));
+    refuse_arrays = false;
+    for (unsigned i = n; i < qe::kQueueMapMaxLoad; ++i) assert(queues.add_count(a.raw, i, bt.raw, 1));
+    assert(!queues.add_count(a.raw, 0x80000000u, bt.raw, 1));
+    assert(queues.add_count(a.raw, 0, bt.raw, 2));
+    for (unsigned i = 0; i < qe::kQueueMapMaxLoad; ++i)
+        assert(queues.lookup_count(a.raw, i, bt.raw) == (i ? 1u : 2u));
+    refuse_arrays = true;
+    queues.reset_for_epoch(3, 3);
+    for (unsigned i = 0; i < qe::kQueueMapMaxLoad; ++i)
+        assert(queues.add_count(a.raw, i, bt.raw, 1));
+    refuse_arrays = false;
+
+    for (unsigned i = 0; i < qe::kForeignMapMaxLoad; ++i) {
+        const auto* investor = i % 2 ? a.raw : b.raw;
+        assert(foreign.add_one(investor, i / 2, 0x80000001u, bt.raw));
+        if (!(i % 2)) assert(foreign.add_one(investor, i / 2, 0x80000001u, bt.raw));
+    }
+    for (unsigned i = 0; i < qe::kForeignMapMaxLoad / 2; ++i) {
+        assert(foreign.lookup_count(a.raw, i, 0x80000001u, bt.raw) == 1);
+        assert(foreign.lookup_count(b.raw, i, 0x80000001u, bt.raw) == 2);
+        assert(foreign.lookup_count(a.raw, i, 1u, bt.raw) == 0);
+    }
+    foreign.map_gen = UINT32_MAX;
+    foreign.reset_for_epoch(2, 2);
+    assert(foreign.add_one(a.raw, 0xffffffffu, 0x80000001u, bt.raw));
+    for (unsigned i = 0; i < qe::kForeignMapMaxLoad / 2; ++i)
+        assert(foreign.lookup_count(a.raw, i, 0x80000001u, bt.raw) == 0);
+}
+
 // W7-QUEUE-2 (c): 0x08f72b0 all f04 cases 0..6 + >6 fallback + signed boundary + cmovb preservation
 void test_qev2_c_8f72b0_switch() {
     // f04 == 4 -> no write even when total_levels > f00 and f08 <= 0
@@ -858,6 +944,7 @@ int main() {
     test_qev2_a_queue_count_index();
     test_qev2_b_foreign_bucket_and_branch_a();
     test_domestic_sum_across_queue_eviction();
+    test_sparse_queue_indices();
     test_qev2_c_8f72b0_switch();
     test_qev_diag_snapshot_contract();
     test_reload_during_scope();

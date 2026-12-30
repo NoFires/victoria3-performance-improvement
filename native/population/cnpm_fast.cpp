@@ -5,9 +5,11 @@
 #define NOMINMAX
 #include <windows.h>
 #include <MinHook.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <vector>
 #include "cnpm_fast.hpp"
 #ifdef V3_PROFILE
@@ -82,12 +84,38 @@ struct PoolStats {
         feedback_samples{}, feedback_splits{}, feedback_rejected{}, batch_ticks{}, tail_ticks{},
         early_batches{}, early_partials{}, join_skips{};
 } pool_stats;
+std::atomic<unsigned long long> filter_calls{}, borrowed_rows{}, copied_rows{}, alloc_fallbacks{};
+#endif
+struct ThreadScratch {
+    FilterScratch filtered_pops;
+    std::vector<OtherMovSlot> other_slots;
+
+    void reserve_movements(std::size_t n, bool single_player) {
+        // Allow growth without exceeding the byte budget of the old 40-byte slots.
+        if (single_player && other_slots.capacity() && n > other_slots.capacity())
+            n = std::min(n + n / 4, std::bit_ceil(n));
+        other_slots.reserve(n);
+    }
+
+    void finish() noexcept {
+        // Keep consecutive large batches warm. Drop an outlier once a later
+        // batch uses less than a quarter of a buffer larger than 64 KiB.
+        auto& indices = filtered_pops.indices;
+        if (indices.capacity() > 16384 && indices.size() < indices.capacity() / 4)
+            std::vector<std::uint32_t>{}.swap(indices);
+        filtered_pops.clear();
+        other_slots.clear();
+    }
+};
 thread_local bool in_eval = false;
 struct EvalGuard {
-    EvalGuard() { in_eval = true; }
-    ~EvalGuard() { in_eval = false; }
+    ThreadScratch* scratch;
+    explicit EvalGuard(ThreadScratch* s = nullptr) : scratch(s) { in_eval = true; }
+    ~EvalGuard() {
+        if (scratch) scratch->finish();
+        in_eval = false;
+    }
 };
-#endif
 
 // Read main exe TLS block (slot 0, verified against [base + rva_tls_index] == 0).
 inline unsigned char* game_tls_block() noexcept {
@@ -171,8 +199,8 @@ inline void eval_pop_hoisted(Accum6& acc, void* pop_v, const HoistedEvalCtx& hc)
             const OtherMovSlot& om = hc.others[j];
             std::int64_t tmp = 0;
             void* om_ctrl_local = om.ctrl;
-            native_calc_support(om.type_def, &tmp, pop_v, om.type_ptr,
-                                om.id_190, &om_ctrl_local, om.chars_vec, nullptr);
+            native_calc_support(om.type_def, &tmp, pop_v, om.movement + 0x178,
+                                om.id_190, &om_ctrl_local, om.movement + 0x148, nullptr);
             sup_other = wrap_add_i64(sup_other, tmp);
         }
     }
@@ -184,8 +212,7 @@ inline void eval_pop_hoisted(Accum6& acc, void* pop_v, const HoistedEvalCtx& hc)
 // Lightweight persistent Win32 worker pool using kernel32 SRWLOCK + CONDITION_VARIABLE.
 // Allocated as a process-lifetime heap singleton so no destructor runs under Loader Lock.
 struct WorkItem {
-    void* const* pops = nullptr;
-    std::size_t count = 0;
+    FilteredRows rows{};
     const HoistedEvalCtx* hc = nullptr;
     TlsContext tls_snap{};
     unsigned workers = 0;
@@ -238,13 +265,14 @@ public:
         return num_helpers_ > 0;
     }
 
-    Accum6 run(void* const* pops, std::size_t n, const HoistedEvalCtx& hc,
+    Accum6 run(FilteredRows rows, const HoistedEvalCtx& hc,
                const TlsContext& tls_snap, unsigned total_workers) {
         Accum6 out{};
         if (total_workers <= 1 || num_helpers_ == 0) return out;
         const unsigned w = (total_workers <= num_helpers_ + 1) ? total_workers : (num_helpers_ + 1);
         unsigned blocks = w;
 #ifdef V3_PROFILE
+        const auto n = rows.count;
         const auto mode = schedule_mode.load(std::memory_order_relaxed);
         const auto session = mode == 3 ? session_reset::generation() : 0;
         LARGE_INTEGER begin{};
@@ -284,8 +312,7 @@ public:
         const bool trace = trace_pool.load(std::memory_order_relaxed);
         LARGE_INTEGER start{}, end{};
 #endif
-        job_.pops = pops;
-        job_.count = n;
+        job_.rows = rows;
         job_.hc = &hc;
         job_.tls_snap = tls_snap;
         job_.workers = w;
@@ -407,9 +434,9 @@ private:
     void exec_chunk(unsigned tid, bool bind_tls) {
         const unsigned w = job_.workers;
         if (tid >= w) return;
-        const std::size_t n = job_.count;
+        const auto& rows = job_.rows;
+        const std::size_t n = rows.count;
         const HoistedEvalCtx& hc = *job_.hc;
-        void* const* pops = job_.pops;
         auto* tls = bind_tls ? game_tls_block() : nullptr;
 #ifdef V3_PROFILE
         if (bind_tls && schedule_mode.load(std::memory_order_relaxed)) {
@@ -423,7 +450,7 @@ private:
             const std::size_t begin = block * size + (block < rem ? block : rem);
             const std::size_t end = begin + size + (block < rem);
             Accum6 acc{};
-            for (std::size_t i = begin; i < end; ++i) eval_pop_hoisted(acc, pops[i], hc);
+            rows.each(begin, end, [&](void* pop) { eval_pop_hoisted(acc, pop, hc); });
 #ifdef V3_PROFILE
             job_.partials[block].sum = acc;
             if (job_.queues > 1) job_.partials[block].ready.store(true, std::memory_order_release);
@@ -535,7 +562,7 @@ private:
 
 // Process-lifetime heap singleton: intentionally never destroyed under DLL_PROCESS_DETACH.
 WorkerPool* pool() {
-    static WorkerPool* const instance = new WorkerPool();
+    static WorkerPool* const instance = new (std::nothrow) WorkerPool();
     return instance;
 }
 
@@ -614,24 +641,17 @@ bool call_bool_vfn1(void* obj) {
     return reinterpret_cast<BoolVfn>(vtbl[1])(obj);
 }
 
-struct ThreadScratch {
-    std::vector<void*> filtered_pops;
-    std::vector<OtherMovSlot> other_slots;
-};
-
 std::int64_t* WINAPI on_cnpm_eval(unsigned char* mov_type, std::int64_t* out,
                                   unsigned char* country, std::int32_t flag) {
-    if (!image || !mov_type || !out || !country ||
-        __atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE) > 2 ||
+    const auto role = image ? __atomic_load_n(image + rva_mp_flag, __ATOMIC_ACQUIRE) : 3;
+    if (role > 2 || !mov_type || !out || !country || in_eval ||
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) - image_base != rva_cnpm_ret ||
         load_u<std::int32_t>(image + rva_db_init_flag) == 0) {
         return orig_cnpm_eval(mov_type, out, country, flag);
     }
-#ifdef V3_PROFILE
-    if (in_eval && schedule_mode.load(std::memory_order_relaxed))
-        return orig_cnpm_eval(mov_type, out, country, flag);
-    EvalGuard guard;
-#endif
+    // Re-entry must never overwrite a list still borrowed by this call's helpers.
+    thread_local ThreadScratch scratch;
+    EvalGuard guard{&scratch};
 
     const unsigned char* g_ptr = load_u<const unsigned char*>(image + rva_ctx_global);
     if (!g_ptr) return orig_cnpm_eval(mov_type, out, country, flag);
@@ -652,8 +672,9 @@ std::int64_t* WINAPI on_cnpm_eval(unsigned char* mov_type, std::int64_t* out,
     }
     const std::int64_t vec_idx = load_u<std::int32_t>(id_map + static_cast<std::size_t>(idx) * 8u + 4);
     const unsigned char* vec_base = load_u<const unsigned char*>(r11 + 0x16b8);
+    if (!vec_base || vec_idx < 0) return orig_cnpm_eval(mov_type, out, country, flag);
     const unsigned char* vec_hdr = vec_base + (vec_idx << 5);
-    if (!vec_hdr || vec_hdr[0x18] == 0) {
+    if (vec_hdr[0x18] == 0) {
         return orig_cnpm_eval(mov_type, out, country, flag);
     }
     void* const* pops = load_u<void* const*>(vec_hdr);
@@ -685,46 +706,47 @@ std::int64_t* WINAPI on_cnpm_eval(unsigned char* mov_type, std::int64_t* out,
     const bool p_cult = call_bool_vfn0(load_u<void*>(mov_type + 0x08));
     const bool p_rel = call_bool_vfn0(load_u<void*>(mov_type + 0x10));
 
-    thread_local ThreadScratch scratch;
-    void* const* eval_pops = pops;
-    std::size_t eval_count = static_cast<std::size_t>(pop_count);
-
-    if (flag != 0) {
-        if (!p_cult && !p_rel) {
-            *out = 0;
-            calls_fast.fetch_add(1, std::memory_order_relaxed);
-            pops_fast.fetch_add(static_cast<unsigned long long>(pop_count), std::memory_order_relaxed);
-            return out;
+    FilteredRows rows{pops, static_cast<std::size_t>(pop_count)};
+    try {
+        if (flag != 0) {
+            const void* want_cult = load_u<void*>(mov_type + 0x08);
+            const void* want_rel = load_u<void*>(mov_type + 0x10);
+            rows = filter_pops_by_flag(
+                pops, rows.count, p_cult, p_rel, want_rel,
+                [](void* p) noexcept {
+                    return load_u<std::int32_t>(static_cast<const unsigned char*>(p) + 0x48);
+                },
+                [want_cult](std::int32_t cid) noexcept {
+                    const unsigned char* cult = native_lookup_cult(&cid);
+                    return cult && load_u<void*>(cult + 0x38) == want_cult;
+                },
+                [](void* p) noexcept {
+                    return load_u<const void*>(static_cast<const unsigned char*>(p) + 0x18);
+                },
+                scratch.filtered_pops, role == 0);
+#ifdef V3_PROFILE
+            filter_calls.fetch_add(1, std::memory_order_relaxed);
+            const auto copied = scratch.filtered_pops.indices.size() + scratch.filtered_pops.copied.size();
+            borrowed_rows.fetch_add(rows.count - copied, std::memory_order_relaxed);
+            copied_rows.fetch_add(copied, std::memory_order_relaxed);
+#endif
+            if (!rows.count) {
+                *out = 0;
+                calls_fast.fetch_add(1, std::memory_order_relaxed);
+                pops_fast.fetch_add(static_cast<unsigned long long>(pop_count), std::memory_order_relaxed);
+                return out;
+            }
         }
-        const void* want_cult = load_u<void*>(mov_type + 0x08);
-        const void* want_rel = load_u<void*>(mov_type + 0x10);
-        filter_pops_by_flag(
-            pops, static_cast<std::size_t>(pop_count), p_cult, p_rel, want_rel,
-            [](void* p) noexcept {
-                return load_u<std::int32_t>(static_cast<const unsigned char*>(p) + 0x48);
-            },
-            [want_cult](std::int32_t cid) noexcept {
-                const unsigned char* cult = native_lookup_cult(&cid);
-                return cult && load_u<void*>(cult + 0x38) == want_cult;
-            },
-            [](void* p) noexcept {
-                return load_u<const void*>(static_cast<const unsigned char*>(p) + 0x18);
-            },
-            scratch.filtered_pops);
-
-        if (scratch.filtered_pops.empty()) {
-            *out = 0;
-            calls_fast.fetch_add(1, std::memory_order_relaxed);
-            pops_fast.fetch_add(static_cast<unsigned long long>(pop_count), std::memory_order_relaxed);
-            return out;
-        }
-        eval_pops = scratch.filtered_pops.data();
-        eval_count = scratch.filtered_pops.size();
+        scratch.reserve_movements(other_count, role == 0);
+    } catch (const std::bad_alloc&) {
+#ifdef V3_PROFILE
+        alloc_fallbacks.fetch_add(1, std::memory_order_relaxed);
+#endif
+        return orig_cnpm_eval(mov_type, out, country, flag);
     }
 
     // Hoist & resolve all existing movements in country+0x430 once, pinning their ctrl refcounts
     // via RAII guard so parallel workers execute zero 0x9c6d50 lookups and zero lock inc/xadd ops.
-    scratch.other_slots.clear();
     const std::int32_t self_id8 = load_u<std::int32_t>(mov + 8);
     for (std::int32_t j = 0; j < other_count; ++j) {
         const std::int32_t oid = other_ids[j];
@@ -739,10 +761,9 @@ std::int64_t* WINAPI on_cnpm_eval(unsigned char* mov_type, std::int64_t* out,
         }
         scratch.other_slots.push_back(OtherMovSlot{
             om_type_def,
-            om + 0x178,
+            om,
             load_u<std::int32_t>(om + 0x190),
             load_u<void*>(om + 0x2f8),
-            om + 0x148,
         });
     }
 
@@ -771,25 +792,23 @@ std::int64_t* WINAPI on_cnpm_eval(unsigned char* mov_type, std::int64_t* out,
     hc.support_cap_mul = load_u<std::int64_t>(image + rva_support_cap_mul);
 
     Accum6 sum{};
-    const unsigned workers = batch_workers(eval_count, hw_thread_count(eval_count), hc.other_count);
+    const unsigned workers = batch_workers(rows.count, hw_thread_count(rows.count), hc.other_count);
     bool ran_parallel = false;
     if (workers > 1) {
         WorkerPool* wp = pool();
-        if (wp->try_acquire()) {
+        if (wp && wp->try_acquire()) {
             struct PoolBusyGuard {
                 WorkerPool* p;
                 ~PoolBusyGuard() noexcept { p->release(); }
             } busy_guard{wp};
             if (wp->ensure_started(workers)) {
-                sum = wp->run(eval_pops, eval_count, hc, tls_snap, workers);
+                sum = wp->run(rows, hc, tls_snap, workers);
                 ran_parallel = true;
             }
         }
     }
     if (!ran_parallel) {
-        for (std::size_t i = 0; i < eval_count; ++i) {
-            eval_pop_hoisted(sum, eval_pops[i], hc);
-        }
+        rows.each(0, rows.count, [&](void* pop) { eval_pop_hoisted(sum, pop, hc); });
     }
 
     *out = compute_final_support(
@@ -912,6 +931,12 @@ std::size_t pool_summary(char* buf, std::size_t cap) {
     if (n >= 0 && static_cast<std::size_t>(n) < cap) return static_cast<std::size_t>(n);
     buf[0] = '\0';
     return 0;
+}
+void filter_stats(unsigned long long* out) noexcept {
+    out[0] = filter_calls.load(std::memory_order_relaxed);
+    out[1] = borrowed_rows.load(std::memory_order_relaxed);
+    out[2] = copied_rows.load(std::memory_order_relaxed);
+    out[3] = alloc_fallbacks.load(std::memory_order_relaxed);
 }
 #endif
 
