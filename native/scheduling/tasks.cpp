@@ -24,6 +24,9 @@
 #include "../memory/stream_save.hpp"
 #include "../economy/building_eval_fast.hpp"
 #include "../economy/invest_priority_fast.hpp"
+#ifndef V3_PROFILE
+#include "../economy/eval_reject_runtime.hpp"
+#endif
 #include "../economy/invest_eval_fast.hpp"
 #include "multicore_boost.hpp"
 #include "../wait/policy.hpp"
@@ -625,6 +628,8 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
     }
 #ifndef V3_PROFILE
     if (unlock) n += v3::region_order::summary(buf + n, cap - n);
+    if constexpr (v3::eval_reject::mode != v3::eval_reject::Mode::off)
+        n += v3::eval_reject::summary(buf + n, cap - n);
 #else
     n += v3::cnpm_fast::pool_summary(buf + n, cap - n);
     n += v3::employment_runtime::summary(buf + n, cap - n);

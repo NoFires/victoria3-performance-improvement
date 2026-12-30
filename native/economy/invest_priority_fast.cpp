@@ -10,6 +10,9 @@
 #include <cstdint>
 #include <cstring>
 #include <new>
+#ifndef V3_PROFILE
+#include "eval_reject_runtime.hpp"
+#endif
 #include "invest_priority_fast.hpp"
 #include "../population/cnpm_fast.hpp"
 #include "../scheduling/topology.hpp"
@@ -798,9 +801,19 @@ void WINAPI on_166b2d0(PriorityCtx* ctx, unsigned char* country) {
     const auto ret_rva = static_cast<std::uintptr_t>(
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) - g_image_base);
     const bool valid_caller = (ret_rva == kRvaRetA || ret_rva == kRvaRetB);
-    if (!g_enabled || g_shadow_tripped.load(std::memory_order_relaxed) != 0u ||
-        !valid_caller || !ctx || !country || !ctx->cand || !ctx->owner_country ||
-        !ctx->rng_p10 || !ctx->p18 || !ctx->p20 || !ctx->has_any_out || !ctx->threshold_out) {
+    const bool valid = g_enabled && !g_shadow_tripped.load(std::memory_order_relaxed) &&
+        valid_caller && ctx && country && ctx->cand && ctx->owner_country &&
+        ctx->rng_p10 && ctx->p18 && ctx->p20 && ctx->has_any_out && ctx->threshold_out;
+#ifndef V3_PROFILE
+    // Mask any enclosing native loop, even when this call must fall back.
+    struct Empty {};
+    [[maybe_unused]] auto scope = [&]() {
+        if constexpr (eval_reject::mode != eval_reject::Mode::off)
+            return eval_reject::Loop(valid && !mp_role() ? ctx : nullptr, country);
+        else return Empty{};
+    }();
+#endif
+    if (!valid) {
         orig_166b2d0(ctx, country);
         return;
     }
@@ -1037,6 +1050,10 @@ bool prepare(unsigned char* base, bool enable) {
         return true;
     }
 
+#ifndef V3_PROFILE
+    if constexpr (eval_reject::mode != eval_reject::Mode::off)
+        if (!eval_reject::prepare(base)) return false;
+#endif
     g_enabled = true;
 #ifdef V3_PROFILE
     wave3::hooked.store(true);
