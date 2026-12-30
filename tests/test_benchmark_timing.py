@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 import benchmark
 import compare
+from tests import mock_startupinfo
 from tests.test_compare_custom import make_run
 import v3
 
@@ -86,6 +87,14 @@ class WeeklyLaunchTests(unittest.TestCase):
             self.assertEqual(run.call_count, 2)
 
     def test_clock_is_captured_only_for_weekly_timing(self):
+        if os.name != 'nt':
+            def read_counter(ptr):
+                ptr._obj.value = 1
+                return True
+
+            kernel = self.enterContext(patch('benchmark.ctypes.windll', create=True)).kernel32
+            kernel.QueryPerformanceFrequency.side_effect = read_counter
+            kernel.QueryPerformanceCounter.side_effect = read_counter
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
             game = Mock(_handle=0)
@@ -103,6 +112,7 @@ class WeeklyLaunchTests(unittest.TestCase):
     @patch('v3.psutil.Popen')
     @patch('v3.check_game')
     def test_child_environment_uses_shared_window_without_experiment_overrides(self, _, start):
+        mock_startupinfo(self)
         args = dict(test_args=['-handsoff'], trace=Path('engine.csv'))
         hours = benchmark.week_window(1878, 10)
         inherited = dict(V3PERF_TASK_TEST='1', V3PERF_SCHEDULE='3', V3PERF_TEST_SCHEDULER='1',

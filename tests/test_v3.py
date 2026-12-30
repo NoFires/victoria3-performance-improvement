@@ -10,6 +10,7 @@ from unittest.mock import patch
 import benchmark
 from benchmark_errors import ErrorHistory, read_errors
 import compare
+from tests import mock_startupinfo
 import v3
 
 
@@ -29,6 +30,7 @@ class LauncherTest(unittest.TestCase):
     @patch('v3.psutil.Popen')
     @patch('v3.check_game')
     def test_process_only(self, _, start):
+        mock_startupinfo(self)
         before = v3.os.environ.copy()
         v3.launch(v3.EXE)
         args, kw = start.call_args
