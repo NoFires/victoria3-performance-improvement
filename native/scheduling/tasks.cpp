@@ -24,6 +24,9 @@
 #include "../memory/stream_save.hpp"
 #include "../economy/building_eval_fast.hpp"
 #include "../economy/invest_priority_fast.hpp"
+#ifdef V3_WAVE3_REFILL
+#include "../economy/wave3_refill.hpp"
+#endif
 #include "../economy/invest_eval_fast.hpp"
 #include "multicore_boost.hpp"
 #include "../wait/policy.hpp"
@@ -625,6 +628,9 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
     }
 #ifndef V3_PROFILE
     if (unlock) n += v3::region_order::summary(buf + n, cap - n);
+#ifdef V3_WAVE3_REFILL
+    n += v3::refill::summary(buf + n, cap - n);
+#endif
 #else
     n += v3::cnpm_fast::pool_summary(buf + n, cap - n);
     n += v3::employment_runtime::summary(buf + n, cap - n);

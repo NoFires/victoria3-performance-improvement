@@ -11,6 +11,9 @@
 #include <cstring>
 #include <new>
 #include "invest_priority_fast.hpp"
+#ifdef V3_WAVE3_REFILL
+#include "wave3_refill.hpp"
+#endif
 #include "../population/cnpm_fast.hpp"
 #include "../scheduling/topology.hpp"
 #ifdef V3_PROFILE
@@ -181,6 +184,84 @@ unsigned current_cpu_budget() noexcept {
     return g_cached_budget.load(std::memory_order_relaxed);
 }
 
+void complete_eval(const PriorityCtx* ctx, unsigned char* bt, unsigned char* state,
+                   unsigned char* building, unsigned char* eval_result, int eval_mode,
+                   bool needs_mode_prng, ModePrngBranch mode_branch, EvalSlot& slot) noexcept {
+    // Span init (0x166b6e5..0x166b78b) + 0x164d390 + destroy (0x166b7cf..0x166b814).
+    alignas(16) unsigned char buf_a[0x130]{};
+    alignas(16) unsigned char buf_b[0x1b0]{};
+    void* arg7 = nullptr;
+    bool destroy_a = false;
+    bool destroy_b = false;
+    if (call_vfn1_bool(building + 8)) {
+        alignas(16) unsigned char span_pair[16]{};
+        void* fallback_slot[1]{};
+        if (!call_vfn1_bool(building + 8)) {
+            fallback_slot[0] = load_pod<void*>(g_image + kRvaEmptyFallback);
+            void* p_begin = fallback_slot;
+            void* p_end = fallback_slot + 1;
+            store_pod(span_pair + 0, p_begin);
+            store_pod(span_pair + 8, p_end);
+        } else {
+            auto* const begin_ptr = load_pod<unsigned char*>(building + kBuildingSpanPtrOff);
+            const auto span_cnt = load_pod<std::int32_t>(building + kBuildingSpanCountOff);
+            unsigned char* const end_ptr = begin_ptr + static_cast<std::ptrdiff_t>(span_cnt) * 8;
+            store_pod(span_pair + 0, begin_ptr);
+            store_pod(span_pair + 8, end_ptr);
+        }
+        fn_c90920(buf_a, span_pair);
+        arg7 = buf_a;
+        destroy_a = true;
+    } else {
+        fn_c862b0(buf_b, ctx->p20);
+        arg7 = buf_b;
+        destroy_b = true;
+    }
+
+    if (needs_mode_prng != 0u) {
+        if (mode_branch == ModePrngBranch::only_mode1) {
+            fn_164d390(eval_result, 1, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
+            std::memcpy(slot.eval_result, eval_result, kEvalResultSize);
+        } else if (mode_branch == ModePrngBranch::only_mode2) {
+            fn_164d390(eval_result, 2, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
+            std::memcpy(slot.eval_result_alt, eval_result, kEvalResultSize);
+        } else {
+            alignas(16) unsigned char eval_result_mode2[0x50]{};
+            std::memcpy(eval_result_mode2, eval_result, sizeof(eval_result_mode2));
+            fn_164d390(eval_result, 1, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
+            fn_164d390(eval_result_mode2, 2, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
+            std::memcpy(slot.eval_result, eval_result, kEvalResultSize);
+            std::memcpy(slot.eval_result_alt, eval_result_mode2, kEvalResultSize);
+        }
+    } else {
+        fn_164d390(eval_result, eval_mode, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
+        std::memcpy(slot.eval_result, eval_result, kEvalResultSize);
+    }
+    if (destroy_b) fn_864520(buf_b);
+    if (destroy_a) fn_864520(buf_a);
+}
+
+#ifdef V3_WAVE3_REFILL
+// The list contains only fixed mode-1 states. Do not repeat Stage 1 on an
+// already updated candidate. Reconstruct and destroy each temporary span locally.
+void refill_one(const PriorityCtx* ctx, EvalSlot* slots, int index, bool helper) noexcept {
+    auto& seed = refill::plan.seeds[index];
+    auto& slot = slots[index];
+    auto* bt = load_pod<unsigned char*>(ctx->cand + kCandBuildingTypeOff);
+    alignas(16) unsigned char initial[0x50];
+    std::memcpy(initial, seed.initial, sizeof(initial));
+    if constexpr (refill::check) {
+        EvalSlot trial{};
+        complete_eval(ctx, bt, slot.state, slot.building, initial, 1, false, ModePrngBranch::both, trial);
+        seed.mismatch = std::memcmp(slot.eval_result, trial.eval_result, kEvalResultSize) != 0;
+    } else {
+        complete_eval(ctx, bt, slot.state, slot.building, initial, 1, false, ModePrngBranch::both, slot);
+    }
+    seed.helper = helper;
+    seed.filled = true;
+}
+#endif
+
 // Exact replica of Stage 1 (0x166b350..0x166b814) operating solely on a private cand clone.
 void eval_one_state(const PriorityCtx* ctx, const unsigned char* orig_cand,
                     unsigned char* country, std::uint32_t state_handle,
@@ -344,58 +425,14 @@ void eval_one_state(const PriorityCtx* ctx, const unsigned char* orig_cand,
         }
     }
 
-    // Span init (0x166b6e5..0x166b78b) + 0x164d390 + destroy (0x166b7cf..0x166b814).
-    alignas(16) unsigned char buf_a[0x130]{};
-    alignas(16) unsigned char buf_b[0x1b0]{};
-    void* arg7 = nullptr;
-    bool destroy_a = false;
-    bool destroy_b = false;
-    if (call_vfn1_bool(building + 8)) {
-        alignas(16) unsigned char span_pair[16]{};
-        void* fallback_slot[1]{};
-        if (!call_vfn1_bool(building + 8)) {
-            fallback_slot[0] = load_pod<void*>(g_image + kRvaEmptyFallback);
-            void* p_begin = fallback_slot;
-            void* p_end = fallback_slot + 1;
-            store_pod(span_pair + 0, p_begin);
-            store_pod(span_pair + 8, p_end);
-        } else {
-            auto* const begin_ptr = load_pod<unsigned char*>(building + kBuildingSpanPtrOff);
-            const auto span_cnt = load_pod<std::int32_t>(building + kBuildingSpanCountOff);
-            unsigned char* const end_ptr = begin_ptr + static_cast<std::ptrdiff_t>(span_cnt) * 8;
-            store_pod(span_pair + 0, begin_ptr);
-            store_pod(span_pair + 8, end_ptr);
-        }
-        fn_c90920(buf_a, span_pair);
-        arg7 = buf_a;
-        destroy_a = true;
-    } else {
-        fn_c862b0(buf_b, ctx->p20);
-        arg7 = buf_b;
-        destroy_b = true;
+#ifdef V3_WAVE3_REFILL
+    const auto index = static_cast<int>(&slot - g_par_slots);
+    const bool held = refill::plan.choose(index, pass_if_b81, needs_mode_prng, eval_mode, mode_branch, eval_result);
+    if (!held || refill::check)
+#endif
+    {
+        complete_eval(ctx, bt, state, building, eval_result, eval_mode, needs_mode_prng, mode_branch, slot);
     }
-
-    if (needs_mode_prng != 0u) {
-        if (mode_branch == ModePrngBranch::only_mode1) {
-            fn_164d390(eval_result, 1, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
-            std::memcpy(slot.eval_result, eval_result, kEvalResultSize);
-        } else if (mode_branch == ModePrngBranch::only_mode2) {
-            fn_164d390(eval_result, 2, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
-            std::memcpy(slot.eval_result_alt, eval_result, kEvalResultSize);
-        } else {
-            alignas(16) unsigned char eval_result_mode2[0x50]{};
-            std::memcpy(eval_result_mode2, eval_result, sizeof(eval_result_mode2));
-            fn_164d390(eval_result, 1, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
-            fn_164d390(eval_result_mode2, 2, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
-            std::memcpy(slot.eval_result, eval_result, kEvalResultSize);
-            std::memcpy(slot.eval_result_alt, eval_result_mode2, kEvalResultSize);
-        }
-    } else {
-        fn_164d390(eval_result, eval_mode, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
-        std::memcpy(slot.eval_result, eval_result, kEvalResultSize);
-    }
-    if (destroy_b) fn_864520(buf_b);
-    if (destroy_a) fn_864520(buf_a);
 
     slot.ready = 1;
     slot.pass_if_b81 = pass_if_b81;
@@ -605,6 +642,10 @@ struct Job {
     std::uint32_t generation = 0;
 #ifdef V3_PROFILE
     wave3::Batch* sample = nullptr;
+#elif defined(V3_WAVE3_REFILL)
+    bool refill_only = false;
+#endif
+#if defined(V3_PROFILE) || defined(V3_WAVE3_REFILL)
     HelperAdmission admission;
 #endif
 };
@@ -633,9 +674,20 @@ public:
                       const cnpm_fast::TlsContext& tls_snap, unsigned total_workers
 #ifdef V3_PROFILE
                       , wave3::Batch* sample = nullptr
+#elif defined(V3_WAVE3_REFILL)
+                      , bool refill_only = false
 #endif
                       ) noexcept {
-        for (std::int32_t i = 0; i < count; ++i) slots[i].computed = 0;
+#ifdef V3_WAVE3_REFILL
+        if (refill_only && (num_helpers_ == 0 || total_workers <= 1)) {
+            for (int i = 0; i < count; ++i) refill_one(ctx, slots, refill::plan.items[i], false);
+            return;
+        }
+        if (!refill_only)
+#endif
+        {
+            for (std::int32_t i = 0; i < count; ++i) slots[i].computed = 0;
+        }
         const unsigned w = std::min(total_workers, num_helpers_ + 1u);
         if (w <= 1u || num_helpers_ == 0u) {
             for (std::int32_t i = 0; i < count; ++i) {
@@ -653,6 +705,10 @@ public:
         AcquireSRWLockExclusive(&lock_);
 #ifdef V3_PROFILE
         job_.sample = sample;
+#elif defined(V3_WAVE3_REFILL)
+        job_.refill_only = refill_only;
+#endif
+#if defined(V3_PROFILE) || defined(V3_WAVE3_REFILL)
         job_.admission = {w - 1u};
 #endif
         job_.ctx = ctx;
@@ -666,7 +722,15 @@ public:
         job_.next_idx.store(0, std::memory_order_relaxed);
         job_.remaining.store(w - 1u, std::memory_order_relaxed);
         ++job_.generation;
-        WakeAllConditionVariable(&work_cv_);
+#ifdef V3_WAVE3_REFILL
+        // Any helper can enter. Cap entrants instead of depending on which ones wake.
+        if (w - 1u < num_helpers_) {
+            for (unsigned i = 1; i < w; ++i) WakeConditionVariable(&work_cv_);
+        } else
+#endif
+        {
+            WakeAllConditionVariable(&work_cv_);
+        }
         ReleaseSRWLockExclusive(&lock_);
 
         exec_loop(false);
@@ -674,20 +738,47 @@ public:
 #ifdef V3_PROFILE
         if (sample) sample->wait_begin = wave_clock();
 #endif
-        AcquireSRWLockExclusive(&lock_);
-#ifdef V3_PROFILE
-        // The caller exhausted the ticket queue. Late helpers must not touch this job.
-        if (auto skipped = job_.admission.close())
-            job_.remaining.fetch_sub(skipped, std::memory_order_acq_rel);
+#ifdef V3_WAVE3_REFILL
+        // remaining == 0 implies all w-1 admissions were used and released.
+        if (job_.remaining.load(std::memory_order_acquire) == 0u) {
+            ++refill::plan.batch.joined;
+        } else
 #endif
-        while (job_.remaining.load(std::memory_order_acquire) != 0u) {
-            SleepConditionVariableSRW(&done_cv_, &lock_, INFINITE, 0);
+        {
+            AcquireSRWLockExclusive(&lock_);
+#if defined(V3_PROFILE) || defined(V3_WAVE3_REFILL)
+            // Stop helpers that have not started. Entered helpers must still join.
+            if (auto skipped = job_.admission.close()) {
+#ifdef V3_WAVE3_REFILL
+                refill::plan.batch.skipped += skipped;
+#endif
+                job_.remaining.fetch_sub(skipped, std::memory_order_acq_rel);
+            }
+#endif
+#ifdef V3_WAVE3_REFILL
+            // After closing admission only workers that already entered can remain.
+            // Give short tails a bounded chance to finish without a kernel sleep.
+            // No lock is held during the pause. Recheck under the lock before sleeping.
+            if (job_.remaining.load(std::memory_order_acquire) != 0u) {
+                ReleaseSRWLockExclusive(&lock_);
+                for (unsigned n = 0; n < 512u; ++n) {
+                    if (!job_.remaining.load(std::memory_order_acquire)) break;
+                    YieldProcessor();
+                }
+                AcquireSRWLockExclusive(&lock_);
+            }
+#endif
+            while (job_.remaining.load(std::memory_order_acquire) != 0u) {
+                SleepConditionVariableSRW(&done_cv_, &lock_, INFINITE, 0);
+            }
+            ReleaseSRWLockExclusive(&lock_);
         }
-        ReleaseSRWLockExclusive(&lock_);
 
 #ifdef V3_PROFILE
         if (sample) sample->wait_end = wave_clock();
         job_.sample = nullptr;
+#elif defined(V3_WAVE3_REFILL)
+        if (refill_only) return;
 #endif
         // Retry any slot skipped by a helper whose game TLS block wasn't ready.
         for (std::int32_t i = 0; i < count; ++i) {
@@ -723,12 +814,25 @@ private:
         unsigned processed = 0;
 #endif
         const std::int32_t count = job_.count;
+#ifdef V3_WAVE3_REFILL
+        // TLS failures return before claiming a ticket. The caller always participates.
+        if (job_.refill_only) {
+            for (;;) {
+                const int k = job_.next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (k >= count) break;
+                refill_one(job_.ctx, job_.slots, refill::plan.items[k], bind_tls);
+            }
+            return;
+        }
+#endif
         for (;;) {
-#ifdef V3_PROFILE
+#if defined(V3_PROFILE) || defined(V3_WAVE3_REFILL)
             const auto [lo, hi] = state_chunk(job_.next_idx.fetch_add(1, std::memory_order_relaxed),
                                               count, job_.workers);
             if (lo >= count) break;
+#ifdef V3_PROFILE
             processed += static_cast<unsigned>(hi - lo);
+#endif
 #else
             const std::int32_t lo = job_.next_idx.fetch_add(kChunkStates, std::memory_order_relaxed);
             if (lo >= count) break;
@@ -754,7 +858,11 @@ private:
                 SleepConditionVariableSRW(&self->work_cv_, &self->lock_, INFINITE, 0);
             }
             seen_gen = self->job_.generation;
+#ifdef V3_WAVE3_REFILL
+            const bool assigned = self->job_.admission.enter();
+#else
             bool assigned = arg->tid < self->job_.workers;
+#endif
 #ifdef V3_PROFILE
             if (assigned) assigned = self->job_.admission.enter();
 #endif
@@ -894,6 +1002,11 @@ void WINAPI on_166b2d0(PriorityCtx* ctx, unsigned char* country) {
                     observe ? &sample : nullptr);
     if (sample.states) sample.commit = wave_clock();
 #else
+#ifdef V3_WAVE3_REFILL
+    refill::plan.begin({load_pod<std::uint32_t>(ctx->owner_country + kCountryIdOff),
+                        load_pod<std::uint32_t>(country + kCountryIdOff),
+                        load_pod<std::uintptr_t>(ctx->cand + kCandBuildingTypeOff)});
+#endif
     p->run_parallel(ctx, ctx->cand, country, state_ids, state_count, g_par_slots, tls_snap, budget);
 #endif
     for (std::int32_t i = 0; i < state_count; ++i) {
@@ -901,9 +1014,39 @@ void WINAPI on_166b2d0(PriorityCtx* ctx, unsigned char* country) {
 #ifdef V3_PROFILE
             ++sample.committed;
 #endif
+#ifdef V3_WAVE3_REFILL
+            auto& plan = refill::plan;
+            if (plan.needs_eval(i, g_par_slots[i], ctx->cand[kCandFlag81Off])) {
+                const auto rng = refill::check ? load_pod<std::uint64_t>(ctx->rng_p10) : 0;
+                const int n = plan.collect(i, state_count, g_par_slots);
+                const unsigned workers = refill::refill_workers(n, budget);
+                if (workers > 1u) {
+                    ++plan.batch.dispatches;
+                    plan.batch.parallel += n;
+                    p->run_parallel(ctx, ctx->cand, country, nullptr, n, g_par_slots, tls_snap, workers, true);
+                } else {
+                    for (int k = 0; k < n; ++k) refill_one(ctx, g_par_slots, plan.items[k], false);
+                }
+                // All tickets were consumed by the caller or admitted helpers.
+                // Counting and validation happen after the last TLS guard has exited.
+                for (int k = 0; k < n; ++k) {
+                    const auto& seed = plan.seeds[plan.items[k]];
+                    plan.batch.helpers += seed.helper;
+                    if constexpr (refill::check) {
+                        ++plan.batch.verified;
+                        plan.batch.mismatch += !seed.filled || seed.mismatch;
+                    }
+                }
+                if constexpr (refill::check)
+                    plan.batch.mismatch += rng != load_pod<std::uint64_t>(ctx->rng_p10);
+            }
+#endif
             commit_one_state(ctx, country, g_par_slots[i]);
         }
     }
+#ifdef V3_WAVE3_REFILL
+    refill::publish();
+#endif
 #ifdef V3_PROFILE
     if (sample.states) {
         sample.finish = wave_clock();
