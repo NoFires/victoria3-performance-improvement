@@ -1,5 +1,33 @@
 // Offline differential & concurrency test for migration_commit.hpp (no game process or DLL loaded).
+#ifdef V3_PROFILE
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <atomic>
+#include <new>
+
+static bool deny_work;
+static std::atomic<bool> deny_buffer;
+static std::atomic<unsigned> refused;
+
+// libstdc++ stable_sort and inplace_merge both request a nothrow temporary buffer.
+void* operator new(std::size_t bytes, const std::nothrow_t&) noexcept {
+    if (deny_buffer.load()) {
+        ++refused;
+        return nullptr;
+    }
+    try { return ::operator new(bytes); } catch (...) { return nullptr; }
+}
+
+static PTP_WORK test_work(PTP_WORK_CALLBACK fn, void* arg, PTP_CALLBACK_ENVIRON env) {
+    return deny_work ? nullptr : CreateThreadpoolWork(fn, arg, env);
+}
+#define CreateThreadpoolWork test_work
+#endif
 #include "migration_commit.hpp"
+#ifdef V3_PROFILE
+#undef CreateThreadpoolWork
+#endif
 
 #include <algorithm>
 #include <array>
@@ -20,6 +48,43 @@
 using namespace v3::migration_commit;
 
 namespace {
+
+#ifdef V3_PROFILE
+void test_emigrant_sort() {
+    // Repeated keys span both halves. Unique pointers witness stable ordering.
+    std::vector<unsigned char> tags(parallel_sort_min + 1);
+    std::vector<EmigPop> input;
+    for (std::uint32_t i = 0; i < tags.size(); ++i)
+        input.push_back({&tags[i], std::int64_t(i % 17), i % 7, i % 3});
+    auto expected = input;
+    std::stable_sort(expected.begin(), expected.end(), [](const EmigPop& a, const EmigPop& b) {
+        if (a.culture_id != b.culture_id) return a.culture_id < b.culture_id;
+        if (a.avail != b.avail) return a.avail < b.avail;
+        return a.pop_id < b.pop_id;
+    });
+    auto small = input;
+    small.resize(parallel_sort_min - 1);
+    assert(!try_parallel_sort(small));
+    auto rows = input;
+    assert(!sorting.test_and_set());
+    assert(!try_parallel_sort(rows));
+    sorting.clear();
+    deny_work = true;
+    assert(!try_parallel_sort(rows));
+    deny_work = false;
+    assert(parallel_sorts.load() == 0);
+    for (std::size_t i = 0; i < rows.size(); ++i) assert(rows[i].pop == input[i].pop);
+    for (bool fail : {false, true}) {
+        rows = input;
+        deny_buffer = fail;
+        assert(try_parallel_sort(rows));
+        deny_buffer = false;
+        for (std::size_t i = 0; i < rows.size(); ++i) assert(rows[i].pop == expected[i].pop);
+    }
+    assert(refused > 0);
+    assert(parallel_sorts.load() == 2);
+}
+#endif
 
 struct MockAlloc {
     const AllocVtable* vtbl = nullptr;
@@ -594,7 +659,7 @@ void run_vanilla_ecae0(const CommitEnv& env, const unsigned char* src_state,
                 env.get_pop_size_pair(pops[pi], a, b, env.user);
                 emig_pops.push_back(EmigPop{pops[pi], a + b,
                                             load_u<std::uint32_t>(pops[pi] + off_pop_culture_id),
-                                            load_u<std::uint32_t>(pops[pi] + off_pop_id), 0});
+                                            load_u<std::uint32_t>(pops[pi] + off_pop_id)});
             }
         }
     }
@@ -893,6 +958,9 @@ void run_differential_scenario(std::uint32_t salt, [[maybe_unused]] bool check_s
     std::vector<const unsigned char*> g0 = {p102.raw, p103.raw, p101.raw, p104.raw, p105.raw, p106.raw, p107.raw};
     std::vector<const unsigned char*> g1 = {p201.raw, p301.raw, p302.raw, p401.raw, p402.raw, p501.raw, p502.raw};
     for (const auto& ep : extra_pops) g1.push_back(ep.raw);
+#ifdef V3_PROFILE
+    if (check_skips) g1.insert(g1.end(), parallel_sort_min, p106.raw);
+#endif
 
     NativeVec inner_groups[2]{
         {g0.data(), static_cast<std::int32_t>(g0.size()), static_cast<std::int32_t>(g0.size()), nullptr},
@@ -964,6 +1032,7 @@ void run_differential_scenario(std::uint32_t salt, [[maybe_unused]] bool check_s
 
         NativeVec out_vec{nullptr, 0, 0, &w.alloc};
         CommitEnv env = w.make_env();
+        env.single_player = check_skips || salt % 2 == 0;
         if (fast && check_skips) {
             // Exercise native fallback after debits, including failure of the final output allocation.
             MarketCache mc;
@@ -1045,6 +1114,14 @@ void run_differential_scenario(std::uint32_t salt, [[maybe_unused]] bool check_s
                                   moves_done, ef_calls));
             assert(moves_done == static_cast<std::uint64_t>(out_vec.count));
             assert(ef_calls == 4); // culture 2 had 0 eligible pops -> skipped!
+            for (const auto& pop : mc.emig_pops)
+                assert(pop.mig_state >= -1 && pop.mig_state <= 1);
+            const auto* c1 = mc.culture_ranges.find(1);
+            const auto* c2 = mc.culture_ranges.find(2);
+            assert(c1 && (c1->begin > 0) == env.single_player && c1->begin <= c1->end);
+            assert(c2 && !c2->end);
+            for (std::uint32_t i = 0; i < c1->begin; ++i)
+                assert(!mc.emig_pops[i].avail || mc.emig_pops[i].mig_state < 0);
             mc.end_market();
         } else {
             run_vanilla_ecae0(env, s1.raw, ctx, reinterpret_cast<unsigned char*>(&out_vec));
@@ -1117,16 +1194,43 @@ void run_differential_scenario(std::uint32_t salt, [[maybe_unused]] bool check_s
         std::int64_t total{};
         auto compute = [&](const MockState& src) {
             assert(compute_ef070_into_vec(env, mc, cu1.raw, src.raw, 500,
-                reinterpret_cast<const unsigned char*>(&dst), accept_map.bytes, total, mc.dst_shares_scratch));
+                reinterpret_cast<const unsigned char*>(&dst), accept_map.bytes, total));
             assert(w.mult_calls == before + 4);
-            assert(mc.sorted_dsts.size() == mc.dst_shares_scratch.size());
         };
         compute(s1);
-        const auto& shares = mc.dst_shares_scratch;
+        const auto& shares = mc.sorted_dsts;
         assert(shares.size() == 3 && shares[0].dst == s2.raw &&
                shares[1].dst == same_id.raw && shares[2].dst == s3.raw);
         compute(s2);
         assert(shares.empty() && total == 0);
+        if (check_skips) {
+            // Only surviving destinations need storage. Equal IDs/scores keep input order.
+            MarketCache filtered;
+            filtered.begin_market();
+            std::array<const unsigned char*, 512> input;
+            input.fill(s5.raw);
+            NativeVec sample{input.data(), 512, 512, &w.alloc};
+            auto evaluate = [&] {
+                assert(compute_ef070_into_vec(env, filtered, cu1.raw, s1.raw, 500,
+                    reinterpret_cast<const unsigned char*>(&sample), accept_map.bytes, total));
+            };
+            evaluate();
+            assert(filtered.sorted_dsts.capacity() == 0 && total == 0);
+            for (int i = 0; i < 64; ++i) input[i * 3] = i % 2 ? same_id.raw : s2.raw;
+            input.back() = s4.raw;
+#ifdef V3_PROFILE
+            const auto denied = refused.load();
+            deny_buffer = true;
+#endif
+            evaluate();
+#ifdef V3_PROFILE
+            deny_buffer = false;
+            assert(refused.load() == denied);
+#endif
+            assert(filtered.sorted_dsts.size() == 65 && filtered.sorted_dsts.capacity() < input.size());
+            for (int i = 0; i < 64; ++i)
+                assert(filtered.sorted_dsts[i + 1].dst == input[i * 3]);
+        }
 #ifdef V3_PROFILE
         if (check_skips) {
             auto check = [&](std::vector<const unsigned char*> input, bool skip,
@@ -1136,7 +1240,7 @@ void run_differential_scenario(std::uint32_t salt, [[maybe_unused]] bool check_s
                 auto evaluate = [&](unsigned mode) {
                     v3::feature::schedule_mode.store(mode);
                     assert(compute_ef070_into_vec(env, mc, cu1.raw, source ? source->raw : s1.raw, 500,
-                        reinterpret_cast<const unsigned char*>(&sample), accept_map.bytes, total, mc.dst_shares_scratch));
+                        reinterpret_cast<const unsigned char*>(&sample), accept_map.bytes, total));
                 };
                 const auto start = sorted_skips.load();
                 const auto reused = order_reuses.load();
@@ -1150,7 +1254,8 @@ void run_differential_scenario(std::uint32_t salt, [[maybe_unused]] bool check_s
                 assert(order_reuses.load() == reused + reuse);
                 assert(total == expected_total && shares.size() == expected.size());
                 for (std::size_t i = 0; i < shares.size(); ++i) {
-                    assert(shares[i].dst == expected[i].dst && shares[i].share == expected[i].share);
+                    assert(shares[i].dst == expected[i].dst &&
+                           shares[i].score_or_share == expected[i].score_or_share);
                 }
             };
             check({}, false);
@@ -1221,12 +1326,29 @@ void run_differential_scenario(std::uint32_t salt, [[maybe_unused]] bool check_s
                                    &tot, reinterpret_cast<unsigned char*>(&shares_vec)));
             assert(!mc.active && tot == -1 && shares_vec.data == inline_buf && shares_vec.count == 0);
             mc.begin_market();
+            fault = env;
+            fault.native_alloc = [](void*, std::size_t, std::size_t, void*) -> void* { return nullptr; };
+            assert(!run_ef070_fast(fault, mc, cu1.raw, s1.raw, 500,
+                                   reinterpret_cast<const unsigned char*>(&dst_vec), accept_map.bytes,
+                                   &tot, reinterpret_cast<unsigned char*>(&shares_vec)));
+            assert(tot == -1 && shares_vec.data == inline_buf && shares_vec.count == 0 && shares_vec.cap == 13);
         }
         assert(run_ef070_fast(env, mc, cu1.raw, s1.raw, 500,
                               reinterpret_cast<const unsigned char*>(&dst_vec),
                               accept_map.bytes, &tot,
                               reinterpret_cast<unsigned char*>(&shares_vec)));
         assert(shares_vec.count == 20 && shares_vec.data != inline_buf && tot > 0 && tot <= 500);
+        const auto* grown = static_cast<const DstShare*>(shares_vec.data);
+        for (int i = 0; i < shares_vec.count; ++i) {
+            assert(grown[i].dst == many_ptrs[19 - i]);
+            assert(grown[i].share == mc.sorted_dsts[i].score_or_share);
+        }
+        dst_vec.count = 3;
+        assert(run_ef070_fast(env, mc, cu1.raw, s1.raw, 500,
+                              reinterpret_cast<const unsigned char*>(&dst_vec), accept_map.bytes,
+                              &tot, reinterpret_cast<unsigned char*>(&shares_vec)));
+        assert(shares_vec.count == 3 && shares_vec.data == grown && shares_vec.cap == 20);
+        for (int i = 0; i < 3; ++i) assert(grown[i].dst == many_ptrs[2 - i]);
         mock_inline_free(&inline_alloc, shares_vec.data);
         mc.end_market();
     }
@@ -1286,6 +1408,39 @@ void run_differential_scenario(std::uint32_t salt, [[maybe_unused]] bool check_s
     tls_tracker = nullptr;
 }
 
+void test_market_lifetime() {
+    MarketCache mc;
+    mc.begin_market();
+    assert(mc.active && mc.discrim_cache.table.empty() && mc.country_inner_map.table.empty());
+    assert(mc.pop_block_cache.table.empty() && mc.dst_score_cache.table.empty());
+    bool inserted = false;
+    auto& cache = mc.pop_block_cache;
+    const auto key = std::uint64_t{1} << 32;
+    cache.get_or_insert(key, inserted) = 1;
+    assert(inserted && sizeof(cache.table.front()) == 16);
+    const auto capacity = cache.table.size();
+    for (std::size_t i = 1; i < capacity * 7 / 10; ++i) cache.get_or_insert(key + i, inserted);
+    assert(cache.get_or_insert(key, inserted) == 1 && !inserted && cache.table.size() == capacity);
+    cache.get_or_insert(0, inserted) = 2;
+    assert(inserted && cache.table.size() == capacity * 2 && *cache.find(key) == 1);
+    mc.sorted_dsts.reserve(128);
+    mc.emig_pops.reserve(256);
+    mc.sort_scratch.resize(512);
+    mc.end_market();
+    mc.begin_market();
+    assert(cache.size == 0 && !cache.find(key) && cache.table.size() == capacity * 2);
+    assert(mc.sorted_dsts.capacity() >= 128 && mc.emig_pops.capacity() >= 256 && mc.sort_scratch.size() == 512);
+    cache.gen = 1;
+    cache.get_or_insert(key, inserted) = 3;
+    cache.gen = UINT32_MAX;
+    cache.reset();
+    assert(cache.gen == 1 && !cache.find(0) && !cache.find(key));
+    mc.end_market();
+    mc = {};
+    assert(cache.table.empty() && !mc.active);
+    assert(!mc.sorted_dsts.capacity() && !mc.emig_pops.capacity() && !mc.sort_scratch.capacity());
+}
+
 void test_fallbacks() {
     GenFlatMap<std::uint32_t, int> cache;
     cache.reset();
@@ -1317,8 +1472,16 @@ void test_fallbacks() {
 } // namespace
 
 int main() {
+#ifdef V3_PROFILE
+    test_emigrant_sort();
+    deny_work = true;
+    run_differential_scenario(1, true);
+    assert(rows_skipped.load() > 0);
+    deny_work = false;
+#endif
     test_math_primitives();
     run_differential_scenario(0, true);
+    test_market_lifetime();
     test_fallbacks();
 
     std::array<std::thread, 8> threads;

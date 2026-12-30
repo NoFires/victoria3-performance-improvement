@@ -212,6 +212,52 @@ void test_replay_spanning_forward_and_invalid_seeks(std::mt19937& rng) {
     assert(g_total_freed == static_cast<int>(segs.size()));
 }
 
+void test_history_after_scratch_reuse(std::mt19937& rng) {
+    std::vector<std::uint8_t> meta, expected;
+    std::vector<MockSeg> mocks;
+    std::vector<VirtualSaveStream::Seg> segs;
+    build_fixture(rng, 13, std::vector<std::size_t>(kMaxSegs, 11), meta, mocks, segs, expected);
+    alignas(std::uintptr_t) std::array<std::uint8_t, kRingCap> ring{};
+    Buffer prefix{reinterpret_cast<std::uintptr_t>(meta.data()), 13, 13, 0};
+    assert(validate_unique_and_disjoint(prefix, segs.data(), kMaxSegs,
+                                        reinterpret_cast<std::uintptr_t*>(ring.data())));
+    g_total_freed = g_double_free = 0;
+    VirtualSaveStream stream(meta.data(), 13, segs.data(), kMaxSegs, ring.data(), &mock_release);
+    std::vector<std::uint8_t> out(expected.size());
+    assert(stream.read(out.data(), 7));
+    assert(!stream.seek(8));
+    assert(stream.read(out.data() + 7, static_cast<std::uint32_t>(out.size() - 7)));
+    assert(out == expected && g_total_freed == kMaxSegs && !g_double_free);
+    assert(stream.seek(out.size() - kRingCap));
+    assert(stream.read(out.data(), kRingCap));
+    assert(std::equal(out.begin(), out.begin() + kRingCap, expected.end() - kRingCap));
+}
+
+void test_overflow_descriptor_lifetime(std::mt19937& rng) {
+    for (std::size_t count : {kInlineSegs + 1, std::size_t(kMaxSegs)}) {
+        std::vector<std::uint8_t> meta, expected;
+        std::vector<MockSeg> mocks;
+        std::vector<VirtualSaveStream::Seg> segs;
+        build_fixture(rng, 1, std::vector<std::size_t>(count, 1), meta, mocks, segs, expected);
+        std::array<std::uint8_t, kRingCap> ring{};
+        MockSeg next{};
+        g_total_freed = g_double_free = 0;
+        {
+            VirtualSaveStream s(meta.data(), 1, segs.data(), static_cast<std::uint32_t>(count),
+                                ring.data(), &mock_release);
+            std::uint8_t first[2]{};
+            assert(s.read(first, sizeof(first)) && s.freed_count() == 1);
+            s.release_all();
+            assert(s.freed_count() == count && s.unfreed_count() == 0);
+            // dispatch_zip can return the descriptor storage before the stream goes out of scope.
+            // Simulate reuse without accessing freed memory.
+            segs.front().buf = &next.buf;
+        }
+        assert(next.freed == 0 && segs.front().buf == &next.buf);
+        assert(g_total_freed == static_cast<int>(count) && g_double_free == 0);
+    }
+}
+
 void test_exact_1mib_boundary_and_validation(std::mt19937& rng) {
     // Exact 1 MiB total -> zero backward seeks. 1 MiB + 1 -> one backward seek.
     for (std::size_t extra : {std::size_t(0), std::size_t(1)}) {
@@ -267,6 +313,21 @@ void test_exact_1mib_boundary_and_validation(std::mt19937& rng) {
         ok_segs[0], {&b_ov, reinterpret_cast<const std::uint8_t*>(b_ov.data), 64}
     };
     assert(!validate_unique_and_disjoint(meta, ov_segs, 2, scratch));
+
+    // Distinct owners must not free the same allocation, even on a partial ZIP read.
+    for (std::uintptr_t data : {b1.data, b1.data + 63, meta.data + 50}) {
+        b2.data = data;
+        ok_segs[1].data = reinterpret_cast<const std::uint8_t*>(data);
+        assert(!validate_unique_and_disjoint(meta, ok_segs, 2, scratch));
+    }
+    b2.data = b1.data + 64;
+    ok_segs[1].data = reinterpret_cast<const std::uint8_t*>(b2.data);
+    std::swap(ok_segs[0], ok_segs[1]);
+    assert(validate_unique_and_disjoint(meta, ok_segs, 2, scratch));
+    ok_segs[1].capacity = 65;
+    assert(!validate_unique_and_disjoint(meta, ok_segs, 2, scratch));
+    VirtualSaveStream::Seg empty[2] = {{&b1}, {&b2}};
+    assert(validate_unique_and_disjoint(meta, empty, 2, scratch));
 }
 
 }  // namespace
@@ -276,6 +337,8 @@ int main() {
     test_store_sequential(rng);
     test_deflate_chunk_and_dict_seek(rng);
     test_replay_spanning_forward_and_invalid_seeks(rng);
+    test_history_after_scratch_reuse(rng);
+    test_overflow_descriptor_lifetime(rng);
     test_exact_1mib_boundary_and_validation(rng);
     std::puts("stream_save_test: store, deflate 32K dict seek, replay span, boundary, leak/dup/overlap OK");
     return 0;

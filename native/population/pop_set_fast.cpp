@@ -33,7 +33,40 @@ unsigned char* image = nullptr;
 struct ShadowTable {
     SRWLOCK lock = SRWLOCK_INIT;
     std::unordered_map<std::uintptr_t, ShadowIndex> map{};
+    std::unordered_map<std::uintptr_t, NarrowIndex> offsets{};
+    std::unordered_map<std::uintptr_t, OffsetIndex> wide{};
     std::uint64_t session = 1;
+#ifdef V3_PROFILE
+    unsigned long long builds{}, edits{}, failures{};
+#endif
+
+    // Only index construction/growth allocates. A failed edit discards this
+    // object's cache; native calls and dirty notifications remain outside.
+    template<class Edit>
+    bool update(std::uint64_t gen, bool local, std::uintptr_t key, std::int32_t len, Edit edit) noexcept {
+        AcquireSRWLockExclusive(&lock);
+        bool done = false;
+        if (session == gen && gen == session_reset::generation()) {
+            try {
+                if (!local) done = edit(map);
+                else if (len > UINT16_MAX || (!wide.empty() && wide.contains(key))) {
+                    // Keep the wide table until eviction to avoid rebuilding on every boundary crossing.
+                    if (len > UINT16_MAX) offsets.erase(key);
+                    done = edit(wide);
+                } else done = edit(offsets);
+            } catch (...) {
+                if (local) {
+                    offsets.erase(key);
+                    wide.erase(key);
+                } else map.erase(key);
+#ifdef V3_PROFILE
+                ++failures;
+#endif
+            }
+        }
+        ReleaseSRWLockExclusive(&lock);
+        return done;
+    }
 };
 
 // Allocated once on prepare() so process exit never triggers static destructor order issues.
@@ -63,8 +96,8 @@ inline void ig_mark_dirty(const unsigned char* ig) noexcept {
 template<const SetLayout& L>
 void handle_add(unsigned char* obj, const unsigned char* pop,
                 AddPopFn orig_fn, ShadowTable* table) {
-    if (!image || !obj || !pop || !table ||
-        __atomic_load_n(image + rva_mp_flag, __ATOMIC_RELAXED) > 2u) {
+    const auto role = image ? __atomic_load_n(image + rva_mp_flag, __ATOMIC_RELAXED) : 3u;
+    if (role > 2u || !obj || !pop || !table) {
         orig_fn(obj, pop);
         return;
     }
@@ -82,12 +115,16 @@ void handle_add(unsigned char* obj, const unsigned char* pop,
     const std::uint32_t id_lo = load_u<std::uint32_t>(obj + 0x08);
     const std::uintptr_t key = reinterpret_cast<std::uintptr_t>(obj);
 
-    AcquireSRWLockExclusive(&table->lock);
-    auto it = table->map.find(key);
-    if (it != table->map.end() && session == session_reset::generation()) {
+    table->update(session, role == 0, key, new_len, [&](auto& indices) {
+        auto it = indices.find(key);
+        if (it == indices.end()) return false;
         it->second.on_post_add(id_lo, new_data, prev_len, new_len);
-    }
-    ReleaseSRWLockExclusive(&table->lock);
+        if (!it->second.valid) indices.erase(it);
+#ifdef V3_PROFILE
+        else ++table->edits;
+#endif
+        return true;
+    });
 }
 
 template<const SetLayout& L, bool IsIg>
@@ -95,8 +132,8 @@ void handle_remove(unsigned char* obj, const unsigned char* pop,
                    RemovePopFn orig_fn, ShadowTable* table,
                    std::atomic<unsigned long long>& hits_cnt,
                    std::atomic<unsigned long long>& fb_cnt) {
-    if (!image || !obj || !pop || !table ||
-        __atomic_load_n(image + rva_mp_flag, __ATOMIC_RELAXED) > 2u) {
+    const auto role = image ? __atomic_load_n(image + rva_mp_flag, __ATOMIC_RELAXED) : 3u;
+    if (role > 2u || !obj || !pop || !table) {
 #ifdef V3_PROFILE
         const auto token = mp_gui_diag::week_live.load(std::memory_order_relaxed);
         if (token && token != UINT64_MAX && obj && pop && table && image) {
@@ -149,13 +186,9 @@ void handle_remove(unsigned char* obj, const unsigned char* pop,
         erase_robin_bucket(bucket, buckets, mask, max_dist, hash_count);
         store_u<std::int32_t>(obj + L.hash_count_off, hash_count);
 
-        AcquireSRWLockExclusive(&table->lock);
-        auto it = table->map.find(obj_key);
-        if (it != table->map.end() && session == session_reset::generation()) {
-            if (new_len == 0) table->map.erase(it);
-            else it->second.valid = false;
-        }
-        ReleaseSRWLockExclusive(&table->lock);
+        table->update(session, role == 0, obj_key, arr_len, [&](auto& indices) {
+            return indices.erase(obj_key) != 0;
+        });
 
         if constexpr (IsIg) ig_mark_dirty(obj);
         hits_cnt.fetch_add(1, std::memory_order_relaxed);
@@ -163,24 +196,25 @@ void handle_remove(unsigned char* obj, const unsigned char* pop,
     }
 
     const std::uint32_t id_lo = load_u<std::uint32_t>(obj + 0x08);
-    bool removed = false;
-    AcquireSRWLockExclusive(&table->lock);
-    // The new generation is published before the two shadow tables are cleared.
-    if (table->session != session || session != session_reset::generation()) {
-        ReleaseSRWLockExclusive(&table->lock);
-        fb_cnt.fetch_add(1, std::memory_order_relaxed);
-        orig_fn(obj, pop);
-        return;
-    }
-    ShadowIndex& shadow = table->map[obj_key];
-    removed = shadow.remove_o1(id_lo, arr_data, arr_len, pop_id);
-    if (removed) {
+    const bool removed = table->update(session, role == 0, obj_key, arr_len, [&](auto& indices) {
+        auto& shadow = indices[obj_key];
+#ifdef V3_PROFILE
+        const bool build = !shadow.matches_header(id_lo, arr_data, arr_len);
+#endif
+        if (!shadow.remove_o1(id_lo, arr_data, arr_len, pop_id)) {
+            indices.erase(obj_key);
+            return false;
+        }
         store_u<std::int32_t>(obj + L.arr_len_off, arr_len);
         erase_robin_bucket(bucket, buckets, mask, max_dist, hash_count);
         store_u<std::int32_t>(obj + L.hash_count_off, hash_count);
-        if (arr_len == 0) table->map.erase(obj_key);
-    }
-    ReleaseSRWLockExclusive(&table->lock);
+#ifdef V3_PROFILE
+        ++(build ? table->builds : table->edits);
+#endif
+        if (arr_len <= kSmallArrayLimit || (role == 0 && shadow.pos.oversized()))
+            indices.erase(obj_key);
+        return true;
+    });
 
     if (!removed) {
         // DEADLOCK GUARD: SRWLOCK already released before orig_fn!
@@ -218,10 +252,32 @@ void reset_session() noexcept {
         if (!table) continue;
         AcquireSRWLockExclusive(&table->lock);
         table->map.clear();
+        table->offsets.clear();
+        table->wide.clear();
         table->session = session_reset::generation();
         ReleaseSRWLockExclusive(&table->lock);
     }
 }
+
+#ifdef V3_PROFILE
+void index_stats(unsigned long long* out) noexcept {
+    for (auto* table : {g_ig_table, g_mov_table}) {
+        if (!table || !TryAcquireSRWLockShared(&table->lock)) continue;
+        auto count = [out](const auto& indices) {
+            for (const auto& [_, index] : indices) {
+                out[0] += index.len;
+                out[1] += index.pos.bytes();
+            }
+        };
+        count(table->offsets);
+        count(table->wide);
+        out[2] += table->builds;
+        out[3] += table->edits;
+        out[4] += table->failures;
+        ReleaseSRWLockShared(&table->lock);
+    }
+}
+#endif
 
 bool prepare(unsigned char* base, bool enabled) {
     if (!enabled) return true;

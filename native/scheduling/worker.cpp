@@ -107,6 +107,31 @@ ULONGLONG discover_at = 0;
 
 void discover(DWORD caller) {
     const DWORD pid = GetCurrentProcessId();
+    const auto track = [=](DWORD id) {
+        if (!id || id == caller || threads.contains(id)) return;
+        auto& t = threads[id];
+        t.handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_INFORMATION |
+                              SYNCHRONIZE, FALSE, id);
+        if (!t.handle || GetProcessIdOfThread(t.handle) != pid) threads.erase(id);
+    };
+
+    // Toolhelp remaps the system-wide snapshot for each Thread32Next.
+    using Next = LONG (NTAPI*)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, HANDLE*);
+    static const auto next = reinterpret_cast<Next>(reinterpret_cast<void*>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtGetNextThread")));
+    if (next) {
+        Thread cursor;
+        for (;;) {
+            HANDLE handle = nullptr;
+            const LONG status = next(GetCurrentProcess(), cursor.handle,
+                                     THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &handle);
+            if (status == static_cast<LONG>(0x8000001a)) return; // STATUS_NO_MORE_ENTRIES
+            if (status != 0 || !handle) break;
+            if (cursor.handle) CloseHandle(cursor.handle);
+            cursor.handle = handle;
+            track(GetThreadId(handle));
+        }
+    }
     struct Snapshot {
         HANDLE handle = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         ~Snapshot() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
@@ -115,12 +140,7 @@ void discover(DWORD caller) {
     entry.dwSize = sizeof(entry);
     if (snapshot.handle == INVALID_HANDLE_VALUE || !Thread32First(snapshot.handle, &entry)) return;
     do {
-        const DWORD id = entry.th32ThreadID;
-        if (entry.th32OwnerProcessID != pid || id == caller || threads.contains(id)) continue;
-        auto& t = threads[id];
-        t.handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_INFORMATION |
-                              SYNCHRONIZE, FALSE, id);
-        if (!t.handle || GetProcessIdOfThread(t.handle) != pid) threads.erase(id);
+        if (entry.th32OwnerProcessID == pid) track(entry.th32ThreadID);
     } while (Thread32Next(snapshot.handle, &entry));
 }
 } // namespace
@@ -143,8 +163,7 @@ extern "C" __declspec(dllexport) unsigned __stdcall V3ScheduleSample() try {
     std::erase_if(threads, [](const auto& item) {
         return WaitForSingleObject(item.second.handle, 0) == WAIT_OBJECT_0;
     });
-    // A full system thread snapshot is expensive. Poll faster during startup or
-    // while under-assigned, then relax to 15 s once all physical cores are placed.
+    // Poll faster while under-assigned, then relax once all physical cores are placed.
     const auto now = GetTickCount64();
     const bool discovered = now >= discover_at;
     if (discovered) {

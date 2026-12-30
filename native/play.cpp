@@ -1,6 +1,7 @@
 #include "build_id.hpp"
 #include "diag_log.hpp"
 #include "play_env.hpp"
+#include "memory/options.hpp"
 #include <tlhelp32.h>
 #include <cstdio>
 #include <cstring>
@@ -8,24 +9,6 @@
 #include <string>
 
 namespace {
-
-bool ensure_env_default(const wchar_t* name, const wchar_t* value) noexcept {
-    wchar_t existing[2]{};
-    if (GetEnvironmentVariableW(name, existing, 2) != 0 ||
-        GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
-        return true;
-    }
-    return SetEnvironmentVariableW(name, value) != FALSE;
-}
-
-// Match native/memory/options.cpp verbatim so Play.exe has zero static V3Memory.dll import.
-// Preserve external overrides (e.g. A/B testing decommit delays).
-bool prepare_memory_env() noexcept {
-    return ensure_env_default(L"MIMALLOC_EAGER_COMMIT", L"0") &&
-           ensure_env_default(L"MIMALLOC_ABANDONED_PAGE_DECOMMIT", L"1") &&
-           ensure_env_default(L"MIMALLOC_DECOMMIT_DELAY", L"10") &&
-           ensure_env_default(L"MIMALLOC_SEGMENT_DECOMMIT_DELAY", L"100");
-}
 
 bool query_file_size(const std::wstring& path, uint64_t& out_size, DWORD& out_err) {
     WIN32_FILE_ATTRIBUTE_DATA info{};
@@ -361,7 +344,7 @@ void report_and_show(const std::wstring& log_dir,
 }
 
 bool prepare_child_env(const v3::play_launch::LaunchPaths& paths, v3::play_launch::LaunchMode mode) {
-    if (!prepare_memory_env()) {
+    if (!v3::memory::prepare_environment()) {
         const DWORD err = GetLastError();
         report_and_show(paths.play_dir.wstring(), "prepare_memory_failed", err, build_env_context(paths, mode),
                         L"初始化 mimalloc 内存环境变量失败。",

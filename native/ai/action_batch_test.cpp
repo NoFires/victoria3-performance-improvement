@@ -11,6 +11,68 @@
 
 using namespace v3::action_batch;
 
+static void test_navy_prepare() {
+    Layout layout;
+    for (unsigned i=0;i<limit;++i)
+        assert(layout.append(i==1 || i==63 ? 0x16 : i==22 ? 0x26 : 0x19));
+    Slot slot;
+    assert(slot.claim());
+    slot.submit(layout);
+    const NavyQuery first{&slot,7,0,0};
+    assert(!prepare_navy(first).source.slot);
+    cpu_table(layout.input,slot.table);
+    assert(slot.finish(true));
+    assert(!prepare_navy({&slot,7,INT_MAX,0}).source.slot);
+
+    // Workers see no formation flags, dynamic periods or game output buffers.
+    NavyQuery queries[phases];
+    NavyPlan plans[phases];
+    for (unsigned n=0;n<phases;++n) queries[n]={&slot,7,UINT_MAX,n+1};
+    std::thread workers[4];
+    for (unsigned w=0;w<4;++w) workers[w]=std::thread([&,w] {
+        for (unsigned n=w*phases/4;n<(w+1)*phases/4;++n)
+            plans[n]=prepare_navy(queries[n]);
+    });
+    for (auto& worker:workers) worker.join();
+
+    const auto owner=std::this_thread::get_id();
+    unsigned flags=0;
+    for (unsigned n=0;n<phases;++n) {
+        Mask expected=0, pending=0, actual=0;
+        for (unsigned i:{1u,22u,63u}) {
+            const unsigned period=i==22 ? 12 : 30;
+            if ((n+i)%period) pending|=Mask{1}<<i;
+            if (!((n+i)%period) || (flags & (i==22 ? 2 : 1))) expected|=Mask{1}<<i;
+        }
+        auto current=[&](unsigned i) {
+            assert(std::this_thread::get_id()==owner && pending && i==unsigned(std::countr_zero(pending)));
+            pending&=pending-1;
+            return flags & (i==22 ? 2 : 1) ? 1 : i==22 ? 12 : 30;
+        };
+        assert(select_navy(plans[n],queries[n],0,0x165be55,false,1,3,current,actual));
+        assert(!pending && actual==expected);
+        // The next formation observes state committed by the previous one.
+        flags=(flags+1+std::popcount(actual))&3;
+    }
+
+    Mask unchanged=77;
+    auto never=[](unsigned) { assert(false); return 1; };
+    const auto plan=prepare_navy(first);
+    for (auto caller:{0x165c565u,0x165be54u,0x165be56u})
+        assert(!select_navy(plan,first,0,caller,false,1,3,never,unchanged));
+    assert(!select_navy(plan,first,1,0x165be55,false,1,3,never,unchanged));
+    assert(!select_navy(plan,first,2,0x165be55,false,1,3,never,unchanged));
+    assert(!select_navy(plan,first,0,0x165be55,true,1,3,never,unchanged));
+    assert(!select_navy(plan,first,0,0x165be55,false,0,3,never,unchanged));
+    Slot other;
+    for (NavyQuery stale : {NavyQuery{&other,7,0,0},NavyQuery{&slot,8,0,0},
+                            NavyQuery{&slot,7,1,0},NavyQuery{&slot,7,0,1}})
+        assert(!select_navy(plan,stale,0,0x165be55,false,1,3,never,unchanged));
+    assert(!select_navy(plan,first,0,0x165be55,false,1,2,[](unsigned){ return 1; },unchanged));
+    assert(!select_navy(plan,first,0,0x165be55,false,1,3,[](unsigned){ return 99; },unchanged));
+    assert(unchanged==77);
+}
+
 static void test_snapshot_lifetime() {
     using region::Check;
     region::SnapshotState state;
@@ -45,6 +107,7 @@ static void test_snapshot_lifetime() {
 
 int main() {
     test_snapshot_lifetime();
+    test_navy_prepare();
     static_assert(ordinary[0x34]==100 && ordinary[0x37]==30);
     static_assert(alternate(0x16)==1 && alternate(0x26)==1);
     static_assert(alternate(0x19)==4 && alternate(0x1a)==30);

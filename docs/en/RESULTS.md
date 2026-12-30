@@ -2,6 +2,17 @@
 
 [简体中文](../RESULTS.md) | **English** · [Home](../../README.en.md) · [Reproduction guide](BENCHMARKING.md)
 
+## v0.5.2 memory tests
+
+Four single-player replays per save used a 32 GiB PC with low-memory mode forced on. The comparison build already included earlier memory improvements. The [detailed results](../RESULTS.md#mimalloc-段复用地图边界与并行存档) isolate the last round of changes to the allocator, map and save buffers.
+
+| Save | Peak private commit | Median private commit | Private working set | Page faults per second |
+|---|---:|---:|---:|---:|
+| 1894 naval mods | −257.7 MiB | −29.3 MiB | −0.3 MiB | −17.0% |
+| Victorian Century 1878 | −623.0 MiB | −68.1 MiB | +0.2 MiB | +1.9% |
+
+The standard 120-day comparison matched on simulation state, save state and error logs. The larger save showed differences in naval tooltip identifiers and log counts. One comparison run crashed during UI initialization before the first tick and was repeated. The crash remains unresolved. These runs do not establish a speedup, a lower crash rate on physical 16 GB machines or multiplayer stability.
+
 ## Wave 1, Wave 2 and 16 GB memory tests
 
 The VC 1878 and 16 GB laptop tests predate the supply pathfinding cache fix. The 1894 replay below includes the fix. Only offline tests forced allocation failures.
@@ -44,7 +55,7 @@ The 6P+8E laptop used the default `auto` mode with no environment overrides and 
 
 During a compressed autosave, `priv` peaked at 17,155.4 MiB and `pf` at 17,276.0 MiB. The latter remained 1.12 GiB below the earlier steady-state `peak_pf`. The 50,451,669 B `autosave.v3` returned `testzip=null`. After exit, `pdx_settings.json` still held `quality="medium"` and `texture_streaming=false`.
 
-**Allocator settings.** Keep `MIMALLOC_ABANDONED_PAGE_DECOMMIT=1` and the page and segment delays (`MIMALLOC_DECOMMIT_DELAY`, `MIMALLOC_SEGMENT_DECOMMIT_DELAY`) at `(10,100)`. Tests ruled out `(0,0)` after an OOM crash (`0xCA5437`), a crash on exit, 4.1× as many page faults and a 2% slowdown. With `(5,25)`, peak `miCommit` rose by 84 MiB and elapsed time increased by 0.51 s.
+**Allocator settings.** The default uses `MIMALLOC_ABANDONED_PAGE_DECOMMIT=1` and the page and segment delays (`MIMALLOC_DECOMMIT_DELAY`, `MIMALLOC_SEGMENT_DECOMMIT_DELAY`) at `(10,100)` in standard mode and `(10,0)` in low-memory mode. Tests ruled out `(0,0)` after an OOM crash (`0xCA5437`), a crash on exit, 4.1× as many page faults and a 2% slowdown. With `(5,25)`, peak `miCommit` rose by 84 MiB and elapsed time increased by 0.51 s.
 
 ### Low-memory mode and autosave peaks
 

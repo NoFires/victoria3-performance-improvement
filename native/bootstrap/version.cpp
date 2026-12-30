@@ -6,10 +6,10 @@
 #include <string>
 #include "../diag_log.hpp"
 #include "../play_launch.hpp"
+#include "../memory/options.hpp"
 #ifndef V3_PLUGIN_ENTRY
 #include "version_chain.hpp"
 #include "../scheduling/topology.hpp"
-#include "../memory/low_mem_gfx.hpp"
 #endif
 
 namespace {
@@ -36,13 +36,6 @@ std::int64_t CurrentUtcSec() noexcept {
   u.LowPart = ft.dwLowDateTime;
   u.HighPart = ft.dwHighDateTime;
   return v3::play_launch::filetime_to_unix_sec(u.QuadPart);
-}
-
-void SetEnvIfUnset(const wchar_t* name, const wchar_t* value) noexcept {
-  if (GetEnvironmentVariableW(name, nullptr, 0) == 0 &&
-      GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
-    SetEnvironmentVariableW(name, value);
-  }
 }
 
 #ifndef V3_PLUGIN_ENTRY
@@ -214,10 +207,7 @@ DWORD WINAPI StartPerformance(LPVOID param) {
     }
     SetEnvironmentVariableW(L"V3PERF_ACTIVE", L"1");
     SetEnvironmentVariableW(L"V3PERF_ACTIVATE_VIA", L"token");
-    SetEnvIfUnset(L"MIMALLOC_EAGER_COMMIT", L"0");
-    SetEnvIfUnset(L"MIMALLOC_ABANDONED_PAGE_DECOMMIT", L"1");
-    SetEnvIfUnset(L"MIMALLOC_DECOMMIT_DELAY", L"10");
-    SetEnvIfUnset(L"MIMALLOC_SEGMENT_DECOMMIT_DELAY", L"100");
+    v3::memory::prepare_environment();
   } else {
     SetEnvironmentVariableW(L"V3PERF_ACTIVATE_VIA", L"env");
     // Also consume any leftover one-shot token when launched via inherited V3PERF_ACTIVE=1

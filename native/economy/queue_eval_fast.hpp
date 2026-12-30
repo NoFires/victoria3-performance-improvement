@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <new>
 #ifdef V3_PROFILE
 #include <cstdio>
 #endif
@@ -166,42 +168,117 @@ struct OwnerEntry {
     std::uint32_t span_end = 0;
 };
 
-// Trivial-POD, zero-alloc multi-owner active-queue count index for 0x0dda628..0x0dda7a5.
-// Generation-stamped open-addressed table gives O(1) invalidation across epochs and owners,
-// and supports O(1) span-multiplicity delta updates when 0x08f78f0 flips entry[0x40].
-struct MultiOwnerCountIndex {
-    static_assert((kCountMapSlots & (kCountMapSlots - 1)) == 0);
+// A thread usually sees only a fraction of the maximum distinct keys. Keep
+// capacity across epochs, growing only on a new key. The native Robin-Hood
+// lookup and the three eviction limits below are independent of this table.
+template <std::size_t Slots, std::size_t MaxLoad, bool Foreign = false>
+struct CountMap {
+    static_assert(Slots >= 512 && (Slots & (Slots - 1)) == 0 && MaxLoad < Slots);
 
-    struct Slot {
-        std::uint64_t gen = 0;
-        const unsigned char* owner = nullptr;
-        const void* btype = nullptr;
-        std::uint32_t state_id = 0;
-        std::uint32_t count = 0;
+    struct Key {
+        const unsigned char* source;
+        const void* btype;
+        std::uint32_t state_id, target_id;
+
+        bool operator==(const Key&) const = default;
+        std::size_t hash() const noexcept {
+            const auto a = reinterpret_cast<std::uintptr_t>(source);
+            const auto b = reinterpret_cast<std::uintptr_t>(btype);
+            if constexpr (Foreign) return mix_u64x4(a, target_id, state_id, b);
+            return mix_u64x3(a, b, state_id);
+        }
     };
 
+    struct Slot {
+        Key key;
+        std::uint32_t count, gen;
+    };
+
+    std::unique_ptr<Slot[]> slots;
+    std::size_t capacity = 0;
+    std::uint32_t map_gen = 0, map_used = 0;
+
+    void reset_map() noexcept {
+        if (++map_gen == 0) {
+            for (std::size_t i = 0; i < capacity; ++i) slots[i].gen = 0;
+            map_gen = 1;
+        }
+        map_used = 0;
+    }
+
+private:
+    // At least one empty slot always remains, including at maximum load.
+    std::size_t find(Key key) const noexcept {
+        std::size_t i = key.hash() & (capacity - 1);
+        while (slots[i].gen == map_gen && slots[i].key != key) i = (i + 1) & (capacity - 1);
+        return i;
+    }
+
+    bool grow() noexcept {
+        const auto next = capacity ? 2 * capacity : 512;
+        std::unique_ptr<Slot[]> fresh(new (std::nothrow) Slot[next]{});
+        if (!fresh) return false;
+        for (std::size_t i = 0; i < capacity; ++i) {
+            if (slots[i].gen != map_gen) continue;
+            auto j = slots[i].key.hash() & (next - 1);
+            while (fresh[j].gen == map_gen) j = (j + 1) & (next - 1);
+            fresh[j] = slots[i];
+        }
+        slots.swap(fresh);
+        capacity = next;
+        return true;
+    }
+
+public:
+    bool add_count(const unsigned char* source, std::uint32_t state_id,
+                   const void* btype, std::int32_t delta, std::uint32_t target_id = 0) noexcept {
+        if (!delta) return true;
+        const Key key{source, btype, state_id, target_id};
+        std::size_t i = capacity ? find(key) : 0;
+        if (capacity && slots[i].gen == map_gen) {
+            auto& count = slots[i].count;
+            if (delta < 0 && count < 0u - static_cast<std::uint32_t>(delta)) return false;
+            count += static_cast<std::uint32_t>(delta);
+            return true;
+        }
+        if (delta < 0 || map_used >= MaxLoad || !map_gen) return false;
+        // Keep probe chains short until the original table size is reached.
+        if (capacity < Slots && map_used >= capacity / 8) [[unlikely]] {
+            if (!grow()) return false;
+            i = find(key);
+        }
+        slots[i] = {key, static_cast<std::uint32_t>(delta), map_gen};
+        ++map_used;
+        return true;
+    }
+
+    std::uint32_t lookup_count(const unsigned char* source, std::uint32_t state_id,
+                               const void* btype, std::uint32_t target_id = 0) const noexcept {
+        if (!map_used) return 0;
+        const Slot& s = slots[find({source, btype, state_id, target_id})];
+        return s.gen == map_gen ? s.count : 0;
+    }
+};
+
+// Generation stamps invalidate all owners together. Spans are retained for
+// multiplicity updates when a queue entry changes its active flag.
+struct MultiOwnerCountIndex : CountMap<kCountMapSlots, kCountMapMaxLoad> {
     std::uint64_t bound_inv_epoch = 0;
     std::uint64_t bound_count_epoch = 0;
-    std::uint64_t map_gen = 0;
-    std::uint32_t map_used = 0;
     std::uint32_t owner_count = 0;
     std::uint32_t span_count = 0;
+    std::size_t span_capacity = 0;
 #ifdef V3_PROFILE
     std::uint64_t evict_resets = 0;
 #endif
 
     OwnerEntry owners[kMaxCachedOwners]{};
-    QueueSpan spans[kMaxCachedSpans]{};
-    Slot slots[kCountMapSlots]{};
+    std::unique_ptr<QueueSpan[]> spans;
 
     void reset_for_epoch(std::uint64_t inv_ep, std::uint64_t cnt_ep) noexcept {
         bound_inv_epoch = inv_ep;
         bound_count_epoch = cnt_ep;
-        if (++map_gen == 0) {
-            for (auto& s : slots) s.gen = 0;
-            map_gen = 1;
-        }
-        map_used = 0;
+        reset_map();
         owner_count = 0;
         span_count = 0;
     }
@@ -218,58 +295,6 @@ struct MultiOwnerCountIndex {
         return false;
     }
 
-    bool add_count(const unsigned char* owner, std::uint32_t state_id,
-                   const void* btype, std::int32_t delta) noexcept {
-        if (delta == 0) return true;
-        std::size_t idx = mix_u64x3(
-            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(owner)),
-            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(btype)),
-            static_cast<std::uint64_t>(state_id)) & (kCountMapSlots - 1);
-        for (std::size_t probe = 0; probe < kCountMapSlots; ++probe) {
-            Slot& s = slots[idx];
-            if (s.gen != map_gen) {
-                if (delta < 0) return false;
-                if (map_used >= kCountMapMaxLoad) return false;
-                s.gen = map_gen;
-                s.owner = owner;
-                s.btype = btype;
-                s.state_id = state_id;
-                s.count = static_cast<std::uint32_t>(delta);
-                ++map_used;
-                return true;
-            }
-            if (s.owner == owner && s.state_id == state_id && s.btype == btype) {
-                if (delta > 0) {
-                    s.count += static_cast<std::uint32_t>(delta);
-                    return true;
-                }
-                const std::uint32_t dec = static_cast<std::uint32_t>(-delta);
-                if (s.count < dec) return false;
-                s.count -= dec;
-                return true;
-            }
-            idx = (idx + 1u) & (kCountMapSlots - 1);
-        }
-        return false;
-    }
-
-    std::uint32_t lookup_count(const unsigned char* owner, std::uint32_t state_id,
-                               const void* btype) const noexcept {
-        std::size_t idx = mix_u64x3(
-            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(owner)),
-            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(btype)),
-            static_cast<std::uint64_t>(state_id)) & (kCountMapSlots - 1);
-        for (std::size_t probe = 0; probe < kCountMapSlots; ++probe) {
-            const Slot& s = slots[idx];
-            if (s.gen != map_gen) return 0u;
-            if (s.owner == owner && s.state_id == state_id && s.btype == btype) {
-                return s.count;
-            }
-            idx = (idx + 1u) & (kCountMapSlots - 1);
-        }
-        return 0u;
-    }
-
     bool scan_single_queue(const unsigned char* owner, const unsigned char* country_obj,
                            std::size_t data_off, std::size_t len_off) noexcept {
         const std::int32_t len = load_pod<std::int32_t>(country_obj + len_off);
@@ -278,6 +303,14 @@ struct MultiOwnerCountIndex {
         const auto* const data = load_pod<const unsigned char*>(country_obj + data_off);
         if (!data) return false;
         if (span_count >= kMaxCachedSpans) return false;
+        if (span_count == span_capacity) {
+            const auto next = span_capacity ? span_capacity * 2 : 64;
+            std::unique_ptr<QueueSpan[]> fresh(new (std::nothrow) QueueSpan[next]);
+            if (!fresh) return false;
+            if (span_count) std::memcpy(fresh.get(), spans.get(), span_count * sizeof(QueueSpan));
+            spans.swap(fresh);
+            span_capacity = next;
+        }
 
         const std::uintptr_t lo = reinterpret_cast<std::uintptr_t>(data);
         const std::size_t bytes = static_cast<std::size_t>(len) * kQueueEntryStride;
@@ -406,42 +439,23 @@ struct MultiOwnerCountIndex {
     }
 };
 
-// Trivial-POD, zero-alloc per-queue active-entry count index for 0x08c60a0 (and 0x09649b0 Branch A).
-// Caches up to kMaxCachedQueues queues per (inv_epoch, queue_epoch), O(1) span delta on flips.
-struct QueueCountIndex {
-    static_assert((kQueueMapSlots & (kQueueMapSlots - 1)) == 0);
-
+// Per-queue active-entry counts for 0x08c60a0 (and 0x09649b0 Branch A).
+struct QueueCountIndex : CountMap<kQueueMapSlots, kQueueMapMaxLoad> {
     struct CachedQueue {
         const unsigned char* queue = nullptr;
         std::uintptr_t lo = 0;
         std::uintptr_t hi = 0;
     };
 
-    struct Slot {
-        std::uint64_t gen = 0;
-        const unsigned char* queue = nullptr;
-        const void* btype = nullptr;
-        std::uint32_t state_id = 0;
-        std::uint32_t count = 0;
-    };
-
     std::uint64_t bound_inv_epoch = 0;
     std::uint64_t bound_queue_epoch = 0;
-    std::uint64_t map_gen = 0;
-    std::uint32_t map_used = 0;
     std::uint32_t queue_count = 0;
-
     CachedQueue queues[kMaxCachedQueues]{};
-    Slot slots[kQueueMapSlots]{};
 
     void reset_for_epoch(std::uint64_t inv_ep, std::uint64_t q_ep) noexcept {
         bound_inv_epoch = inv_ep;
         bound_queue_epoch = q_ep;
-        if (++map_gen == 0) {
-            for (auto& s : slots) s.gen = 0;
-            map_gen = 1;
-        }
-        map_used = 0;
+        reset_map();
         queue_count = 0;
     }
 
@@ -455,58 +469,6 @@ struct QueueCountIndex {
             if (queues[i].queue == queue) return true;
         }
         return false;
-    }
-
-    bool add_count(const unsigned char* queue, std::uint32_t state_id,
-                   const void* btype, std::int32_t delta) noexcept {
-        if (delta == 0) return true;
-        std::size_t idx = mix_u64x3(
-            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(queue)),
-            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(btype)),
-            static_cast<std::uint64_t>(state_id)) & (kQueueMapSlots - 1);
-        for (std::size_t probe = 0; probe < kQueueMapSlots; ++probe) {
-            Slot& s = slots[idx];
-            if (s.gen != map_gen) {
-                if (delta < 0) return false;
-                if (map_used >= kQueueMapMaxLoad) return false;
-                s.gen = map_gen;
-                s.queue = queue;
-                s.btype = btype;
-                s.state_id = state_id;
-                s.count = static_cast<std::uint32_t>(delta);
-                ++map_used;
-                return true;
-            }
-            if (s.queue == queue && s.state_id == state_id && s.btype == btype) {
-                if (delta > 0) {
-                    s.count += static_cast<std::uint32_t>(delta);
-                    return true;
-                }
-                const std::uint32_t dec = static_cast<std::uint32_t>(-delta);
-                if (s.count < dec) return false;
-                s.count -= dec;
-                return true;
-            }
-            idx = (idx + 1u) & (kQueueMapSlots - 1);
-        }
-        return false;
-    }
-
-    std::uint32_t lookup_count(const unsigned char* queue, std::uint32_t state_id,
-                               const void* btype) const noexcept {
-        std::size_t idx = mix_u64x3(
-            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(queue)),
-            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(btype)),
-            static_cast<std::uint64_t>(state_id)) & (kQueueMapSlots - 1);
-        for (std::size_t probe = 0; probe < kQueueMapSlots; ++probe) {
-            const Slot& s = slots[idx];
-            if (s.gen != map_gen) return 0u;
-            if (s.queue == queue && s.state_id == state_id && s.btype == btype) {
-                return s.count;
-            }
-            idx = (idx + 1u) & (kQueueMapSlots - 1);
-        }
-        return 0u;
     }
 
     bool ensure_queue(std::uint64_t inv_ep, std::uint64_t q_ep,
@@ -590,43 +552,22 @@ struct QueueCountIndex {
     }
 };
 
-// Trivial-POD, zero-alloc index for 0x09649b0 Branch B (investor+0x290 Robin-Hood map).
-// Keyed strictly on (investor, target_id, state_id, btype) so multiple foreign investors
-// sharing the same target_id/state_id/btype never alias!
-struct ForeignBucketIndex {
-    static_assert((kForeignMapSlots & (kForeignMapSlots - 1)) == 0);
-
+// Branch B also keys each count on the target ID, distinct from the investor.
+struct ForeignBucketIndex : CountMap<kForeignMapSlots, kForeignMapMaxLoad, true> {
     struct CachedBucket {
         const unsigned char* investor = nullptr;
         std::uint32_t target_id = 0;
     };
 
-    struct Slot {
-        std::uint64_t gen = 0;
-        const unsigned char* investor = nullptr;
-        const void* btype = nullptr;
-        std::uint32_t target_id = 0;
-        std::uint32_t state_id = 0;
-        std::uint32_t count = 0;
-    };
-
     std::uint64_t bound_inv_epoch = 0;
     std::uint64_t bound_foreign_epoch = 0;
-    std::uint64_t map_gen = 0;
-    std::uint32_t map_used = 0;
     std::uint32_t bucket_count = 0;
-
     CachedBucket buckets[kMaxCachedForeignBuckets]{};
-    Slot slots[kForeignMapSlots]{};
 
     void reset_for_epoch(std::uint64_t inv_ep, std::uint64_t f_ep) noexcept {
         bound_inv_epoch = inv_ep;
         bound_foreign_epoch = f_ep;
-        if (++map_gen == 0) {
-            for (auto& s : slots) s.gen = 0;
-            map_gen = 1;
-        }
-        map_used = 0;
+        reset_map();
         bucket_count = 0;
     }
 
@@ -644,53 +585,12 @@ struct ForeignBucketIndex {
 
     bool add_one(const unsigned char* investor, std::uint32_t target_id,
                  std::uint32_t state_id, const void* btype) noexcept {
-        std::size_t idx = mix_u64x4(
-            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(investor)),
-            static_cast<std::uint64_t>(target_id),
-            static_cast<std::uint64_t>(state_id),
-            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(btype))) &
-            (kForeignMapSlots - 1);
-        for (std::size_t probe = 0; probe < kForeignMapSlots; ++probe) {
-            Slot& s = slots[idx];
-            if (s.gen != map_gen) {
-                if (map_used >= kForeignMapMaxLoad) return false;
-                s.gen = map_gen;
-                s.investor = investor;
-                s.btype = btype;
-                s.target_id = target_id;
-                s.state_id = state_id;
-                s.count = 1u;
-                ++map_used;
-                return true;
-            }
-            if (s.investor == investor && s.target_id == target_id &&
-                s.state_id == state_id && s.btype == btype) {
-                ++s.count;
-                return true;
-            }
-            idx = (idx + 1u) & (kForeignMapSlots - 1);
-        }
-        return false;
+        return add_count(investor, state_id, btype, 1, target_id);
     }
 
     std::uint32_t lookup_count(const unsigned char* investor, std::uint32_t target_id,
                                std::uint32_t state_id, const void* btype) const noexcept {
-        std::size_t idx = mix_u64x4(
-            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(investor)),
-            static_cast<std::uint64_t>(target_id),
-            static_cast<std::uint64_t>(state_id),
-            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(btype))) &
-            (kForeignMapSlots - 1);
-        for (std::size_t probe = 0; probe < kForeignMapSlots; ++probe) {
-            const Slot& s = slots[idx];
-            if (s.gen != map_gen) return 0u;
-            if (s.investor == investor && s.target_id == target_id &&
-                s.state_id == state_id && s.btype == btype) {
-                return s.count;
-            }
-            idx = (idx + 1u) & (kForeignMapSlots - 1);
-        }
-        return 0u;
+        return CountMap::lookup_count(investor, state_id, btype, target_id);
     }
 
     // Exact Robin-Hood lookup in investor+0x290/+0x29c/+0x2a0 (0x0964a3b..0x0964b30).

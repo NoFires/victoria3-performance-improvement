@@ -31,13 +31,14 @@ inline constexpr std::uint64_t kMaxStreamSize = 0x7fffffffULL;  // Signed 32-bit
 
 // Pure read-only virtual stream backing Victoria 3's IFile vtable during format 2/3 zipping.
 // Segment 0 is a non-owning view of the metadata prefix; segments 1..N are detached Buffer*
-// pointers released via `release_fn` as soon as their last byte is copied to caller + ring.
+// pointers released via `release_fn` as soon as their last byte is copied to the caller.
 class VirtualSaveStream {
 public:
     struct Seg {
         Buffer* buf = nullptr;
         const std::uint8_t* data = nullptr;
         std::uint32_t size = 0;
+        std::uint32_t capacity = size;
     };
 
     using ReleaseFn = void (*)(Buffer**) noexcept;
@@ -115,6 +116,7 @@ public:
         }
 
         // Phase 2: consume forward bytes sequentially, releasing each detached segment once drained.
+        const auto forward = rem;
         while (rem > 0u) {
             drain_empty_segments();
             if (seg_idx_ == 0u) {
@@ -126,7 +128,6 @@ public:
                 const std::uint32_t take = std::min(rem, meta_size_ - seg_off_);
                 const std::uint8_t* src = meta_data_ + seg_off_;
                 std::memcpy(out, src, take);
-                append_ring(src, take);
                 out += take;
                 rem -= take;
                 seg_off_ += take;
@@ -142,8 +143,6 @@ public:
                 const std::uint32_t take = std::min(rem, seg.size - seg_off_);
                 const std::uint8_t* src = seg.data + seg_off_;
                 std::memcpy(out, src, take);
-                // Copy into the 32 KiB history ring BEFORE freeing the segment.
-                append_ring(src, take);
                 out += take;
                 rem -= take;
                 seg_off_ += take;
@@ -156,6 +155,8 @@ public:
             }
         }
 
+        // Only the final 32 KiB of this read can be replayed. Source segments may be gone.
+        append_ring(out - forward, forward);
         drain_empty_segments();
         return true;
     }
@@ -165,6 +166,9 @@ public:
         for (std::uint32_t i = 0; i < seg_count_; ++i) {
             if (segs_[i].buf) release_seg(i);
         }
+        // dispatch_zip may free the overflow descriptors before our destructor runs.
+        segs_ = nullptr;
+        seg_count_ = 0u;
     }
 
     std::uint32_t freed_count() const noexcept { return freed_count_; }
@@ -256,19 +260,29 @@ inline bool validate_unique_and_disjoint(const Buffer& meta,
                                          const VirtualSaveStream::Seg* segs,
                                          std::uint32_t seg_count,
                                          std::uintptr_t* scratch_ptrs) noexcept {
-    const std::size_t meta_len = static_cast<std::size_t>(meta.size);
+    const auto data = [segs](std::uintptr_t i) {
+        return reinterpret_cast<std::uintptr_t>(segs[i].data);
+    };
     for (std::uint32_t i = 0; i < seg_count; ++i) {
         const std::uintptr_t p = reinterpret_cast<std::uintptr_t>(segs[i].buf);
         scratch_ptrs[i] = p;
-        if (ranges_overlap(meta.data, meta_len,
-                           reinterpret_cast<std::uintptr_t>(segs[i].data),
-                           segs[i].size)) {
+        if (ranges_overlap(meta.data, meta.capacity, data(i), segs[i].capacity)) {
             return false;
         }
     }
     std::sort(scratch_ptrs, scratch_ptrs + seg_count);
     for (std::uint32_t i = 1; i < seg_count; ++i) {
         if (scratch_ptrs[i] == scratch_ptrs[i - 1]) return false;
+    }
+    // A detached buffer owns its whole allocation. Check it without changing stream order.
+    for (std::uint32_t i = 0; i < seg_count; ++i) scratch_ptrs[i] = i;
+    std::sort(scratch_ptrs, scratch_ptrs + seg_count,
+              [data](auto a, auto b) { return data(a) < data(b); });
+    for (std::uint32_t i = 1; i < seg_count; ++i) {
+        const auto prev = scratch_ptrs[i - 1];
+        const auto begin = data(prev);
+        const auto next = data(scratch_ptrs[i]);
+        if (begin && (next == begin || next - begin < segs[prev].capacity)) return false;
     }
     return true;
 }
@@ -279,6 +293,7 @@ inline bool validate_unique_and_disjoint(const Buffer& meta,
 using ZipFn = bool (*)(unsigned char*, unsigned char*, const void*, int, int);
 
 bool prepare(unsigned char* base, bool enabled, bool hook_zip = true);
+bool writing_binary() noexcept;
 bool dispatch_zip(unsigned char* archive, unsigned char* input, const void* name,
                   int method, int level, ZipFn orig_zip);
 // Writes 6 unsigned long long values:

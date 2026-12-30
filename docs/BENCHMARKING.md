@@ -16,6 +16,7 @@ python -B scripts/benchmark.py tuned --game-dir "$game" --save "$save"
 python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 ```
 
+- 基准回放与 `tests.bootstrap`、`tests.chain` 分开运行。两项测试会短暂启动同名的 `victoria3.exe` 测试进程。出现 `overlap.txt` 时保留标记并废弃该轮，等测试退出后重新计时。
 - `--game-dir` 接受游戏根目录、`binaries` 或 `victoria3.exe`。脚本默认读取 Windows 文档目录下的游戏设置。可在两组命令中指定同一 `--user-dir "<Victoria 3 user directory>"` 或加上 `--visible` 显示窗口。运行中不要操作游戏。自选存档不能与固定场景参数混用。
 - 安装补丁后，两组都会对照 `dist/` 逐个校验文件的 SHA-256。新版将许可声明嵌入 `Play.exe`，共校验六个文件。旧版另有 `V3Performance/MinHook-LICENSE.txt`，安装目录与 `dist/` 中的这份文件也必须匹配。`scripts/compare.py` 可读取这两种历史记录。若原版组也安装了补丁，两轮的文件清单和哈希必须一致。
 - `--save` 支持含有效日期的 `SAV0100` 文本存档和 `SAV0103` 二进制存档。脚本在独立目录内复制存档、设置和播放集，直接读取已安装的 Mod。工作区与输入目录应分开。两组按顺序运行，复用独立着色器缓存。准备输入及启动前会检查安装文件和 `.launch_armed`，发现待用凭证就中止并保留凭证。工作区锁不约束 `Play.exe`，测试期间请勿同时启动游戏。自选档两组都须保留 `run.json` 的 `error_log_sha256` 清单及对应日志。
@@ -84,6 +85,15 @@ python -B scripts/compare.py ".local/<base_run>" ".local/<tuned_run>"
 **核对任务计时覆盖率**。在 `-TaskTiming` 构建中启用 `wall_profile`（bit 46）。核对窗口还需设置 `V3PERF_WALL_WIN`，否则只有全程明细。采样结束后，先看 `engine.csv.timings.wall_profile` 文件头的 `task_ovf`。零键会跳过明细且不计溢出。全程和窗口共用一张按任务注册对象分组的表，溢出值是全程未记入明细的调用次数。同一任务可多次漏记。逐段核对 `[window.tasks]` 的调用次数之和与 `[window.stages]` 中的 `task_sum_1480100`，两者的累计毫秒只应有逐行舍入差，不能相加。若有溢出或次数不符，不能把明细当作完整分布。
 
 1.15.3 的一个 120 天单机样本有 267 个任务键。旧表只能记录 256 个，文件头报告 58 次溢出，统计窗口内漏记 38 次。扩至 512 后，原 256 项次数不变，新增 11 项，窗口明细和总计均为 30,853 次。换存档或版本后仍须检查。
+
+**文化社群离线复核**使用已签入的 1894、1902 文本存档压缩包。完成构建后可执行下列命令。输入文件写到新建的临时目录，脚本校验存档摘要，按州提取非空人口组的不同文化 ID 和社群列表。存档首次出现顺序仅用作对照输入，不能推断游戏内的类型顺序。
+
+```powershell
+$run = New-Item -ItemType Directory -Path ".local/culture-$([guid]::NewGuid())"
+python -B scripts/cultural_snapshot.py 1894 "$run/1894.data"
+python -B scripts/cultural_snapshot.py 1902 "$run/1902.data"
+& ./.local/cultural_communities_test.exe "$run/1894.data" "$run/1902.data"
+```
 
 ## 定位每周慢 Tick 与自治投资开销
 
@@ -188,6 +198,11 @@ python -B scripts/mp_compare.py <房主本轮目录> <客户端本轮目录>
 客户端 `--room` 须与公开房名逐字一致。脚本只传一个 `-join_server=<公开房名>`，不传房号或密码。房名只用 ASCII 字母、数字、下划线、点和连字符，至少含一个字母，不能有空格或以点、连字符开头。列表为空时可直接按已知房名尝试，不能把数字 ID 填作房名。需要手动加入时，将客户端的 `--room V31836Test` 替换为 `--manual-client`，两者互斥。
 
 自动加入后仍需等待客户端加载并完成选国。以房主日志中的玩家加入记录、`Starting auto run` 和首次 `Processing Tick` 核对顺序。若加入前已推进，排除该轮。分别记录进房、选国等待和双方共同推进的时间。
+
+**联机基础设施并行实验**使用同一份 `-TaskTiming` 构建、同一存档及相同掩码（如 `8427993432342956036`）。对照组沿用默认联机串行，实验组给房主和客户端的 `mp_run.py` 命令都加 `--infra-parallel`。不要关闭 `infra_sync_fix` 或同时挂接占用分派器的 `observe_calls`。旧 DLL 或仅单端启用无法通过验收。
+
+- 退出后用 `mp_compare.py` 检查两端对应 PID 的末条摘要。每端 `[diag_infra_parallel]` 需满足 `ready=1`、`0 < overlapped <= batches`、`states >= batches + overlapped`、`queued=committed <= states`、`fallback=bad=0`。`overlapped` 统计至少两个非空分块执行时间重叠的批次。`shared_updates=false` 表示没有测到道路写入。进程累计量不能证明同一时刻命中，不能把周期快照相加。
+- 复现时按会话和逻辑小时配对，在 [1878 存档的首差窗口](RESULTS.md#v050-联机与单机实测) 核对 `60268560` 的区域列表与 `60268566` 的 `travel_connection`、随机数及同步类别。确认有有效比较、无漏样，继续检查 `60277776` 之后的独立分叉。交替运行对照组和实验组，比较共同推进区间的天数每秒和周结算耗时。实验摘要的 `work_us` 包含暂存分配、原生计算及等待，`commit_us` 统计汇合后的有序写回，均为累计微秒。
 
 - **共享着色器缓存与显示模式**：`scripts/mp_run.py` 提供 `--shadercache <dir>` / `--no-shared-shadercache`，默认通过 Windows NTFS 目录联结复用共享 `shadercache`，在保持独立 `-userdir` 隔离的同时免去每次约 3 分钟的冷启着色器编译（如 VC 1878 房主冷启加读档建房缩至约 51 秒）。`--display-mode` 支持 `borderless_fullscreen`、`windowed`、`fullscreen`（默认 `borderless_fullscreen`），避免 1080p 窗口化标题栏裁切底部 `Start` 按钮。
 - **优雅退出踩坑**：若游戏仍未暂停就直接向联机客机窗口发送 `WM_CLOSE`，原生日志会记录 `Quit: Quit event from OS`，并在随后数秒触发尾段 `[3:Misc]` 假性分歧。验收零失步时应先在发送关闭前抓取实时 `[diag_sync]` 快照（或先暂停对局再退出）。
@@ -319,7 +334,14 @@ VC 1878 的 10 月 8 日 12 至 18 时落在单机预热月，应从原始时点
 
 ## 结果判读
 
+- **内存口径**。`private_mib` 和 `working_set_mib` 是计时窗口的中位数。`peak_private_mib` 和 `peak_working_set_mib` 取进程全程采集到的 Windows 私有提交与工作集峰值，包含加载和窗口结束后的存档。`peak_private_observed_s` 是采集开始后第一次读到最终私有提交峰值的秒数，可与 `ticks.csv` 对齐。约 0.2 秒一次的采样只能定位时间段。旧记录缺少峰值计数时不输出这三项。 新回放的 data.csv 第 9 列为进程累计缺页次数，第 10 列为私有工作集字节数。窗口内首尾样本之差记为 `page_faults`，包括软缺页和硬缺页。不能据此估算读盘量。`private_working_set_mib` 仅在各样本均能读到有效值时报告中位数。虚拟地址占用需另行统计保留区和提交区，Windows 下不能用 psutil 的 `vms` 代替。
+- **缺页率和驻留归属**。本项目的进程缺页率为窗口两端累计缺页差除以两次采样的秒差，单位为次/秒。首次接触新页、写时复制、重新映射仍在物理内存的页都可能产生软缺页。硬缺页要从存储读取，来源也可能是文件映射。只看总数无法判断磁盘瓶颈。估计驻留归属时，用 `QueryWorkingSet` 的驻留页和共享标志对应 `VirtualQueryEx` 的区域，按分配基址归组，另核对进程私有工作集。分开看月中、月初存档前后和全程峰值。两项查询并非原子操作。读取对象内容本身会触发缺页，扫描对象的诊断进程不能充当正式测量组。
+- **区分硬缺页与触页位置**。在单独观察进程里用 `NtQuerySystemInformation` 的 [SYSTEM_PROCESS_INFORMATION](https://ntdoc.m417z.com/system_process_information) 记录实际游戏 PID 的累计 `HardFaultCount` 与 `PageFaultCount`，核对进程仍在运行、普通缺页计数和采样时间。两个端点必须落在同一模拟窗口内。按这两个端点的差值报告，采样缺失或计数回绕应拒绝该段。系统级 `Pages Input/sec` 包含无关进程。诊断时另用 [GetWsChangesEx](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getwschangesex) 定位加入工作集的页面和指令地址，统计丢失记录。它只用于定位，不把各指令样本比例外推成全部缺页比例。
+- **检查重复提交**。在独立诊断进程记录分配器提交与取消提交的成功区间、时间和调用栈。按同一地址区间匹配下一次提交，统计间隔、提交范围并集及调用方。相邻操作可能覆盖同一页，毛提交量不能当作新增私有提交。分开报告集中出现整段回收的运行和普通运行，保留离群轮。模拟短间隔申请的专项用例需给出访问步长、间隔、次数和统计范围。最终对照移除诊断代码，用相同输入交错运行，同时报告分配器周转、进程缺页、硬缺页、私有提交、驻留和耗时。
+- **线程发现开销**。每轮先预热工具链静态初始化，再对同一组线程检查首次、重复枚举和停止时的句柄差。保持调用者、工作线程数、CPU 拓扑和轮询周期一致。以当前进程线程 ID 集合为准，另外覆盖系统接口缺失、首次失败、中途失败、线程退出及再创建。调度器优先通过 [NtGetNextThread](https://ntdoc.m417z.com/ntgetnextthread) 迭代当前进程。原系统快照作为回退保留，重复项不应重新打开或覆盖原先用于恢复的句柄。
+- **低内存模式对照**。标准脚本固定分配器选项，用于模拟与错误校验。验证实际低内存策略时，另在隔离回放中保持相同原生渲染后端、画质、流送设置、线程配置、Mod 和普通 ZIP 月存。两组子进程都走已有低内存路径，仅比较整段回收时分别核对页与段延迟 `(10,100)`、`(10,0)`。测其他改动时两组延迟必须一致。按逻辑刻对齐，分别记录私有提交、私有工作集、总工作集、缺页和全程峰值。同步读取 1.15.3 整段缓存时，仅计入前后空闲位图相同的样本。映射共享页后，用地址遍历复核保留区和映射区，不能把每个视图当作一次物理分配。停用补丁再读取新存档。入口测试也可能运行同名测试进程，应与正式测量错开。
 - **模拟结果**。查看 [scripts/compare.py](../scripts/compare.py) 的 `same_simulation`，并确认 `added_errors` 和 `removed_errors` 均为 `{}`。错误增减为空表示两组没有差异，原有报错仍可能存在。
+- **按存档验证模拟。** 固定 1902 年 1 月的战争档有两套经独立原版回放核对的 7 月检查点。旧版海战区块为 1,550,681 字节，106 个 `cD` 前缀的提示令牌。另一套为 1,511,392 字节，110 个 `cN` 前缀令牌。每轮只允许一个当前令牌值，保留其行、位置、舰船数量和其余字节。先按日期与区块长度选择样本，再校验提示模式、数量和完整模拟摘要。未匹配时保留失败，先用完全停用补丁的同输入复现。禁止从候选输出生成参考摘要。自选档不使用此例外。
 - **存档状态**。`same_save_state` 比较归一化后的状态，忽略可变文件头与本地时间等元数据。模拟结果比较还会按场景处理已验证的提示令牌。两者都不能证明文件逐字节相同。
 - **存档兼容性与画面**。按[提交前检查](CONTRIBUTING.md#五提交前检查与许可协议)另做双向读档和同场景画面对比。
 - **长期稳定性**。单独记录崩溃、分叉和缺少对照的场景。[百年测试](RESULTS.md#百年稳定性测试与已知差异)与 120 天基准的结论不能互相替代。

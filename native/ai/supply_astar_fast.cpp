@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <cstring>
 #include <new>
-#include <type_traits>
 #include "astar_fast.hpp"
 #include "mp_unlock.hpp"
 #include "supply_astar_fast.hpp"
@@ -16,7 +15,7 @@ namespace v3::supply_astar_fast {
 namespace {
 
 using v3::astar_fast::EpochStatePassCache;
-using v3::astar_fast::Node40;
+using v3::astar_fast::HeapNode;
 using v3::astar_fast::Seg80;
 using v3::astar_fast::StatePassCache;
 using v3::astar_fast::heap_pop;
@@ -69,28 +68,18 @@ alignas(64) std::atomic<unsigned long long> stat_pass_reuses{};
 
 thread_local std::uint32_t tl_updateai_depth = 0;
 thread_local std::uint64_t tl_session = 1;
-thread_local bool tl_in_cbe060 = false;
 thread_local bool tl_in_cc14c0 = false;
 
-template <typename T, bool InitReset = false>
+template <typename T>
 __attribute__((noinline)) T* alloc_tls_once() noexcept {
     struct Holder {
         T* p = nullptr;
         ~Holder() noexcept { delete p; }
     };
     thread_local Holder h{};
-    if (!h.p) {
-        h.p = new (std::nothrow) T();
-        if constexpr (InitReset) {
-            if (h.p) h.p->reset();
-        }
-    }
+    if (!h.p) h.p = new (std::nothrow) T();
     return h.p;
 }
-
-thread_local StatePassCache* tl_local_pass_cache = nullptr;
-static_assert(std::is_trivially_destructible_v<decltype(tl_local_pass_cache)>);
-thread_local v3::astar_fast::SearchScratch tl_search{};
 
 thread_local SupplyRouteCache* tl_route_cache = nullptr;
 
@@ -174,8 +163,13 @@ void WINAPI on_165c4c0(void* rcx, void* rdx) {
 }
 
 void WINAPI on_16e1e40(void* rcx, void* rdx, void* r8, void* r9) {
-    if (tl_updateai_depth == 0 && session_reset::changed(tl_session) && tl_route_cache) {
-        tl_route_cache->reset_session();
+    if (tl_updateai_depth == 0) {
+        const bool changed = session_reset::changed(tl_session);
+        // A worker may stop receiving route queries after a large batch.
+        if (tl_route_cache) {
+            if (changed) tl_route_cache->reset_session();
+            else tl_route_cache->begin_epoch(g_updateai_epoch.load(std::memory_order_acquire));
+        }
     }
 #ifdef V3_PROFILE
     const bool capture = tl_updateai_depth == 0u && v3::mp_unlock::probe_enabled();
@@ -275,23 +269,19 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) - image_base;
     const auto role = image ? __atomic_load_n(image + rva_mp_flag, __ATOMIC_RELAXED) : 0u;
     const bool mp_blocked = role > 2;
-    if (tl_in_cbe060 || !image || !self || !query ||
+    if (!image || !self || !query ||
         !is_cbe060_caller_ret(ret_rva) || mp_blocked ||
         load_u<std::uintptr_t>(self) != image_base + rva_vtable_pathfinder) {
         stat_fb_cbe060.fetch_add(1, std::memory_order_relaxed);
         return orig_cbe060(self, query);
     }
 
-    struct ReentryGuard {
-        ReentryGuard() noexcept { tl_in_cbe060 = true; }
-        ~ReentryGuard() noexcept { tl_in_cbe060 = false; }
-    } guard;
-
-    thread_local std::uint64_t seen = 1;
-    if (session_reset::changed(seen)) {
-        if (tl_local_pass_cache) tl_local_pass_cache->reset();
-        tl_search = {};
+    v3::astar_fast::SearchScope guard;
+    if (!guard.scratch) {
+        stat_fb_cbe060.fetch_add(1, std::memory_order_relaxed);
+        return orig_cbe060(self, query);
     }
+    auto& tl_search = *guard.scratch;
     const std::uint8_t is_sea_raw = load_u<std::uint8_t>(self + 0x2c);
     if (is_sea_raw > 1u) {
         stat_fb_cbe060.fetch_add(1, std::memory_order_relaxed);
@@ -483,15 +473,7 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
     const std::uint64_t ai_epoch = active_updateai_epoch();
     EpochStatePassCache* ep_cache =
         (ai_epoch != 0ULL) ? v3::astar_fast::tls_epoch_pass_cache() : nullptr;
-    StatePassCache* local_cache = nullptr;
-    if (!ep_cache) {
-        if (!tl_local_pass_cache) {
-            tl_local_pass_cache = alloc_tls_once<StatePassCache, true>();
-        } else {
-            tl_local_pass_cache->reset();
-        }
-        local_cache = tl_local_pass_cache;
-    }
+    StatePassCache* local_cache = ep_cache ? nullptr : v3::astar_fast::tls_search_pass_cache();
 #ifdef V3_PROFILE
     SearchPassProbe probe{ai_epoch, land_country, sea_country, stat_pass_reuses, role};
 #endif
@@ -551,7 +533,7 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
                                             load_u<std::int64_t>(start_meta + 0x18),
                                             goal_x, goal_y, wrap,
                                             half_w_scaled, neg_half_w_scaled, full_w_scaled);
-    if (!tl_search.begin(node_count, Node40{start_id, 0, start_node, 0, h0, 0, {}})) {
+    if (!tl_search.begin(node_count, HeapNode{start_id, 0, start_node, 0, h0})) {
         stat_fb_cbe060.fetch_add(1, std::memory_order_relaxed);
         return orig_cbe060(self, query);
     }
@@ -562,7 +544,7 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
     // 4. Single-graph A* search (exact 0x0cbe4a0 semantics).
     bool found = false;
     while (!tl_search.heap.empty()) {
-        const Node40 cur = heap_pop(tl_search.heap);
+        const HeapNode cur = heap_pop(tl_search.heap);
         if (cur.g > max_cost) {
             stat_fast_cbe060.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -606,7 +588,7 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
                                                    load_u<std::int64_t>(nbr_meta + 0x18),
                                                    goal_x, goal_y, wrap,
                                                    half_w_scaled, neg_half_w_scaled, full_w_scaled);
-            if (!heap_push(tl_search.heap, Node40{nbr_id, 0, nbr, new_g, new_g + h, 0, {}})) {
+            if (!heap_push(tl_search.heap, HeapNode{nbr_id, 0, nbr, new_g, new_g + h})) {
                 store_u(self + 0x28, initial_visited);
                 tl_search = {};
                 stat_fb_cbe060.fetch_add(1, std::memory_order_relaxed);
@@ -675,10 +657,7 @@ bool WINAPI on_cc14c0(const unsigned char* country, const unsigned char* from,
     if (const SupplyRouteCache::Slot* hit = cache.lookup(epoch, key)) {
         replay_supply_route_hdr(out, hit->out_hdr);
         if (hit->found) {
-            const Seg80* arena = cache.arena_data();
-            for (std::uint32_t i = 0; i < hit->seg_count; ++i) {
-                native_seg_push(out + 0x40, &arena[hit->seg_offset + i]);
-            }
+            cache.replay(*hit, [&](const Seg80* seg) { native_seg_push(out + 0x40, seg); });
             store_u<std::int64_t>(out + 0x58, hit->f58);
             store_u<std::int64_t>(out + 0x60, hit->f60);
         }

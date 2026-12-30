@@ -99,16 +99,9 @@ bool write(FILE* out) {
     if (!ready((end_hour - start_hour) / 6) ||
         std::fprintf(out, "valuation,3,%lu,%lld,%d,%d,%u\n", GetCurrentProcessId(),
                      frequency, start_hour, end_hour, unsigned(wave3::enabled())) < 0) return false;
-    const unsigned n = trace.next.load();
-    if (n > max_lanes) return false;
     for (int i = 0; i < (end_hour - start_hour) / 6; ++i) {
-        Counts sum;
-        unsigned workers = 0;
-        for (unsigned j = 0; j < n; ++j) {
-            const auto& row = trace.lanes[j].row[i];
-            workers += row.candidates != 0;
-            sum.add(row);
-        }
+        Counts sum = trace.sums[i];
+        const unsigned workers = trace.workers[i].count();
         Counts helpers, matched;
         helper_totals(i, helpers, matched);
         sum.add(matched);

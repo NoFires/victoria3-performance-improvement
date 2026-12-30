@@ -1,7 +1,7 @@
 #include "build_id.hpp"
 #include "diag_log.hpp"
 #include "runtime_diag.hpp"
-#include "memory/low_mem_gfx.hpp"
+#include "memory/options.hpp"
 #include "scheduling/features.hpp"
 #include <atomic>
 #include <cerrno>
@@ -126,6 +126,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
     bool logged_session = false;
     bool logged_mem_warn = false;
     bool logged_zero_cores = false;
+    const int segment_delay = v3::memory::expected_segment_delay();
     bool logged_astar_fb = false;
     unsigned zero_core_streak = 0;
     unsigned sample_tick = 0;
@@ -140,7 +141,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
             v3::diag::runtime::log_session_active(
                 static_cast<void*>(GetModuleHandleW(nullptr)), active,
                 init_ready != FALSE, init_vals, exe_dir);
-            if (!init_ready || init_vals[0] != 0 || init_vals[1] != 10 || init_vals[2] != 100) {
+            if (!init_ready || init_vals[0] != 0 || init_vals[1] != 10 || init_vals[2] != segment_delay) {
                 char wbuf[128]{};
                 std::snprintf(wbuf, sizeof(wbuf), "mem_ready=%d\nmimalloc_opts=%d,%d,%d\n",
                               init_ready ? 1 : 0, init_vals[0], init_vals[1], init_vals[2]);
@@ -176,7 +177,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
             if (!logged_mem_warn && sample_tick == 11u) {
                 int chk[3]{};
                 const BOOL ok = V3MemorySnapshot(chk);
-                if (!ok || chk[0] != 0 || chk[1] != 10 || chk[2] != 100) {
+                if (!ok || chk[0] != 0 || chk[1] != 10 || chk[2] != segment_delay) {
                     char wbuf[128]{};
                     std::snprintf(wbuf, sizeof(wbuf), "mem_ready=%d\nmimalloc_opts=%d,%d,%d\n",
                                   ok ? 1 : 0, chk[0], chk[1], chk[2]);

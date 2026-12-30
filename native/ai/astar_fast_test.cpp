@@ -1,4 +1,6 @@
 #include "astar_fast.cpp"
+#include "../map/state_adjacency.hpp"
+#include "../map/border_scratch.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
@@ -11,14 +13,16 @@ MH_STATUS WINAPI MH_CreateHook(void*, void*, void**) { return MH_ERROR_NOT_INITI
 void v3::mp_gui_diag::on_mp_astar_bypass() noexcept {}
 
 static bool fail_epoch_alloc;
+static bool fail_search_alloc;
 void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
     if (fail_epoch_alloc && n == sizeof(v3::astar_fast::EpochStatePassCache)) return nullptr;
+    if (fail_search_alloc && n == sizeof(v3::astar_fast::StatePassCache)) return nullptr;
     try { return ::operator new(n); }
     catch (...) { return nullptr; }
 }
 
 namespace {
-using v3::astar_fast::Node40;
+using v3::astar_fast::HeapNode;
 using v3::astar_fast::StatePassCache;
 using v3::astar_fast::heap_pop;
 using v3::astar_fast::heap_push;
@@ -27,17 +31,17 @@ using v3::astar_fast::isqrt_exact;
 using v3::astar_fast::mul_div_100000_exact;
 using v3::astar_fast::node_worse;
 
-void ref_push(std::vector<Node40>& h, const Node40& v) {
+void ref_push(std::vector<HeapNode>& h, const HeapNode& v) {
     h.push_back(v);
-    std::push_heap(h.begin(), h.end(), [](const Node40& a, const Node40& b) {
+    std::push_heap(h.begin(), h.end(), [](const HeapNode& a, const HeapNode& b) {
         return node_worse(a, b);
     });
 }
 
-Node40 ref_pop(std::vector<Node40>& h) {
-    const Node40 top = h.front();
+HeapNode ref_pop(std::vector<HeapNode>& h) {
+    const HeapNode top = h.front();
     // Exact MSVC _Pop_heap_hole_by_index tie-break: right child wins ties.
-    Node40 val = h.back();
+    HeapNode val = h.back();
     h.pop_back();
     if (!h.empty()) {
         size_t hole = 0;
@@ -76,7 +80,111 @@ int64_t ref_isqrt(int64_t n) {
 }
 } // namespace
 
+static void test_state_adjacency() {
+    using namespace v3::state_adjacency;
+    alignas(16) unsigned char frame[128]{};
+    const auto sp = reinterpret_cast<std::uintptr_t>(frame);
+    unsigned char* out = frame + 0x60;
+    unsigned char* key = frame + 0x70;
+    auto reset = [&](Scratch s, unsigned role = 0, int delta = 0) {
+        std::memcpy(frame + 0x40, &s, sizeof(s));
+        reset_candidates(sp, out, key + delta, 0x1000, role);
+        std::memcpy(&s, frame + 0x40, sizeof(s));
+        return s;
+    };
+    const Scratch valid{0x2000, 512, 492, 0x1000};
+    std::memcpy(frame + 0x40, &valid, sizeof(valid));
+    reset_candidates(sp, out + 8, key, 0x1000, 0);
+    assert(!std::memcmp(frame + 0x40, &valid, sizeof(valid)));
+    assert(reset(valid, 1).size == 492 && reset(valid, 2).size == 492);
+    assert(reset(valid, 0, 1).size == 492);
+    assert(reset({0, 512, 492, 0x1000}).size == 492);
+    assert(reset({0x2000, 491, 492, 0x1000}).size == 492);
+    assert(reset({0x2000, 512, 492, 0x1008}).size == 492);
+    assert(reset({0x2000, 512, -1, 0x1000}).size == -1);
+    // The same edge can occur twice within a state and again in the next state.
+    std::vector<int> edges;
+    edges.reserve(512);
+    auto* data = edges.data();
+    for (int i = 0; i < 700; ++i) {
+        Scratch s{reinterpret_cast<std::uintptr_t>(data), 512, int(edges.size()), 0x1000};
+        auto next = reset(s);
+        assert(!next.size && next.data == s.data && next.capacity == 512 && next.owner == s.owner);
+        edges.resize(next.size);
+        edges.insert(edges.end(), {i + 1, i, i + 1});
+        std::sort(edges.begin(), edges.end());
+        edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+        assert(edges.data() == data && edges.size() == 2 && edges[0] == i && edges[1] == i + 1);
+    }
+}
+
+static void test_border_scratch() {
+    using namespace v3::border_scratch;
+    // Synthetic owner marker. No allocation is needed for the input records.
+    static unsigned char marker;
+    static int requested;
+    reserve = [](void*, int n) { requested = n; };
+    Array pair[2]{{&marker, 129, 0, &marker}, {nullptr, 0, 0, &marker}};
+    auto expect = [&](int n) {
+        requested = 0;
+        reserve_empty(pair + 1, pair, &marker);
+        assert(requested == n);
+    };
+    expect(0);
+    pair[0].size = 3;
+    expect(3);
+    pair[1].data = &marker;
+    pair[1].capacity = 128;
+    expect(0);
+    pair[0].size = 129;
+    expect(129);
+    pair[0].size = 130;
+    expect(0);
+    pair[0].size = 129;
+    pair[1].size = 1;
+    expect(0);
+    pair[1].size = 0;
+    pair[1].owner = nullptr;
+    expect(0);
+}
+
 int main() {
+    test_border_scratch();
+    test_state_adjacency();
+    {
+        using namespace v3::astar_fast;
+        SearchScratch* first = nullptr;
+        {
+            SearchScope scope;
+            first = scope.scratch;
+            assert(first && first->begin(64000, {}));
+            first->g_score[12] = 123;
+            first->mark[12] = first->generation;
+            fail_search_alloc = true;
+            assert(!tls_search_pass_cache());
+            fail_search_alloc = false;
+            auto* pass = tls_search_pass_cache();
+            assert(pass);
+            pass->insert(55, 1, true);
+            for (int i = 0; i < 2; ++i) {
+                SearchScope nested;
+                assert(!nested.scratch);
+            }
+            assert(first->g_score[12] == 123 && first->mark[12] == first->generation);
+        }
+        {
+            SearchScope other;
+            assert(other.scratch == first && first->begin(12000, {}));
+            assert(first->mark[12] != first->generation);
+            bool result = false;
+            assert(!tls_search_pass_cache()->lookup(55, 1, result));
+            ++v3::session_reset::g_session_gen;
+            SearchScope nested;
+            assert(!nested.scratch && first->mark.size() == 64000);
+        }
+        SearchScope next;
+        assert(next.scratch && next.scratch->mark.empty() && !next.scratch->heap.capacity());
+    }
     {
         using v3::astar_fast::tls_epoch_pass_cache;
         fail_epoch_alloc = true;
@@ -86,19 +194,22 @@ int main() {
         fail_epoch_alloc = false;
         auto* cache = tls_epoch_pass_cache();
         assert(cache);
-        cache->entries[0].epoch = 42;
-        assert(tls_epoch_pass_cache()->entries[0].epoch == 42);
+        bool pass = false;
+        cache->insert(42, cache, cache, 321, 1, true);
+        assert(tls_epoch_pass_cache()->lookup(42, cache, cache, 321, 1, pass) && pass);
         ++v3::session_reset::g_session_gen;
-        assert(tls_epoch_pass_cache()->entries[0].epoch == 0);
+        assert(!tls_epoch_pass_cache()->lookup(42, cache, cache, 321, 1, pass));
+        cache->insert(42, cache, cache, 765, 1, true);
+        assert(!cache->lookup(42, cache, cache, 321, 1, pass));
     }
 
     // 1. Heap tie-break & ordering tests.
     {
         std::mt19937 rng(0xC0FFEEu);
-        std::vector<Node40> fast_h, ref_h;
+        std::vector<HeapNode> fast_h, ref_h;
         for (int step = 0; step < 5000; ++step) {
             if (fast_h.empty() || (rng() & 3u) != 0) {
-                Node40 n{};
+                HeapNode n{};
                 n.id = static_cast<int32_t>(rng() % 5);
                 n.f = static_cast<int64_t>(rng() % 4) * 10;
                 n.flag = static_cast<uint8_t>(rng() & 1u);
@@ -106,14 +217,14 @@ int main() {
                 assert(heap_push(fast_h, n));
                 ref_push(ref_h, n);
             } else {
-                const Node40 a = heap_pop(fast_h);
-                const Node40 b = ref_pop(ref_h);
+                const HeapNode a = heap_pop(fast_h);
+                const HeapNode b = ref_pop(ref_h);
                 assert(a.id == b.id && a.f == b.f && a.flag == b.flag && a.g == b.g);
             }
         }
         while (!fast_h.empty()) {
-            const Node40 a = heap_pop(fast_h);
-            const Node40 b = ref_pop(ref_h);
+            const HeapNode a = heap_pop(fast_h);
+            const HeapNode b = ref_pop(ref_h);
             assert(a.id == b.id && a.f == b.f && a.flag == b.flag && a.g == b.g);
         }
     }

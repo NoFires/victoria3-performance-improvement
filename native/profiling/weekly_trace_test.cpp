@@ -185,38 +185,50 @@ void timeline_bounds() {
 void publication() {
     constexpr v3::weekly::Window window{24, 1464};
     constexpr int ticks = 240, n = ticks + 3;
-    auto frames = std::make_unique<Frame[]>(n);
-    for (int i = 0; i < n; ++i) {
-        frames[i].begin = 1;
-        frames[i].end = 2;
-    }
+    std::unique_ptr<Frame[]> frames;
     for (int i = 0; i < ticks; ++i) {
         v3::wave3::begin(i);
         v3::wave3::end();
     }
     v3::profiling::TaskTrace timeline;
-    assert(timeline.reserve(1) && timeline.append({1, 2, 16}));
+    const auto capture = [&] {
+        frames = std::make_unique<Frame[]>(n);
+        for (int i = 0; i < n; ++i) {
+            frames[i].begin = 1;
+            frames[i].end = 2;
+        }
+        assert(timeline.reserve(1) && timeline.append({1, 2, 16}));
+    };
     int tasks{}, values{}, summaries{};
     const auto flush = [&](v3::weekly::Publication& output) {
-        output.flush(window, frames.get(), n, timeline,
-            [&] { ++tasks; return true; },
-            [&] { return ++values > 1; }, // First valuation file open fails.
-            [&] { ++summaries; return true; });
+        output.flush(window, frames, n, timeline,
+            [&] { assert(timeline.ready()); return ++tasks > 1; },
+            [&] { return ++values > 1; },
+            [&] { assert(frames); return ++summaries > 1; });
     };
     for (auto* failure : {&v3::valuation::trace.failed, &v3::wave3::trace.failed}) {
         v3::weekly::Publication invalid;
+        capture();
         failure->store(true);
         flush(invalid);
         flush(invalid);
         assert(invalid.stopped && !tasks && !values && !summaries);
+        assert(!frames && !timeline.enabled());
         failure->store(false);
     }
     v3::weekly::Publication output;
+    capture();
     flush(output);
-    assert(!output.stopped && tasks == 1 && values == 1 && !summaries);
+    assert(!output.stopped && tasks == 1 && !values && !summaries && frames && timeline.ready());
+    flush(output);
+    assert(!output.stopped && tasks == 2 && values == 1 && !summaries);
+    assert(frames && !timeline.enabled());
+    flush(output);
+    assert(!output.stopped && tasks == 2 && values == 2 && summaries == 1 && frames);
     flush(output);
     flush(output);
-    assert(output.stopped && tasks == 1 && values == 2 && summaries == 1);
+    assert(output.stopped && tasks == 2 && values == 2 && summaries == 2);
+    assert(!frames && !timeline.enabled());
 }
 
 // Feed both native serializers to the offline Python reader in tests.bootstrap.

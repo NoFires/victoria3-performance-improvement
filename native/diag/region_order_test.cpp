@@ -68,6 +68,7 @@ static bool no_whole(std::uintptr_t ptr,std::uintptr_t offset,void* out,std::siz
     if(size==1024*0x58) { ++reads; return false; }
     return counted(ptr,offset,out,size);
 }
+static v3::pop_witness::Attributes* no_storage(unsigned) { return nullptr; }
 static void witness_test() {
     namespace pw = v3::pop_witness;
     pw::Config config{};
@@ -194,6 +195,7 @@ static void witness_test() {
     reads=0;
     assert(!pw::capture<counted>(base,state,r) && r.live==1024 && reads==1058);
     namespace rt = v3::pop_runtime;
+    static_assert(sizeof(rt::frames) <= 24*1024, "do not retain a population page per witness");
     SetEnvironmentVariableW(L"V3PERF_POP_RUNTIME",L"10");
     rt::prepare();
     reads=0;
@@ -224,20 +226,48 @@ static void witness_test() {
         else assert(!expected[i].error && !pw::capture(base,state,expected[i]));
     }
     assert(pw::recorded==26 && !rt::reduced && !pw::saved);
+    for(unsigned i=0;i<26;++i) {
+        const bool dense=i==0 || i==4 || i==7 || i==8 || i==9 || i==11 || i==13;
+        assert(bool(rt::frames[i].full)==dense);
+    }
     // A consumer must neither read the live page nor count a retry twice.
     put(db,0x20,uintptr_t(0));
     std::thread worker([&] {
         rt::reduce(4);
         assert(rt::reduced==4 && rt::reused==1 && rt::patched==2);
+        assert(!rt::frames[0].full && rt::frames[4].full);
         rt::reduce(4);
         rt::reduce(pw::recorded.load());
     });
     worker.join();
     assert(rt::reduced==25 && rt::off_thread==25 && rt::patched==3 && rt::reused==15);
+    for(const auto& f:rt::frames) assert(!f.full);
     assert(!std::memcmp(expected,rt::output,sizeof expected));
     assert(expected[5].bag==expected[4].bag && expected[5].ordered!=expected[4].ordered);
     assert(expected[5].slots!=expected[6].slots && expected[5].ordered==expected[6].ordered);
     put(db,0x20,slots);
+    // If the first full page cannot be queued, finish this row from the captured
+    // values. The next row must supply a fresh baseline even when unchanged.
+    rt::cursor=0;
+    pw::Row oom[3]{};
+    for(unsigned i=0;i<3;++i) {
+        auto& row=pw::rows[i];
+        row={1,1,h+6*i,0,i,0,0,0,0,0,0,0};
+        oom[i]=row;
+        assert(!pw::capture(base,state,oom[i]));
+        if(i==0) assert((!rt::capture<counted,no_storage>(base,state,row)));
+        else assert(!rt::capture(base,state,row));
+    }
+    assert(!rt::frames[0].full && rt::frames[1].full && !rt::frames[2].full);
+    rt::reduce(3);
+    assert(!std::memcmp(oom,rt::output,sizeof oom) && !rt::frames[1].full);
+    // An owner change after capture invalidates the tick, including any full page.
+    pw::recorded=rt::cursor=0;
+    put(logic,8,h);
+    assert(!record_witness(logic,state,2,v3::session_reset::generation()+1));
+    assert(pw::recorded==1 && rt::frames[0].full);
+    rt::reduce(1);
+    assert(!rt::frames[0].full && rt::output[0].error==5);
     put(slots,4,0x1000000u);
     base[0x5c9d578]=1;
     SetEnvironmentVariableW(L"V3PERF_POP_RUNTIME",nullptr);
@@ -288,6 +318,14 @@ static void witness_test() {
     put(db,8,ptrs);
     put(db,0x14,110u);
     pw::Row triple[78]{};
+    std::thread consumer([] {
+        while(rt::cursor<78) {
+            const auto end=pw::recorded.load(std::memory_order_acquire);
+            rt::reduce(end);
+            rt::reduce(end);
+            std::this_thread::yield();
+        }
+    });
     for(unsigned i=0;i<26;++i) {
         put(logic,8,(i<13?h:60259344u)+6*(i%13));
         put(data[1],0x48,i);
@@ -306,7 +344,6 @@ static void witness_test() {
     }
     execute();
     assert(pw::recorded==78 && pw::rejected==1 && pw::dropped==3);
-    std::thread consumer([] {rt::reduce(39);rt::reduce(78);});
     consumer.join();
     assert(!std::memcmp(triple,rt::output,sizeof triple));
     assert(rt::reduced==77 && rt::reused==46 && rt::patched==24);

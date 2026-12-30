@@ -80,6 +80,30 @@ constexpr std::size_t kEvalResultSize = 0x4au;
 constexpr std::size_t kScopeBytes = 24u;
 constexpr std::int64_t kFixedOne = 100000LL;
 
+// Split the last four states per worker so one late claim cannot hold the whole batch.
+struct StateChunk { int begin, end; };
+constexpr StateChunk state_chunk(int ticket, int count, unsigned workers) noexcept {
+    const int wide = count / kChunkStates - static_cast<int>(workers);
+    if (ticket < wide) return {ticket * kChunkStates, (ticket + 1) * kChunkStates};
+    const int first = ticket + (wide > 0 ? wide * (kChunkStates - 1) : 0);
+    return {first, first + 1};
+}
+
+// Under the dispatch lock, each eligible helper can enter once per generation.
+struct HelperAdmission {
+    unsigned pending{};
+    bool enter() noexcept {
+        if (!pending) return false;
+        --pending;
+        return true;
+    }
+    unsigned close() noexcept {
+        const auto skipped = pending;
+        pending = 0;
+        return skipped;
+    }
+};
+
 constexpr std::size_t kCountryIdOff = 0x18u;
 constexpr std::size_t kCountryMarketIdOff = 0x20u;
 constexpr std::size_t kCountryStateIdsOff = 0xd90u;

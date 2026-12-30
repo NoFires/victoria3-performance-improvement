@@ -3,6 +3,7 @@
 #include <thread>
 
 using namespace v3::valuation;
+static_assert(sizeof(Trace) <= 64*1024, "do not retain one full window per worker");
 
 static void test_helpers() {
     int pool{};
@@ -42,7 +43,7 @@ static void test_helpers() {
     helper_totals(2, all, owned);
     assert(all.evals == 2 && all.kind1 == 2 && all.estimates == 2 && all.ticks == 18);
     assert(owned.evals == 1 && owned.kind1 == 1 && owned.estimates == 1 && owned.ticks == 7);
-    auto sum = trace.lanes[lane].row[2];
+    auto sum = trace.sums[2];
     sum.add(owned);
     assert(sum.candidates == 1 && sum.evals == 2 && sum.estimates == 1);
     { HelperScope stale(true, 2, true, 1); assert(!context.row && !trace.ready()); }
@@ -86,9 +87,23 @@ int main() {
         assert(!trace.ready());
     }
     assert(selected == -1 && trace.ready() && trace.passes[479] == 1);
-    Counts sum;
-    for (auto& l : trace.lanes) sum.add(l.row[479]);
+    const auto sum = trace.sums[479];
     assert(sum.candidates == 2 && sum.evals == 4 && sum.kind1 == 2);
+    assert(trace.workers[479].count() == 2);
+    // Multiple passes on the same worker must not inflate the worker count.
+    unsigned same = max_lanes;
+    for (unsigned i : {3u, 3u, 4u}) {
+        trace.start(i, &pool);
+        const auto pass = trace.token.load();
+        auto* c = trace.enter(pass, &pool, true, same);
+        assert(c && c->candidates == 1 && !c->ticks);
+        c->ticks += i;
+        trace.leave(pass);
+        trace.stop();
+        assert(trace.ready());
+    }
+    assert(trace.workers[3].count() == 1 && trace.sums[3].ticks == 6 && trace.sums[3].candidates == 2);
+    assert(trace.workers[4].count() == 1 && trace.sums[4].ticks == 4 && trace.sums[4].candidates == 1);
     trace.start(479, &pool);
     unsigned lane = max_lanes;
     assert(!trace.enter(old, &pool, true, lane));
@@ -101,5 +116,12 @@ int main() {
     trace.stop();
     trace.leave(id);
     assert(!trace.ready());
+    trace.failed.store(false);
+    trace.next.store(max_lanes);
+    trace.start(0, &pool);
+    lane = max_lanes;
+    assert(!trace.enter(trace.token.load(), &pool, true, lane));
+    trace.stop();
+    assert(!trace.ready() && !trace.sums[0].candidates);
     std::puts("valuation_test: ok");
 }

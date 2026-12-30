@@ -65,6 +65,7 @@ def parse(argv=None):
     p.add_argument('--pop-object-trace', metavar='HOUR,BLOCKS', help='Trace one or three increasing population blocks at a logic hour')
     p.add_argument('--pop-witness', metavar='FIRST,SECOND,BLOCKS', help='Observe one or three increasing blocks in two 72-hour windows')
     p.add_argument('--region-order', action='store_true', help='Test travel region ordering with --formation-trace')
+    p.add_argument('--infra-parallel', action='store_true', help='Test parallel infrastructure updates on both TaskTiming endpoints')
     p.add_argument('--check-resync', action='store_true', help='Host only. Check state links after OOS without requesting a full reload')
     cache = p.add_mutually_exclusive_group()
     cache.add_argument('--shadercache', type=Path, help='Shared shadercache directory to junction into userdir')
@@ -99,6 +100,8 @@ def parse(argv=None):
             p.error('--pop-object-trace requires --formation-trace and valid HOUR,BLOCKS')
     if a.region_order and not a.formation_trace:
         p.error('--region-order requires --formation-trace on both endpoints')
+    if a.infra_parallel and not a.mode:
+        p.error('--infra-parallel requires a nonzero TaskTiming mode')
     if a.pop_witness is not None and (not a.region_order or not valid_witness(a.pop_witness)):
         p.error('--pop-witness requires --region-order and valid FIRST,SECOND,BLOCKS')
     if a.check_resync and (a.role != 'host' or not a.mode & RESET):
@@ -159,6 +162,8 @@ def child_env(a, run):
                     env['V3PERF_POP_WITNESS'] = a.pop_witness
         if a.mp_unlock:
             env['V3PERF_MP_UNLOCK'] = str(a.mp_unlock)
+        if a.infra_parallel:
+            env['V3PERF_INFRA_PARALLEL'] = '1'
         if a.check_resync:
             env['V3PERF_CHECK_RESYNC'] = '1'
     return env
@@ -243,7 +248,7 @@ def prepare(a, run):
                 vsync=a.vsync, fps_cap=a.fps_cap,
                 formation_trace=a.formation_trace, region_order=int(a.region_order), pop_object_trace=a.pop_object_trace,
                 new_game=a.new_game, mp_unlock=a.mp_unlock, check_resync=a.check_resync, pop_witness=a.pop_witness,
-                shared_shadercache=shared_shadercache,
+                infra_parallel=a.infra_parallel, shared_shadercache=shared_shadercache,
                 delay=a.delay, mod_hashes=[mod_digest(dict(enabledMods=[m])) for m in content['enabledMods']])
     if a.save:
         target = run / 'save games/input.v3'
@@ -302,8 +307,10 @@ def check_modules(a):
     if not all(p.is_file() for p in paths):
         raise ValueError('Expected a complete five-DLL installation, including proxy-only runs')
     diagnostic_build(a.exe, require_snapshot=bool(a.mode))
-    if a.region_order or a.pop_object_trace:
+    if a.region_order or a.pop_object_trace or a.infra_parallel:
         task = (mod / 'V3TaskQueue.dll').read_bytes()
+        if a.infra_parallel and b'[diag_infra_parallel]' not in task:
+            raise ValueError('TaskTiming with parallel infrastructure diagnostics required')
         if a.region_order and not has_batch_order(task):
             raise ValueError('TaskTiming with batch region ordering and formation diagnostics required')
         if a.pop_witness and b'[diag_pop_witness]' not in task:
@@ -351,7 +358,7 @@ def start(a, run):
     meta['pid'] = pid
     save_json(run / 'pid.json', meta)
     print(json.dumps(dict(run=run.name, pid=pid, role=a.role, mode=a.mode, mp_unlock=a.mp_unlock,
-                          region_order=meta['region_order'])), flush=True)
+                          region_order=meta['region_order'], infra_parallel=meta['infra_parallel'])), flush=True)
     try:
         clock = ctypes.WinDLL('kernel32').GetTickCount64
         clock.restype = ctypes.c_ulonglong
@@ -411,7 +418,7 @@ def main():
     if not a.start:
         print(json.dumps(dict(preview=True, role=a.role, mode=a.mode, new_game=a.new_game, mods=len(a.mod), delay=a.delay,
                               taskthreads=a.taskthreads, vsync=a.vsync, fps_cap=a.fps_cap, scheduler=a.scheduler, mp_unlock=a.mp_unlock,
-                              formation_trace=a.formation_trace, region_order=a.region_order,
+                              formation_trace=a.formation_trace, region_order=a.region_order, infra_parallel=a.infra_parallel,
                               pop_object_trace=a.pop_object_trace, pop_witness=a.pop_witness, check_resync=a.check_resync)))
         return
     base = v3.LOCAL / 'mp'

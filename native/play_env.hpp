@@ -19,7 +19,7 @@ inline DWORD clear_experiment_env() {
         const auto key = name.substr(prefix.size());
         if (ascii_iequals(key, L"PACE_MS") || ascii_iequals(key, L"PACE_MAX_MS") ||
             ascii_iequals(key, L"MP_PACE_MS") || ascii_iequals(key, L"GUI_TICKS") ||
-            ascii_iequals(key, L"AUTO_TASKTHREADS")) continue;
+            ascii_iequals(key, L"AUTO_TASKTHREADS") || ascii_iequals(key, L"LOW_MEM")) continue;
         if (!SetEnvironmentVariableW(std::wstring(name).c_str(), nullptr)) {
             error = GetLastError();
             break;

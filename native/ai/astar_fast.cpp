@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <cstring>
 #include <new>
-#include <type_traits>
 #include "../scheduling/features.hpp"
 #include "../scheduling/session_reset.hpp"
 #include "../diag/mp_gui_diag.hpp"
@@ -78,31 +77,18 @@ inline const unsigned char* edge_other(const unsigned char* edge,
     return (b == cur) ? a : nullptr;
 }
 
-template <typename T, bool InitReset = false>
+template <typename T>
 __attribute__((noinline)) T* alloc_tls_once() noexcept {
     struct Holder {
         T* p = nullptr;
         ~Holder() noexcept { delete p; }
     };
     thread_local Holder h{};
-    if (!h.p) {
-        h.p = new (std::nothrow) T();
-        if constexpr (InitReset) {
-            if (h.p) h.p->reset();
-        }
-    }
+    if (!h.p) h.p = new (std::nothrow) T();
     return h.p;
 }
 
-thread_local StatePassCache* tl_cache = nullptr;
-static_assert(std::is_trivially_destructible_v<decltype(tl_cache)>);
-thread_local SearchScratch tl_search{};
 thread_local bool tl_in_astar = false;
-
-struct ReentryGuard {
-    ReentryGuard() noexcept { tl_in_astar = true; }
-    ~ReentryGuard() noexcept { tl_in_astar = false; }
-};
 
 bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
     const auto role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
@@ -112,17 +98,17 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
     }
     const uintptr_t base_addr = reinterpret_cast<uintptr_t>(image);
     const uintptr_t ret_rva = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - base_addr;
-    if (tl_in_astar || ret_rva != 0xCC1743u || !self || !query ||
+    if (ret_rva != 0xCC1743u || !self || !query ||
         load<uintptr_t>(self) != base_addr + 0x478FEF0u) {
         astar_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return orig_astar(self, query);
     }
-    ReentryGuard guard;
-    thread_local uint64_t seen = 1;
-    if (session_reset::changed(seen)) {
-        if (tl_cache) tl_cache->reset();
-        tl_search = {};
+    SearchScope guard;
+    if (!guard.scratch) {
+        astar_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return orig_astar(self, query);
     }
+    auto& tl_search = *guard.scratch;
 
     const auto* self_8 = load<const unsigned char*>(self + 8);
     const auto* graph = load<const unsigned char*>(self + 0x10);
@@ -248,22 +234,8 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
 
     const uint64_t ai_epoch =
         g_epoch_pass_cache_enabled.load(std::memory_order_acquire) ? current_updateai_epoch() : 0ULL;
-    EpochStatePassCache* ep_cache = (ai_epoch != 0ULL) ? alloc_tls_once<EpochStatePassCache>() : nullptr;
-    if (ep_cache) {
-        thread_local uint64_t ep_seen = 1;
-        if (session_reset::changed(ep_seen)) {
-            for (auto& entry : ep_cache->entries) entry.epoch = 0;
-        }
-    }
-    StatePassCache* local_cache = nullptr;
-    if (!ep_cache) {
-        if (!tl_cache) {
-            tl_cache = alloc_tls_once<StatePassCache, true>();
-        } else {
-            tl_cache->reset();
-        }
-        local_cache = tl_cache;
-    }
+    EpochStatePassCache* ep_cache = ai_epoch ? tls_epoch_pass_cache() : nullptr;
+    StatePassCache* local_cache = ep_cache ? nullptr : tls_search_pass_cache();
     const auto prov_state_id = [&](uint16_t prov_id) noexcept -> uint32_t {
         const unsigned char* prov = (static_cast<int32_t>(prov_id) < prov_count)
             ? prov_data[prov_id]
@@ -318,7 +290,7 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
                                        load<int64_t>(start_meta + 0x18),
                                        goal_x, goal_y, wrap,
                                        half_w_scaled, neg_half_w_scaled, full_w_scaled);
-    if (!tl_search.begin(total, Node40{start_id, 0, start, 0, h0, 0, {}})) {
+    if (!tl_search.begin(total, HeapNode{start_id, 0, start, 0, h0})) {
         astar_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return orig_astar(self, query);
     }
@@ -326,7 +298,7 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
     const uint32_t closed_mark = open_mark + 1u;
     const auto initial_visited = load<int32_t>(self + 0x28);
     while (!tl_search.heap.empty()) {
-        const Node40 cur = heap_pop(tl_search.heap);
+        const HeapNode cur = heap_pop(tl_search.heap);
         if (cur.g > max_cost) {
             astar_fast_hits.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -409,7 +381,7 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
                                               goal_x, goal_y, wrap,
                                               half_w_scaled, neg_half_w_scaled, full_w_scaled);
             const uint8_t next_flag = (both_land && (cur.flag == 1 || edge_type == 6)) ? 1u : 0u;
-            if (!heap_push(tl_search.heap, Node40{nbr_id, 0, nbr, new_g, new_g + h, next_flag, {}})) {
+            if (!heap_push(tl_search.heap, HeapNode{nbr_id, next_flag, nbr, new_g, new_g + h})) {
                 store(self + 0x28, initial_visited);
                 tl_search = {};
                 astar_fallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -474,6 +446,25 @@ uint64_t current_updateai_epoch() noexcept {
     return fn ? fn() : 0ULL;
 }
 
+SearchScope::SearchScope() noexcept {
+    if (tl_in_astar) return;
+    tl_in_astar = true;
+    thread_local SearchScratch shared;
+    thread_local uint64_t seen = 1;
+    if (session_reset::changed(seen)) shared = {};
+    scratch = &shared;
+}
+
+SearchScope::~SearchScope() {
+    if (scratch) tl_in_astar = false;
+}
+
+StatePassCache* tls_search_pass_cache() noexcept {
+    auto* cache = alloc_tls_once<StatePassCache>();
+    if (cache) cache->reset();
+    return cache;
+}
+
 EpochStatePassCache* tls_epoch_pass_cache() noexcept {
     thread_local EpochStatePassCache* tl_epoch_cache = nullptr;
     thread_local uint64_t seen = 1;
@@ -481,9 +472,7 @@ EpochStatePassCache* tls_epoch_pass_cache() noexcept {
         tl_epoch_cache = alloc_tls_once<EpochStatePassCache>();
         if (!tl_epoch_cache) return nullptr;
     }
-    if (session_reset::changed(seen)) {
-        for (auto& entry : tl_epoch_cache->entries) entry.epoch = 0;
-    }
+    if (session_reset::changed(seen)) tl_epoch_cache->current = 0;
     return tl_epoch_cache;
 }
 

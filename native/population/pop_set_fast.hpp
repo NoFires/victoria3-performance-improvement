@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <type_traits>
 #include <vector>
 
 namespace v3::pop_set_fast {
@@ -110,15 +112,22 @@ inline std::int32_t erase_small_array(std::uint32_t* data, std::int32_t len,
     return new_len;
 }
 
-// Open-addressed u32 -> u32 flat map with backward-shift deletion (zero tombstones, 8B/slot).
-class FlatU32Map {
+// Positions are stable across a native vector reallocation. Only single-player
+// uses the current vector to resolve keys; network sessions keep the owned IDs.
+template<bool Compact, class Row = std::uint32_t>
+class FlatIndex {
 public:
-    static constexpr std::uint32_t kEmpty = 0xffffffffu;
+    static constexpr std::uint32_t kEmpty = std::numeric_limits<Row>::max();
 
-    struct Slot {
+    struct Pair {
         std::uint32_t key = 0;
         std::uint32_t val = kEmpty;
     };
+    struct Position { Row val = kEmpty; };
+    using Slot = std::conditional_t<Compact, Position, Pair>;
+
+    std::size_t bytes() const noexcept { return slots_.capacity() * sizeof(Slot); }
+    bool oversized() const noexcept { return slots_.capacity() > 8 * count_; }
 
     void clear() noexcept {
         if (!slots_.empty()) {
@@ -129,44 +138,46 @@ public:
 
     void reset_capacity(std::size_t expected_entries) {
         std::size_t cap = 16;
-        const std::size_t target = expected_entries * 2 + 1;
-        while (cap < target) cap <<= 1;
-        if (slots_.size() < cap || slots_.size() > cap * 4) {
-            slots_.assign(cap, Slot{0u, kEmpty});
+        if constexpr (Compact) {
+            while (expected_entries * 10 >= cap * 7) cap <<= 1;
         } else {
-            for (auto& s : slots_) s.val = kEmpty;
+            while (cap < expected_entries * 2 + 1) cap <<= 1;
         }
-        count_ = 0;
+        if (slots_.size() < cap || slots_.size() > cap * 4) {
+            std::vector<Slot>(cap).swap(slots_);
+            count_ = 0;
+        } else clear();
     }
 
     // Inserts (key, val) iff key is not already present; returns false if key already exists.
-    bool insert_unique(std::uint32_t key, std::uint32_t val) {
+    bool insert_unique(std::uint32_t key, std::uint32_t val, const std::uint32_t* data) {
+        if (val >= kEmpty) return false;
         if (slots_.empty() || (count_ + 1) * 10 >= slots_.size() * 7) {
-            rehash(slots_.empty() ? 16 : slots_.size() * 2);
+            rehash(slots_.empty() ? 16 : slots_.size() * 2, data);
         }
         const std::uint32_t mask = static_cast<std::uint32_t>(slots_.size() - 1);
         std::uint32_t idx = mix(key) & mask;
         for (;;) {
             Slot& s = slots_[idx];
             if (s.val == kEmpty) {
-                s.key = key;
+                if constexpr (!Compact) s.key = key;
                 s.val = val;
                 ++count_;
                 return true;
             }
-            if (s.key == key) return false;
+            if (key_of(s, data) == key) return false;
             idx = (idx + 1u) & mask;
         }
     }
 
-    bool find(std::uint32_t key, std::uint32_t& out_val) const noexcept {
+    bool find(std::uint32_t key, std::uint32_t& out_val, const std::uint32_t* data) const noexcept {
         if (count_ == 0 || slots_.empty()) return false;
         const std::uint32_t mask = static_cast<std::uint32_t>(slots_.size() - 1);
         std::uint32_t idx = mix(key) & mask;
         for (;;) {
             const Slot& s = slots_[idx];
             if (s.val == kEmpty) return false;
-            if (s.key == key) {
+            if (key_of(s, data) == key) {
                 out_val = s.val;
                 return true;
             }
@@ -174,14 +185,18 @@ public:
         }
     }
 
-    bool assign_existing(std::uint32_t key, std::uint32_t new_val) noexcept {
-        if (count_ == 0 || slots_.empty()) return false;
+    bool assign_existing(std::uint32_t key, std::uint32_t new_val, const std::uint32_t* data) noexcept {
+        if (new_val >= kEmpty || count_ == 0 || slots_.empty()) return false;
         const std::uint32_t mask = static_cast<std::uint32_t>(slots_.size() - 1);
         std::uint32_t idx = mix(key) & mask;
         for (;;) {
             Slot& s = slots_[idx];
             if (s.val == kEmpty) return false;
-            if (s.key == key) {
+            if (key_of(s, data) == key) {
+                // After erasing one row the old tail must be at index count_.
+                if constexpr (Compact) {
+                    if (s.val != count_) return false;
+                }
                 s.val = new_val;
                 return true;
             }
@@ -189,20 +204,20 @@ public:
         }
     }
 
-    bool erase(std::uint32_t key) noexcept {
+    bool erase(std::uint32_t key, const std::uint32_t* data) noexcept {
         if (count_ == 0 || slots_.empty()) return false;
         const std::uint32_t mask = static_cast<std::uint32_t>(slots_.size() - 1);
         std::uint32_t idx = mix(key) & mask;
         for (;;) {
             const Slot& s = slots_[idx];
             if (s.val == kEmpty) return false;
-            if (s.key == key) break;
+            if (key_of(s, data) == key) break;
             idx = (idx + 1u) & mask;
         }
         std::uint32_t hole = idx;
         std::uint32_t cur = (hole + 1u) & mask;
         while (slots_[cur].val != kEmpty) {
-            const std::uint32_t home = mix(slots_[cur].key) & mask;
+            const std::uint32_t home = mix(key_of(slots_[cur], data)) & mask;
             if (((cur - home) & mask) >= ((cur - hole) & mask)) {
                 slots_[hole] = slots_[cur];
                 hole = cur;
@@ -217,6 +232,11 @@ public:
     std::size_t size() const noexcept { return count_; }
 
 private:
+    static std::uint32_t key_of(const Slot& s, const std::uint32_t* data) noexcept {
+        if constexpr (Compact) return data[s.val];
+        else return s.key;
+    }
+
     static std::uint32_t mix(std::uint32_t k) noexcept {
         k ^= k >> 16;
         k *= 0x7feb352du;
@@ -226,12 +246,12 @@ private:
         return k;
     }
 
-    void rehash(std::size_t new_cap) {
-        std::vector<Slot> next(new_cap, Slot{0u, kEmpty});
+    void rehash(std::size_t new_cap, const std::uint32_t* data) {
+        std::vector<Slot> next(new_cap);
         const std::uint32_t mask = static_cast<std::uint32_t>(new_cap - 1);
         for (const Slot& s : slots_) {
             if (s.val == kEmpty) continue;
-            std::uint32_t idx = mix(s.key) & mask;
+            std::uint32_t idx = mix(key_of(s, data)) & mask;
             while (next[idx].val != kEmpty) idx = (idx + 1u) & mask;
             next[idx] = s;
         }
@@ -242,12 +262,15 @@ private:
     std::size_t count_ = 0;
 };
 
-struct ShadowIndex {
+using FlatU32Map = FlatIndex<false>;
+
+template<bool Compact, class Row = std::uint32_t>
+struct PopulationIndex {
     std::uint32_t id_lo = 0;
     const std::uint32_t* arr_data = nullptr;
     std::int32_t len = 0;
     bool valid = false;
-    FlatU32Map pos{};
+    FlatIndex<Compact, Row> pos{};
 
     bool matches_header(std::uint32_t cur_id_lo, const std::uint32_t* cur_data,
                         std::int32_t cur_len) const noexcept {
@@ -256,10 +279,10 @@ struct ShadowIndex {
 
     bool rebuild(std::uint32_t cur_id_lo, const std::uint32_t* cur_data, std::int32_t cur_len) {
         valid = false;
-        if (!cur_data || cur_len < 0) return false;
+        if (!cur_data || cur_len < 0 || static_cast<std::uint32_t>(cur_len) > pos.kEmpty) return false;
         pos.reset_capacity(static_cast<std::size_t>(cur_len));
         for (std::int32_t i = 0; i < cur_len; ++i) {
-            if (!pos.insert_unique(cur_data[i], static_cast<std::uint32_t>(i))) {
+            if (!pos.insert_unique(cur_data[i], static_cast<std::uint32_t>(i), cur_data)) {
                 pos.clear();
                 return false;
             }
@@ -274,8 +297,9 @@ struct ShadowIndex {
     void on_post_add(std::uint32_t cur_id_lo, const std::uint32_t* cur_data,
                      std::int32_t prev_len, std::int32_t new_len) {
         if (new_len == prev_len) return;
-        if (new_len == prev_len + 1 && cur_data && valid && id_lo == cur_id_lo && len == prev_len) {
-            if (pos.insert_unique(cur_data[prev_len], static_cast<std::uint32_t>(prev_len))) {
+        if (prev_len >= 0 && new_len > prev_len && new_len - prev_len == 1 &&
+            cur_data && valid && id_lo == cur_id_lo && len == prev_len) {
+            if (pos.insert_unique(cur_data[prev_len], static_cast<std::uint32_t>(prev_len), cur_data)) {
                 arr_data = cur_data;
                 len = new_len;
                 return;
@@ -291,27 +315,30 @@ struct ShadowIndex {
             if (!rebuild(cur_id_lo, cur_data, io_len)) return false;
         }
         std::uint32_t idx = 0;
-        if (!pos.find(pop_id, idx) || idx >= static_cast<std::uint32_t>(io_len) ||
+        if (!pos.find(pop_id, idx, cur_data) || idx >= static_cast<std::uint32_t>(io_len) ||
             cur_data[idx] != pop_id) {
             valid = false;
             return false;
         }
         const std::uint32_t last = static_cast<std::uint32_t>(io_len - 1);
         const std::uint32_t back = cur_data[last];
-        cur_data[idx] = back;
-        if (idx != last) {
-            if (!pos.assign_existing(back, idx)) {
-                cur_data[idx] = pop_id;
-                valid = false;
-                return false;
-            }
+        // Backward shifting needs the old keys. Complete every fallible step
+        // before changing the game's vector, including the moved tail's slot.
+        if (!pos.erase(pop_id, cur_data) ||
+            (idx != last && !pos.assign_existing(back, idx, cur_data))) {
+            valid = false;
+            return false;
         }
-        pos.erase(pop_id);
+        cur_data[idx] = back;
         io_len = static_cast<std::int32_t>(last);
         len = io_len;
         return true;
     }
 };
+
+using ShadowIndex = PopulationIndex<false>;
+using OffsetIndex = PopulationIndex<true>;
+using NarrowIndex = PopulationIndex<true, std::uint16_t>;
 
 // Runtime hook lifecycle (implemented in pop_set_fast.cpp).
 bool prepare(unsigned char* base, bool enabled);
