@@ -1,5 +1,10 @@
-param([switch]$TaskTiming, [string]$Toolchain = $env:V3_TOOLCHAIN)
+param(
+    [switch]$TaskTiming,
+    [string]$Toolchain = $env:V3_TOOLCHAIN,
+    [ValidateSet('off', 'check', 'fast')][string]$Wave3Delay = 'off'
+)
 $ErrorActionPreference = 'Stop'
+if ($TaskTiming -and $Wave3Delay -ne 'off') { throw 'Wave3Delay requires a separate non-profile build.' }
 Set-Location -LiteralPath $PSScriptRoot
 if (-not $Toolchain -and (Test-Path -LiteralPath '.local\toolchain.txt')) {
     $Toolchain = (Get-Content -LiteralPath '.local\toolchain.txt' | Where-Object { $_.Trim() } | Select-Object -First 1)
@@ -30,6 +35,10 @@ foreach ($source in 'buffer', 'hook', 'trampoline', 'hde\hde64') {
     if ($LASTEXITCODE -ne 0) { throw "MinHook compilation failed: $source" }
 }
 $traceFlags = @()
+if ($Wave3Delay -ne 'off') {
+    $traceFlags += '-DV3_WAVE3_DELAY'
+    if ($Wave3Delay -eq 'check') { $traceFlags += '-DV3_DELAY_CHECK' }
+}
 $traceSource = @()
 if ($TaskTiming) {
     $traceFlags = @('-DV3_PROFILE')
@@ -164,6 +173,7 @@ Build-Target native/economy/employment_candidates_test.cpp -o .local/employment_
 Build-Target native/economy/market_delta_fast_test.cpp @traceFlags -o .local/market_delta_fast_test.exe
 Build-Target native/economy/goods_price_fast_test.cpp -o .local/goods_price_fast_test.exe
 Build-Target native/economy/queue_eval_fast_test.cpp @traceFlags -o .local/queue_eval_fast_test.exe
+Build-Target native/economy/wave3_delay_test.cpp @traceFlags -o .local/wave3_delay_test.exe
 Build-Target native/economy/invest_priority_fast_test.cpp @traceFlags -o .local/invest_priority_fast_test.exe
 Build-Target native/economy/invest_eval_fast_test.cpp @traceFlags -o .local/invest_eval_fast_test.exe
 Build-Target native/economy/building_eval_fast_test.cpp @traceFlags -o .local/building_eval_fast_test.exe
@@ -174,7 +184,7 @@ Build-Target -shared native/population/module.cpp '-Wl,--out-implib,.local/popul
 Build-Target native/population/test.cpp .local/population.a -o .local/population_test.exe
 Build-Target native/pop_test.cpp -lcrypt32 -o .local/pop_test.exe
 foreach ($test in @('.local\build_id_test.exe', '.local\mp_gui_diag_test.exe', '.local\infra_sync_fix_test.exe', '.local\load_crash_guard_test.exe', '.local\seed_trace_test.exe', '.local\play_test.exe', '.local\queue_test.exe', '.local\pace_test.exe', '.local\diorama_opt_test.exe', '.local\marker_diff_test.exe', '.local\military_cache_test.exe', '.local\gui_update_fast_test.exe', '.local\ai_fast_test.exe', '.local\action_batch_test.exe', '.local\astar_fast_test.exe', '.local\supply_astar_fast_test.exe', '.local\ship_queue_batch_fast_test.exe', '.local\pop_fast_test.exe', '.local\employment_commit_fast_test.exe', '.local\pop_set_fast_test.exe', '.local\cnpm_fast_test.exe', '.local\wait_test.exe', '.local\task_pool_test.exe',
-                    '.local\save_capacity_test.exe', '.local\oos_checksum_fast_test.exe', '.local\low_mem_gfx_test.exe', '.local\tex_share_test.exe', '.local\shader_reflect_mini_test.exe', '.local\font_map_ro_test.exe', '.local\particle_pages_test.exe', '.local\stream_save_test.exe', '.local\growth_test.exe', '.local\migration_test.exe', '.local\migration_commit_test.exe', '.local\state_trades_fast_test.exe', '.local\market_delta_fast_test.exe', '.local\goods_price_fast_test.exe', '.local\queue_eval_fast_test.exe', '.local\invest_priority_fast_test.exe', '.local\invest_eval_fast_test.exe', '.local\building_eval_fast_test.exe', '.local\scheduler_test.exe', '.local\topology_test.exe', '.local\multicore_boost_test.exe',
+                    '.local\save_capacity_test.exe', '.local\oos_checksum_fast_test.exe', '.local\low_mem_gfx_test.exe', '.local\tex_share_test.exe', '.local\shader_reflect_mini_test.exe', '.local\font_map_ro_test.exe', '.local\particle_pages_test.exe', '.local\stream_save_test.exe', '.local\growth_test.exe', '.local\migration_test.exe', '.local\migration_commit_test.exe', '.local\state_trades_fast_test.exe', '.local\market_delta_fast_test.exe', '.local\goods_price_fast_test.exe', '.local\queue_eval_fast_test.exe', '.local\wave3_delay_test.exe', '.local\invest_priority_fast_test.exe', '.local\invest_eval_fast_test.exe', '.local\building_eval_fast_test.exe', '.local\scheduler_test.exe', '.local\topology_test.exe', '.local\multicore_boost_test.exe',
                     '.local\cultural_communities_test.exe', '.local\auto_place_test.exe', '.local\employment_candidates_test.exe', '.local\population_test.exe', '.local\pop_test.exe')) {
     & $test
     if ($LASTEXITCODE -ne 0) { throw "Test failed: $test" }

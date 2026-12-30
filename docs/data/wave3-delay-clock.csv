@@ -1,0 +1,2 @@
+batches,ready,fixed,rejected,predicted,saved,late,verified,mismatch,base_ticks,pick_ticks,decision_ticks,kept_ticks,skipped_ticks,caller_ticks,helpers_ticks,redone_ticks,late_ticks,init_ticks,finish_ticks,hz
+1762,131467,124686,24318,21572,18783,2789,2789,0,39075,62234,30752,15682265,2374974,454589,1920385,380230,245535,308161,34815,10000000

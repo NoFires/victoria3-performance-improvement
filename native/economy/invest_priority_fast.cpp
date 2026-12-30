@@ -11,6 +11,9 @@
 #include <cstring>
 #include <new>
 #include "invest_priority_fast.hpp"
+#ifdef V3_WAVE3_DELAY
+#include "wave3_delay.hpp"
+#endif
 #include "../population/cnpm_fast.hpp"
 #include "../scheduling/topology.hpp"
 #ifdef V3_PROFILE
@@ -181,6 +184,87 @@ unsigned current_cpu_budget() noexcept {
     return g_cached_budget.load(std::memory_order_relaxed);
 }
 
+void complete_eval(const PriorityCtx* ctx, unsigned char* bt, unsigned char* state,
+                   unsigned char* building, unsigned char* eval_result, int eval_mode,
+                   bool needs_mode_prng, ModePrngBranch mode_branch, EvalSlot& slot) noexcept {
+    // Span init (0x166b6e5..0x166b78b) + 0x164d390 + destroy (0x166b7cf..0x166b814).
+    alignas(16) unsigned char buf_a[0x130]{};
+    alignas(16) unsigned char buf_b[0x1b0]{};
+    void* arg7 = nullptr;
+    bool destroy_a = false;
+    bool destroy_b = false;
+    if (call_vfn1_bool(building + 8)) {
+        alignas(16) unsigned char span_pair[16]{};
+        void* fallback_slot[1]{};
+        if (!call_vfn1_bool(building + 8)) {
+            fallback_slot[0] = load_pod<void*>(g_image + kRvaEmptyFallback);
+            void* p_begin = fallback_slot;
+            void* p_end = fallback_slot + 1;
+            store_pod(span_pair + 0, p_begin);
+            store_pod(span_pair + 8, p_end);
+        } else {
+            auto* const begin_ptr = load_pod<unsigned char*>(building + kBuildingSpanPtrOff);
+            const auto span_cnt = load_pod<std::int32_t>(building + kBuildingSpanCountOff);
+            unsigned char* const end_ptr = begin_ptr + static_cast<std::ptrdiff_t>(span_cnt) * 8;
+            store_pod(span_pair + 0, begin_ptr);
+            store_pod(span_pair + 8, end_ptr);
+        }
+        fn_c90920(buf_a, span_pair);
+        arg7 = buf_a;
+        destroy_a = true;
+    } else {
+        fn_c862b0(buf_b, ctx->p20);
+        arg7 = buf_b;
+        destroy_b = true;
+    }
+
+    if (needs_mode_prng != 0u) {
+        if (mode_branch == ModePrngBranch::only_mode1) {
+            fn_164d390(eval_result, 1, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
+            std::memcpy(slot.eval_result, eval_result, kEvalResultSize);
+        } else if (mode_branch == ModePrngBranch::only_mode2) {
+            fn_164d390(eval_result, 2, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
+            std::memcpy(slot.eval_result_alt, eval_result, kEvalResultSize);
+        } else {
+            alignas(16) unsigned char eval_result_mode2[0x50]{};
+            std::memcpy(eval_result_mode2, eval_result, sizeof(eval_result_mode2));
+            fn_164d390(eval_result, 1, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
+            fn_164d390(eval_result_mode2, 2, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
+            std::memcpy(slot.eval_result, eval_result, kEvalResultSize);
+            std::memcpy(slot.eval_result_alt, eval_result_mode2, kEvalResultSize);
+        }
+    } else {
+        fn_164d390(eval_result, eval_mode, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
+        std::memcpy(slot.eval_result, eval_result, kEvalResultSize);
+    }
+    if (destroy_b) fn_864520(buf_b);
+    if (destroy_a) fn_864520(buf_a);
+}
+
+#ifdef V3_WAVE3_DELAY
+// Called after the workers have joined. Use the saved inputs without rerunning
+// Stage 1, which would see the candidate modified by earlier commits.
+void complete_deferred(const PriorityCtx* ctx, EvalSlot& slot, int index) noexcept {
+    auto* bt = load_pod<unsigned char*>(ctx->cand + kCandBuildingTypeOff);
+    alignas(16) unsigned char initial[0x50];
+    std::memcpy(initial, delay::plan.seeds[index].initial, sizeof(initial));
+    if constexpr (delay::check) {
+        EvalSlot trial{};
+        const auto rng = load_pod<std::uint64_t>(ctx->rng_p10);
+        complete_eval(ctx, bt, slot.state, slot.building, initial, 1, false, ModePrngBranch::both, trial);
+        ++delay::plan.batch.verified;
+        const bool changed = rng != load_pod<std::uint64_t>(ctx->rng_p10);
+        if (changed) store_pod(ctx->rng_p10, rng);
+        if (changed || std::memcmp(trial.eval_result, slot.eval_result, kEvalResultSize) != 0) {
+            ++delay::plan.batch.mismatch;
+            g_shadow_tripped.store(1u, std::memory_order_release);
+        }
+    } else {
+        complete_eval(ctx, bt, slot.state, slot.building, initial, 1, false, ModePrngBranch::both, slot);
+    }
+}
+#endif
+
 // Exact replica of Stage 1 (0x166b350..0x166b814) operating solely on a private cand clone.
 void eval_one_state(const PriorityCtx* ctx, const unsigned char* orig_cand,
                     unsigned char* country, std::uint32_t state_handle,
@@ -344,58 +428,15 @@ void eval_one_state(const PriorityCtx* ctx, const unsigned char* orig_cand,
         }
     }
 
-    // Span init (0x166b6e5..0x166b78b) + 0x164d390 + destroy (0x166b7cf..0x166b814).
-    alignas(16) unsigned char buf_a[0x130]{};
-    alignas(16) unsigned char buf_b[0x1b0]{};
-    void* arg7 = nullptr;
-    bool destroy_a = false;
-    bool destroy_b = false;
-    if (call_vfn1_bool(building + 8)) {
-        alignas(16) unsigned char span_pair[16]{};
-        void* fallback_slot[1]{};
-        if (!call_vfn1_bool(building + 8)) {
-            fallback_slot[0] = load_pod<void*>(g_image + kRvaEmptyFallback);
-            void* p_begin = fallback_slot;
-            void* p_end = fallback_slot + 1;
-            store_pod(span_pair + 0, p_begin);
-            store_pod(span_pair + 8, p_end);
-        } else {
-            auto* const begin_ptr = load_pod<unsigned char*>(building + kBuildingSpanPtrOff);
-            const auto span_cnt = load_pod<std::int32_t>(building + kBuildingSpanCountOff);
-            unsigned char* const end_ptr = begin_ptr + static_cast<std::ptrdiff_t>(span_cnt) * 8;
-            store_pod(span_pair + 0, begin_ptr);
-            store_pod(span_pair + 8, end_ptr);
-        }
-        fn_c90920(buf_a, span_pair);
-        arg7 = buf_a;
-        destroy_a = true;
-    } else {
-        fn_c862b0(buf_b, ctx->p20);
-        arg7 = buf_b;
-        destroy_b = true;
+#ifdef V3_WAVE3_DELAY
+    // The non-profile batch uses only g_par_slots, including its serial fallback.
+    const auto index = static_cast<int>(&slot - g_par_slots);
+    const bool held = delay::plan.choose(index, pass_if_b81, needs_mode_prng, eval_mode, mode_branch, eval_result);
+    if (!held || delay::check)
+#endif
+    {
+        complete_eval(ctx, bt, state, building, eval_result, eval_mode, needs_mode_prng, mode_branch, slot);
     }
-
-    if (needs_mode_prng != 0u) {
-        if (mode_branch == ModePrngBranch::only_mode1) {
-            fn_164d390(eval_result, 1, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
-            std::memcpy(slot.eval_result, eval_result, kEvalResultSize);
-        } else if (mode_branch == ModePrngBranch::only_mode2) {
-            fn_164d390(eval_result, 2, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
-            std::memcpy(slot.eval_result_alt, eval_result, kEvalResultSize);
-        } else {
-            alignas(16) unsigned char eval_result_mode2[0x50]{};
-            std::memcpy(eval_result_mode2, eval_result, sizeof(eval_result_mode2));
-            fn_164d390(eval_result, 1, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
-            fn_164d390(eval_result_mode2, 2, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
-            std::memcpy(slot.eval_result, eval_result, kEvalResultSize);
-            std::memcpy(slot.eval_result_alt, eval_result_mode2, kEvalResultSize);
-        }
-    } else {
-        fn_164d390(eval_result, eval_mode, bt, ctx->owner_country, state, ctx->p18, arg7, nullptr);
-        std::memcpy(slot.eval_result, eval_result, kEvalResultSize);
-    }
-    if (destroy_b) fn_864520(buf_b);
-    if (destroy_a) fn_864520(buf_a);
 
     slot.ready = 1;
     slot.pass_if_b81 = pass_if_b81;
@@ -894,17 +935,27 @@ void WINAPI on_166b2d0(PriorityCtx* ctx, unsigned char* country) {
                     observe ? &sample : nullptr);
     if (sample.states) sample.commit = wave_clock();
 #else
+#ifdef V3_WAVE3_DELAY
+    delay::plan.begin({load_pod<std::uint32_t>(ctx->owner_country + kCountryIdOff),
+                       load_pod<std::uint32_t>(country + kCountryIdOff),
+                       load_pod<std::uintptr_t>(ctx->cand + kCandBuildingTypeOff)});
+#endif
     p->run_parallel(ctx, ctx->cand, country, state_ids, state_count, g_par_slots, tls_snap, budget);
 #endif
     for (std::int32_t i = 0; i < state_count; ++i) {
         if (g_par_slots[i].ready != 0u) {
 #ifdef V3_PROFILE
             ++sample.committed;
+#elif defined(V3_WAVE3_DELAY)
+            if (delay::plan.needs_eval(i, g_par_slots[i], ctx->cand[kCandFlag81Off]))
+                complete_deferred(ctx, g_par_slots[i], i);
 #endif
             commit_one_state(ctx, country, g_par_slots[i]);
         }
     }
-#ifdef V3_PROFILE
+#ifdef V3_WAVE3_DELAY
+    delay::publish();
+#elif defined(V3_PROFILE)
     if (sample.states) {
         sample.finish = wave_clock();
         if (!wave3::trace.rows[call.index].add(sample)) wave3::trace.failed.store(true);

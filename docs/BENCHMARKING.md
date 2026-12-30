@@ -149,6 +149,22 @@ python -B scripts/weekly_tasks.py ".local/<run>" --offset 4 --details
 
 新版估价文件使用 v3 格式，核对实际启用状态、进程、逻辑时间窗、州数、归属和计时上下界。离线复查按旧归档实际采集的项目核对。历史 v3 可保留 `wave3=off` 的对照数据，缺少 `wave3` 元数据的历史 v2 归档无法还原助手分工。比较两个版本时，不能只凭估价次数变化推断工作量增减。
 
+### 单机实验的历史预测延迟求值
+
+本实验在既有 Wave 3 单机预计算内按需推迟固定模式 1 的评估，默认关闭。先按[贡献指南](CONTRIBUTING.md)准备独立构建目录，分别保留对照、核对和替换版。每次构建后先做入口测试，运行期间不覆盖 DLL。两个实验选项均与 `-TaskTiming` 互斥，不用于日常安装或发布。
+
+| 构建命令 | 行为 | 退出记录 |
+|---|---|---|
+| `./build.ps1` | 主线对照，按通常顺序预计算 | 无 `[delay]` |
+| `./build.ps1 -Wave3Delay check` | 保留预计算结果，回到提交点试算需要的项 | `check=1` 且 `verified=late` |
+| `./build.ps1 -Wave3Delay fast` | 预测命中时省去整次评估，否则原序补算 | `check=0` 且 `verified=0` |
+
+三版的任务掩码相同。按进程核对安装文件摘要、`engine.csv`、正常退出记录与 `[delay]`，核对版须有实际补算且 `mismatch=0`。发现 74 字节输出或两字随机状态差异时，核对版保留原结果、恢复变化的随机状态并让后续批次回退。出现差异的回放不能作为收益证据。
+
+- `batches` 计进入实验的批数，`ready` 计进入提交的州次，`fixed` 只计固定模式 1、无需抽签且候选标志置位时会被拒的州次。`rejected` 计这一组中实际被拒的州次。
+- `saved` 计延迟后被拒的州次，在核对版中只表示可免算的数量。`late` 计需要补算的州次。应有 `saved <= rejected`、`rejected + late <= fixed <= ready`。用 `saved / (saved + late)` 看预测命中率，用 `saved / fixed` 看这一类评估的免算比例。分母为零时不计比例。
+- 计数覆盖进程全程，含预热和收尾。保持存档、线程、渲染与电源一致，只用对照版和替换版正反交错测量 120 天，另跑无补丁回放，按原规则核对状态和错误。见[实测结果](RESULTS.md#1920-年工业与财富的历史预测延迟求值)。
+
 ## 单项优化实验
 
 普通命令运行默认组合。`scripts/benchmark.py` 启动时清除外部 `V3PERF_*`。`Play.exe` 从继承的 `V3PERF_*` 中只保留玩家设置 `PACE_MS`、`PACE_MAX_MS`、`MP_PACE_MS`、`GUI_TICKS` 和 `AUTO_TASKTHREADS`（均带 `V3PERF_` 前缀），直启游戏或创建 `dowser.exe` 前再设置 `V3PERF_ACTIVE=1`。已运行的 Steam 或启动器仍使用自己的环境。只在终端设置 `V3PERF_TASK_TEST` 无法完成单项实验。
