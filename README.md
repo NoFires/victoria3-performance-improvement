@@ -18,9 +18,16 @@
 
 ---
 
-V3 Performance 加快建造、投资、贸易和人口计算，缩短后期大存档每周结算的等待时间。补丁通过 MinHook 在运行时优化线程调度、五速渲染和联机校验，**单机和多人联机都能用**。
+V3 Performance 加快建造、投资、贸易、人口与战争动员计算，缩短后期大存档每周结算等待并压低 16 GB 机器内存峰值。补丁通过 MinHook 在运行时优化线程调度、五速渲染、资源流送和联机校验，**单机和多人联机都能用**。
 
-**首次安装请先看[安装指南](#安装与使用)**。如果 `binaries` 里已有 `version.dll`，请保留原件。安装后用 `V3Performance\Play.exe` 启动游戏。
+> [!IMPORTANT]
+> **v0.5.4 重要说明与维护节奏提示**
+> - **更新节奏放缓**：随着 `v0.5.4` 完成，作者近期的优化灵感已基本掏空，**接下来更新不会再这么频繁**，后续将转向维护、游戏大版本适配与社区反馈 Bug 修复。
+> - **默认开启自动更新**：`Play.exe` 启动后默认在后台静默检查 GitHub 更新（游戏 DLL **绝不联网**，探测总超时 ≤ 4 秒，离线零阻塞），并在游戏完全退出后原子替换 9 个白名单文件。关闭方式：在 Steam 启动项 `--` 前加 `--no-update`、设置环境变量 `V3PERF_NO_UPDATE=1`，或在 `V3Performance\update_config.txt` 写入 `auto_update=off`。**多人联机务必保持房主与全部客机版本一致**。
+> - **画面防撕裂**：建议在游戏图形设置中开启 **垂直同步（VSync）**，避免五速与操作切换高帧率时出现画面撕裂。
+> - **双语 Steam 一键启动**：标准包已扩充为 **9 个文件**，新增 `设置Steam一键启动.cmd` 与 `Setup_Steam_Launch.cmd`，可自动备份并配置或还原 Steam 启动项。
+
+**首次安装请先看[安装指南](#安装与使用)**。如果 `binaries` 里已有 `version.dll`，请保留原件。安装后用 `V3Performance\Play.exe`（或运行一键启动脚本配置 Steam 直接启动）进入游戏。
 
 ## 实测性能提升
 
@@ -96,7 +103,7 @@ V3 Performance 加快建造、投资、贸易和人口计算，缩短后期大�
 
 1. 打开[最新发布页](https://github.com/NoFires/victoria3-performance-improvement/releases/latest)，在 **Assets** 下下载以 `V3Performance-` 开头的 ZIP 和同一版本的 `SHA256SUMS.txt`。跳过两个 `Source code` 源码包，按[校验说明](docs/TROUBLESHOOTING.md#核对下载与安装)核对 ZIP。
 2. 先解压到游戏目录外。把包里的 `version.dll` 和整个 `V3Performance` 文件夹复制到 `binaries`。如果提示替换或合并，取消操作并检查已有文件。
-3. 对照下面的目录。标准包共 6 个文件，`victoria3.exe` 是游戏原有文件。确认无误后直接看[启动与验证](#启动与验证)。
+3. 对照下面的目录。标准包共 **9 个文件**，`victoria3.exe` 是游戏原有文件。确认无误后直接看[启动与验证](#启动与验证)。
 
 ```text
 Victoria 3\binaries\
@@ -107,7 +114,10 @@ Victoria 3\binaries\
     ├── V3Performance.dll
     ├── V3Scheduler.dll
     ├── V3TaskQueue.dll
-    └── V3Memory.dll
+    ├── V3Memory.dll
+    ├── 设置Steam一键启动.cmd
+    ├── Setup_Steam_Launch.cmd
+    └── setup_steam_launch.ps1
 ```
 
 ### 链式转发
@@ -126,6 +136,11 @@ Victoria 3\binaries\
 
 保持 Steam 运行，双击 **`binaries\V3Performance\Play.exe`**。若出现 Paradox 启动器，选择播放集并在 15 分钟内进入游戏。
 
+- **Steam 一键启动脚本（推荐）**　**先完全关闭 Steam**（脚本在检测到 `steam.exe` 运行时会拒绝写入），再双击 `V3Performance\设置Steam一键启动.cmd`（英文版为 `Setup_Steam_Launch.cmd`）。脚本会自动备份 `localconfig.vdf.v3perf.bak`、保留已有启动参数，并支持菜单一键安装、查看状态或卸载还原。也可手工在 Steam 启动项填入 `"<游戏路径>\binaries\V3Performance\Play.exe" --steam-wrap -- %command%`。
+- **自动更新（默认开启）**　`Play.exe` 在后台通过原生 WinHTTP 静默检查 GitHub 官方 `1.15.3` 发布（游戏 DLL 绝不联网，总探测超时 ≤ 4 秒，失败静默跳过），代理探测顺序为环境变量（`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`）→ Windows 系统代理 → 直连 → 本机常见端口 `127.0.0.1:{7890,7897,10808,10809}`（200 ms）；严格限制官方 GitHub 域名白名单，使用 `BCrypt` 对压缩包与包内成员逐一核对 `SHA256SUMS.txt` 并拦截 zip-slip / ZIP64。发现新版后等待 `victoria3.exe` 完全退出，备份到 `.update_backup\`，仅原子替换 9 个白名单文件（**绝不碰** `version_orig.dll`、`chain_dll.txt`、`update_config.txt`），失败自动全量回滚，结果写入 `V3Performance\updater.log`。
+  - **关闭自动更新**：在 Steam 启动项 `--` 前加 `--no-update`（如 `"...Play.exe" --no-update --steam-wrap -- %command%`，也识别 `-no-update`），或设 `V3PERF_NO_UPDATE=1`，或在 `V3Performance\update_config.txt` 中写入 `auto_update=off`。**多人联机请务必保持房主与全部客机版本一致。**
+- **画面防撕裂**　建议在游戏图形设置中开启 **垂直同步（VSync）**，减少五速推进与鼠标操作切回高帧率时的画面撕裂。
+
 打开 `V3Performance\v3perf_error.log`，按 `timestamp_utc` 找到这次启动。所有方式都应在同一条记录中看到 **`stage=runtime` 和 `reason=session_active`**。普通插件版还要在该记录中看到 `bootstrap=plugin_entry`。启用链式转发时，另查相同 `pid` 的 `stage=version_chain` 记录（正常为 `reason=chain_ready` 或零导出组件的 `reason=chain_loaded_no_overrides`），并在游戏内确认原组件的功能。
 
 - **启动参数**　v0.4.3 默认通过 Steam 启动，等同 `Play.exe --steam`。`--launcher` 或 `--dowser` 打开 Paradox 启动器，未指定模式的参数也传给它。Steam 链接不接受参数，`--steam` 后还有参数时可选择保留参数直启或取消。
@@ -138,7 +153,7 @@ Victoria 3\binaries\
 
 | 目前安装的版本 | 如何移除 |
 |---|---|
-| 标准版 | 对照原包，只移走上图中本项目的 6 个文件。若使用链式转发，同时移走自己创建的 `chain_dll.txt`（如有），再把 `version_orig.dll`（或自定义文件名）改回 `version.dll`。用源码脚本部署的，按[贡献指南](docs/CONTRIBUTING.md#常用命令)用匹配构建卸载（脚本会自动还原原组件）。 |
+| 标准版 | 对照原包，只移走上图中本项目的 9 个文件（若曾通过一键启动脚本修改 Steam 启动项，先关闭 Steam 并运行卸载选项还原，或手工清掉 `--steam-wrap -- %command%`；如存在 `updater.log` / `update_config.txt` / `.update_backup\` 可一并移走）。若使用链式转发，同时移走自己创建的 `chain_dll.txt`（如有），再把 `version_orig.dll`（或自定义文件名）改回 `version.dll`。用源码脚本部署的，按[贡献指南](docs/CONTRIBUTING.md#常用命令)用匹配构建卸载（脚本会自动还原原组件）。 |
 | 普通插件版 | 在原构建目录按[插件版说明](docs/CONTRIBUTING.md#已有第三方-versiondll-时使用插件入口)用 `-Plugin -Uninstall` 卸载。保留第三方 `version.dll` 和其他插件。 |
 
 卸载后若 `V3Performance` 里只剩日志，请将日志移到别处保存，再移走空目录，再部署标准版或普通插件版。还有不认识的文件时，请先查明来源。
@@ -160,7 +175,7 @@ Victoria 3\binaries\
 | `prepare_*` / `mh_*` | 游戏启动后运行时签名校验或钩子挂载失败，可能与其他注入工具/覆盖层冲突。 |
 | Steam 请求后没有出现游戏或启动器 | `ok_steam_uri` 只表示系统接收了请求。先确认没有游戏在启动，再试 `Play.exe --direct`。也可用 `Play.exe --launcher` 直接调用 Paradox 启动器。 |
 
-参阅[详细排错指南](docs/TROUBLESHOOTING.md)。如果仍无法解决，请在 [GitHub Issues](https://github.com/NoFires/victoria3-performance-improvement/issues/new?template=bug_report.md) 描述复现步骤，附上发生时间和脱敏后的相关日志片段。未生成日志时请注明。
+参阅[详细排错指南](docs/TROUBLESHOOTING.md)。如果仍无法解决，请在 [GitHub Issues](https://github.com/NoFires/victoria3-performance-improvement/issues/new?template=bug_report.md) 描述复现步骤，附上发生时间和脱敏后的相关日志片段（**联机问题请同时附上房主与客机双方的 `V3Performance\v3perf_error.log`；OOS 请附 `Documents\Paradox Interactive\Victoria 3\oos\`；自动更新问题请附 `V3Performance\updater.log`**）。正式版日志现已记录 `ram_total_mb`、`ram_avail_mb`、`low_mem_mode`、`cpu_logical`、`cmd_taskthreads`、`env_overrides`（26 项覆写键）、`[diag_sync]`、32 项 `oos_diff`、`[diag_mp_modules]`、`[diag_net_opt]` 及最近 8 条 `discon` 断开事件。未生成日志时请注明。
 
 <details>
 <summary>日志记录内容与轮转方式</summary>
@@ -195,7 +210,7 @@ Victoria 3\binaries\
 <summary><b>兼容大型 Mod 与多人联机吗？</b></summary>
 
 - **已测试的 Mod** 包括 *[工业与财富](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737)*、*[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)*、*[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)*、*[海军条约拓展](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983)* 和 *[铁与蒸汽：海军大修](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174)*。改写游戏 EXE 的 Mod 可能无法通过版本校验。
-- **多人联机时**，建议房主和所有客户端使用同一份补丁、游戏版本、Mod 和加载顺序。15 项优化对单机、客机和房主均生效，`migration_direct_lookup` 仅限单机。联机仍可能失步，详见[双机实测](#v050-单机与多人联机实测)。
+- **多人联机时**，建议房主和所有客户端使用同一份补丁、游戏版本、Mod 和加载顺序。15 项优化对单机、客机和房主均生效，`migration_direct_lookup` 及 `multicore_boost` 的 `trade_grain`/`ai_lpt` 仅限单机（`pool_rebalance` 自 `v0.5.4` 起默认关闭，以免改变分片边界提前触发失步）。`v0.5.4` 双机对照中，纯原版 `1.15.3` 在第 7 游戏日（`25 s`、`1878.10.8.12`）即触发 `MilitaryFormations` 失步，而本补丁可连续同步 **3,323 刻（830.75 游戏日 / 22.6 分钟）**。联机仍可能失步，详见[双机实测](#v050-单机与多人联机实测)与[完整测试记录](docs/RESULTS.md)。
 
 </details>
 
@@ -208,6 +223,13 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 
 ## 核心优化一览
 
+**`v0.5.4` 的主要变化**（[更新日志](docs/CHANGELOG.md#v054---2026-12-30) · [实测与适用条件](docs/RESULTS.md)）
+
+- **自动更新与双语 Steam 一键启动（标准包扩为 9 文件）**：`Play.exe` 默认后台静默检查更新（原生 WinHTTP、域名白名单、`BCrypt` SHA-256、退出后原子替换 9 文件并支持回滚，游戏 DLL 零联网，可用 `--no-update` / `V3PERF_NO_UPDATE=1` / `update_config.txt` 关闭）；新增 `设置Steam一键启动.cmd`、`Setup_Steam_Launch.cmd` 与 `setup_steam_launch.ps1`。
+- **Stage B 流畅度、放大流送与战争动员响应**：`0x3c89120` 纹理上传令牌桶（默认 `24 MiB/16 ms`）将放大突发耗时压降 **`-51.6%`（`326.54 → 158.07 ms`）/ 上传次数 `-65.9%`**；`marker_diff` 命中暴涨 **`722×`**（`119 → 85,937`）；`military_cache` 扩至 7 处 `0x2315890` 绑定；新增 `formation_astar_fast`、`navy_ai_prep_fast`（影子校验 0 失配）与 `supply_astar_fast` 漏钩补齐；平滑 EWMA 帧率斜坡 + 单机 `QS_ALLINPUT` 即时唤醒。
+- **16 GB 物理笔记本验证与直启 `mimalloc` 修复**：VC 1878 60 天纯 `auto` 默认稳态 `Private Bytes` **`14,377.7 MiB`**（较 `v0.5.1` `-1.20 GiB`、较 `v0.5.0` `-3.90 GiB`），自动存档峰值 **`15,305.4 MiB`**（较 `v0.5.1` `-1.92 GiB`，压入 16 GB 物理内存线内），`pf_60d` **`359,704`**（直启修复后 `-22.8%`）。
+- **联机同步收紧、公网传输与正式版 Debug 日志**：纯原版 `1.15.3` 实测第 7 游戏日（`25 s`）即爆 `MilitaryFormations` OOS；`pool_rebalance` 改为默认关闭（`V3PERF_POOL_REBALANCE=1` 显式单机启用）并将 `trade_grain`/`ai_lpt` 限于单机，恢复 **`3,323` 刻（`830.75` 天）** 连续同步；公网 `join_transfer` 正式版启用 16 ms 早轮询与 `5 → 1 ms` 休眠（`V3PERF_MP_NET_OPT=0` 关闭）；正式版 `v3perf_error.log` 大幅补强环境、同步、32 项 `oos_diff`、`[diag_mp_modules]`、`[diag_net_opt]` 与 8 条 `discon`。
+
 **`v0.5.3` 的主要变化**（[实测与适用条件](docs/RESULTS.md#v053-内存与稳定性补强tier-1)）
 
 - 新增着色器反射精简（SP+MP）、低内存非 `-debug_mode` 字体只读文件映射、SHA-256 不可变 DX11 纹理去重、读档期空指针守卫与建筑估价去冗余原子锁，零画质/规则损失。
@@ -218,7 +240,7 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 - 低内存模式下，单机压缩存档按任务预留缓冲，地图边界按需分配临时表。内存余量充足时，城市地图可短暂复用一个空闲内存段。物理内存不超过 17 GiB 时自动启用。详见[内存排查](docs/TROUBLESHOOTING.md#16-gb-机器内存不足存档峰值或-cpu-占用偏高)。
 - 减少寻路、建造估价、人口计算和迁移排序的临时内存。联机继续使用 v0.5.1 的基础设施同步修复。
 
-`v0.5.3` 只发布一份正式包（已内置链式转发）。照常运行 `Play.exe` 即可。除[原有掩码](native/scheduling/features.hpp)中的 **27 项生产特性** 外，还会按当前角色自动启用下列优化，无需设置环境变量：
+`v0.5.4` 只发布一份正式包（已内置链式转发，共 9 个文件）。照常运行 `Play.exe` 即可。除[原有掩码](native/scheduling/features.hpp)中的 **27 项生产特性** 外，还会按当前角色自动启用下列优化，无需设置环境变量：
 
 - **OOS 校验无锁加速（`oos_checksum_fast`）**：`0x3e4b180` 跳过全局读写锁并内联 2B Fletcher-16，`0x3de69f0` 小包展开加 `4096 B` 分块折叠（保留 `0xffff`），双钩均为零栈帧叶函数，与 `v0.4.4` 相比，客机 `check6_ms` 由 `589.4 ms` 降至 **`136.4 ms`**（`4.32×`），房主 `223.6 → 67.8 ms`（`3.30×`），顺带加速二进制存档序列化。
 - **Wave 3 自治投资并行（`invest_priority_fast`）**：拦截 `0x166b2d0`（随 `queue_eval_fast` 挂载，避让 `wall_profile`，当前源码仅单机执行），`64–512` 州大国并行预计算、按原序严格串行消费 PRNG 并提交；单机 VC 1878 60 天由 `v0.4.2` 的 `55.26 s` 降至 **`51.17 s`**（较原版 **`3.06×`**）。
@@ -254,7 +276,7 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 | | `modifiers` | 细分修正节点并行粒度，不改变作业数与归并顺序 |
 | **地图、交互与存档** | `map_diorama_opt` | 镜头远高于可视高度或处于实时战争迷雾时延后不可见实体同步，拉近即恢复 |
 | | `marker_diff_fast` | 平坦标记数组等长无重叠且字节完全一致时直接短路 |
-| | `military_gui_cache` | 对 4 处未缓存军事编队只读 GUI 查询启用零堆分配线程本地缓存，命令或选择变化时立即失效 |
+| | `military_gui_cache` | 对 7 处（`v0.5.4` 由 4 处扩至 7 处）未缓存军事编队只读 GUI 查询启用零堆分配线程本地缓存，命令或选择变化时立即失效 |
 | | `compact_save` | 预估压缩存档总长以降低写入期间的多余缓冲区扩容峰值 |
 
 - **启动自检与只读诊断（`v0.4.2`）**：`Play.exe` 启动前预检全部 5 个 DLL（含 Smart App Control 识别）并在启动异常时提供一键直启回退；内置 `mp_gui_diag` 只读遥测自动记录过周耗时拆解、卡顿峰值及 GUI/联机错误到 `v3perf_error.log`，零玩法改动、不计入上述 27 项特性位。
@@ -265,11 +287,14 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 | 文件 | 作用 |
 |---|---|
 | `version.dll` | 转发 17 个系统版本查询导出。按游戏继承的激活标记或有效的一次性凭证加载优化模块 |
-| `V3Performance/Play.exe` | 校验游戏版本、标准包的 5 个 DLL 及存在时的插件入口，按启动模式请求 Steam、调用 Paradox 启动器或直启游戏 |
+| `V3Performance/Play.exe` | 校验游戏版本、标准包的 5 个 DLL 及存在时的插件入口，按启动模式请求 Steam、调用 Paradox 启动器或直启游戏；支持 `--steam-wrap` 与退出后静默自动更新（`--no-update` 可关闭） |
 | `V3Performance/V3Performance.dll` | 二次校验游戏版本、加载玩家配置并协调采样调度 |
 | `V3Performance/V3Scheduler.dll` | 动态匹配活跃线程与物理核心（Windows 首选处理器提示） |
-| `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验、原有特性位与按角色启用的五项优化 |
+| `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验、原有特性位与按角色启用的优化 |
 | `V3Performance/V3Memory.dll` | 配置 mimalloc 按需提交及回收延迟 |
+| `V3Performance/设置Steam一键启动.cmd` | 中文入口：一键配置、查询或还原 Steam 启动项（需先关闭 Steam） |
+| `V3Performance/Setup_Steam_Launch.cmd` | 英文入口：一键配置、查询或还原 Steam 启动项（需先关闭 Steam） |
+| `V3Performance/setup_steam_launch.ps1` | Steam `localconfig.vdf` 安全解析、自动备份与原子写入脚本 |
 
 </details>
 
@@ -342,7 +367,7 @@ python -B -m unittest
 | `0x84BEF0` | `compact_save`：压缩存档缓冲区预留优化 |
 | `0x282A600`、`0x28A3EC0`、`0x28B81A0` | `map_diorama_opt`：零模型损失远景/迷雾实体休眠 |
 | `0x25404A0` 等 59 处 | `marker_diff_fast`：平坦 `u32`/`u64` 标记差集短路 |
-| `0x1A86640`/`720`/`810`/`AA0`、`0x2314460`、`0x231B270` | `military_gui_cache`：4 处军事 GUI 只读查询线程本地缓存 |
+| `0x1A86640`/`720`/`810`/`AA0`/`B90`、`0x1A87350`/`440`、`0x2314460`/`5890`、`0x231B270`/`410` | `military_gui_cache`：7 处军事 GUI 只读查询线程本地缓存 |
 
 ### 致谢与参考
 

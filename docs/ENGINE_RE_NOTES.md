@@ -453,7 +453,17 @@ foreach ($year in 1894, 1902) {
     - `0x3c94d80` 为唯一 `CreateTexture2D` 包装（`kBlockSize`/`kPixelBytes` 67/67 对齐 `0x544fc81` / `0x3c64540` 跳表）。`64 MiB` 首访拷池在前 426 张唯一纹理即打满（`full=3860`）；改为标量 SHA-256 + `8,192` 槽表（`< 2 MiB`）后 `full=0`、`hits=80` / `32.92 MiB`。
     - `0x1925d40` 读档期 `[logic+0x120]` 未初始化时返回引擎自有 `0xf0 B` 无效哨兵 `[0x5ca72f8]`。`0x1868f70` 存在双份冗余 `shared_ptr` `lock inc` / `lock xadd -1`，减半为 `2` 次原子指令后 988,696 次影子校验 `0` 失配。
     - `MIMALLOC_SEGMENT_DECOMMIT_DELAY=0` 在释放约 `245 MiB` 后若恰好落在 32 MiB 段边界，会引发每秒持续 `16,000–24,000` 次软缺页震荡（60 天窗口 `pf60 4.14×`、耗时 `+0.90 s`）；统一改回 `(10, 100)` 即彻底根治。
-14. **后续调研边界（本轮未落地）**：
+14. **`pool_rebalance` 与 `0x147fa50` 分片确定性边界（`v0.5.4` 已默认关闭）**：
+    - 进程启动期 `0x3e20b40`（由 `0x3e1f7d0` 调用，早于联机 `mp_role` 生成）修改高/低优工作池线程数（`[pool+0x648]` / `[pool+0x908]`，例如 `12,6 → 14,4`）后，引擎并行分发器 `0x147fa50`（及 `0x147f100`/`0x147f6c4`/`0x147f7eb`/`0x3e1f40e`）直接使用 `ecx = [pool+0x648] + 1`（`15` vs `13` vs `11`）计算动态分片粒度 `grain = max(1, (end - begin) / ecx)`。
+    - 两轮独立双机实测（`V3SBMP30`、`V3DEFVER1`）在 `14,4 vs 10,4` 下逐位一致触发 `tick=3288 (1881.1.1.6)` 7 类非 RNG 失步（`[7,8,9,10,17,32,52]`，`RANDOM_COUNT` 与 `Counters` 相等），随后在 `h=60277608` 经 **`0x5c76ed0`（`MergeSmallPops`，vtable `0x470eb10`）** 与 **`0x5c76a50`（`DissolveMicroPops`，vtable `0x4710f60`）** 级联 RNG 差异。四向 `seed_trace` 确认客机与双方全关时完全一致，故 `pool_rebalance` 已在 `v0.5.4` 默认关闭（显式 `V3PERF_POOL_REBALANCE=1` 启用）。
+15. **原版 `NetTick` 线程优先级与 `join_deflate` 公网压缩观察（`v0.5.4`）**：
+    - `0x3677430`（`NetTick`）在 `1.15.3` 原版 `0x3670689` 已设为 `ABOVE_NORMAL`，已移除冗余 `V3PERF_NET_BOOST`。
+    - 公网传输测试观察到 `join_deflate` L1 会使部分进房负载膨胀 `+23–25%`；公网路径改由 `join_transfer` 维护并通过 Release `[diag_net_opt]` 输出状态。
+16. **Stage B 已核验 RVA 备忘（`1.15.3`）**：
+    - `tex_upload_pace`：`0x3c89120`（唯一纹理上传计数点，返回点 `0x3c88ef0`、`delta_bytes > 0`；`[+0x18] || [+0x1b2]` 退出/暂停中止等待；`V3_PROFILE` 下通过 `set_observer()` 复用给 `frame_telemetry`）。
+    - `diorama_opt`：逻辑小时读取修正为 `logic+0x08`（`CDate`），迟滞区间置于隐藏侧 `[cutoff, 1.1*cutoff]`。
+    - `formation_astar_fast` / `navy_ai_prep_fast` / `supply_astar_fast`：全部 34/34 新增/修改入口签名与 `CPathfinder` 虚表 `0x478FEF0` 已在 `1.15.3` `victoria3.exe` 核验通过。
+17. **后续调研边界（本轮未落地）**：
     - `CCountryManager`（`0x9c6fc0`）下 `526 × 80 KiB` 数组共 `41.1 MiB`、`99.91%` 空置，但占比 `< 1%` 且需新探针与新挂钩，已果断跳过。
     - `CTerrainData+0x368`（`aux1`，`113 MiB`，2/6 月仅驻留 `3.40 / 13.38 MiB`）理论上可做 `MEM_RESERVE` + 脏矩形按需提交（`0x32274d0 → 0x18fe800 → 0x32271c0`），需先完整证实 `0x3226a50` 等全分支写入边界后才可实施。
     - `CObjectModifier+0x18`（`block-3670016`，`301.1 MiB` 子缓冲含 `100.9 MiB` 重复/全零驻留页）静态反汇编尚无法区分是跨对象只读共享表还是稀疏哈希桶，须先抓样本再决定优化方向。

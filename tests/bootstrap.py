@@ -20,7 +20,8 @@ class BootstrapTest(unittest.TestCase):
     def test_layout(self):
         shared = {CORE / name for name in (
             'V3Performance.dll', 'Play.exe', 'V3Memory.dll', 'V3Scheduler.dll',
-            'V3TaskQueue.dll')}
+            'V3TaskQueue.dll', '\u8bbe\u7f6eSteam\u4e00\u952e\u542f\u52a8.cmd',
+            'Setup_Steam_Launch.cmd', 'setup_steam_launch.ps1')}
         for folder, entry in [('dist', Path('version.dll')), ('dist-plugin', PLUGIN)]:
             root = ROOT / folder
             self.assertEqual({p.relative_to(root) for p in root.rglob('*') if p.is_file()},

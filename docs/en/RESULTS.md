@@ -2,6 +2,38 @@
 
 [简体中文](../RESULTS.md) | **English** · [Home](../../README.en.md) · [Reproduction guide](BENCHMARKING.md)
 
+## v0.5.4 verification and multiplayer control
+
+This section summarizes the `v0.5.4` direct-launch `mimalloc` fix on a physical 16 GB laptop, Stage B smoothness and military checks, and the dual-PC vanilla vs. patched multiplayer control tests. Keep metrics separate across machines and saves.
+
+### Physical 16 GB laptop (VC 1878 60d + `SAV0103`, default `auto`)
+
+On a 14C/20T, 16 GB RAM laptop with zero `V3PERF_*` overrides, the two-layer `mimalloc` default fix logged `mem_ready=1` and `mimalloc_opts=0,10,100` while leaving `pdx_settings.json` unchanged on disk:
+
+- **Steady-state `Private Bytes`:** **14,377.7 MiB** (`-1.20 GiB` vs. `v0.5.1`, `-3.90 GiB` cumulative vs. `v0.5.0`).
+- **Compressed autosave peak (`SAV0103`):** **15,305.4 MiB** (`-1.92 GiB` vs. `v0.5.1`, staying within 16 GB physical RAM).
+- **`Working Set` median / peak:** **3,309.8 / 3,612.0 MiB**.
+- **60-day page faults (`pf_60d`):** **359,704** (`-22.8%` after the direct-launch `mimalloc` fix).
+
+### Stage B smoothness and military checks
+
+- **`tex_upload_pace` (low-memory `0x3c89120` token bucket):** zoom burst time **326.54 → 158.07 ms (`-51.6%`)**, uploads **246 → 84 (`-65.9%`)**.
+- **`marker_diff`:** hits **119 → 85,937 (`722×`)**.
+- **Shadow checks:** `formation_astar_fast` **891/891** (`0` mismatches) and `navy_ai_prep_fast` **15,782/15,782** (`0` mismatches).
+- **`pace`:** smooth EWMA ramp keeps 50/150 ms unattended Speed 5 pacing while `QS_ALLINPUT` wakes immediately on player input with zero dropped clicks.
+
+### Dual-PC multiplayer control and `pool_rebalance` isolation
+
+Same *Victorian Century* 1878 save (host 8C/16T `12,6`, client 14C/20T `taskthreads=12` -> `10,4`, `delay=45`, `60 FPS`):
+
+| Run | Configuration | Result |
+|---|---|---|
+| Pure vanilla `1.15.3` (`V3PERF_ACTIVE=0`) | Passive proxy only (no hooks, no extra flags) | Hit `55:MilitaryFormations` OOS after **25 s (~day 7, `1878.10.8.12`)** (`RANDOM_COUNT` and `Counters` equal) |
+| `V3DEFVER1` (pre-fix `pool_rebalance=1`) | `trade_refined=0`, `lpt_sorted=0`, host `pool_cfg=12,6→14,4` vs. client `10,4→10,4` | Deterministically reproduced `tick=3288 (1881.1.1.6)` 7-category OOS (`[7,8,9,10,17,32,52]`). Four-way `seed_trace` (`593/593`) matched the client with both disabled peers; only the host `12→14` split diverged (`h=60277608`: `0x5c76ed0` `MergeSmallPops`, `0x5c76a50` `DissolveMicroPops`). |
+| `pool_rebalance=0` (`v0.5.4` equivalent) | `pool_hook=0` (`12,6` / `10,4`), `trade_grain` & `ai_lpt` SP-only | **3,323 consecutive ticks (`830.75` days / `22.6` min, `>118×` vanilla)** with zero OOS and `593/593` exact `seed_trace` parity, before hitting the legacy `tick=3324 (1881.1.10.6)` 13-category OOS. |
+
+Because `pool_rebalance` runs at startup (`0x3e1f7d0`) before `mp_role` exists and shifts `0x147fa50` worker-count chunking on `1881.1.1.0`, **`v0.5.4` defaults `pool_rebalance` OFF** (opt-in via `V3PERF_POOL_REBALANCE=1` or explicit `V3PERF_TASK_N`/`V3PERF_TASK_BN`) and keeps `trade_grain`/`ai_lpt` single-player only (`role==0`).
+
 ## v0.5.3 Tier-1 memory and stability
 
 These single-PC runs used the 32 GiB desktop against `v0.5.2` (`8d25fa9`) with `texture_streaming: false` on disk and no `-debug_mode` (so both `font_map_ro` and compressed `SAV0103` `stream_save` ran). Keep these desktop deltas separate from the earlier 16 GB laptop table below.

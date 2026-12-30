@@ -1,6 +1,7 @@
 // Offline unit tests for Play.exe CLI parsing, path resolution, and .launch_armed token logic.
 #include "play_env.hpp"
 #include "memory/options.hpp"
+#include "updater.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -237,8 +238,89 @@ int main() {
         check(L"MIMALLOC_DECOMMIT_DELAY", L"0");
         check(kSegmentDelay, L"100");
         assert(expected_segment_delay() == 100);
+
+        // Layer-2 table patch: respects custom user overrides while fixing stale
+        // stock defaults when env vars are unset or match our default text.
+        unsigned char table[24 * 32]{};
+        constexpr std::uintptr_t kBase = 0x140000000ULL;
+        auto init_entry = [&](int idx, std::uintptr_t name_rva, int val, int init) {
+            unsigned char* e = table + static_cast<std::size_t>(idx) * 32u;
+            const std::uintptr_t ptr = kBase + name_rva;
+            std::memcpy(e + 0, &val, sizeof(val));
+            std::memcpy(e + 4, &init, sizeof(init));
+            std::memcpy(e + 8, &idx, sizeof(idx));
+            std::memcpy(e + 16, &ptr, sizeof(ptr));
+        };
+        auto read_i32 = [&](int idx, int off) {
+            int out = 0;
+            std::memcpy(&out, table + static_cast<std::size_t>(idx) * 32u + off, sizeof(out));
+            return out;
+        };
+        init_entry(3, 0x4666800u, 1, 0);
+        init_entry(12, 0x46668e0u, 0, 0);
+        init_entry(15, 0x4666948u, 25, 0);
+        init_entry(23, 0x46669d8u, 500, 0);
+
+        // Wrong index / name aborts cleanly before writing any slot.
+        init_entry(23, 0x46669d9u, 500, 0);
+        assert(!apply_memory_defaults_to_table(table, kBase));
+        assert(read_i32(3, 0) == 1 && read_i32(3, 4) == 0);
+        init_entry(23, 0x46669d8u, 500, 0);
+
+        // Unset env + custom override ("25" on seg delay, "1" on eager commit).
+        SetEnvironmentVariableW(L"MIMALLOC_EAGER_COMMIT", L"1");
+        SetEnvironmentVariableW(L"MIMALLOC_ABANDONED_PAGE_DECOMMIT", nullptr);
+        SetEnvironmentVariableW(kPageDelay, L"10");   // matches default -> fixes late-init (25 -> 10)
+        SetEnvironmentVariableW(kSegmentDelay, L"25"); // custom override -> preserved (500 untouched)
+        assert(apply_memory_defaults_to_table(table, kBase));
+        assert(read_i32(3, 0) == 1 && read_i32(3, 4) == 0);
+        assert(read_i32(12, 0) == 1 && read_i32(12, 4) == 2);
+        assert(read_i32(15, 0) == 10 && read_i32(15, 4) == 2);
+        assert(read_i32(23, 0) == 500 && read_i32(23, 4) == 0);
+
+        // Matching default text overwrites stale latched stock defaults (Steam/token race).
+        init_entry(3, 0x4666800u, 1, 2);
+        init_entry(23, 0x46669d8u, 500, 2);
+        SetEnvironmentVariableW(L"MIMALLOC_EAGER_COMMIT", L"0");
+        SetEnvironmentVariableW(kSegmentDelay, L"100");
+        assert(apply_memory_defaults_to_table(table, kBase));
+        assert(read_i32(3, 0) == 0 && read_i32(3, 4) == 2);
+        assert(read_i32(23, 0) == 100 && read_i32(23, 4) == 2);
     }
 
-    std::puts("play_test: CLI parsing, paths, FILETIME, .launch_armed token/expiry/skew, post-dowser, SAC, env OK");
+    // 7. --steam-wrap and --no-update integration with parse_launch_args.
+    {
+        using v3::updater::parse_wrap_args;
+        const auto w0 = parse_wrap_args(
+            L"--steam-wrap -- \"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Victoria 3\\launcher\\dowser.exe\" -debug_mode \"-userdir=D:\\My Games\\V3\"");
+        assert(w0.wrap_valid() && !w0.no_update);
+        assert(w0.target_exe == L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Victoria 3\\launcher\\dowser.exe");
+        assert(w0.target_args == L"-debug_mode \"-userdir=D:\\My Games\\V3\"");
+        assert(build_process_cmdline(w0.target_exe, w0.target_args) ==
+               L"\"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Victoria 3\\launcher\\dowser.exe\" -debug_mode \"-userdir=D:\\My Games\\V3\"");
+
+        // --no-update accepted both before --steam-wrap and between --steam-wrap and --.
+        const auto w1 = parse_wrap_args(L"--steam-wrap --no-update -- \"D:\\游戏\\victoria3.exe\" -log");
+        assert(w1.wrap_valid() && w1.no_update);
+        assert(w1.target_exe == L"D:\\游戏\\victoria3.exe");
+        assert(w1.target_args == L"-log");
+
+        const auto w2 = parse_wrap_args(L"--no-update --direct -debug_mode");
+        assert(!w2.has_wrap && w2.no_update);
+        const auto p2 = parse_launch_args(w2.remaining_args);
+        assert(p2.mode == LaunchMode::Direct && p2.passthrough_args == L"-debug_mode");
+
+        // Quoted --steam-wrap / --no-update pass through untouched.
+        const auto w3 = parse_wrap_args(L"\"--steam-wrap\" \"--no-update\" --launcher");
+        assert(!w3.has_wrap && !w3.no_update);
+        const auto p3 = parse_launch_args(w3.remaining_args);
+        assert(p3.mode == LaunchMode::Launcher && p3.passthrough_args == L"\"--steam-wrap\" \"--no-update\"");
+
+        // Missing target after `--` is rejected cleanly.
+        const auto w4 = parse_wrap_args(L"--steam-wrap --   ");
+        assert(w4.has_wrap && !w4.wrap_valid());
+    }
+
+    std::puts("play_test: CLI parsing, paths, FILETIME, .launch_armed token/expiry/skew, post-dowser, SAC, env, wrap OK");
     return 0;
 }

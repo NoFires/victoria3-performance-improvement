@@ -120,9 +120,12 @@ if ($Plugin) {
     throw 'Plugin loader already present. Use -Plugin -Uninstall before switching modes.'
 }
 $entry = Join-Path $bin $bootstrap
+$steamCmd = (-join [char[]]@(0x8BBE,0x7F6E)) + 'Steam' + (-join [char[]]@(0x4E00,0x952E,0x542F,0x52A8)) + '.cmd'
 $files = @($bootstrap, 'V3Performance\V3Performance.dll', 'V3Performance\V3Memory.dll',
            'V3Performance\V3TaskQueue.dll',
-           'V3Performance\V3Scheduler.dll', 'V3Performance\Play.exe')
+           'V3Performance\V3Scheduler.dll', 'V3Performance\Play.exe',
+           "V3Performance\$steamCmd", 'V3Performance\Setup_Steam_Launch.cmd',
+           'V3Performance\setup_steam_launch.ps1')
 
 if ($Plugin -and (Test-Path -LiteralPath $plugins)) {
     $dir = Get-Item -LiteralPath $plugins -Force

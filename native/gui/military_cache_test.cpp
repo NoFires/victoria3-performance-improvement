@@ -19,16 +19,16 @@ int32_t WINAPI query(const unsigned char*) {
 }
 
 int32_t WINAPI nested_query(const unsigned char* f) {
-    logic[0x114] = 2;
+    logic[0x08] = 2;
     const auto result = v3::gui_cache::on_query<1>(f);
-    logic[0x114] = 1;
+    logic[0x08] = 1;
     return result;
 }
 
 void test_access_loss() {
     using namespace v3::gui_cache;
     image = base;
-    orig_query[0] = orig_query[1] = query;
+    for (auto& fn : orig_query) fn = query;
     const auto* a = app;
     const auto* l = logic;
     std::memcpy(base + 0x5c70d70, &a, sizeof(a));
@@ -43,26 +43,40 @@ void test_access_loss() {
     assert(on_query<1>(formation) == 3);
     assert(on_query<0>(formation) == 4 && on_query<0>(formation) == 4);
 
-    // A nested query sees version 2 while the outer query returns in version 1.
-    logic[0x114] = 1;
+    // A nested query sees CDate 2 while the outer query returns in CDate 1.
+    logic[0x08] = 1;
     orig_query[0] = nested_query;
     assert(on_query<0>(formation) == 5);
     // Switching back to 2 before the next lookup cannot revive the nested result.
-    logic[0x114] = 2;
+    logic[0x08] = 2;
     assert(on_query<1>(formation) == 6);
-    logic[0x114] = 1;
+    logic[0x08] = 1;
     assert(on_query<0>(formation) == 7);
     orig_query[0] = query;
     assert(on_query<0>(formation) == 8 && on_query<0>(formation) == 8);
     v3::session_reset::g_session_gen.fetch_add(1);
     assert(on_query<0>(formation) == 9);
     orig_query[1] = [](const unsigned char*) -> int32_t {
-        logic[0x114] = 2;
+        logic[0x08] = 2;
         return ++calls;
     };
     assert(on_query<1>(formation) == 10);
-    logic[0x114] = 1;
+    logic[0x08] = 1;
     assert(on_query<0>(formation) == 11);
+
+    // Extended bindings (Modes 4, 5, 6) are isolated from one another and invalidate on logic+0x08.
+    static int32_t ext_calls = 0;
+    orig_query[4] = [](const unsigned char*) -> int32_t { return 400 + ++ext_calls; };
+    orig_query[5] = [](const unsigned char*) -> int32_t { return 500 + ++ext_calls; };
+    orig_query[6] = [](const unsigned char*) -> int32_t { return 600 + ++ext_calls; };
+    const int32_t m4 = on_query<4>(formation);
+    const int32_t m5 = on_query<5>(formation);
+    const int32_t m6 = on_query<6>(formation);
+    assert(m4 == 401 && m5 == 502 && m6 == 603);
+    assert(on_query<4>(formation) == 401 && on_query<5>(formation) == 502 && on_query<6>(formation) == 603);
+    logic[0x08] = 3;
+    assert(on_query<5>(formation) == 504 && on_query<6>(formation) == 605);
+    assert(on_query<4>(formation) == 406);
 }
 } // namespace
 

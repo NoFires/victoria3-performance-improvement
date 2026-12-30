@@ -396,6 +396,73 @@ void test_sync_checks() {
     missing.format_summary(buf, sizeof(buf), false, 4000, 1000, {});
     assert(std::strstr(buf, "first_hour=unknown last_hour=6 first_diff_tick=0 first_diff_hour=unknown first_diff_s=1.000"));
 }
+#else
+void test_release_diagnostics() {
+    // 1. 32-category oos_diff without truncation, (+N_more), and cnt_mismatch.
+    std::uint32_t local[40]{}, remote[40]{};
+    for (int i = 0; i < 40; ++i) {
+        local[i] = 0x100u + static_cast<std::uint32_t>(i);
+        remote[i] = 0x200u + static_cast<std::uint32_t>(i);
+    }
+    const char* names[] = {"RANDOM_COUNT"};
+    DiagState st{};
+    st.init(1000, 1000, v3::feature::player);
+    st.last_tick_hours.store(60277782);
+    st.last_session_gen.store(7);
+    char buf[8192]{};
+
+    assert(st.record_oos_check(0, 3324, local, 32, remote, 32, names, 1, 2000, 1000));
+    st.format_summary(buf, sizeof(buf), false, 2000, 1000, {});
+    assert(std::strstr(buf, "last_h=60277782 gen=7\n"));
+    assert(std::strstr(buf, "oos_diff: [0:RANDOM_COUNT 00000100!=00000200]"));
+    assert(std::strstr(buf, "[31:cat_31 0000011f!=0000021f]\n"));
+    assert(!std::strstr(buf, "_more)"));
+
+    assert(st.record_oos_check(0, 3325, local, 35, remote, 35, names, 1, 2100, 1000));
+    st.format_summary(buf, sizeof(buf), false, 2100, 1000, {});
+    assert(std::strstr(buf, " mis=35 "));
+    assert(std::strstr(buf, "[31:cat_31 0000011f!=0000021f] (+3_more)\n"));
+
+    assert(st.record_oos_check(0, 3326, local, 24, remote, 23, names, 1, 2200, 1000));
+    st.format_summary(buf, sizeof(buf), false, 2200, 1000, {});
+    assert(std::strstr(buf, "oos_diff: cnt_mismatch=24:23\n"));
+
+    // 2. Release lightweight [diag_sync] tracking.
+    DiagState sc{};
+    sc.init(1000, 1000, v3::feature::player);
+    sc.format_summary(buf, sizeof(buf), false, 1000, 1000, {});
+    assert(!std::strstr(buf, "[diag_sync]"));
+    sc.on_rel_sync_check(true, 10, 60257900, 1u, 3u);
+    sc.on_rel_sync_check(false, 3324, 60277782, 1u, 3u);
+    sc.on_rel_sync_check(false, 3325, 60277788, 1u, 3u);
+    sc.format_summary(buf, sizeof(buf), false, 2000, 1000, {});
+    assert(std::strstr(
+        buf,
+        "[diag_sync] checks=3 equal=1 first_tick=10 last_tick=3325 "
+        "first_diff_tick=3324 first_diff_h=60277782 oos_role=1 oos_gen=3\n"));
+
+    // Host-only OOS (hook_oos_dump never runs; checks == 0, record_oos_context populates first_diff_h).
+    DiagState host{};
+    host.init(1000, 1000, v3::feature::player);
+    host.on_oos_detected(false, 2500, 1000);
+    host.record_oos_context(60277782, 2u, 9u);
+    host.format_summary(buf, sizeof(buf), false, 2500, 1000, {});
+    assert(std::strstr(
+        buf,
+        "[diag_sync] checks=0 equal=0 first_tick=0 last_tick=0 "
+        "first_diff_tick=unknown first_diff_h=60277782 oos_role=2 oos_gen=9\n"));
+
+    // 3. Disconnect history retains all kDisconnectCap (8) entries.
+    for (int i = 0; i < 8; ++i) {
+        sc.on_disconnect(DisconKind::NakamaHandle, 10 + i, 0, 2000 + i * 1000, 1000);
+    }
+    sc.format_summary(buf, sizeof(buf), false, 12000, 1000, {});
+    for (int i = 0; i < 8; ++i) {
+        char needle[32]{};
+        std::snprintf(needle, sizeof(needle), "kind=nakama_hdiscon code=%d", 10 + i);
+        assert(std::strstr(buf, needle) != nullptr);
+    }
+}
 #endif
 
 void test_freeze_rate_limit_and_formatter_bounds() {
@@ -434,6 +501,7 @@ void test_freeze_rate_limit_and_formatter_bounds() {
     const std::size_t n = st.format_summary(buf, sizeof(buf), false, t1, kQpf, qev);
     assert(n > 100 && n < sizeof(buf));
     assert(std::strstr(buf, "[diag_runtime]") != nullptr);
+    assert(std::strstr(buf, "last_h=0 gen=0\n") != nullptr);
     assert(std::strstr(buf, "[diag_qev_inv]") != nullptr);
     assert(std::strstr(buf, "[diag_gui_pace]") != nullptr);
     assert(std::strstr(buf, "[diag_mp]") != nullptr);
@@ -877,6 +945,8 @@ int main() {
     test_week_tasks();
     test_transfer_scope();
     test_sync_checks();
+#else
+    test_release_diagnostics();
 #endif
     test_freeze_rate_limit_and_formatter_bounds();
     test_host_server_false_pause_fix();

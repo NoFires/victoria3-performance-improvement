@@ -407,12 +407,125 @@ inline void mark_tasks_ready() noexcept {
     detail::g_tasks_ready.store(true, std::memory_order_release);
 }
 
+inline std::string extract_taskthreads_arg() noexcept {
+    const wchar_t* cmd = GetCommandLineW();
+    if (!cmd) return "<unset>";
+    constexpr wchar_t kKey[] = L"taskthreads";
+    constexpr size_t kKeyLen = sizeof(kKey) / sizeof(wchar_t) - 1;
+    bool in_quotes = false;
+    bool at_token = true;
+    for (size_t i = 0; cmd[i] != L'\0'; ++i) {
+        const wchar_t c = cmd[i];
+        if (c == L'"') {
+            in_quotes = !in_quotes;
+            at_token = false;
+            continue;
+        }
+        if (!in_quotes && (c == L' ' || c == L'\t')) {
+            at_token = true;
+            continue;
+        }
+        if (!in_quotes && at_token && c == L'-') {
+            size_t p = i + 1;
+            if (cmd[p] == L'-') ++p;
+            bool match = true;
+            for (size_t j = 0; j < kKeyLen; ++j) {
+                wchar_t wc = cmd[p + j];
+                if (wc == L'\0') { match = false; break; }
+                if (wc >= L'A' && wc <= L'Z') wc = static_cast<wchar_t>(wc - L'A' + L'a');
+                if (wc != kKey[j]) { match = false; break; }
+            }
+            if (match) {
+                const wchar_t* v = cmd + p + kKeyLen;
+                if (*v == L'=' || *v == L' ' || *v == L'\t') {
+                    ++v;
+                    while (*v == L' ' || *v == L'\t') ++v;
+                    std::string digits;
+                    while (*v >= L'0' && *v <= L'9' && digits.size() < 8) {
+                        digits.push_back(static_cast<char>(*v++));
+                    }
+                    if (!digits.empty() &&
+                        (*v == L'\0' || *v == L' ' || *v == L'\t' || *v == L'"')) {
+                        return digits;
+                    }
+                }
+            }
+        }
+        at_token = false;
+    }
+    return "<unset>";
+}
+
+inline std::string collect_v3perf_env_overrides() noexcept {
+    static constexpr const wchar_t* kKeys[] = {
+        L"V3PERF_LOW_MEM", L"V3PERF_MP_NET_OPT", L"V3PERF_MP_PACE_MS",
+        L"V3PERF_INFRA_SERIAL", L"V3PERF_OOS_CHECKSUM_FAST", L"V3PERF_OOS_FLETCHER",
+        L"V3PERF_MULTICORE_BOOST", L"V3PERF_LOAD_CRASH_GUARD", L"V3PERF_BUILDING_EVAL_FAST",
+        L"V3PERF_SHADER_REFLECT_MINI", L"V3PERF_FONT_MAP_RO", L"V3PERF_TEX_SHARE",
+        L"V3PERF_NO_UPDATE", L"V3PERF_FORCE_TEX_STREAM",
+        L"V3PERF_TRADE_GRAIN", L"V3PERF_AI_LPT", L"V3PERF_POOL_REBALANCE",
+        L"V3PERF_FORMATION_ASTAR_FAST", L"V3PERF_NAVY_AI_PREP_FAST",
+        L"V3PERF_TEX_UPLOAD_BUDGET_MB",
+        L"V3PERF_PACE_MS", L"V3PERF_PACE_MAX_MS", L"V3PERF_GUI_TICKS",
+        L"V3PERF_AUTO_TASKTHREADS", L"V3PERF_DXGI_TRIM", L"V3PERF_TEX_STREAM_MB",
+    };
+    std::string out;
+    wchar_t wval[64]{};
+    for (const wchar_t* wk : kKeys) {
+        const DWORD n = GetEnvironmentVariableW(wk, wval, 64);
+        if (n == 0 || n >= 64) continue;
+        if (!out.empty()) out.push_back(' ');
+        // Strip leading "V3PERF_" to keep the summary compact.
+        const wchar_t* short_k = wk + 7;
+        for (size_t i = 0; short_k[i]; ++i) out.push_back(static_cast<char>(short_k[i]));
+        out.push_back('=');
+        const size_t limit = n < 24 ? n : 24;
+        for (size_t i = 0; i < limit; ++i) {
+            const wchar_t ch = wval[i];
+            const bool safe = (ch >= L'0' && ch <= L'9') || (ch >= L'A' && ch <= L'Z') ||
+                              (ch >= L'a' && ch <= L'z') || ch == L'_' || ch == L'.' ||
+                              ch == L',' || ch == L'+' || ch == L'-';
+            out.push_back(safe ? static_cast<char>(ch) : '?');
+        }
+    }
+    return out.empty() ? "none" : out;
+}
+
+inline int resolve_low_mem_mode_for_diag(uint64_t total_phys_bytes) noexcept {
+    wchar_t buf[16]{};
+    const DWORD n = GetEnvironmentVariableW(L"V3PERF_LOW_MEM", buf, 16);
+    if (n > 0 && n < 16) {
+        if (_wcsicmp(buf, L"1") == 0 || _wcsicmp(buf, L"on") == 0 ||
+            _wcsicmp(buf, L"true") == 0) {
+            return 1;
+        }
+        if (_wcsicmp(buf, L"0") == 0 || _wcsicmp(buf, L"off") == 0 ||
+            _wcsicmp(buf, L"false") == 0) {
+            return 0;
+        }
+    }
+    constexpr uint64_t kAutoThresholdBytes = 17ULL * 1024ULL * 1024ULL * 1024ULL;
+    return (total_phys_bytes > 0 && total_phys_bytes <= kAutoThresholdBytes) ? 1 : 0;
+}
+
 inline void log_session_active(void* image_base, unsigned ideal_cores,
                                bool mem_ready, const int mem_vals[3],
                                const std::wstring& exe_dir) {
     if (!detail::g_log_path[0]) return;
     SYSTEMTIME st{};
     GetSystemTime(&st);
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    const BOOL have_mem = GlobalMemoryStatusEx(&ms);
+    const uint64_t ram_total_mb = have_mem ? (ms.ullTotalPhys / (1024ULL * 1024ULL)) : 0ULL;
+    const uint64_t ram_avail_mb = have_mem ? (ms.ullAvailPhys / (1024ULL * 1024ULL)) : 0ULL;
+    const int low_mem_mode = resolve_low_mem_mode_for_diag(have_mem ? ms.ullTotalPhys : 0ULL);
+    SYSTEM_INFO si{};
+    GetNativeSystemInfo(&si);
+    const unsigned cpu_logical = si.dwNumberOfProcessors;
+    const std::string taskthreads = extract_taskthreads_arg();
+    const std::string env_overrides = collect_v3perf_env_overrides();
+
     char buf[2048]{};
     size_t pos = 0;
     pos = detail::append_fmt(
@@ -421,14 +534,19 @@ inline void log_session_active(void* image_base, unsigned ideal_cores,
         "timestamp_utc=%04u-%02u-%02uT%02u:%02u:%02uZ\n"
         "pid=%lu\nstage=runtime\nreason=session_active\n"
         "image_base=%p\nmode=%llu\nideal_cores=%u\n"
-        "mem_ready=%d\nmimalloc_opts=%d,%d,%d\n",
+        "mem_ready=%d\nmimalloc_opts=%d,%d,%d\n"
+        "ram_total_mb=%llu\nram_avail_mb=%llu\n"
+        "low_mem_mode=%d\ncpu_logical=%u\ncmd_taskthreads=%s\nenv_overrides=%s\n",
         kPatchVersion,
         static_cast<unsigned>(st.wYear), static_cast<unsigned>(st.wMonth),
         static_cast<unsigned>(st.wDay), static_cast<unsigned>(st.wHour),
         static_cast<unsigned>(st.wMinute), static_cast<unsigned>(st.wSecond),
         static_cast<unsigned long>(GetCurrentProcessId()),
         image_base, static_cast<unsigned long long>(detail::g_mode), ideal_cores,
-        mem_ready ? 1 : 0, mem_vals[0], mem_vals[1], mem_vals[2]);
+        mem_ready ? 1 : 0, mem_vals[0], mem_vals[1], mem_vals[2],
+        static_cast<unsigned long long>(ram_total_mb),
+        static_cast<unsigned long long>(ram_avail_mb),
+        low_mem_mode, cpu_logical, taskthreads.c_str(), env_overrides.c_str());
     if (detail::g_external_loader) {
         pos = detail::append_fmt(buf, sizeof(buf), pos, "bootstrap=plugin_entry\n");
     }

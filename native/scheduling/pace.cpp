@@ -8,14 +8,15 @@
 #include <cstring>
 #include <cwchar>
 #include "features.hpp"
+#include "join_transfer.hpp"
 #include "pace.hpp"
 #include "session_reset.hpp"
 #include "../diag/mp_gui_diag.hpp"
 #include "../memory/low_mem_gfx.hpp"
 
 #ifdef V3_PROFILE
+#include "../diag/frame_telemetry.hpp"
 #include "../profiling/wall_profile.hpp"
-#include "join_transfer.hpp"
 namespace v3::opt_probe {
 void on_yield_enter(uintptr_t ret_rva, unsigned char enabled, unsigned char limited) noexcept;
 void on_yield_after(uintptr_t ret_rva, unsigned char active) noexcept;
@@ -51,6 +52,8 @@ long long pace_max_ticks = 0;
 long long mp_pace_ticks = 0;
 long long last_gfx_ticks = 0;
 long long last_render_qpc = 0;
+long long unattended_since_qpc = 0;
+AdaptivePaceTracker adaptive_tracker{};
 uint64_t last_mp_render_cmd_epoch = 0;
 bool mp_force_render_next = false;
 WarmupTracker warmup_tracker{};
@@ -104,22 +107,22 @@ bool matches(const unsigned char* base, size_t rva, const char (&bytes)[N]) noex
 unsigned read_pace_ms() noexcept {
     wchar_t buf[32]{};
     const DWORD len = GetEnvironmentVariableW(L"V3PERF_PACE_MS", buf, sizeof(buf) / sizeof(*buf));
-    if (!len || len >= sizeof(buf) / sizeof(*buf)) return 50u;
-    if (std::wcsspn(buf, L"0123456789") != len) return 50u;
+    if (!len || len >= sizeof(buf) / sizeof(*buf)) return kDefaultPaceMs;
+    if (std::wcsspn(buf, L"0123456789") != len) return kDefaultPaceMs;
     wchar_t* end = nullptr;
     const unsigned long long val = std::wcstoull(buf, &end, 10);
-    if (!end || *end) return 50u;
+    if (!end || *end) return kDefaultPaceMs;
     return clamp_pace_ms(val);
 }
 
 unsigned read_pace_max_ms(unsigned base_ms) noexcept {
     wchar_t buf[32]{};
     const DWORD len = GetEnvironmentVariableW(L"V3PERF_PACE_MAX_MS", buf, sizeof(buf) / sizeof(*buf));
-    if (!len || len >= sizeof(buf) / sizeof(*buf)) return clamp_pace_max_ms(150ULL, base_ms);
-    if (std::wcsspn(buf, L"0123456789") != len) return clamp_pace_max_ms(150ULL, base_ms);
+    if (!len || len >= sizeof(buf) / sizeof(*buf)) return clamp_pace_max_ms(kDefaultPaceMaxMs, base_ms);
+    if (std::wcsspn(buf, L"0123456789") != len) return clamp_pace_max_ms(kDefaultPaceMaxMs, base_ms);
     wchar_t* end = nullptr;
     const unsigned long long val = std::wcstoull(buf, &end, 10);
-    if (!end || *end) return clamp_pace_max_ms(150ULL, base_ms);
+    if (!end || *end) return clamp_pace_max_ms(kDefaultPaceMaxMs, base_ms);
     return clamp_pace_max_ms(val, base_ms);
 }
 
@@ -214,6 +217,10 @@ void WINAPI on_command(void* cmd, unsigned id, int nested) {
     const auto session = session_reset::generation();
 #ifdef V3_PROFILE
     const long long wp_cmd_t0 = v3::wall_profile::on_command_enter();
+    v3::frame_telemetry::on_command(
+        id, nested,
+        wp_cmd_t0 > 0 ? wp_cmd_t0
+                      : (v3::frame_telemetry::enabled() ? v3::frame_telemetry::qpc_now() : 0LL));
 #endif
     const uint8_t mp_role = image ? __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) : 0u;
     bool has_serial_before = false;
@@ -277,13 +284,11 @@ void WINAPI on_command(void* cmd, unsigned id, int nested) {
 
 void WINAPI on_sleep(const int64_t* ms) {
     const auto session = session_reset::generation();
-#ifdef V3_PROFILE
-    if ((active_mode & feature::mp_join_fast) && __builtin_return_address(0) == image + 0x3677837 &&
-        ms && *ms == 5 && join_transfer::active()) {
+    if (__builtin_return_address(0) == image + 0x3677837 && ms && *ms == 5 &&
+        join_transfer::active()) {
         const int64_t short_sleep = 1;
         return orig_sleep(&short_sleep);
     }
-#endif
     if ((active_mode & feature::smart_pace) && __builtin_return_address(0) == image + 0x3677837 && ms &&
         __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0 &&
         (*ms == 1 || *ms == 5)) {
@@ -319,6 +324,8 @@ void disarm_frame() noexcept {
 void discard_frame() noexcept {
     disarm_frame();
     warmup_tracker.reset();
+    adaptive_tracker.reset();
+    unattended_since_qpc = 0;
     last_gfx_ticks = last_render_qpc = 0;
     last_mp_render_cmd_epoch = 0;
     mp_force_render_next = false;
@@ -372,11 +379,20 @@ void WINAPI on_graphics(unsigned char* p) {
     const bool active = single_player && in_game && running && speed == 4 &&
                         ld > 0 && now >= ld && (now - ld) < active_timeout;
     const bool adaptive_on = (active_mode & adaptive_pace_bit) != 0;
+    if (!active || recent_input || !adaptive_on) {
+        unattended_since_qpc = 0;
+    } else if (unattended_since_qpc == 0) {
+        unattended_since_qpc = now;
+    }
+    const long long unattended_ticks =
+        (unattended_since_qpc > 0 && now >= unattended_since_qpc)
+            ? (now - unattended_since_qpc)
+            : 0LL;
     const long long elapsed_since_dispatch = (ld > 0 && now >= ld) ? (now - ld) : 0LL;
     const long long eff_pace_ticks =
         active ? compute_effective_pace_ticks(pace_ticks, pace_max_ticks, hz, in_flight,
-                                              elapsed_since_dispatch, last_gfx_ticks,
-                                              recent_input, adaptive_on)
+                                              elapsed_since_dispatch, adaptive_tracker.ema_gfx_ticks,
+                                              unattended_ticks, recent_input, adaptive_on)
                : pace_ticks;
     const PaceState state{
         single_player, in_game, running, ld > 0, recent_input, in_flight, speed,
@@ -412,24 +428,29 @@ void WINAPI on_graphics(unsigned char* p) {
         pacing_armed.store(active, std::memory_order_release);
         invalidated = session_reset::generation() != session;
     }
+    bool wake_for_input = false;
     if (skip && !invalidated) {
         if (skip_mp) {
             const unsigned wait_ms = compute_mp_wait_ms(now, last_render_qpc, mp_pace_ticks, hz);
             if (wait_ms > 0 &&
                 MsgWaitForMultipleObjects(0, nullptr, FALSE, wait_ms, QS_ALLINPUT) == WAIT_OBJECT_0) {
                 mp_force_render_next = true;
+                wake_for_input = true;
             }
         } else {
             const unsigned skips = in_flight ? 0u : idle_skips.fetch_add(1, std::memory_order_relaxed);
             const unsigned wait_ms = compute_wait_ms(now, last_render_qpc, eff_pace_ticks, hz, in_flight, skips);
-            if (wait_ms > 0 && wake_main)
-                MsgWaitForMultipleObjects(1, &wake_main, FALSE, wait_ms, QS_ALLINPUT);
+            if (wait_ms > 0 && wake_main &&
+                MsgWaitForMultipleObjects(1, &wake_main, FALSE, wait_ms, QS_ALLINPUT) ==
+                    (WAIT_OBJECT_0 + 1)) {
+                wake_for_input = true;
+            }
         }
         invalidated = invalid();
     }
     if (invalidated) {
         discard_frame();
-    } else if (skip) {
+    } else if (skip && !wake_for_input) {
         frames_paced.fetch_add(1, std::memory_order_relaxed);
         v3::mp_gui_diag::on_graphics_sample(now, hz, in_game, sim_running, speed, mp_role,
                                             tick_date, recent_input, active, warmup_done, 0LL,
@@ -440,16 +461,26 @@ void WINAPI on_graphics(unsigned char* p) {
     const long long render_start = qpc_now();
 #ifdef V3_PROFILE
     const long long wp_t0 = v3::wall_profile::on_graphics_enter();
+    v3::frame_telemetry::on_graphics_enter(render_start);
 #endif
     orig_graphics(p);
 #ifdef V3_PROFILE
     v3::wall_profile::on_graphics_exit(wp_t0);
 #endif
     frames_rendered.fetch_add(1, std::memory_order_relaxed);
-    if (invalidated) return;
+    if (invalidated) {
+#ifdef V3_PROFILE
+        v3::frame_telemetry::on_graphics_exit(qpc_now(), hz);
+#endif
+        return;
+    }
     const long long done = qpc_now();
+#ifdef V3_PROFILE
+    v3::frame_telemetry::on_graphics_exit(done, hz);
+#endif
     if (changed()) return discard_frame();
     last_gfx_ticks = done >= render_start ? (done - render_start) : 0LL;
+    adaptive_tracker.record_gfx(last_gfx_ticks);
     last_render_qpc = done;
     last_render_qpc_atomic.store(done, std::memory_order_release);
     if (is_mp_role) {
@@ -608,7 +639,7 @@ bool prepare(unsigned char* base, uint64_t mode) {
                           reinterpret_cast<void**>(&orig_command)) != MH_OK) return false;
     }
     // One shared sleep detour. Join-only mode needs no graphics, poll or wake events.
-    if (mode & (feature::smart_pace | feature::mp_join_fast)) {
+    if (mode & (feature::smart_pace | feature::mp_join_fast | feature::mp_resync_guard)) {
         if (!matches(base, 0x6c2360, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x57\x48\x83\xec\x20\x48\x8b\xf9\x48\x8d\x4c\x24\x30\xe8") ||
             !matches(base, 0x3677832, "\xe8\x29\xab\x04\xfd\xb0\x01") ||
             MH_CreateHook(base + 0x6c2360, reinterpret_cast<void*>(on_sleep),

@@ -1,0 +1,263 @@
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include "formation_astar_fast.hpp"
+
+namespace {
+
+using namespace v3::formation_astar_fast;
+using v3::astar_fast::SearchScratch;
+using v3::astar_fast::Seg80;
+
+struct FakeMeta {
+    std::uint8_t pad0[4]{};
+    std::uint16_t flags = 0;
+    std::uint8_t pad1[10]{};
+    std::int64_t x = 0;
+    std::int64_t y = 0;
+};
+
+struct FakeEdgeMeta {
+    std::uint8_t pad0[4]{};
+    std::uint8_t type = 0;
+    std::uint8_t pad1[19]{};
+    std::int64_t dist = 0;
+};
+
+struct FakeEdge {
+    std::uint64_t pad0 = 0;
+    const FakeEdgeMeta* meta = nullptr;
+    const unsigned char* a = nullptr;
+    const unsigned char* b = nullptr;
+    std::int64_t cost = 0;
+    std::uint8_t pad1[12]{};
+    std::int32_t cross_region = 1;
+};
+static_assert(offsetof(FakeEdge, cross_region) == 0x34);
+
+struct FakeNode {
+    std::int32_t id = 0;
+    std::uint16_t pad0 = 0;
+    std::uint16_t prov = 0;
+    const FakeMeta* meta = nullptr;
+    std::int32_t region = 0;
+    std::uint32_t pad1 = 0;
+    const unsigned char* const* edges = nullptr;
+    std::uint32_t cap = 0;
+    std::int32_t edge_count = 0;
+};
+
+struct FakeQuery {
+    alignas(16) unsigned char hdr[0x40]{};
+    Seg80* arr = nullptr;
+    std::int32_t cap = 0;
+    std::int32_t len = 0;
+    std::uint64_t alloc_pad = 0;
+    std::int64_t f58 = 0;
+    std::int64_t f60 = 0;
+    std::vector<Seg80> storage;
+
+    void push(const Seg80* s) {
+        storage.push_back(*s);
+        arr = storage.data();
+        len = static_cast<std::int32_t>(storage.size());
+    }
+};
+static_assert(offsetof(FakeQuery, arr) == 0x40 && offsetof(FakeQuery, len) == 0x4c &&
+              offsetof(FakeQuery, f58) == 0x58 && offsetof(FakeQuery, f60) == 0x60);
+
+void test_env_and_summary() {
+    assert(parse_enabled_env(nullptr));
+    assert(parse_enabled_env("1"));
+    assert(!parse_enabled_env("0"));
+    assert(!parse_shadow_env(nullptr));
+    assert(parse_shadow_env("1"));
+
+    char buf[256]{};
+    assert(format_summary(buf, sizeof(buf), 1u, 1u, 9ULL, 2ULL, 9ULL, 0ULL, 0x0u) > 0);
+    assert(std::strcmp(
+        buf,
+        "[formation_astar_fast] enabled=1 shadow=1 fast_hits=9 fallbacks=2 "
+        "shadow_checked=9 shadow_mismatches=0 mismatch_mask=0x0\n") == 0);
+    assert(format_summary(buf, sizeof(buf), 1u, 1u, 7ULL, 1ULL, 7ULL, 1ULL, 0x2u) > 0);
+    assert(std::strcmp(
+        buf,
+        "[formation_astar_fast] enabled=1 shadow=1 fast_hits=7 fallbacks=1 "
+        "shadow_checked=7 shadow_mismatches=1 mismatch_mask=0x2\n") == 0);
+}
+
+void test_sea_path_and_filters_and_tiebreak() {
+    FakeMeta sea_m0{}, sea_m1{}, sea_m2{}, sea_m3{}, land_m{};
+    sea_m0.flags = 0; sea_m0.x = 1; sea_m0.y = 2;
+    sea_m1.flags = 0; sea_m1.x = 3; sea_m1.y = 4;
+    sea_m2.flags = 0; sea_m2.x = 5; sea_m2.y = 6;
+    sea_m3.flags = 0; sea_m3.x = 7; sea_m3.y = 8;
+    land_m.flags = 1;
+
+    FakeNode n0{0, 0, 10, &sea_m0, 1, 0, nullptr, 0, 0};
+    FakeNode n1{1, 0, 11, &sea_m1, 1, 0, nullptr, 0, 0};
+    FakeNode n2{2, 0, 12, &sea_m2, 1, 0, nullptr, 0, 0};
+    FakeNode n3{3, 0, 13, &sea_m3, 1, 0, nullptr, 0, 0};
+    FakeNode n_land{0, 0, 14, &land_m, 1, 0, nullptr, 0, 0};
+
+    FakeEdgeMeta sea_em{ {}, 1, {}, 100 };
+    FakeEdgeMeta port_em{ {}, 6, {}, 999 };
+    FakeEdge e01{0, &sea_em, reinterpret_cast<const unsigned char*>(&n0),
+                 reinterpret_cast<const unsigned char*>(&n1), 50, {}, 1};
+    FakeEdge e02{0, &sea_em, reinterpret_cast<const unsigned char*>(&n0),
+                 reinterpret_cast<const unsigned char*>(&n2), 50, {}, 1};
+    FakeEdge e_port{0, &port_em, reinterpret_cast<const unsigned char*>(&n0),
+                    reinterpret_cast<const unsigned char*>(&n3), 1, {}, 1};
+    FakeEdge e13{0, &sea_em, reinterpret_cast<const unsigned char*>(&n1),
+                 reinterpret_cast<const unsigned char*>(&n3), 20, {}, 1};
+    const unsigned char* adj0[3] = {
+        reinterpret_cast<const unsigned char*>(&e_port), // skipped (type 6)
+        reinterpret_cast<const unsigned char*>(&e02),
+        reinterpret_cast<const unsigned char*>(&e01),
+    };
+    const unsigned char* adj1[1] = {reinterpret_cast<const unsigned char*>(&e13)};
+    n0.edges = adj0; n0.edge_count = 3;
+    n1.edges = adj1; n1.edge_count = 1;
+
+    alignas(16) unsigned char self[0x40]{};
+    SearchScratch scratch;
+    const unsigned char* goal = nullptr;
+
+    // Sea/land mismatch and node_count==0 early exits must preserve self+0x28.
+    store_u<std::int32_t>(self + 0x28u, 99);
+    SearchStatus st = run_dijkstra(
+        self, reinterpret_cast<const unsigned char*>(&n_land), nullptr, 0, 4, true, 1000, scratch,
+        [](const unsigned char*) { return true; },
+        [](const unsigned char*, const unsigned char*, std::uint8_t) { return true; },
+        [](unsigned char*, const Seg80*) {},
+        [](Seg80*, Seg80*) {},
+        goal);
+    assert(st == SearchStatus::ok && goal == nullptr);
+    assert(load_u<std::int32_t>(self + 0x28u) == 99);
+
+    st = run_dijkstra(
+        self, reinterpret_cast<const unsigned char*>(&n0), nullptr, 0, 0, true, 1000, scratch,
+        [](const unsigned char*) { return true; },
+        [](const unsigned char*, const unsigned char*, std::uint8_t) { return true; },
+        [](unsigned char*, const Seg80*) {},
+        [](Seg80*, Seg80*) {},
+        goal);
+    assert(st == SearchStatus::ok && goal == nullptr);
+    assert(load_u<std::int32_t>(self + 0x28u) == 99);
+
+    // Regression (0xcbea57): consecutive calls on same self reset self+0x28 before popping.
+    // Tie-break: n1 (id=1, cost=50) pops before n2 (id=2, cost=50).
+    st = run_dijkstra(
+        self, reinterpret_cast<const unsigned char*>(&n0), nullptr, 0, 4, true, 1000, scratch,
+        [&](const unsigned char* cur) { return cur == reinterpret_cast<const unsigned char*>(&n1) ||
+                                               cur == reinterpret_cast<const unsigned char*>(&n2); },
+        [](const unsigned char*, const unsigned char*, std::uint8_t) { return true; },
+        [](unsigned char*, const Seg80*) {},
+        [](Seg80*, Seg80*) {},
+        goal);
+    assert(st == SearchStatus::ok && goal == reinterpret_cast<const unsigned char*>(&n1));
+    assert(load_u<std::int32_t>(self + 0x28u) == 2); // n0, n1 (reset from 99!)
+
+    // Second consecutive call on same self must reset visited from 2 -> 2 (not 4).
+    st = run_dijkstra(
+        self, reinterpret_cast<const unsigned char*>(&n0), nullptr, 0, 4, true, 1000, scratch,
+        [&](const unsigned char* cur) { return cur == reinterpret_cast<const unsigned char*>(&n1); },
+        [](const unsigned char*, const unsigned char*, std::uint8_t) { return true; },
+        [](unsigned char*, const Seg80*) {},
+        [](Seg80*, Seg80*) {},
+        goal);
+    assert(st == SearchStatus::ok && goal == reinterpret_cast<const unsigned char*>(&n1));
+    assert(load_u<std::int32_t>(self + 0x28u) == 2);
+
+    // Path reconstruction with out_query (n0 -> n1 -> n3, port skipped).
+    FakeQuery q{};
+    store_u<std::int32_t>(self + 0x28u, 0);
+    st = run_dijkstra(
+        self, reinterpret_cast<const unsigned char*>(&n0), reinterpret_cast<unsigned char*>(&q),
+        0, 4, true, 1000, scratch,
+        [&](const unsigned char* cur) { return cur == reinterpret_cast<const unsigned char*>(&n3); },
+        [](const unsigned char*, const unsigned char*, std::uint8_t) { return true; },
+        [&](unsigned char*, const Seg80* s) { q.push(s); },
+        [](Seg80* b, Seg80* e) { std::reverse(b, e); },
+        goal);
+    assert(st == SearchStatus::ok && goal == reinterpret_cast<const unsigned char*>(&n3));
+    assert(q.len == 2 && q.f58 == 70 && q.f60 == 200);
+    assert(q.storage[0].from_node == reinterpret_cast<const unsigned char*>(&n0));
+    assert(q.storage[0].to_node == reinterpret_cast<const unsigned char*>(&n1));
+    assert(q.storage[1].from_node == reinterpret_cast<const unsigned char*>(&n1));
+    assert(q.storage[1].to_node == reinterpret_cast<const unsigned char*>(&n3));
+    assert(q.hdr[0x10] == 1 && q.hdr[0x30] == 1);
+    assert(load_u<const unsigned char*>(q.hdr + 0x18) == reinterpret_cast<const unsigned char*>(&n0));
+    assert(load_u<const unsigned char*>(q.hdr + 0x38) == reinterpret_cast<const unsigned char*>(&n3));
+
+    // max_cost cutoff stops before incrementing visited for pruned goal.
+    store_u<std::int32_t>(self + 0x28u, 0);
+    st = run_dijkstra(
+        self, reinterpret_cast<const unsigned char*>(&n0), nullptr, 0, 4, true, 60, scratch,
+        [&](const unsigned char* cur) { return cur == reinterpret_cast<const unsigned char*>(&n3); },
+        [](const unsigned char*, const unsigned char*, std::uint8_t) { return true; },
+        [](unsigned char*, const Seg80*) {},
+        [](Seg80*, Seg80*) {},
+        goal);
+    assert(st == SearchStatus::ok && goal == nullptr);
+    assert(load_u<std::int32_t>(self + 0x28u) == 3); // n0, n1, n2 popped; n3 (g=70) pruned.
+}
+
+void test_same_region_only_land() {
+    FakeMeta lm{}; lm.flags = 1;
+    FakeNode n0{0, 0, 1, &lm, 10, 0, nullptr, 0, 0};
+    FakeNode n1{1, 0, 2, &lm, 20, 0, nullptr, 0, 0};
+    FakeEdgeMeta em{ {}, 3, {}, 10 };
+    FakeEdge e{0, &em, reinterpret_cast<const unsigned char*>(&n0),
+               reinterpret_cast<const unsigned char*>(&n1), 5, {}, 1};
+    const unsigned char* adj0[1] = {reinterpret_cast<const unsigned char*>(&e)};
+    n0.edges = adj0; n0.edge_count = 1;
+
+    alignas(16) unsigned char self[0x40]{};
+    SearchScratch scratch;
+    const unsigned char* goal = nullptr;
+
+    // same_region_only == 1 blocks edge to n1 (region 20 != 10).
+    SearchStatus st = run_dijkstra(
+        self, reinterpret_cast<const unsigned char*>(&n0), nullptr, 1, 2, false, 100, scratch,
+        [&](const unsigned char* cur) { return cur == reinterpret_cast<const unsigned char*>(&n1); },
+        [](const unsigned char*, const unsigned char*, std::uint8_t) { return true; },
+        [](unsigned char*, const Seg80*) {},
+        [](Seg80*, Seg80*) {},
+        goal);
+    assert(st == SearchStatus::ok && goal == nullptr);
+
+    // same_region_only == 0 allows crossing to n1.
+    st = run_dijkstra(
+        self, reinterpret_cast<const unsigned char*>(&n0), nullptr, 0, 2, false, 100, scratch,
+        [&](const unsigned char* cur) { return cur == reinterpret_cast<const unsigned char*>(&n1); },
+        [](const unsigned char*, const unsigned char*, std::uint8_t) { return true; },
+        [](unsigned char*, const Seg80*) {},
+        [](Seg80*, Seg80*) {},
+        goal);
+    assert(st == SearchStatus::ok && goal == reinterpret_cast<const unsigned char*>(&n1));
+
+    // cross_region == 0 edge from different-region cur is skipped (but from start_region allowed).
+    e.cross_region = 0;
+    st = run_dijkstra(
+        self, reinterpret_cast<const unsigned char*>(&n0), nullptr, 0, 2, false, 100, scratch,
+        [&](const unsigned char* cur) { return cur == reinterpret_cast<const unsigned char*>(&n1); },
+        [](const unsigned char*, const unsigned char*, std::uint8_t) { return true; },
+        [](unsigned char*, const Seg80*) {},
+        [](Seg80*, Seg80*) {},
+        goal);
+    assert(st == SearchStatus::ok && goal == reinterpret_cast<const unsigned char*>(&n1));
+}
+
+} // namespace
+
+int main() {
+    test_env_and_summary();
+    test_sea_path_and_filters_and_tiebreak();
+    test_same_region_only_land();
+    std::printf("formation_astar_fast_test PASS\n");
+    return 0;
+}

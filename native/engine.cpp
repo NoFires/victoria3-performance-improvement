@@ -14,6 +14,7 @@ extern "C" __declspec(dllimport) void WINAPI V3FlushDiagnostics(const wchar_t*, 
 #endif
 
 extern "C" __declspec(dllimport) unsigned WINAPI V3ScheduleSample();
+extern "C" __declspec(dllimport) BOOL WINAPI V3ApplyMemoryDefaults();
 extern "C" __declspec(dllimport) BOOL WINAPI V3MemorySnapshot(int*);
 extern "C" __declspec(dllimport) BOOL WINAPI V3CommitSnapshot(unsigned long long*);
 extern "C" __declspec(dllimport) BOOL WINAPI V3StartTasks(uint64_t, BOOL);
@@ -107,6 +108,8 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
             return;
         }
     }
+    v3::memory::prepare_environment();
+    V3ApplyMemoryDefaults();
     v3::diag::runtime::install(log_dir, mode, &V3TaskStats, &V3ExtraStats, &V3FormatDiagSummary);
     if (mode != v3::feature::memory_only && !V3StartTasks(mode, record)) {
         char buf[128]{};

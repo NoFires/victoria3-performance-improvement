@@ -11,13 +11,16 @@
 #include "../scheduling/features.hpp"
 #include "../scheduling/pace.hpp"
 #include "../scheduling/session_reset.hpp"
+#ifdef V3_PROFILE
+#include "../diag/frame_telemetry.hpp"
+#endif
 
 namespace v3::gui_cache {
 namespace {
 using QueryFn = int32_t (WINAPI*)(const unsigned char*);
 using SelVoidFn = void (WINAPI*)(void*);
 
-QueryFn orig_query[4]{};
+QueryFn orig_query[7]{};
 SelVoidFn orig_sel_clear = nullptr;
 SelVoidFn orig_sel_refresh = nullptr;
 unsigned char* image = nullptr;
@@ -51,6 +54,13 @@ struct SelectionChange {
 };
 
 void WINAPI on_sel_clear(void* self) {
+#ifdef V3_PROFILE
+    if (image && v3::frame_telemetry::enabled()) {
+        const uintptr_t ret_rva = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) -
+                                  reinterpret_cast<uintptr_t>(image);
+        v3::frame_telemetry::on_sel_clear_rva(ret_rva);
+    }
+#endif
     SelectionChange guard;
     orig_sel_clear(self);
 }
@@ -81,7 +91,7 @@ int32_t WINAPI on_query(const unsigned char* formation) {
     const auto session = tl_session;
     const uintptr_t fptr = reinterpret_cast<uintptr_t>(formation);
     const uint32_t fid = load<uint32_t>(formation + 0x10);
-    const uint32_t logic_ver = load<uint32_t>(logic + 0x114);
+    const uint32_t logic_ver = load<uint32_t>(logic + 0x08);
     const uint64_t ce = v3::pace::command_epoch();
     const uint64_t se = sel_epoch.load(std::memory_order_acquire);
 
@@ -98,7 +108,7 @@ int32_t WINAPI on_query(const unsigned char* formation) {
         tl_owner = {};
         return res;
     }
-    if (tl_cache.generation() == generation && load<uint32_t>(logic + 0x114) == logic_ver) {
+    if (tl_cache.generation() == generation && load<uint32_t>(logic + 0x08) == logic_ver) {
         tl_cache.store(fptr, fid, Mode, logic_ver, ce, se, res);
     } else {
         // A nested lookup can leave a different version live even if logic rolled back.
@@ -117,10 +127,26 @@ bool prepare(unsigned char* base, uint64_t mode) {
     image = base;
     constexpr const char kQueryPrologue[] =
         "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x56\x57\x41\x56\x48\x83\xec\x40\x48\x8b\xd9\x33\xff\xe8";
+    // 48B unique signatures distinguishing r9d and jump-table variants (cnt_in_text=1 on 1.15.3).
+    constexpr const char kInvasionSig48[] =
+        "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x56\x57\x41\x56\x48\x83"
+        "\xec\x40\x48\x8b\xd9\x33\xff\xe8\x14\x61\x95\x00\x48\x85\xc0\x8b"
+        "\xcf\x74\x04\x48\x8b\x48\x20\x41\xb9\x03\x00\x00\x00\x44\x8b\x43";
+    constexpr const char kObjectiveCountSig48[] =
+        "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x56\x57\x41\x56\x48\x83"
+        "\xec\x40\x48\x8b\xd9\x33\xff\xe8\x54\x59\x95\x00\x48\x85\xc0\x8b"
+        "\xcf\x74\x04\x48\x8b\x48\x20\x41\xb9\x05\x00\x00\x00\x44\x8b\x43";
+    constexpr const char kObjectiveAltSig48[] =
+        "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x56\x57\x41\x54\x41\x56"
+        "\x41\x57\x48\x83\xec\x50\x48\x8b\xd9\x33\xff\xe8\x60\x58\x95\x00"
+        "\x48\x85\xc0\x8b\xcf\x74\x04\x48\x8b\x48\x20\x41\xb9\x05\x00\x00";
     if (!matches(base, 0x1a86640, kQueryPrologue) ||
         !matches(base, 0x1a86720, kQueryPrologue) ||
         !matches(base, 0x1a86810, kQueryPrologue) ||
         !matches(base, 0x1a86aa0, kQueryPrologue) ||
+        !matches(base, 0x1a86b90, kInvasionSig48) ||
+        !matches(base, 0x1a87350, kObjectiveCountSig48) ||
+        !matches(base, 0x1a87440, kObjectiveAltSig48) ||
         !matches(base, 0x2314460, "\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x20\x48\x8b\x59\x08\x33\xc0\x48\x89\x01\x48\x8b\xf9\x48\x89") ||
         !matches(base, 0x231b270, "\x48\x89\x5c\x24\x18\x57\x48\x83\xec\x20\x48\x8b\xf9\x48\x83\xc1\x08\xe8\xba\xa5\x14\xff\x84\xc0") ||
         !matches(base, 0x1465846, "\x83\x3d\x7b\x00\x00\x04\x00") ||
@@ -135,6 +161,12 @@ bool prepare(unsigned char* base, uint64_t mode) {
                          reinterpret_cast<void**>(&orig_query[2])) == MH_OK &&
            MH_CreateHook(base + 0x1a86aa0, reinterpret_cast<void*>(on_query<3>),
                          reinterpret_cast<void**>(&orig_query[3])) == MH_OK &&
+           MH_CreateHook(base + 0x1a86b90, reinterpret_cast<void*>(on_query<4>),
+                         reinterpret_cast<void**>(&orig_query[4])) == MH_OK &&
+           MH_CreateHook(base + 0x1a87350, reinterpret_cast<void*>(on_query<5>),
+                         reinterpret_cast<void**>(&orig_query[5])) == MH_OK &&
+           MH_CreateHook(base + 0x1a87440, reinterpret_cast<void*>(on_query<6>),
+                         reinterpret_cast<void**>(&orig_query[6])) == MH_OK &&
            MH_CreateHook(base + 0x2314460, reinterpret_cast<void*>(on_sel_clear),
                          reinterpret_cast<void**>(&orig_sel_clear)) == MH_OK &&
            MH_CreateHook(base + 0x231b270, reinterpret_cast<void*>(on_sel_refresh),

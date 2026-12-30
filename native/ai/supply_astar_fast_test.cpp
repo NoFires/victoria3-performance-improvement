@@ -115,9 +115,11 @@ int main() {
     assert(ai_elapsed_us(20, 70, 10000000, 1, 2) < 0);
 #endif
 
-    // 1. Caller return-address gating.
+    // 1. Caller return-address gating (all 4 direct callers of 0x0cbe060).
     assert(is_cbe060_caller_ret(rva_ret_cbcefd));
     assert(is_cbe060_caller_ret(rva_ret_cbd01f));
+    assert(is_cbe060_caller_ret(rva_ret_cc145d));
+    assert(is_cbe060_caller_ret(rva_ret_1558183));
     assert(!is_cbe060_caller_ret(0x0cc1743u));
     assert(!is_cbe060_caller_ret(0u));
 

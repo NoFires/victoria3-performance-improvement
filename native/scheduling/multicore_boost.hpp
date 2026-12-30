@@ -63,6 +63,24 @@ inline bool env_enabled(const char* value) noexcept {
     return !(value != nullptr && value[0] == '0' && value[1] == '\0');
 }
 
+// pool_rebalance alters worker pool counts at startup (before mp_role is known)
+// and widened 12,6->14,4 triggered earlier tick=3288 OOS in V3DEFVER1. Keep OFF
+// by default; enable only on explicit V3PERF_POOL_REBALANCE=1, or explicit
+// V3PERF_TASK_N / V3PERF_TASK_BN without V3PERF_POOL_REBALANCE=0.
+inline bool pool_rebalance_enabled(const char* env_rebal,
+                                   bool has_task_n,
+                                   bool has_task_bn) noexcept {
+    if (env_rebal != nullptr && env_rebal[0] == '0' && env_rebal[1] == '\0') return false;
+    if (env_rebal != nullptr && env_rebal[0] == '1' && env_rebal[1] == '\0') return true;
+    return has_task_n || has_task_bn;
+}
+
+// Trade-grain refinement and AI outlier LPT reordering alter parallel execution order
+// (and ai_lpt depends on local machine EMA timings), so restrict strictly to single-player.
+inline bool is_sp_role(std::uint8_t role) noexcept {
+    return role == 0u;
+}
+
 inline int parse_bounded_int(const char* value, int lo, int hi) noexcept {
     if (!value || value[0] == '\0') return -1;
     std::uint64_t acc = 0;

@@ -25,10 +25,13 @@
 #include "../economy/building_eval_fast.hpp"
 #include "../economy/invest_priority_fast.hpp"
 #include "../economy/invest_eval_fast.hpp"
+#include "../ai/formation_astar_fast.hpp"
+#include "../ai/navy_ai_prep_fast.hpp"
 #include "multicore_boost.hpp"
 #include "../wait/policy.hpp"
 #ifdef V3_PROFILE
 #include "../diag/formation_trace.hpp"
+#include "../diag/frame_telemetry.hpp"
 #include "../diag/seed_trace.hpp"
 #include "../economy/employment_runtime.hpp"
 #include "../profiling/schedule_trace.hpp"
@@ -190,6 +193,9 @@ Alloc allocate_original;
 Free free_original;
 std::atomic<bool> pool_active{};
 std::atomic<unsigned> active_extensions{};
+#ifndef V3_PROFILE
+std::atomic<bool> rel_non_mem_mode{};
+#endif
 
 void* WINAPI allocate_task(void* owner, size_t size, unsigned alignment) {
     if (pool_active.load(std::memory_order_acquire))
@@ -466,12 +472,16 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         MH_Uninitialize();
         return FALSE;
     }
-    if ((mode & feature::mp_join_fast) && !v3::join_transfer::prepare(image, mask)) {
-        log_task_fail("prepare_mp_join_fast", mode);
+    const bool join_with_deflate = (mode & feature::mp_join_fast) != 0;
+#else
+    constexpr bool join_with_deflate = false;
+#endif
+    if (mode != feature::memory_only &&
+        !v3::join_transfer::prepare(image, mask, join_with_deflate)) {
+        log_task_fail("prepare_join_transfer", mode);
         MH_Uninitialize();
         return FALSE;
     }
-#endif
     if (!v3::low_mem_gfx::prepare(image, mode != feature::memory_only, mode & feature::smart_pace)) {
         log_task_fail("prepare_low_mem_gfx", mode);
         MH_Uninitialize();
@@ -484,6 +494,16 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     }
     if (!v3::building_eval_fast::prepare(image, mode != feature::memory_only)) {
         log_task_fail("prepare_building_eval_fast", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (!v3::formation_astar_fast::prepare(image, mode != feature::memory_only)) {
+        log_task_fail("prepare_formation_astar_fast", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (!v3::navy_ai_prep_fast::prepare(image, mode != feature::memory_only)) {
+        log_task_fail("prepare_navy_ai_prep_fast", mode);
         MH_Uninitialize();
         return FALSE;
     }
@@ -512,6 +532,9 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         v3::state_adjacency::prepare(image);
         v3::border_scratch::prepare(image);
     }
+#ifdef V3_PROFILE
+    v3::frame_telemetry::prepare(image, mode);
+#endif
     const MH_STATUS enable_st = MH_EnableHook(MH_ALL_HOOKS);
     if (enable_st != MH_OK) {
         const DWORD error = GetLastError();
@@ -526,6 +549,9 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     if (!v3::infra_sync_fix::install(image, true))
         log_task_fail("infra_sync_fix_skipped", mode);
     active_extensions.store(extensions, std::memory_order_release);
+#ifndef V3_PROFILE
+    rel_non_mem_mode.store(mode != feature::memory_only, std::memory_order_release);
+#endif
     v3::migration::activate_lookup();
     if (mode & feature::pool) pool_active.store(true, std::memory_order_release);
     return TRUE;
@@ -673,6 +699,91 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
     }
 #endif
     n += v3::mp_gui_diag::format_summary(buf + n, cap - n, reset_window != FALSE);
+#ifndef V3_PROFILE
+    if (buf && n < cap) {
+        const auto env_on = [](const char* name) noexcept -> unsigned {
+            char v[8]{};
+            const DWORD len = GetEnvironmentVariableA(name, v, sizeof(v));
+            return !(len == 1u && v[0] == '0');
+        };
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const auto sr = v3::shader_reflect_mini::stats();
+        const auto fr = v3::font_map_ro::stats();
+        const unsigned lm = v3::low_mem_gfx::active() ? 1u : 0u;
+        const unsigned non_mem = rel_non_mem_mode.load(std::memory_order_acquire) ? 1u : 0u;
+        const int added = std::snprintf(
+            buf + n, cap - n,
+            "[diag_mp_modules] infra_fix=%u oos_fast=%u/%u/%u "
+            "form_astar_cfg=%u navy_prep_cfg=%u bldg_eval_cfg=%u "
+            "load_guard=%u/%llu low_mem=%u shader_mini=%llu/%llu font_ro=%llu/%llu\n",
+            v3::infra_sync_fix::g_enabled.load(std::memory_order_relaxed) ? 1u : 0u,
+            v3::oos_checksum_fast::g_enabled.load(std::memory_order_relaxed) ? 1u : 0u,
+            v3::oos_checksum_fast::g_tok_hooked.load(std::memory_order_relaxed) ? 1u : 0u,
+            v3::oos_checksum_fast::g_fl_hooked.load(std::memory_order_relaxed) ? 1u : 0u,
+            (non_mem && env_on("V3PERF_FORMATION_ASTAR_FAST")) ? 1u : 0u,
+            (non_mem && env_on("V3PERF_NAVY_AI_PREP_FAST")) ? 1u : 0u,
+            (non_mem && env_on("V3PERF_BUILDING_EVAL_FAST")) ? 1u : 0u,
+            v3::load_crash_guard::hooked() ? 1u : 0u,
+            v3::load_crash_guard::guarded_count(),
+            lm,
+            static_cast<unsigned long long>(sr.replaced),
+            static_cast<unsigned long long>(sr.unexpected_slots),
+            static_cast<unsigned long long>(fr.mapped),
+            static_cast<unsigned long long>(fr.fallbacks));
+        if (added <= 0 || static_cast<std::size_t>(added) >= cap - n) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += static_cast<std::size_t>(added);
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::multicore_boost::format_summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::low_mem_gfx::format_summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::join_transfer::net_summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+#endif
 #ifdef V3_PROFILE
     if (buf && n < cap && v3::mp_unlock::has_activity()) {
         if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
@@ -709,6 +820,62 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
             buf[n] = '\0';
         }
         const std::size_t added = v3::infra_sync_fix::summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::join_transfer::net_summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::building_eval_fast::summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::formation_astar_fast::summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::navy_ai_prep_fast::summary(buf + n, cap - n);
         if (added == 0 && n != prev) {
             n = prev;
             buf[n] = '\0';
@@ -820,13 +987,16 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
             n += added;
         }
     }
-    if (buf && n < cap) {
+    if (buf && n < cap && v3::frame_telemetry::enabled()) {
         const std::size_t prev = n;
         if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
             buf[n++] = '\n';
             buf[n] = '\0';
         }
-        const std::size_t added = v3::building_eval_fast::summary(buf + n, cap - n);
+        unsigned long long mc[3]{};
+        v3::gui_cache::stats(mc);
+        const std::size_t added =
+            v3::frame_telemetry::format_summary(buf + n, cap - n, mc[0], mc[1], mc[2]);
         if (added == 0 && n != prev) {
             n = prev;
             buf[n] = '\0';

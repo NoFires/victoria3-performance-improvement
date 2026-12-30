@@ -52,8 +52,10 @@ constexpr std::size_t kLogicSerialCapOff = 0x110u;
 constexpr std::size_t kLogicSerialSizeOff = 0x114u;
 constexpr std::size_t kTaskKeyOff = 0x08u;
 
-constexpr std::size_t kRingCap = 4096u;
+constexpr std::size_t kRingCap = 16384u;
 static_assert((kRingCap & (kRingCap - 1u)) == 0u, "kRingCap must be a power of two");
+constexpr std::size_t kOutPathCap = 512u;
+constexpr std::size_t kWriteBufCap = 16384u;
 
 constexpr std::uint8_t kFlagSerialBefore = 1u << 0;
 constexpr std::uint8_t kFlagSerialAfter = 1u << 1;
@@ -109,6 +111,21 @@ inline bool parse_window_env(const char* value, Window& out) noexcept {
     return true;
 }
 
+inline bool is_valid_out_path(const wchar_t* path) noexcept {
+    if (!path || path[0] == L'\0') return false;
+    std::size_t len = 0u;
+    for (; path[len] != L'\0'; ++len) {
+        if (len + 1u >= kOutPathCap) return false;
+        const wchar_t ch = path[len];
+        if (ch < 0x20 || ch == L'<' || ch == L'>' || ch == L'"' ||
+            ch == L'|' || ch == L'?' || ch == L'*') {
+            return false;
+        }
+        if (ch == L':' && len != 1u) return false;
+    }
+    return len > 0u;
+}
+
 inline bool in_window(const Window& win, std::uint32_t hour) noexcept {
     return !win.active || (hour >= win.start && hour <= win.end);
 }
@@ -161,6 +178,7 @@ struct Ring {
     std::atomic<std::uint64_t> write_begin{0};
     std::atomic<std::uint64_t> write_seq{0};
     std::atomic<std::uint64_t> nonzero_deltas{0};
+    std::atomic<std::uint64_t> filtered_zero{0};
     std::atomic<std::uint64_t> reentrant_skipped{0};
     Entry slots[Cap]{};
 
@@ -213,6 +231,7 @@ struct Ring {
         write_begin.store(0u, std::memory_order_relaxed);
         write_seq.store(0u, std::memory_order_relaxed);
         nonzero_deltas.store(0u, std::memory_order_relaxed);
+        filtered_zero.store(0u, std::memory_order_relaxed);
         reentrant_skipped.store(0u, std::memory_order_relaxed);
         for (std::size_t i = 0; i < Cap; ++i) slots[i] = Entry{};
     }
@@ -243,20 +262,23 @@ inline std::size_t format_entry(char* buf, std::size_t cap, const Entry& e) noex
 
 template <std::size_t Cap>
 inline std::size_t format_summary(char* buf, std::size_t cap, const Ring<Cap>& ring,
-                                  bool is_on, const Window& win) noexcept {
+                                  bool is_on, const Window& win,
+                                  bool only_nz = false) noexcept {
     if (!buf || !cap) return 0u;
     const std::uint64_t total = ring.write_seq.load(std::memory_order_acquire);
     const std::uint64_t dropped = (total > Cap) ? (total - Cap) : 0u;
     const int n = std::snprintf(
         buf, cap,
-        "[diag_seed_trace] enabled=%u win=%u,%u written=%llu nonzero=%llu reentrant=%llu dropped=%llu\n",
+        "[diag_seed_trace] enabled=%u win=%u,%u written=%llu nonzero=%llu reentrant=%llu dropped=%llu only_nz=%u filtered=%llu\n",
         is_on ? 1u : 0u,
         win.active ? win.start : 0u,
         win.active ? win.end : 0u,
         static_cast<unsigned long long>(total),
         static_cast<unsigned long long>(ring.nonzero_deltas.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(ring.reentrant_skipped.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(dropped));
+        static_cast<unsigned long long>(dropped),
+        only_nz ? 1u : 0u,
+        static_cast<unsigned long long>(ring.filtered_zero.load(std::memory_order_relaxed)));
     if (n < 0 || static_cast<std::size_t>(n) >= cap) {
         buf[0] = '\0';
         return 0u;
@@ -264,8 +286,72 @@ inline std::size_t format_summary(char* buf, std::size_t cap, const Ring<Cap>& r
     return static_cast<std::size_t>(n);
 }
 
+inline bool write_all_bytes(HANDLE h, const char* data, std::size_t len) noexcept {
+    std::size_t off = 0u;
+    while (off < len) {
+        const std::size_t rem = len - off;
+        const DWORD chunk = rem > 0x40000000u ? 0x40000000u : static_cast<DWORD>(rem);
+        DWORD written = 0u;
+        if (!WriteFile(h, data + off, chunk, &written, nullptr) || written == 0u) return false;
+        off += written;
+    }
+    return true;
+}
+
+template <std::size_t Cap>
+inline std::size_t flush_ring_to_file(const wchar_t* path, const Ring<Cap>& ring,
+                                      bool is_on, const Window& win,
+                                      bool only_nz, std::size_t min_rows = 0u) noexcept {
+    if (!is_valid_out_path(path)) return 0u;
+    const std::uint64_t avail_seq = ring.write_seq.load(std::memory_order_acquire);
+    if (win.active && avail_seq == 0u) return 0u;
+    HANDLE heap = GetProcessHeap();
+    if (!heap) return 0u;
+    const std::size_t rows_bytes = Cap * sizeof(Entry);
+    void* mem = HeapAlloc(heap, 0u, rows_bytes + kWriteBufCap);
+    if (!mem) return 0u;
+    auto* rows = static_cast<Entry*>(mem);
+    auto* wbuf = static_cast<char*>(mem) + rows_bytes;
+
+    std::uint64_t total = 0u;
+    std::uint64_t dropped = 0u;
+    const std::size_t count = ring.snapshot_recent(rows, Cap, only_nz, total, dropped);
+    if ((win.active && count == 0u) || (min_rows > 0u && count < min_rows)) {
+        HeapFree(heap, 0u, mem);
+        return 0u;
+    }
+
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    std::size_t written_rows = 0u;
+    if (file != INVALID_HANDLE_VALUE) {
+        std::size_t pos = format_summary(wbuf, kWriteBufCap, ring, is_on, win, only_nz);
+        bool ok = (pos > 0u);
+        for (std::size_t i = 0u; ok && i < count; ++i) {
+            if (kWriteBufCap - pos < 256u) {
+                ok = write_all_bytes(file, wbuf, pos);
+                pos = 0u;
+                if (!ok) break;
+            }
+            const std::size_t n = format_entry(wbuf + pos, kWriteBufCap - pos, rows[i]);
+            if (n > 0u) {
+                pos += n;
+                ++written_rows;
+            }
+        }
+        if (ok && pos > 0u) {
+            ok = write_all_bytes(file, wbuf, pos);
+        }
+        if (!ok) written_rows = 0u;
+        CloseHandle(file);
+    }
+    HeapFree(heap, 0u, mem);
+    return written_rows;
+}
+
 struct ExecGuard {
     bool active = false;
+    bool only_nonzero = false;
     std::uint64_t gen = 0;
     std::uint32_t hour = 0;
     std::uint64_t task_rva = 0;
@@ -281,7 +367,8 @@ struct ExecGuard {
 
     ExecGuard(bool enabled_flag, const Window& win, const unsigned char* img,
               const unsigned char* logic_ptr, const unsigned char* task_ptr,
-              Ring<kRingCap>& r, std::atomic<DWORD>& owner) noexcept {
+              Ring<kRingCap>& r, std::atomic<DWORD>& owner,
+              bool filter_only_nonzero = false) noexcept {
         if (!enabled_flag || !img || !logic_ptr || !task_ptr) return;
         const DWORD saved_err = GetLastError();
         const auto cur_hour = load_pod<std::uint32_t>(logic_ptr + kLogicHourOff);
@@ -297,6 +384,7 @@ struct ExecGuard {
             return;
         }
         active = true;
+        only_nonzero = filter_only_nonzero;
         gen = session_reset::generation();
         hour = cur_hour;
         task_rva = extract_task_rva(task_ptr, reinterpret_cast<std::uintptr_t>(img));
@@ -316,6 +404,13 @@ struct ExecGuard {
         const DWORD saved_err = GetLastError();
         const std::uint32_t seed_after = __atomic_load_n(
             reinterpret_cast<const std::uint32_t*>(image + kRvaSeedCount), __ATOMIC_RELAXED);
+        const std::uint32_t delta = static_cast<std::uint32_t>(seed_after - seed_before); // wrap-safe
+        if (only_nonzero && delta == 0u) {
+            ring->filtered_zero.fetch_add(1u, std::memory_order_relaxed);
+            owner_tid->store(0u, std::memory_order_release);
+            SetLastError(saved_err);
+            return;
+        }
         const SerialSnap cmd_after = read_serial(logic);
         Entry e{};
         e.gen = gen;
@@ -323,7 +418,7 @@ struct ExecGuard {
         e.task_rva = task_rva;
         e.seed_before = seed_before;
         e.seed_after = seed_after;
-        e.delta_seed = static_cast<std::uint32_t>(seed_after - seed_before); // wrap-safe
+        e.delta_seed = delta;
         e.cmd_before = cmd_before.cmd_count;
         e.cmd_after = cmd_after.cmd_count;
         e.role = role;
@@ -337,9 +432,9 @@ struct ExecGuard {
     ExecGuard(const ExecGuard&) = delete;
     ExecGuard& operator=(const ExecGuard&) = delete;
     ExecGuard(ExecGuard&& o) noexcept
-        : active(o.active), gen(o.gen), hour(o.hour), task_rva(o.task_rva),
-          seed_before(o.seed_before), cmd_before(o.cmd_before), role(o.role),
-          logic(o.logic), image(o.image), ring(o.ring), owner_tid(o.owner_tid) {
+        : active(o.active), only_nonzero(o.only_nonzero), gen(o.gen), hour(o.hour),
+          task_rva(o.task_rva), seed_before(o.seed_before), cmd_before(o.cmd_before),
+          role(o.role), logic(o.logic), image(o.image), ring(o.ring), owner_tid(o.owner_tid) {
         o.active = false;
     }
     ExecGuard& operator=(ExecGuard&&) = delete;
@@ -348,7 +443,11 @@ struct ExecGuard {
 inline const unsigned char* g_image = nullptr;
 inline std::atomic<bool> g_enabled{false};
 inline std::atomic<DWORD> g_owner_tid{0};
+inline std::atomic_flag g_flush_lock = ATOMIC_FLAG_INIT;
+inline std::atomic<std::size_t> g_last_flushed_rows{0};
 inline Window g_window{};
+inline bool g_only_nonzero = false;
+inline wchar_t g_out_path[kOutPathCap]{};
 inline ExecTaskFn orig_exec_task = nullptr;
 inline Ring<kRingCap> g_ring{};
 
@@ -368,7 +467,7 @@ inline void WINAPI on_exec_task(unsigned char* logic, const unsigned char* task)
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
         reinterpret_cast<std::uintptr_t>(g_image));
     if (ret_rva == kRvaRetSite && g_enabled.load(std::memory_order_acquire)) {
-        ExecGuard guard(true, g_window, g_image, logic, task, g_ring, g_owner_tid);
+        ExecGuard guard(true, g_window, g_image, logic, task, g_ring, g_owner_tid, g_only_nonzero);
         orig_exec_task(logic, task);
         return;
     }
@@ -382,7 +481,7 @@ inline bool is_enabled() noexcept {
 // Composable helper for profiling/tasks.cpp or wall_profile.cpp when they already hook 0x1480100.
 inline ExecGuard make_guard(const unsigned char* logic, const unsigned char* task) noexcept {
     if (!g_enabled.load(std::memory_order_acquire)) return {};
-    return ExecGuard(true, g_window, g_image, logic, task, g_ring, g_owner_tid);
+    return ExecGuard(true, g_window, g_image, logic, task, g_ring, g_owner_tid, g_only_nonzero);
 }
 
 // Note: if live runs show task-local delta_seed == 0 because 0x5c70d8c is only updated via
@@ -398,17 +497,36 @@ inline bool prepare(unsigned char* base, bool hook_exec_task = true) noexcept {
     if (n >= sizeof(opt)) return true;
     if (n > 0u && !parse_window_env(opt, win)) return true;
 
+    bool only_nz = false;
+    n = GetEnvironmentVariableA("V3PERF_SEED_TRACE_ONLY_NONZERO", opt, sizeof(opt));
+    if (n > 0u && n < sizeof(opt)) {
+        only_nz = parse_enabled_env(opt);
+    }
+
+    wchar_t out_path[kOutPathCap]{};
+    const DWORD wn = GetEnvironmentVariableW(L"V3PERF_SEED_TRACE_OUT", out_path,
+                                             static_cast<DWORD>(kOutPathCap));
+    const bool has_out = (wn > 0u && wn < kOutPathCap && is_valid_out_path(out_path));
+
     if (!verify_signatures(base)) return true;
 
     g_image = base;
     g_window = win;
+    g_only_nonzero = only_nz;
+    g_out_path[0] = L'\0';
+    if (has_out) {
+        std::memcpy(g_out_path, out_path, (static_cast<std::size_t>(wn) + 1u) * sizeof(wchar_t));
+    }
     g_ring.reset();
+    g_last_flushed_rows.store(0u, std::memory_order_relaxed);
     g_owner_tid.store(0u, std::memory_order_relaxed);
     if (hook_exec_task) {
         if (MH_CreateHook(base + kRvaExecTask, reinterpret_cast<void*>(on_exec_task),
                           reinterpret_cast<void**>(&orig_exec_task)) != MH_OK) {
             orig_exec_task = nullptr;
             g_image = nullptr;
+            g_only_nonzero = false;
+            g_out_path[0] = L'\0';
             return true;
         }
     }
@@ -416,15 +534,37 @@ inline bool prepare(unsigned char* base, bool hook_exec_task = true) noexcept {
     return true;
 }
 
-inline std::size_t summary(char* buf, std::size_t cap) noexcept {
+inline void maybe_flush_out() noexcept {
+    if (g_out_path[0] == L'\0') return;
+    if (g_flush_lock.test_and_set(std::memory_order_acquire)) return;
+    const std::uint64_t written = g_ring.write_seq.load(std::memory_order_acquire);
+    const std::size_t prev = g_last_flushed_rows.load(std::memory_order_relaxed);
+    if (!((g_window.active || prev > 0u) && written == 0u)) {
+        const std::size_t flushed = flush_ring_to_file(
+            g_out_path, g_ring, g_enabled.load(std::memory_order_acquire),
+            g_window, g_only_nonzero, prev);
+        if (flushed > prev) g_last_flushed_rows.store(flushed, std::memory_order_relaxed);
+    }
+    g_flush_lock.clear(std::memory_order_release);
+}
+
+inline std::size_t summary_no_flush(char* buf, std::size_t cap) noexcept {
     if (!g_image && !g_enabled.load(std::memory_order_acquire)) return 0u;
-    return format_summary(buf, cap, g_ring, g_enabled.load(std::memory_order_acquire), g_window);
+    return format_summary(buf, cap, g_ring, g_enabled.load(std::memory_order_acquire),
+                          g_window, g_only_nonzero);
+}
+
+inline std::size_t summary(char* buf, std::size_t cap) noexcept {
+    const std::size_t pos = summary_no_flush(buf, cap);
+    if (pos > 0u) maybe_flush_out();
+    return pos;
 }
 
 inline std::size_t dump_recent(char* buf, std::size_t cap, std::size_t max_rows = 32,
                                bool only_nonzero = false) noexcept {
     if (!buf || !cap || (!g_image && !g_enabled.load(std::memory_order_acquire))) return 0u;
-    std::size_t pos = summary(buf, cap);
+    maybe_flush_out();
+    std::size_t pos = summary_no_flush(buf, cap);
     if (pos == 0u || max_rows == 0u) return pos;
     if (max_rows > 64u) max_rows = 64u;
 

@@ -200,7 +200,7 @@ int main() {
         assert(!is_v3perf_module_name("d3d11.dll"));
         assert(!is_v3perf_module_name(nullptr));
 
-        assert(std::strcmp(kPatchVersion, "v0.5.3") == 0);
+        assert(std::strcmp(kPatchVersion, "v0.5.4") == 0);
 
         // Auto -taskthreads command-line helper checks
         {
@@ -338,7 +338,7 @@ int main() {
         std::stringstream ss;
         ss << ifs.rdbuf();
         const std::string text = ss.str();
-        assert(text.find("(v0.5.3)") != std::string::npos);
+        assert(text.find("(v0.5.4)") != std::string::npos);
         assert(text.find("reason=session_active") != std::string::npos);
         assert(text.find("activate_via=token") != std::string::npos);
         assert(text.find("mimalloc_opts=0,10,100") != std::string::npos);

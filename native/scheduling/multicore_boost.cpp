@@ -89,7 +89,7 @@ void WINAPI hook_trade_batch(const TradeRangeDesc* d, const void* arg2,
                              const void* arg5) {
     const auto ret = reinterpret_cast<std::uintptr_t>(__builtin_return_address(0));
     if (ret != reinterpret_cast<std::uintptr_t>(g_image) + RetRva ||
-        !d || current_role() > 2u) {
+        !d || !is_sp_role(current_role())) {
         g_orig_trade[Index](d, arg2, arg3, arg4, arg5);
         return;
     }
@@ -117,7 +117,7 @@ void WINAPI hook_submit_outliers(unsigned char* job, std::int32_t job_tasks,
                                  void* a3, void* a4) {
     const auto ret = reinterpret_cast<std::uintptr_t>(__builtin_return_address(0));
     if (ret == reinterpret_cast<std::uintptr_t>(g_image) + kRetSubmitOutliers &&
-        job && job_tasks >= 1 && current_role() <= 2u &&
+        job && job_tasks >= 1 && is_sp_role(current_role()) &&
         g_split_tid.load(std::memory_order_acquire) == GetCurrentThreadId()) {
         const unsigned char* const task = g_split_task.load(std::memory_order_acquire);
         const auto* const cb = task
@@ -281,8 +281,9 @@ void prepare_ai_lpt(unsigned char* base, bool allow_split_hook) noexcept {
 }
 
 void prepare_pool_rebalance(unsigned char* base) noexcept {
+    char rebal_opt[16]{};
+    const bool has_rebal = read_env("V3PERF_POOL_REBALANCE", rebal_opt, sizeof(rebal_opt));
     char opt[16]{};
-    if (read_env("V3PERF_POOL_REBALANCE", opt, sizeof(opt)) && !env_enabled(opt)) return;
     if (read_env("V3PERF_TASK_N", opt, sizeof(opt))) {
         const int v = parse_bounded_int(opt, kMinPoolWorkers, static_cast<int>(kMaxPoolWorkers));
         if (v > 0) g_opt_task_n = v;
@@ -290,6 +291,10 @@ void prepare_pool_rebalance(unsigned char* base) noexcept {
     if (read_env("V3PERF_TASK_BN", opt, sizeof(opt))) {
         const int v = parse_bounded_int(opt, kMinPoolWorkers, static_cast<int>(kMaxPoolWorkers));
         if (v > 0) g_opt_task_bn = v;
+    }
+    if (!pool_rebalance_enabled(has_rebal ? rebal_opt : nullptr,
+                                g_opt_task_n > 0, g_opt_task_bn > 0)) {
+        return;
     }
     if (!matches(base, kRvaPoolCtor,
                  "\x40\x55\x53\x56\x57\x41\x56\x41\x57\x48\x8d\x6c\x24\xd1\x48\x81\xec\xa8\x00\x00\x00\x8b\xd9\x45") ||

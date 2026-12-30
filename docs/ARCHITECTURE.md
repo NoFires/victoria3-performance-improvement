@@ -2,7 +2,7 @@
 
 **简体中文** | [English](en/ARCHITECTURE.md)
 
-本文档面向外部贡献者与二次开发者，说明 **V3Performance（v0.5.3）** 的完整模块加载链、原有 27 个特性位和按角色启用的优化、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
+本文档面向外部贡献者与二次开发者，说明 **V3Performance（v0.5.4）** 的完整模块加载链、原有 27 个特性位和按角色启用的优化、`Play.exe` 自动更新与双语 Steam 一键启动、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
 
 > 目标版本：《维多利亚 3》Steam Windows x64 `1.15.3`（映像校验与底层 RVA 细节见 [ENGINE_RE_NOTES.md](ENGINE_RE_NOTES.md)，后续开发蓝图见 [ROADMAP_SPECS.md](ROADMAP_SPECS.md)）。
 >
@@ -12,18 +12,25 @@
 
 ## 1. 模块组成与启动加载链
 
-标准发布包在 `<Victoria 3>\binaries\` 下增加 6 个文件，保留游戏原文件。从 Steam 库直接启动时，游戏未继承激活标记且没有有效启动凭证，代理才会默认停留在转发层。
+标准发布包在 `<Victoria 3>\binaries\` 下增加 **9 个文件**，保留游戏原文件。从 Steam 库直接启动时，游戏未继承激活标记且没有有效启动凭证，代理才会默认停留在转发层。
 
 ```text
 <Victoria 3>\binaries\
 ├── version.dll                       # 系统版本 API 转发与激活条件检查
 └── V3Performance\
-    ├── Play.exe                      # 防呆启动器（零 V3Memory.dll 静态依赖）
+    ├── Play.exe                      # 防呆启动器、--steam-wrap 包装与退出后静默自动更新
     ├── V3Performance.dll             # 主控引擎（版本校验、VEH/UEF、1s 监控与日志落盘）
-    ├── V3TaskQueue.dll               # MinHook、原有 27 位、五项自动优化与 M1 诊断
+    ├── V3TaskQueue.dll               # MinHook、原有 27 位、Stage B/联机优化与 M1 诊断
     ├── V3Scheduler.dll               # Windows CPU-Set 软亲和提示（不改硬亲和）
-    └── V3Memory.dll                  # mimalloc 环境/选项只读回读与实验对象池
+    ├── V3Memory.dll                  # mimalloc 双层默认值修复、只读回读与实验对象池
+    ├── 设置Steam一键启动.cmd         # 中文 Steam 启动项一键配置/卸载入口（-Lang zh）
+    ├── Setup_Steam_Launch.cmd        # 英文 Steam 启动项一键配置/卸载入口（-Lang en）
+    └── setup_steam_launch.ps1        # 双语 KeyValues VDF 精确修改脚本（-Lang auto|zh|en）
 ```
+
+> **自动更新与联网隔离边界**：**游戏内全部 DLL 绝不联网**；仅 `Play.exe`（`native/updater.{hpp,cpp}`）在游戏进程成功拉起后于后台线程静默检查 `https://api.github.com/repos/NoFires/victoria3-performance-improvement/releases/latest`（动态加载 `winhttp.dll`/`bcrypt.dll`/`ws2_32.dll`，总探测预算 `<= 4 s`，离线零阻塞）。代理按「环境变量 → IE/系统代理 → 直连 → 本机 `127.0.0.1:{7890,7897,10808,10809}` `200 ms` TCP 探测」回退。强制 `WINHTTP_OPTION_REDIRECT_POLICY_NEVER`、严限官方 GitHub 域名/仓库路径、`1.15.3` 版本匹配、语义化版本严格大于 `kPatchVersion` 与 `BCrypt` SHA-256 核对 `SHA256SUMS.txt`；内建纯标量 RFC 1951 Inflate（防 zip-slip/32-bit 溢出/ZIP64 伪造），待游戏退出与句柄释放后仅白名单原子替换上述 **9 文件**（`Play.exe -> Play.exe.old` 下次启动清理，失败全量回滚，绝不触碰 `version_orig.dll`/`chain_dll.txt`/`update_config.txt`）。可通过 `--no-update`（须在 `--` 前）、`V3PERF_NO_UPDATE=1` 或 `V3Performance\update_config.txt` 写入 `auto_update=off` 关闭；`V3PERF_TEST_TRACE` 基准环境自动跳过。
+>
+> **`--steam-wrap -- <target> [args...]`**：`tools/setup_steam_launch.ps1` 将 Steam `529340` 的 `LaunchOptions` 包装为 `"<Play.exe>" --steam-wrap -- %command%`（已有 `%command%` 包装则前置；修改前备份一次 `localconfig.vdf.v3perf.bak`）。`Play.exe` 先清理 `Play.exe.old`、读 `V3PERF_NO_UPDATE`（先于 `clear_experiment_env()`），校验游戏/DLL、设 `V3PERF_ACTIVE=1` 并写 `.launch_armed`，原样透传 `--` 后全部参数启动目标程序（裸 `PATH` 包装传 `lpApplicationName=nullptr`），退出时应用待装更新（启动器关闭未开游戏约 `10 s` 宽限退出）。
 
 许可原文由 `native/licenses.rc` 直接读取仓库中的 `LICENSE` 和 `third_party/minhook/LICENSE.txt`，作为资源嵌入 `Play.exe`。在仓库根目录构建，确保 `windres.exe` 能定位两份原文。运行 `Play.exe --licenses` 可在游戏校验前查看。打包时检查两份原文是否完整，旧版七文件基准仍可在 `scripts/compare.py` 中读取。
 
@@ -120,7 +127,15 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 
 - **Wave 1** 在 `invest_priority_fast` 的并行预计算中，只有阈值能排除一种模式时才剪掉该分支。提交线程仍按原州序复查候选条件，并保留原有随机数抽取顺序。
 - **Wave 2** 的 `invest_eval_fast` 在 `0x0c87400` 合并商品估价循环，复用已校验的商品数量与索引。存在提示框、商品库锁定或输入无效时回退。诊断版设置 `V3PERF_INVEST_EVAL_SHADOW=1` 可对照原生计算，保留参考结果，发现差异后停用快路径。
-- **Wave 2 调度** 由 `multicore_boost` 在 `UpdateStateTrades` 的三批动态任务内细分领取粒度（约为原值的 1/4，最小 4），仅对 `UpdateAI` 白名单中的高耗时分片按历史开销降序派发（LPT，同值按原索引）。不跨 `CTickTask` 重排。启动时将低于普通优先级池（BN）超过 4 的可转移名额分给普通池（N），池已创建则跳过。`V3PERF_SPIN_PARK_US` 默认 `0`。
+- **Wave 2 调度** 由 `multicore_boost` 在 `UpdateStateTrades` 的三批动态任务内细分领取粒度（约为原值的 1/4，最小 4，**`v0.5.4` 起仅单机 `role==0` 启用**），仅对 `UpdateAI` 白名单中的高耗时分片按历史开销降序派发（LPT，同值按原索引，**`v0.5.4` 起仅单机 `role==0` 启用**）。不跨 `CTickTask` 重排。启动期线程池重配（`pool_rebalance`）因经 `0x147fa50` 分片改动提前诱发 `tick=3288` OOS，**`v0.5.4` 起改为默认关闭**（仅显式设置 `V3PERF_POOL_REBALANCE=1`，或显式设置 `V3PERF_TASK_N`/`V3PERF_TASK_BN` 且未设 `V3PERF_POOL_REBALANCE=0` 时启用）。`V3PERF_SPIN_PARK_US` 默认 `0`。
+- **Stage B 与公网联机传输（`v0.5.4`）**：
+  - `pace`：保留 50/150 ms 无人值守默认与 33 ms 交互目标，引入 `alpha=1/4` EWMA 平滑斜坡及单机 `MsgWaitForMultipleObjects(..., QS_ALLINPUT)` 零丢点击唤醒；`should_frame_pacer_yield` 维持 `256`。
+  - `tex_upload_pace`：低内存模式下挂钩 `0x3c89120`（`24 MiB / 6` 次每 `16 ms` 令牌桶，有界等待 `<= 25 ms`，停顿/暂停即刻中止；`V3_PROFILE` 下通过 `set_observer()` 与 `frame_telemetry` 避免双挂钩）。
+  - `diorama_opt` / `marker_diff`：`diorama_opt` 迟滞区移至隐藏侧 `[cutoff, 1.1*cutoff]` 并修复 `logic+0x08` (`CDate`) 读取；`marker_diff` 对 `< 8` 项（含空数组）安全短路。
+  - `formation_astar_fast` / `navy_ai_prep_fast`：陆海编制寻路与海军 AI 准备加速（无静态 TLS 膨胀，异常与边界守卫齐全）。
+  - `join_transfer`（原版 `NetTick` 已为 `ABOVE_NORMAL`，已移除冗余 `V3PERF_NET_BOOST`）：公网进房传输路径优化并在 Release 通过 `net_summary()` 输出 `[diag_net_opt]`。
+  - **两层 `mimalloc` 修复**：`version.cpp`（`DllMain` 与 `StartPerformance`）同步调用 `prepare_environment()`；`options.cpp` / `engine.cpp` 在 `0x5436bb0` 校验 `(idx, name_rva)` 后，当环境变量未设或等于默认值文本时写入 `(0, 10, 100)`，保留用户自定义覆写。
+  - **正式版联机 Debug 日志**：`runtime_diag.hpp` `log_session_active` 增加脱敏 `ram_total_mb`/`ram_avail_mb`/`low_mem_mode`/`cpu_logical`/`cmd_taskthreads`/`env_overrides`；Release `mp_gui_diag` 将 `oos_diff` 扩容至 `32` 项（含 `(+N_more)` 与 `cnt_mismatch`）、`discon` 扩容至 `8` 条、`[diag_runtime]` 追加 `last_h`/`gen`、新增轻量 `[diag_sync]`（房主亦保留 `first_diff_h`，OOS 路径使用 4000-spin 防丢锁）并在 `hook_xfer_start` 使用 RAII `XferStartScope`；`tasks.cpp` Release 摘要输出真实 `[diag_mp_modules]`（直接调用 `multicore_boost::format_summary()` + `rel_non_mem_mode` 门控）与 `[diag_net_opt]`。
 - **Wave 2 内存** 默认启用 `MIMALLOC_ABANDONED_PAGE_DECOMMIT=1`，常规与低内存模式统一默认页延迟 `10 ms`、整段归还延迟 `100 ms`（`(10, 100)`，保留用户已指定的分配器选项；`options.hpp` 的 `expected_segment_delay()` 精确解析 `[INT_MIN, INT_MAX]` 十进制覆写值）。此前低内存默认 `(10, 0)` 在释放约 `245 MiB` 后易落入 32 MiB 段边界触发持续软缺页震荡（实测 `4.14×`），现已弃用。释放整段的提交不会释放其保留地址。
 
 ### 16 GB 机器的内存峰值控制

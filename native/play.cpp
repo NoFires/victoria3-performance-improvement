@@ -2,6 +2,7 @@
 #include "diag_log.hpp"
 #include "play_env.hpp"
 #include "memory/options.hpp"
+#include "updater.hpp"
 #include <tlhelp32.h>
 #include <cstdio>
 #include <cstring>
@@ -361,12 +362,22 @@ bool prepare_child_env(const v3::play_launch::LaunchPaths& paths, v3::play_launc
     return true;
 }
 
+v3::updater::UpdateJob* start_updater_if_allowed(const v3::play_launch::LaunchPaths& paths,
+                                                  bool has_test_trace,
+                                                  bool disable_update) {
+    if (has_test_trace) return nullptr;
+    return v3::updater::start_background_check(
+        paths.bin_dir, paths.play_dir, disable_update,
+        v3::diag::kPatchVersion, v3::updater::kExpectedGameVersion);
+}
+
 int launch_direct_game(const v3::play_launch::LaunchPaths& paths,
                        std::wstring_view passthrough_args,
                        const STARTUPINFOW& start,
                        bool has_test_trace,
                        bool dowser_present,
                        uint64_t ver_size,
+                       bool disable_update,
                        const char* mode_label) {
     const bool steam_running = is_process_name_running(L"steam.exe");
     if (!has_test_trace) {
@@ -387,9 +398,75 @@ int launch_direct_game(const v3::play_launch::LaunchPaths& paths,
     if (!has_test_trace) {
         log_launch_result(paths, mode_label, false, 0, true, steam_running, "direct_launched");
     }
+    v3::updater::UpdateJob* update_job =
+        start_updater_if_allowed(paths, has_test_trace, disable_update);
     CloseHandle(child.hThread);
+    v3::updater::finish_and_apply(update_job, child.hProcess, false);
+    v3::updater::destroy_job(update_job);
     CloseHandle(child.hProcess);
     return 0;
+}
+
+int run_steam_wrap(const v3::play_launch::LaunchPaths& paths,
+                   const v3::updater::WrapArgs& wrap,
+                   const STARTUPINFOW& start,
+                   bool has_test_trace,
+                   bool dowser_present,
+                   uint64_t ver_size,
+                   bool disable_update) {
+    if (!prepare_child_env(paths, v3::play_launch::LaunchMode::Launcher)) return 1;
+
+    DWORD token_err = 0;
+    const bool token_written = write_armed_token(paths.armed_token, token_err);
+    if (!token_written && !has_test_trace) {
+        v3::diag::append_error_log(paths.play_dir.wstring(), "play_exe",
+                                   "write_armed_token_failed", token_err,
+                                   build_env_context(paths, v3::play_launch::LaunchMode::Launcher));
+    }
+
+    const bool steam_running = is_process_name_running(L"steam.exe");
+    if (!has_test_trace) {
+        log_launch_attempt(paths, "steam_wrap", dowser_present, token_written, ver_size, steam_running);
+    }
+
+    const std::filesystem::path target_path(wrap.target_exe);
+    const std::wstring target_dir = target_path.parent_path().wstring();
+    std::wstring cmd = v3::play_launch::build_process_cmdline(target_path, wrap.target_args);
+    PROCESS_INFORMATION child{};
+    // Pass nullptr for bare executables (e.g. chained PATH wrapper `OtherTool.exe %command%`).
+    if (!CreateProcessW(target_path.has_parent_path() ? target_path.c_str() : nullptr,
+                        cmd.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                        target_dir.empty() ? nullptr : target_dir.c_str(),
+                        const_cast<LPSTARTUPINFOW>(&start), &child)) {
+        const DWORD err = GetLastError();
+        std::string details = build_env_context(paths, v3::play_launch::LaunchMode::Launcher);
+        report_and_show(paths.play_dir.wstring(), "steam_wrap_create_failed", err, details,
+                        L"Steam 一键启动转发目标程序失败。",
+                        L"Failed to launch wrapped Steam target executable.");
+        return 1;
+    }
+
+    if (!has_test_trace) {
+        log_launch_result(paths, "steam_wrap", false, 0, true, steam_running, "wrap_launched");
+    }
+    v3::updater::UpdateJob* update_job =
+        start_updater_if_allowed(paths, has_test_trace, disable_update);
+
+    const bool target_is_game =
+        v3::play_launch::is_victoria3_basename(target_path.filename().wstring());
+    DWORD exit_code = 0;
+    WaitForSingleObject(child.hProcess, INFINITE);
+    GetExitCodeProcess(child.hProcess, &exit_code);
+    CloseHandle(child.hThread);
+    if (target_is_game) {
+        v3::updater::finish_and_apply(update_job, child.hProcess, false);
+        CloseHandle(child.hProcess);
+    } else {
+        CloseHandle(child.hProcess);
+        v3::updater::finish_and_apply(update_job, nullptr, true);
+    }
+    v3::updater::destroy_job(update_job);
+    return static_cast<int>(exit_code);
 }
 
 int offer_direct_fallback_prompt(const v3::play_launch::LaunchPaths& paths,
@@ -399,6 +476,7 @@ int offer_direct_fallback_prompt(const v3::play_launch::LaunchPaths& paths,
                                  bool dowser_present,
                                  bool token_written,
                                  uint64_t ver_size,
+                                 bool disable_update,
                                  const std::wstring& log_path,
                                  const std::wstring& cause_zh,
                                  const std::wstring& cause_en,
@@ -443,7 +521,7 @@ int offer_direct_fallback_prompt(const v3::play_launch::LaunchPaths& paths,
                                        "fallback_choice", 0, "fallback_choice=direct\n");
         }
         return launch_direct_game(paths, passthrough_args, start, has_test_trace,
-                                  dowser_present, ver_size, "direct_fallback");
+                                  dowser_present, ver_size, disable_update, "direct_fallback");
     }
     if (!has_test_trace) {
         v3::diag::append_error_log(paths.play_dir.wstring(), "play_exe",
@@ -496,8 +574,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int show) {
     if (!n || n >= 32768) return 1;
     const v3::play_launch::LaunchPaths paths =
         v3::play_launch::resolve_launch_paths(std::filesystem::path(path));
+    v3::updater::cleanup_old_launcher(paths.play_exe);
+
+    // Read V3PERF_NO_UPDATE before clear_experiment_env() strips non-allowlisted V3PERF_* vars.
+    wchar_t no_update_env[16]{};
+    const DWORD no_update_len = GetEnvironmentVariableW(L"V3PERF_NO_UPDATE", no_update_env, 16);
+    const bool env_no_update = (no_update_len > 0 && no_update_len < 16 &&
+                                v3::updater::env_disables_update(no_update_env));
+    const v3::updater::WrapArgs wrap = v3::updater::parse_wrap_args(arguments ? arguments : L"");
+    const bool disable_update = wrap.no_update || env_no_update;
     const v3::play_launch::ParsedArgs parsed =
-        v3::play_launch::parse_launch_args(arguments ? arguments : L"");
+        v3::play_launch::parse_launch_args(wrap.remaining_args);
 
     const bool has_test_trace = GetEnvironmentVariableW(L"V3PERF_TEST_TRACE", nullptr, 0) > 0;
 
@@ -505,6 +592,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int show) {
         report_and_show(paths.play_dir.wstring(), "clear_experiment_env_failed", err, {},
                         L"无法清除继承的实验环境变量。",
                         L"Could not clear inherited experiment settings.");
+        return 1;
+    }
+
+    if (wrap.has_wrap && !wrap.wrap_valid()) {
+        report_and_show(paths.play_dir.wstring(), "steam_wrap_missing_target", 0, {},
+                        L"Steam 启动参数 --steam-wrap 缺少 `-- <目标程序>`。",
+                        L"Steam launch argument --steam-wrap is missing `-- <target executable>`.");
         return 1;
     }
 
@@ -597,11 +691,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int show) {
 
     const bool dowser_present = file_exists(paths.dowser_exe.wstring());
 
+    // Steam one-click wrapper mode (--steam-wrap -- <target> [args...]).
+    if (wrap.wrap_valid()) {
+        return run_steam_wrap(paths, wrap, start, has_test_trace,
+                              dowser_present, ver_size, disable_update);
+    }
+
     // Reserved quick-launch mode (--direct / --quick): directly launch victoria3.exe
     // (SteamAppId/SteamGameId intentionally left unset to match double-clicking victoria3.exe).
     if (parsed.mode == v3::play_launch::LaunchMode::Direct) {
         return launch_direct_game(paths, parsed.passthrough_args, start,
-                                  has_test_trace, dowser_present, ver_size, "direct");
+                                  has_test_trace, dowser_present, ver_size,
+                                  disable_update, "direct");
     }
 
     // The fixed Steam URI cannot forward game arguments. Do not arm an unused launch.
@@ -611,7 +712,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int show) {
             paths, via_steam ? "steam" : "launcher", false, 0, false,
             is_process_name_running(L"steam.exe"), "offer_direct_fallback_with_args");
         return offer_direct_fallback_prompt(
-            paths, parsed.passthrough_args, start, has_test_trace, dowser_present, false, ver_size, log_path,
+            paths, parsed.passthrough_args, start, has_test_trace, dowser_present, false, ver_size,
+            disable_update, log_path,
             via_steam ? L"Steam 启动链接无法传递游戏参数。直接启动可保留这些参数。"
                       : L"未找到 launcher\\dowser.exe。直接启动可保留游戏参数。",
             via_steam ? L"The Steam launch link cannot forward game arguments. Direct launch keeps them."
@@ -643,7 +745,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int show) {
                           static_cast<unsigned long>(token_err));
             return offer_direct_fallback_prompt(
                 paths, parsed.passthrough_args, start, has_test_trace, dowser_present,
-                false, ver_size, log_path, detail_zh, detail_en, true);
+                false, ver_size, disable_update, log_path, detail_zh, detail_en, true);
         }
 
         if (!has_test_trace) {
@@ -668,7 +770,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int show) {
                           static_cast<unsigned long>(steam_err));
             return offer_direct_fallback_prompt(
                 paths, parsed.passthrough_args, start, has_test_trace, dowser_present,
-                token_written, ver_size, log_path, detail_zh, detail_en, true);
+                token_written, ver_size, disable_update, log_path, detail_zh, detail_en, true);
         }
 
         if (!has_test_trace) {
@@ -676,6 +778,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int show) {
                               is_process_name_running(L"steam.exe"),
                               "ok_steam_uri", 0, "steam_uri_ok=1\n");
         }
+        v3::updater::UpdateJob* update_job =
+            start_updater_if_allowed(paths, has_test_trace, disable_update);
+        v3::updater::finish_and_apply(update_job, nullptr, true);
+        v3::updater::destroy_job(update_job);
         return 0;
     }
 
@@ -723,6 +829,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int show) {
                                              launcher_alive, steam_now, action_str);
             }
             if (action == v3::play_launch::PostDowserAction::Ok) {
+                v3::updater::UpdateJob* update_job =
+                    start_updater_if_allowed(paths, has_test_trace, disable_update);
+                v3::updater::finish_and_apply(update_job, nullptr, true);
+                v3::updater::destroy_job(update_job);
                 return 0;
             }
             wchar_t detail_zh[192]{};
@@ -742,7 +852,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int show) {
             }
             return offer_direct_fallback_prompt(
                 paths, parsed.passthrough_args, start, has_test_trace, dowser_present,
-                token_written, ver_size, log_path, detail_zh, detail_en);
+                token_written, ver_size, disable_update, log_path, detail_zh, detail_en);
         }
 
         // ANY CreateProcessW(dowser.exe) failure: log & offer direct fallback (never dead-end!).
@@ -762,7 +872,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int show) {
                       static_cast<unsigned long>(create_err));
         return offer_direct_fallback_prompt(
             paths, parsed.passthrough_args, start, has_test_trace, dowser_present,
-            token_written, ver_size, log_path, detail_zh, detail_en);
+            token_written, ver_size, disable_update, log_path, detail_zh, detail_en);
     }
 
     // dowser.exe not present in --launcher mode: attempt steam:// fallback if token written, else offer direct.
@@ -774,6 +884,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int show) {
                                   is_process_name_running(L"steam.exe"),
                                   "ok_steam_uri", 0, "steam_uri_ok=1\n");
             }
+            v3::updater::UpdateJob* update_job =
+                start_updater_if_allowed(paths, has_test_trace, disable_update);
+            v3::updater::finish_and_apply(update_job, nullptr, true);
+            v3::updater::destroy_job(update_job);
             return 0;
         }
         const std::wstring log_path = log_launch_result(
@@ -791,7 +905,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int show) {
                       static_cast<unsigned long>(steam_err));
         return offer_direct_fallback_prompt(
             paths, parsed.passthrough_args, start, has_test_trace, dowser_present,
-            token_written, ver_size, log_path, detail_zh, detail_en);
+            token_written, ver_size, disable_update, log_path, detail_zh, detail_en);
     }
 
     const std::wstring log_path = log_launch_result(
@@ -799,7 +913,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int show) {
         "offer_direct_fallback_no_dowser_no_token", token_err);
     return offer_direct_fallback_prompt(
         paths, parsed.passthrough_args, start, has_test_trace, dowser_present,
-        token_written, ver_size, log_path,
+        token_written, ver_size, disable_update, log_path,
         L"（未找到 launcher\\dowser.exe 且无法写入 .launch_armed）",
         L"(launcher\\dowser.exe missing and could not write .launch_armed)");
 }

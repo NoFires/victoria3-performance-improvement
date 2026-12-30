@@ -20,6 +20,23 @@ static void test_env_parsing() {
     assert(mb::env_enabled("01"));
     assert(!mb::env_enabled("0"));
 
+    // Regression (V3DEFVER1 tick=3288): pool_rebalance is OFF by default.
+    assert(!mb::pool_rebalance_enabled(nullptr, false, false));
+    assert(!mb::pool_rebalance_enabled("", false, false));
+    assert(!mb::pool_rebalance_enabled("0", false, false));
+    assert(!mb::pool_rebalance_enabled("0", true, true));
+    assert(mb::pool_rebalance_enabled("1", false, false));
+    assert(mb::pool_rebalance_enabled(nullptr, true, false));
+    assert(mb::pool_rebalance_enabled(nullptr, false, true));
+    assert(mb::pool_rebalance_enabled("", true, true));
+
+    // Regression (V3BISECT1 tick=3288): trade_grain & ai_lpt must only run in SP (role == 0).
+    assert(mb::is_sp_role(0u));
+    assert(!mb::is_sp_role(1u));
+    assert(!mb::is_sp_role(2u));
+    assert(!mb::is_sp_role(3u));
+    assert(!mb::is_sp_role(255u));
+
     assert(mb::parse_bounded_int("4", 4, 64) == 4);
     assert(mb::parse_bounded_int("64", 4, 64) == 64);
     assert(mb::parse_bounded_int("3", 4, 64) == -1);

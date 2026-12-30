@@ -73,6 +73,29 @@ constexpr bool is_height_dormant(bool cam_valid, float cam_h, float cutoff, bool
     return strict_gt ? (cam_h > cutoff) : (cam_h >= cutoff);
 }
 
+// 10% zoom hysteresis on the hidden side [cutoff, 1.1 * cutoff]:
+// enter dormant only above 1.1 * cutoff, wake immediately upon crossing back into
+// visible range (cutoff) so visible entities never freeze and hovering does not thrash.
+struct HysteresisState {
+    bool dormant = false;
+
+    constexpr void reset() noexcept { dormant = false; }
+
+    constexpr bool update(bool cam_valid, float cam_h, float cutoff, bool strict_gt) noexcept {
+        if (!cam_valid || !(cutoff > 0.0f) || !(cam_h == cam_h)) {
+            dormant = false;
+            return false;
+        }
+        if (!dormant) {
+            const float sleep_cut = cutoff * 1.1f;
+            dormant = strict_gt ? (cam_h > sleep_cut) : (cam_h >= sleep_cut);
+        } else {
+            dormant = strict_gt ? (cam_h > cutoff) : (cam_h >= cutoff);
+        }
+        return dormant;
+    }
+};
+
 bool prepare(unsigned char* base, uint64_t mode);
 void stats(unsigned long long* out);
 

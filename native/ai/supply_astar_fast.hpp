@@ -20,6 +20,10 @@ constexpr std::uintptr_t rva_site_cbcef0 = 0x0cbcef0;
 constexpr std::uintptr_t rva_ret_cbcefd = 0x0cbcefd;
 constexpr std::uintptr_t rva_site_cbd012 = 0x0cbd012;
 constexpr std::uintptr_t rva_ret_cbd01f = 0x0cbd01f;
+constexpr std::uintptr_t rva_site_cc144f = 0x0cc144f;
+constexpr std::uintptr_t rva_ret_cc145d = 0x0cc145d;
+constexpr std::uintptr_t rva_site_1558175 = 0x1558175;
+constexpr std::uintptr_t rva_ret_1558183 = 0x1558183;
 
 constexpr std::uintptr_t rva_cc14c0 = 0x0cc14c0;
 constexpr std::uintptr_t rva_165c4c0 = 0x165c4c0;
@@ -65,7 +69,8 @@ inline void store_u(void* p, const T& v) noexcept {
 }
 
 inline bool is_cbe060_caller_ret(std::uintptr_t ret_rva) noexcept {
-    return ret_rva == rva_ret_cbcefd || ret_rva == rva_ret_cbd01f;
+    return ret_rva == rva_ret_cbcefd || ret_rva == rva_ret_cbd01f ||
+           ret_rva == rva_ret_cc145d || ret_rva == rva_ret_1558183;
 }
 
 #ifdef V3_PROFILE

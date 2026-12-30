@@ -210,6 +210,7 @@ DWORD WINAPI StartPerformance(LPVOID param) {
     v3::memory::prepare_environment();
   } else {
     SetEnvironmentVariableW(L"V3PERF_ACTIVATE_VIA", L"env");
+    v3::memory::prepare_environment();
     // Also consume any leftover one-shot token when launched via inherited V3PERF_ACTIVE=1
     // (e.g., Play.exe --launcher -> fresh dowser.exe -> victoria3.exe), so later vanilla runs stay clean.
     DeleteFileW(token_path_ptr);
@@ -620,6 +621,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
       HasEntryStack(exe_path, dir_len, L"\\V3Performance\\chain_dll.txt", false);
   if (mode == 0 && !has_chain_candidate) return TRUE;
   if (has_chain_candidate && !v3::chain::pin(self)) return TRUE;
+  if (mode == kActivateByEnv) v3::memory::prepare_environment();
   if (mode != 0) {
     EnsureTasksReadyEventCreated();
     InstallCmdLineIatHook(self, mode);
@@ -645,6 +647,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
 
     const std::uintptr_t mode = ActivationModeFromEnvOrToken(exe_path, dir_len);
     if (mode == 0) return TRUE;
+    if (mode == kActivateByEnv) v3::memory::prepare_environment();
 
     HANDLE thread = CreateThread(nullptr, 0, &StartPerformance,
                                  reinterpret_cast<LPVOID>(mode), 0, nullptr);

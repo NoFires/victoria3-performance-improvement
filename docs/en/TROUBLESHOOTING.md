@@ -2,7 +2,7 @@
 
 [简体中文](../TROUBLESHOOTING.md) | **English** · [Home](../../README.en.md)
 
-For Victoria 3 1.15.3 on Steam (Windows x64). In `v0.4.3`, opening `Play.exe` without arguments requests launch through Steam. Use `--launcher` or `--dowser` to open the Paradox launcher directly.
+For Victoria 3 1.15.3 on Steam (Windows x64). The standard package contains **nine files** (adding bilingual Steam launch-option scripts `Setup_Steam_Launch.cmd`, `设置Steam一键启动.cmd`, and `setup_steam_launch.ps1`). `Play.exe` checks for updates silently in the background after launching the game and swaps files after exit. Opening `Play.exe` without arguments requests launch through Steam; use `--launcher` or `--dowser` to open the Paradox launcher directly.
 
 ## Check whether the patch is active
 
@@ -27,7 +27,28 @@ When using [built-in chain forwarding](../../README.en.md#chain-forwarding), fin
   ```
 
 - Compare `Hash` with the line for **that ZIP filename** in the checksum file, ignoring case. If they differ, stop and download the archive again. Each DLL has its own checksum in the same file.
-- The standard archive contains six files. Check that `victoria3.exe`, `version.dll` and the `V3Performance\` folder sit directly inside `binaries\`. Do not overwrite another plugin's `version.dll`. See the [installation instructions](../../README.en.md) for the folder layout.
+- The standard archive contains **nine files**. Check that `victoria3.exe`, `version.dll` and the `V3Performance\` folder (containing `Play.exe`, the four core DLLs, `Setup_Steam_Launch.cmd`, `设置Steam一键启动.cmd`, and `setup_steam_launch.ps1`) sit directly inside `binaries\`. Do not overwrite another plugin's `version.dll`. See the [installation instructions](../../README.en.md) for the folder layout.
+
+## Auto-updater, Steam one-click setup and screen tearing
+
+- **Silent auto-updater (default ON).** Only `Play.exe` checks GitHub in the background; game DLLs never access the network. Logs go to `V3Performance\updater.log` (no proxy credentials or personal paths). Any swap failure rolls back cleanly without affecting gameplay.
+  - **How to disable:** add `--no-update` (or `-no-update`) **before `--`** in Steam Launch Options, set `V3PERF_NO_UPDATE=1`, or add `auto_update=off` to `V3Performance\update_config.txt`.
+  - **Multiplayer note:** updates apply after game exit. **Keep the host and all clients on the same version for multiplayer.**
+- **Bilingual Steam launch-option script.** Exit Steam completely first, then double-click `V3Performance\Setup_Steam_Launch.cmd` (English) or `设置Steam一键启动.cmd` (Chinese) to install or uninstall. It saves a one-time `localconfig.vdf.v3perf.bak` backup and preserves existing arguments. Exit code `2` means Steam is still running.
+- **Screen tearing:** enable **VSync** in Victoria 3 graphics settings (or G-Sync / FreeSync / VSync in your GPU driver panel) if you see horizontal tearing.
+
+## Reading Release multiplayer debug logs (`v3perf_error.log`)
+
+Starting in `v0.5.4`, standard Release builds record the following redacted fields without requiring a profiling build:
+
+- **Session header:** `ram_total_mb`, `ram_avail_mb`, `low_mem_mode`, `cpu_logical`, `cmd_taskthreads`, and explicit `env_overrides`.
+- **`[diag_runtime]` tail:** `last_h` (last game hour) and `gen` (session generation).
+- **`[diag_sync]`:** `checks`, `equal`, `first_tick`, `last_tick`, `first_diff_tick`, `first_diff_h` (preserved on host `oos_detected`), `oos_role`, `oos_gen`.
+- **`oos_diff:`:** up to **32** divergent categories `[idx:cat local!=remote]` (`(+N_more)` if truncated, `cnt_mismatch=L:R` on length mismatch).
+- **`[diag_mp_modules]` & `[diag_net_opt]`:** real hook/mode status (`infra_fix`, `oos_fast`, `multicore_boost` `pool_hook`/`trade_hook`/`lpt_hook`, `form_astar_cfg`/`navy_prep_cfg`/`bldg_eval_cfg`, `low_mem`, `shader_mini`, `font_ro`, and `net_opt`/`cfg`/`polls`/`xfer_standalone`).
+- **`discon`:** up to **8** recent disconnect/reconnect events (anonymous `peer` hash).
+
+When filing a multiplayer report, attach `V3Performance\v3perf_error.log` from **both host and client**, the `Documents\Paradox Interactive\Victoria 3\oos\` folder on desync, and `V3Performance\updater.log` for auto-updater issues. Also note `V3PERF_POOL_REBALANCE=1` is opt-in only (default OFF in `v0.5.4` to avoid `tick=3288` desyncs).
 
 ## Startup and loading errors
 

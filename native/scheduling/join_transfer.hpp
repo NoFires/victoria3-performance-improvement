@@ -3,6 +3,8 @@
 #include <cstdint>
 
 namespace v3::join_transfer {
+inline constexpr double kDefaultPollInterval = 0.016;
+
 inline void track_create(unsigned& depth, bool target, bool post) noexcept {
     // Nested transfers from other managers must not inherit the outer authorization.
     if (!depth && !target) return;
@@ -27,10 +29,15 @@ constexpr bool tune(Config& cfg, int iface, unsigned role) noexcept {
 }
 
 constexpr bool due(double elapsed) noexcept {
-    return elapsed >= 0.008 && elapsed <= 1.0 / 12;
+    return elapsed >= kDefaultPollInterval && elapsed <= 1.0 / 12;
+}
+
+inline bool parse_enabled_default_on(const char* value) noexcept {
+    return !(value != nullptr && value[0] == '0' && value[1] == '\0');
 }
 
 bool active() noexcept;
-bool prepare(unsigned char* base, std::uint32_t mask);
+bool prepare(unsigned char* base, std::uint32_t mask, bool with_deflate_hooks = false);
 std::size_t summary(char* out, std::size_t cap) noexcept;
+std::size_t net_summary(char* out, std::size_t cap) noexcept;
 } // namespace v3::join_transfer

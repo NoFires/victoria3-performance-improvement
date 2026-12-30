@@ -153,65 +153,108 @@ int main() {
         assert(!should_pace(mod_post));
     }
 
-    // Adaptive unattended speed-5 pacing (Contract P2)
+    // Adaptive smooth speed-5 pacing (unattended 50/150 ms, interactive grace full FPS / 33 ms ref,
+    // clamp_pace_max_ms >= 16, EWMA + ~1 s ramp)
     {
         constexpr long long ms = hz / 1000LL;
+        constexpr long long pace33 = 33 * ms;
+        constexpr long long pace66 = 66 * ms;
         constexpr long long pace150 = 150 * ms;
         constexpr long long pace250 = 250 * ms;
 
-        // clamp_pace_max_ms: [50, 250] and >= base_ms
-        assert(clamp_pace_max_ms(0, 50u) == 50u);
-        assert(clamp_pace_max_ms(30, 50u) == 50u);
-        assert(clamp_pace_max_ms(50, 50u) == 50u);
+        assert(kDefaultPaceMs == 50u && kDefaultPaceMaxMs == 150u && kInteractivePaceMs == 33u);
+
+        // clamp_pace_max_ms: [16, 250] and >= base_ms
+        assert(clamp_pace_max_ms(0, 16u) == 16u);
+        assert(clamp_pace_max_ms(10, 16u) == 16u);
+        assert(clamp_pace_max_ms(16, 16u) == 16u);
+        assert(clamp_pace_max_ms(33, 16u) == 33u);
+        assert(clamp_pace_max_ms(66, 33u) == 66u);
         assert(clamp_pace_max_ms(150, 50u) == 150u);
         assert(clamp_pace_max_ms(250, 50u) == 250u);
         assert(clamp_pace_max_ms(400, 50u) == 250u);
+        assert(clamp_pace_max_ms(30, 50u) == 50u);
         assert(clamp_pace_max_ms(60, 80u) == 80u);
         assert(clamp_pace_max_ms(100, 100u) == 100u);
 
+        // EWMA dampens a single 70 ms spike (alpha = 1/4)
+        AdaptivePaceTracker tr{};
+        tr.record_gfx(0);
+        assert(tr.ema_gfx_ticks == 0);
+        tr.record_gfx(7 * ms);
+        assert(tr.ema_gfx_ticks == 7 * ms);
+        tr.record_gfx(70 * ms);
+        assert(tr.ema_gfx_ticks == (21 * ms + 70 * ms) / 4LL);  // 22.75 ms, not 70 ms
+        tr.reset();
+        assert(tr.ema_gfx_ticks == 0);
+
         // adaptive_enabled=false preserves base_pace_ticks identically
-        assert(compute_effective_pace_ticks(pace50, pace150, hz, true, 500 * ms, 40 * ms, false, false) == pace50);
+        assert(compute_effective_pace_ticks(pace33, pace66, hz, true, 1200 * ms, 40 * ms, 3000 * ms, false, false) == pace33);
 
-        // Below both thresholds (<250ms dispatch AND <15ms gfx) stays at base_pace_ticks
-        assert(compute_effective_pace_ticks(pace50, pace150, hz, true, 0, 0, false, true) == pace50);
-        assert(compute_effective_pace_ticks(pace50, pace150, hz, true, 250 * ms - 1, 15 * ms - 1, false, true) == pace50);
-        assert(compute_effective_pace_ticks(pace50, pace150, hz, true, -10 * ms, -1, false, true) == pace50);
+        // Below stall threshold and before 1 s unattended ramp stays at base_pace_ticks
+        assert(compute_effective_pace_ticks(pace33, pace66, hz, true, 0, 0, 0, false, true) == pace33);
+        assert(compute_effective_pace_ticks(pace33, pace66, hz, true, 250 * ms, 15 * ms, 1000 * ms, false, true) == pace33);
+        assert(compute_effective_pace_ticks(pace33, pace66, hz, true, 100 * ms, 70 * ms, 999 * ms, false, true) == pace33);
+        assert(compute_effective_pace_ticks(pace33, pace66, hz, true, -10 * ms, -1, -1, false, true) == pace33);
 
-        // Activates on elapsed_since_dispatch >= 250ms alone
-        assert(compute_effective_pace_ticks(pace50, pace150, hz, true, 250 * ms, 0, false, true) == pace150);
-        assert(compute_effective_pace_ticks(pace50, pace250, hz, true, 1000 * ms, 5 * ms, false, true) == pace250);
+        // Heavy sustained gfx load ramps smoothly over [1 s, 2 s] unattended
+        const long long mid_gfx =
+            compute_effective_pace_ticks(pace33, pace66, hz, true, 0, 35 * ms, 1500 * ms, false, true);
+        assert(mid_gfx == pace33 + (pace66 - pace33) / 2LL);
+        assert(compute_effective_pace_ticks(pace33, pace66, hz, true, 0, 35 * ms, 2000 * ms, false, true) == pace66);
+        // Single 70 ms spike (EMA 22.75 ms) even after 2 s only lifts gently, never jumps 3x
+        const long long spike_eff =
+            compute_effective_pace_ticks(pace33, pace66, hz, true, 0, (21 * ms + 70 * ms) / 4LL, 2000 * ms, false, true);
+        assert(spike_eff > pace33 && spike_eff < pace66);
 
-        // Activates on last_gfx_ticks >= 15ms alone
-        assert(compute_effective_pace_ticks(pace50, pace150, hz, true, 0, 15 * ms, false, true) == pace150);
-        assert(compute_effective_pace_ticks(pace50, pace150, hz, true, 10 * ms, 37 * ms, false, true) == pace150);
+        // Long in-flight stall ramps smoothly over [250 ms, 1000 ms]
+        const long long mid_stall =
+            compute_effective_pace_ticks(pace33, pace66, hz, true, 625 * ms, 0, 0, false, true);
+        assert(mid_stall == pace33 + (pace66 - pace33) / 2LL);
+        assert(compute_effective_pace_ticks(pace33, pace66, hz, true, 1000 * ms, 0, 0, false, true) == pace66);
+        assert(compute_effective_pace_ticks(pace50, pace250, hz, true, 1000 * ms, 5 * ms, 0, false, true) == pace250);
 
         // Instant dropback on recent foreground input or tick completion (idle)
-        assert(compute_effective_pace_ticks(pace50, pace150, hz, true, 500 * ms, 40 * ms, true, true) == pace50);
-        assert(compute_effective_pace_ticks(pace50, pace150, hz, false, 500 * ms, 40 * ms, false, true) == pace50);
+        assert(compute_effective_pace_ticks(pace33, pace66, hz, true, 1200 * ms, 40 * ms, 3000 * ms, true, true) == pace33);
+        assert(compute_effective_pace_ticks(pace33, pace66, hz, false, 1200 * ms, 40 * ms, 3000 * ms, false, true) == pace33);
 
         // Degenerate / disabled base or max <= base guards
-        assert(compute_effective_pace_ticks(0, pace150, hz, true, 500 * ms, 40 * ms, false, true) == 0);
-        assert(compute_effective_pace_ticks(pace50, pace50, hz, true, 500 * ms, 40 * ms, false, true) == pace50);
-        assert(compute_effective_pace_ticks(pace50, pace50 / 2, hz, true, 500 * ms, 40 * ms, false, true) == pace50);
-        assert(compute_effective_pace_ticks(pace50, pace150, 0, true, 500 * ms, 40 * ms, false, true) == pace50);
+        assert(compute_effective_pace_ticks(0, pace150, hz, true, 1000 * ms, 40 * ms, 2000 * ms, false, true) == 0);
+        assert(compute_effective_pace_ticks(pace50, pace50, hz, true, 1000 * ms, 40 * ms, 2000 * ms, false, true) == pace50);
+        assert(compute_effective_pace_ticks(pace50, pace50 / 2, hz, true, 1000 * ms, 40 * ms, 2000 * ms, false, true) == pace50);
+        assert(compute_effective_pace_ticks(pace50, pace150, 0, true, 1000 * ms, 40 * ms, 2000 * ms, false, true) == pace50);
 
-        // End-to-end integration with should_pace & should_gate_lock at 150ms
-        const long long eff = compute_effective_pace_ticks(pace50, pace150, hz, true, 300 * ms, 35 * ms, false, true);
-        assert(eff == pace150);
+        // End-to-end unattended 50/150 dual-state vs interactive grace (full FPS / should_pace == false).
+        {
+            constexpr long long p50 = kDefaultPaceMs * ms;
+            constexpr long long p150 = kDefaultPaceMaxMs * ms;
+            assert(compute_effective_pace_ticks(p50, p150, hz, true, 100 * ms, 35 * ms, 0, false, true) == p50);
+            assert(compute_effective_pace_ticks(p50, p150, hz, true, 100 * ms, 35 * ms, 1500 * ms, false, true) == 100 * ms);
+            assert(compute_effective_pace_ticks(p50, p150, hz, true, 100 * ms, 35 * ms, 2000 * ms, false, true) == p150);
+            assert(compute_effective_pace_ticks(p50, p150, hz, true, 100 * ms, 35 * ms, 2000 * ms, true, true) == p50);
+            PaceState interactive{true, true, true, true, true, true, 4, hz * 31, hz * 30, hz * 31 - 10 * ms, p50, hz};
+            assert(!should_pace(interactive));
+            PaceState unattended = interactive;
+            unattended.recent_user_input = false;
+            unattended.pace_ticks = p150;
+            assert(should_pace(unattended));
+        }
+
+        // End-to-end integration with should_pace & should_gate_lock at 66 ms max
+        const long long eff = compute_effective_pace_ticks(pace33, pace66, hz, true, 1000 * ms, 35 * ms, 2000 * ms, false, true);
+        assert(eff == pace66);
         const long long t_disp = hz * 30;
-        const long long t_ren = t_disp + 300 * ms;
+        const long long t_ren = t_disp + 1000 * ms;
         PaceState st{true, true, true, true, false, true, 4,
-                     t_ren + 120 * ms, t_disp, t_ren, eff, hz};
+                     t_ren + 50 * ms, t_disp, t_ren, eff, hz};
         assert(should_pace(st));
-        assert(should_gate_lock(true, false, true, false, t_ren + 146 * ms - 1, t_ren, eff, hz));
-        assert(!should_gate_lock(true, false, true, false, t_ren + 146 * ms, t_ren, eff, hz));
-        st.now_qpc = t_ren + 150 * ms;
+        assert(should_gate_lock(true, false, true, false, t_ren + 62 * ms - 1, t_ren, eff, hz));
+        assert(!should_gate_lock(true, false, true, false, t_ren + 62 * ms, t_ren, eff, hz));
+        st.now_qpc = t_ren + 66 * ms;
         assert(!should_pace(st));
-        // Input recovery drops pacing immediately even mid-150ms interval
         st.now_qpc = t_ren + 20 * ms;
         st.recent_user_input = true;
         assert(!should_pace(st));
-        // Speed change or pause drops pacing immediately
         st.recent_user_input = false;
         st.speed = 3;
         assert(!should_pace(st));

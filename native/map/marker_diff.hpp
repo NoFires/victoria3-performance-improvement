@@ -21,10 +21,11 @@ bool unchanged(const void* before, const void* fresh) noexcept {
     List a{}, b{};
     std::memcpy(&a, before, sizeof(a));
     std::memcpy(&b, fresh, sizeof(b));
-    if (!a.data || !b.data || a.count < 8 || a.count != b.count ||
-        a.capacity < a.count || b.capacity < b.count) {
+    if (a.count < 0 || a.count != b.count || a.capacity < a.count || b.capacity < b.count) {
         return false;
     }
+    if (a.count == 0) return true;
+    if (!a.data || !b.data) return false;
     const auto bytes = static_cast<std::uintptr_t>(a.count) * Width;
     const auto x = reinterpret_cast<std::uintptr_t>(a.data);
     const auto y = reinterpret_cast<std::uintptr_t>(b.data);

@@ -540,6 +540,8 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
     const std::uint32_t open_mark = tl_search.generation;
     const std::uint32_t closed_mark = open_mark + 1u;
     const auto initial_visited = load_u<std::int32_t>(self + 0x28);
+    // Matches 0xcbe060 -> 0xcbea40 -> 0xcbea57: reset visited count after early exits.
+    store_u<std::int32_t>(self + 0x28, 0);
 
     // 4. Single-graph A* search (exact 0x0cbe4a0 semantics).
     bool found = false;
@@ -746,6 +748,10 @@ bool prepare(unsigned char* base, bool enabled) {
                  "\xdf\x48\x8d\x55\xc7\x49\x8b\xcd\xe8\x63\x11\x00\x00\x84\xc0\x0f") ||
         !matches(base, rva_site_cbd012,
                  "\xd7\x48\x8d\x55\xc7\x49\x8b\xcd\xe8\x41\x10\x00\x00\x84\xc0\x75") ||
+        !matches(base, rva_site_cc144f,
+                 "\x48\x8d\x54\x24\x30\x48\x8d\x4d\xd0\xe8\x03\xcc\xff\xff\x0f\xb6") ||
+        !matches(base, rva_site_1558175,
+                 "\x48\x8d\x54\x24\x20\x48\x8d\x4d\xb0\xe8\xdd\x5e\x76\xff\x0f\xb6") ||
         !matches(base, rva_cc14c0,
                  "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x48\x89\x7c\x24\x18\x4c"
                  "\x89\x6c\x24\x20\x55\x41\x56\x41\x57\x48\x8d\x6c\x24\xc0\x48\x81") ||

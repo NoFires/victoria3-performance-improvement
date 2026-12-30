@@ -18,11 +18,19 @@ void check_width() {
             a[i] = static_cast<T>(i * 3 + 1);
             b[i] = a[i];
         }
-        List la{a.empty() ? reinterpret_cast<const void*>(0x1000) : a.data(), n, n};
-        List lb{b.empty() ? reinterpret_cast<const void*>(0x2000) : b.data(), n, n};
-        const bool expect_hit = (n >= 8);
-        assert(v3::marker_diff::unchanged<W>(&la, &lb) == expect_hit);
-        if (n >= 8) {
+        List la{a.empty() ? nullptr : a.data(), n, n};
+        List lb{b.empty() ? nullptr : b.data(), n, n};
+        assert(v3::marker_diff::unchanged<W>(&la, &lb));
+        if (n == 0) {
+            List lb_nonnull{reinterpret_cast<const void*>(0x2000), 0, 0};
+            assert(v3::marker_diff::unchanged<W>(&la, &lb_nonnull));
+            assert(v3::marker_diff::unchanged<W>(&lb_nonnull, &la));
+            assert(!v3::marker_diff::unchanged<W>(&la, &la));
+            List neg{nullptr, 0, -1};
+            assert(!v3::marker_diff::unchanged<W>(&neg, &lb));
+            List bad_cap{nullptr, -1, 0};
+            assert(!v3::marker_diff::unchanged<W>(&bad_cap, &lb));
+        } else {
             // Same list struct
             assert(!v3::marker_diff::unchanged<W>(&la, &la));
             // Overlapping backing store
@@ -42,10 +50,10 @@ void check_width() {
             // Different count
             List short_b{b.data(), n, n - 1};
             assert(!v3::marker_diff::unchanged<W>(&la, &short_b));
-            // Reversed order
+            // Reversed order (differs when n >= 2)
             std::vector<T> rev(b.rbegin(), b.rend());
             List lrev{rev.data(), n, n};
-            assert(!v3::marker_diff::unchanged<W>(&la, &lrev));
+            assert(v3::marker_diff::unchanged<W>(&la, &lrev) == (n == 1));
             // Last element difference
             b.back() ^= 1;
             assert(!v3::marker_diff::unchanged<W>(&la, &lb));

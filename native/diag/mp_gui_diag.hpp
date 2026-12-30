@@ -23,7 +23,7 @@ constexpr std::size_t kFreezeRingCap = 32;
 #ifdef V3_PROFILE
 constexpr std::size_t kOosMismatchCap = 96; // Keep the category list within the 16 KiB shared report.
 #else
-constexpr std::size_t kOosMismatchCap = 16;
+constexpr std::size_t kOosMismatchCap = 32;
 #endif
 constexpr std::size_t kDisconnectCap = 8;
 constexpr std::size_t kClickDropCap = 16;
@@ -562,6 +562,7 @@ struct DiagState {
 
     // Latest scalar state (wait-free reads for hooks & formatter)
     std::atomic<std::int32_t> last_tick_hours{0};
+    std::atomic<std::uint64_t> last_session_gen{0};
     std::atomic<std::uint32_t> last_mp_role{0};
     std::atomic<std::uint32_t> max_mp_role{0};
     std::atomic<std::uint32_t> cur_tooltip_cnt{0};
@@ -884,6 +885,46 @@ struct DiagState {
         s.last_hour = hour;
         s.last_s = t;
         s.equal += equal;
+    }
+#else
+    struct RelSyncChecks {
+        std::uint64_t checks{};
+        std::uint64_t equal{};
+        std::uint32_t first_tick{};
+        std::uint32_t last_tick{};
+        bool has_diff{};
+        bool has_oos_h{};
+        std::uint32_t first_diff_tick{};
+        std::int32_t first_diff_h{};
+        std::uint32_t oos_role{};
+        std::uint64_t oos_gen{};
+    } rel_sync{};
+
+    void on_rel_sync_check(bool equal, std::uint32_t tick, std::int32_t hour,
+                           std::uint32_t role, std::uint64_t gen) noexcept {
+        SpinGuard g(mp_lock, equal ? 1 : 4000);
+        if (!g.locked) return;
+        if (rel_sync.checks++ == 0) rel_sync.first_tick = tick;
+        rel_sync.last_tick = tick;
+        if (equal) {
+            ++rel_sync.equal;
+        } else if (!rel_sync.has_diff) {
+            rel_sync.has_diff = true;
+            rel_sync.has_oos_h = true;
+            rel_sync.first_diff_tick = tick;
+            rel_sync.first_diff_h = hour;
+            rel_sync.oos_role = role;
+            rel_sync.oos_gen = gen;
+        }
+    }
+
+    void record_oos_context(std::int32_t hour, std::uint32_t role, std::uint64_t gen) noexcept {
+        SpinGuard g(mp_lock);
+        if (!g.locked || rel_sync.oos_role != 0u) return;
+        rel_sync.has_oos_h = true;
+        rel_sync.first_diff_h = hour;
+        rel_sync.oos_role = role;
+        rel_sync.oos_gen = gen;
     }
 #endif
     std::atomic<std::uint64_t> discon_total{};
@@ -1501,7 +1542,7 @@ struct DiagState {
                  (rs & 8u) ? 1u : 0u,
                  (rs & 16u) ? 1u : 0u);
         if (day_ok) {
-            w.printf(" day_hist=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+            w.printf(" day_hist=%llu,%llu,%llu,%llu,%llu,%llu,%llu",
                      static_cast<unsigned long long>(snap_hist[0]),
                      static_cast<unsigned long long>(snap_hist[1]),
                      static_cast<unsigned long long>(snap_hist[2]),
@@ -1510,8 +1551,11 @@ struct DiagState {
                      static_cast<unsigned long long>(snap_hist[5]),
                      static_cast<unsigned long long>(snap_hist[6]));
         } else {
-            w.printf(" day_hist=contended\n");
+            w.printf(" day_hist=contended");
         }
+        w.printf(" last_h=%d gen=%llu\n",
+                 last_tick_hours.load(std::memory_order_relaxed),
+                 static_cast<unsigned long long>(last_session_gen.load(std::memory_order_relaxed)));
 
         if (day_ok && snap_f14_n > 0) {
             w.printf("[diag_days_first14] count=%u\n", snap_f14_n);
@@ -1581,6 +1625,8 @@ struct DiagState {
         bool mp_ok = false;
 #ifdef V3_PROFILE
         SyncChecks checks{};
+#else
+        RelSyncChecks snap_rs{};
 #endif
         {
             SpinGuard g(mp_lock, 2000);
@@ -1589,6 +1635,8 @@ struct DiagState {
                 snap_oos = oos;
 #ifdef V3_PROFILE
                 checks = sync_checks;
+#else
+                snap_rs = rel_sync;
 #endif
                 snap_dc_n = discon_count;
                 snap_dc_w = discon_write_idx;
@@ -1662,16 +1710,38 @@ struct DiagState {
                      net_send.zero.load(), missing, lost ? 1u : 0u, evidence);
             write_week(w, freq);
         }
+#else
+        if (mp_ok && (snap_rs.checks > 0 || snap_oos.detected)) {
+            w.printf("[diag_sync] checks=%llu equal=%llu first_tick=%u last_tick=%u",
+                     static_cast<unsigned long long>(snap_rs.checks),
+                     static_cast<unsigned long long>(snap_rs.equal),
+                     snap_rs.first_tick, snap_rs.last_tick);
+            if (snap_rs.has_diff) {
+                w.printf(" first_diff_tick=%u", snap_rs.first_diff_tick);
+            } else {
+                w.printf(" first_diff_tick=unknown");
+            }
+            if (snap_rs.has_diff || snap_rs.has_oos_h) {
+                w.printf(" first_diff_h=%d", snap_rs.first_diff_h);
+            } else {
+                w.printf(" first_diff_h=unknown");
+            }
+            w.printf(" oos_role=%u oos_gen=%llu\n",
+                     snap_rs.oos_role,
+                     static_cast<unsigned long long>(snap_rs.oos_gen));
+        }
 #endif
         if (mp_ok) {
-            if (snap_oos.mismatch_count > 0 && snap_oos.local_cnt == snap_oos.remote_cnt) {
-                w.printf("oos_diff:");
 #ifdef V3_PROFILE
-                const bool names_only = track_checks();
+            const bool names_only = track_checks();
 #else
-                constexpr bool names_only = false;
+            constexpr bool names_only = false;
 #endif
-                const auto lim = std::min<std::uint32_t>(snap_oos.mismatch_count, names_only ? kOosMismatchCap : 8u);
+            if (!names_only && snap_oos.detected && snap_oos.local_cnt != snap_oos.remote_cnt) {
+                w.printf("oos_diff: cnt_mismatch=%d:%d\n", snap_oos.local_cnt, snap_oos.remote_cnt);
+            } else if (snap_oos.mismatch_count > 0 && snap_oos.local_cnt == snap_oos.remote_cnt) {
+                w.printf("oos_diff:");
+                const auto lim = std::min<std::uint32_t>(snap_oos.mismatch_count, kOosMismatchCap);
                 for (std::uint32_t i = 0; i < lim; ++i) {
                     const OosMismatch& m = snap_oos.mismatches[i];
                     if (names_only) {
@@ -1680,10 +1750,13 @@ struct DiagState {
                     }
                     w.printf(" [%u:%s %08x!=%08x]", m.idx, m.cat, m.local_val, m.remote_val);
                 }
+                if (!names_only && snap_oos.mismatch_count > lim) {
+                    w.printf(" (+%u_more)", snap_oos.mismatch_count - lim);
+                }
                 w.printf("\n");
             }
             if (snap_dc_n > 0) {
-                const std::uint32_t show = std::min(snap_dc_n, 4u);
+                const std::uint32_t show = std::min(snap_dc_n, static_cast<std::uint32_t>(kDisconnectCap));
                 for (std::uint32_t k = 0; k < show; ++k) {
                     const std::uint32_t idx =
                         (snap_dc_w + kDisconnectCap - show + k) % kDisconnectCap;
@@ -1799,7 +1872,6 @@ struct DiagState {
 // Before the call, valid marks the verified Save return site. Afterwards it is the native result.
 using HotjoinSerObserver = void (*)(void* self, void* out_buf, bool is_post, bool valid) noexcept;
 using XferStartObserver = void (*)(void* mgr, const void* info, bool is_post, void* result) noexcept;
-#ifdef V3_PROFILE
 struct XferStartScope {
     XferStartObserver obs;
     void* mgr;
@@ -1811,7 +1883,6 @@ struct XferStartScope {
     // Balance the observer even if native transfer creation unwinds.
     ~XferStartScope() noexcept { if (obs) obs(mgr, info, true, result); }
 };
-#endif
 using SteamSendObserver = void (*)(void* ctx, const void* peer, const void* data,
                                    std::uint32_t size, std::uint8_t reliable,
                                    bool is_post, bool result) noexcept;

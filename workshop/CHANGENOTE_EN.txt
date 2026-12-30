@@ -1,15 +1,13 @@
-v0.5.3
+v0.5.4
 Supports single-player and multiplayer. The Workshop item contains instructions only. Install the patch manually.
 Download the latest patch at https://github.com/NoFires/victoria3-performance-improvement/releases/latest
-The standard ZIP includes chain forwarding. If you already have version.dll, keep it in place and read the installation guide first.
+[Maintenance note] With v0.5.4 done, recent optimization ideas are mostly exhausted. Future updates will be less frequent, focusing mainly on maintenance, major game-version adaptation and community bug fixes.
+[Important] Play.exe enables silent background auto-update by default (zero DLL networking; atomic swap on exit; opt out via --no-update before -- or auto_update=off in update_config.txt; keep all MP players on the same version). Enable VSync in game settings to prevent screen tearing.
 
-- Added shader reflection slimming (SP+MP), dropping dead cbuffer and variable metadata (5,039 shaders kept in 6.31 MiB).
-- Low-memory mode (outside -debug_mode) maps 52 loose font files read-only with write denial (180.0 MiB), falling back cleanly on conflicts or archives.
-- Switched immutable DX11 texture deduplication to scalar SHA-256 with a compact table, removing the 64 MiB copy pool and covering pairs.
-- Added a load-time null guard and halved redundant atomic operations in investment evaluation (988,696 shadow checks, 0 mismatches), plus six robustness fixes.
-- Unified mimalloc decommit delays at (10, 100) for standard and low-memory modes, eliminating 4.14× soft-fault thrashing from (10, 0) segment-boundary churn.
-- Desktop 32 GiB low-memory test (VC 1878 60d + compressed save, vs. v0.5.2): Private Bytes -468.4 MiB, peak commit -484.2 MiB, WS -542.4 MiB, GPU commit -46.7 MiB. Standard 32 GiB mode saved 124.8 MiB Private and 316.2 MiB WS at flat speed.
-- Physical 16 GB laptop re-testing is pending for this release.
+- Standard ZIP expanded to 9 files (chain forwarding still built in), adding bilingual one-click Steam launch scripts: Setup_Steam_Launch.cmd / 设置Steam一键启动.cmd / setup_steam_launch.ps1 (close Steam first; backs up localconfig.vdf.v3perf.bak; one-click restore).
+- Smoothness & war response: texture upload token bucket cuts zoom-burst upload time by -51.6% (-65.9% uploads); marker_diff hits jump 722×; military GUI cache grows to 7 bindings; adds formation pathfinding and naval AI prep speedups (0 shadow mismatches) plus missing supply pathfinding callers.
+- 16 GB laptop verification & direct-launch fix: fixes mimalloc defaults on direct launch (-22.8% page faults). VC 1878 60d auto Clean Release hit 14.0 GiB steady Private Bytes and 14.95 GiB autosave peak (-1.92 GiB vs v0.5.1, inside 16 GB RAM).
+- Multiplayer sync, public-net & Release Debug logs: pure vanilla 1.15.3 desynced on day 7 (~25 s, MilitaryFormations). v0.5.4 defaults pool_rebalance OFF (V3PERF_POOL_REBALANCE=1 SP opt-in) and limits trade_grain/ai_lpt to SP, restoring 3,323 ticks (~831 game days) in sync. Enables public-network join transfer tuning and expands v3perf_error.log (env/RAM, sync status, 32-entry desync diffs, 8 disconnect entries). Attach both host+client logs and oos/ when reporting MP issues.
 
 Victorian Century (VC)
 https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272

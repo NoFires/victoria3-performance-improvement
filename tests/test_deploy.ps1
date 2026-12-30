@@ -47,7 +47,8 @@ try {
     Assert-Fixture ($patched.Contains($sentinel)) 'Missing entry commit sentinel in deploy.ps1'
     Write-Fixture $deployFail ($patched.Replace($sentinel, "throw 'injected commit failure'"))
 
-    $modules = 'Play.exe','V3Performance.dll','V3Memory.dll','V3TaskQueue.dll','V3Scheduler.dll'
+    $steamCmd = (-join [char[]]@(0x8BBE,0x7F6E)) + 'Steam' + (-join [char[]]@(0x4E00,0x952E,0x542F,0x52A8)) + '.cmd'
+    $modules = @('Play.exe','V3Performance.dll','V3Memory.dll','V3TaskQueue.dll','V3Scheduler.dll',$steamCmd,'Setup_Steam_Launch.cmd','setup_steam_launch.ps1')
     $notice = Join-Path $core 'MinHook-LICENSE.txt'
     foreach ($dist in 'dist','dist-plugin') {
         foreach ($file in $modules) { Write-Fixture (Join-Path $root "$dist\V3Performance\$file") "$dist/$file" }

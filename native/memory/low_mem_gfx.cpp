@@ -11,6 +11,7 @@
 #include "segment_reuse.hpp"
 #include "mesh_share.hpp"
 #include "tex_share.hpp"
+#include "tex_upload_pace.hpp"
 #include "options.hpp"
 
 namespace v3::low_mem_gfx {
@@ -344,6 +345,7 @@ bool prepare(unsigned char* base, bool enabled, bool graphics_tick) noexcept {
 
     prepare_tex_stream(base, want_tex, g_low_mem_active);
     prepare_trim_hooks(base, want_trim);
+    tex_upload_pace::prepare(base, want_tex || g_low_mem_active);
     if (g_low_mem_active && g_trim_hooks_ok && graphics_tick) {
         prepare_mesh(base);
         prepare_tex(base);
@@ -388,12 +390,15 @@ void maybe_trim_on_render_thread(bool paused, std::uint64_t now_ms,
 std::size_t format_summary(char* buf, std::size_t cap) noexcept {
     if (!buf || !cap) return 0;
     const auto ts = tex_share::snapshot_stats();
+    const auto tp = tex_upload_pace::snapshot_stats();
     const int n = std::snprintf(
         buf, cap,
         "[low_mem_gfx] active=%u tex_hook=%u tex_stream_late=%u tex_applied=%u cache_mb=%u "
         "trim_hook=%u trims=%llu physical_trims=%llu "
         "tex_share_hook=%u tex_share_hits=%llu tex_share_bytes=%llu tex_share_stored=%llu "
-        "tex_share_full=%llu\n",
+        "tex_share_full=%llu "
+        "tex_up_hook=%u tex_up_mb=%u tex_up_seen=%llu tex_up_waits=%llu tex_up_wait_ms=%llu "
+        "tex_up_abort=%llu\n",
         g_low_mem_active ? 1u : 0u,
         g_tex_hooked ? 1u : 0u,
         g_tex_late ? 1u : 0u,
@@ -406,7 +411,13 @@ std::size_t format_summary(char* buf, std::size_t cap) noexcept {
         ts.hits,
         ts.dedup_bytes,
         ts.stored,
-        ts.budget_full);
+        ts.budget_full,
+        tp.hooked ? 1u : 0u,
+        tp.budget_mb,
+        tp.uploads_seen,
+        tp.waits,
+        tp.wait_ms,
+        tp.aborts);
     if (n < 0 || static_cast<std::size_t>(n) >= cap) {
         buf[0] = '\0';
         return 0;

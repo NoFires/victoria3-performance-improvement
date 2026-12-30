@@ -11,13 +11,13 @@
 #include "auto_resync.hpp"
 #include "../economy/queue_eval_fast.hpp"
 #include "../scheduling/features.hpp"
+#include "../scheduling/session_reset.hpp"
 #ifdef V3_PROFILE
 #include "../profiling/weekly_cost.hpp"
 #include "../profiling/valuation.hpp"
 #include "formation_trace.hpp"
 #include "region_order.hpp"
 #include "../scheduling/join_transfer.hpp"
-#include "../scheduling/session_reset.hpp"
 #include "../population/pop_set_fast.hpp"
 #endif
 
@@ -90,6 +90,13 @@ void WINAPI hook_oos_detected(void* ctx) {
     const bool already_latched = mgr && mgr[0xd0] != 0;
     const auto generation = session_reset::generation();
     g_state.on_oos_detected(already_latched, qpc_now(), g_qpf);
+#ifndef V3_PROFILE
+    if (!already_latched && g_image) {
+        const auto role = __atomic_load_n(g_image + 0x5c9d578, __ATOMIC_RELAXED);
+        g_state.record_oos_context(g_state.last_tick_hours.load(std::memory_order_relaxed),
+                                   role, generation);
+    }
+#endif
     orig_oos_detected(ctx);
     // The first native call returns after writing the dump and dispatching the GUI event.
     if (orig_interface_update && mgr && !already_latched && generation == session_reset::generation() &&
@@ -208,6 +215,15 @@ void WINAPI hook_oos_dump(void* mgr_v, const void* remote_v, const void* meta) {
                 }
                 checked = true;
             }
+#else
+            if (g_image) {
+                const auto role = __atomic_load_n(g_image + 0x5c9d578, __ATOMIC_RELAXED);
+                if (role == 1u || differs) {
+                    const auto hour = g_state.last_tick_hours.load(std::memory_order_relaxed);
+                    g_state.on_rel_sync_check(!differs, sync_tick, hour, role,
+                                              session_reset::generation());
+                }
+            }
 #endif
             if (differs) {
                 const auto* cats_base = load_pod<const unsigned char*>(mgr + 0x50);
@@ -321,19 +337,13 @@ std::uint8_t WINAPI hook_hotjoin_ser(void* self, void* out_buf) {
 
 void* WINAPI hook_xfer_start(void* mgr, const void* info) {
     const auto obs = g_xfer_start_obs.load(std::memory_order_acquire);
-#ifdef V3_PROFILE
     XferStartScope scope(obs, mgr, info);
-#else
-    if (obs) obs(mgr, info, false, nullptr);
-#endif
     const auto t0 = qpc_now();
     g_state.on_xfer_start(t0);
     void* res = orig_xfer_start(mgr, info);
-#ifdef V3_PROFILE
     scope.result = res;
+#ifdef V3_PROFILE
     if (g_state.track_checks()) g_state.on_net_return(g_state.net_xfer, t0, qpc_now(), res != nullptr);
-#else
-    if (obs) obs(mgr, info, true, res);
 #endif
     return res;
 }
@@ -556,6 +566,7 @@ std::uint64_t start_qpc() noexcept {
 #endif
 
 std::size_t format_summary(char* buf, std::size_t cap, bool reset_window) noexcept {
+    g_state.last_session_gen.store(session_reset::generation(), std::memory_order_relaxed);
     v3::queue_eval_fast::QevDiagSnapshot snap{};
     v3::queue_eval_fast::diag_snapshot(snap);
     QevDiagInput qev{};

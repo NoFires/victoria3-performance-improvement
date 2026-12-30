@@ -86,6 +86,9 @@ struct WarmupTracker {
     }
 };
 
+constexpr unsigned kDefaultPaceMs = 50u;
+constexpr unsigned kDefaultPaceMaxMs = 150u;
+constexpr unsigned kInteractivePaceMs = 33u;
 constexpr uint32_t kDefaultMpPaceMs = 50u;
 constexpr uint32_t kSpInputGraceMs = 250u;
 constexpr uint32_t kMpInputGraceMs = 150u;
@@ -145,25 +148,57 @@ constexpr unsigned compute_mp_wait_ms(long long now_qpc, long long last_render_q
 }
 
 constexpr unsigned clamp_pace_max_ms(unsigned long long raw, unsigned base_ms) noexcept {
-    const unsigned clamped = raw < 50ULL ? 50u : (raw > 250ULL ? 250u : static_cast<unsigned>(raw));
+    const unsigned clamped = raw < 16ULL ? 16u : (raw > 250ULL ? 250u : static_cast<unsigned>(raw));
     return clamped < base_ms ? base_ms : clamped;
+}
+
+// Render-thread EWMA (alpha = 1/4) so a single world-lock or GUI spike does not
+// snap the adaptive pacing interval straight to max_pace_ticks.
+struct AdaptivePaceTracker {
+    long long ema_gfx_ticks = 0;
+
+    constexpr void reset() noexcept { ema_gfx_ticks = 0; }
+
+    constexpr void record_gfx(long long gfx_ticks) noexcept {
+        if (gfx_ticks <= 0) return;
+        ema_gfx_ticks = (ema_gfx_ticks <= 0)
+                            ? gfx_ticks
+                            : ((ema_gfx_ticks * 3LL + gfx_ticks) / 4LL);
+    }
+};
+
+constexpr long long ramp_permille(long long value, long long start, long long span) noexcept {
+    if (value <= start || span <= 0) return 0LL;
+    const long long delta = value - start;
+    if (delta >= span) return 1000LL;
+    return (delta * 1000LL) / span;
 }
 
 constexpr long long compute_effective_pace_ticks(
     long long base_pace_ticks, long long max_pace_ticks, long long hz,
     bool tick_in_flight, long long elapsed_since_dispatch,
-    long long last_gfx_ticks, bool recent_input,
-    bool adaptive_enabled) noexcept {
+    long long ema_gfx_ticks, long long unattended_ticks,
+    bool recent_input, bool adaptive_enabled) noexcept {
     if (base_pace_ticks <= 0 || !adaptive_enabled || !tick_in_flight || recent_input ||
         hz <= 0 || max_pace_ticks <= base_pace_ticks) {
         return base_pace_ticks;
     }
-    const long long dispatch_thresh = hz / 4LL;            // 250 ms
-    const long long gfx_thresh = (hz * 15LL) / 1000LL;     // 15 ms
-    if (elapsed_since_dispatch >= dispatch_thresh || last_gfx_ticks >= gfx_thresh) {
-        return max_pace_ticks;
-    }
-    return base_pace_ticks;
+    // Wait ~1 s unattended before easing up rendering under sustained heavy graphics load,
+    // and ramp smoothly over 1 s instead of hard-jumping 3x on one slow frame.
+    const long long unattended_ramp = ramp_permille(unattended_ticks, hz, hz);
+    const long long gfx_start = (hz * 15LL) / 1000LL;
+    const long long gfx_span = (hz * 20LL) / 1000LL;
+    const long long gfx_load = ramp_permille(ema_gfx_ticks, gfx_start, gfx_span);
+    const long long gfx_pressure = (unattended_ramp * gfx_load) / 1000LL;
+
+    // Stall ramp kicks in gently after 250 ms in-flight and reaches max at 1000 ms.
+    const long long stall_start = hz / 4LL;
+    const long long stall_span = (hz * 3LL) / 4LL;
+    const long long stall_pressure = ramp_permille(elapsed_since_dispatch, stall_start, stall_span);
+
+    const long long pressure = gfx_pressure > stall_pressure ? gfx_pressure : stall_pressure;
+    if (pressure <= 0LL) return base_pace_ticks;
+    return base_pace_ticks + ((max_pace_ticks - base_pace_ticks) * pressure) / 1000LL;
 }
 
 constexpr bool input_is_recent(uint32_t now_ms, uint32_t last_input_ms,

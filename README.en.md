@@ -14,9 +14,16 @@
 
 </div>
 
-V3 Performance uses MinHook to optimize thread scheduling, Speed-5 rendering, multiplayer checksums and simulation work at runtime for **both single-player and multiplayer**. It targets late-game slowdowns, especially weekly construction updates in large modded campaigns.
+V3 Performance uses MinHook to optimize thread scheduling, Speed-5 rendering, texture streaming, multiplayer checksums and simulation work at runtime for **both single-player and multiplayer**. It targets late-game stalls, war-mobilization spikes and 16 GB memory peaks.
 
-**Read the [installation guide](#installation) before copying files.** Keep any existing `version.dll` in `binaries` until you identify it. Launch the game with `V3Performance\Play.exe` after installation.
+> [!IMPORTANT]
+> **v0.5.4 notices and maintenance cadence**
+> - **Slower update cadence:** With `v0.5.4` complete, the author's recent optimization ideas are mostly tapped out. **Future releases will be less frequent**, focusing mainly on maintenance, major game-version adaptation and community-reported bug fixes.
+> - **Auto-update enabled by default:** `Play.exe` silently checks GitHub Releases in the background after launching (game DLLs perform **zero** networking; total probe timeout ≤ 4 s; offline launches proceed without blocking). After the game exits, it atomically replaces only the 9 allowlisted files. Opt out by adding `--no-update` before `--` in Steam launch options, setting `V3PERF_NO_UPDATE=1`, or writing `auto_update=off` in `V3Performance\update_config.txt`. **All multiplayer players must stay on the same version.**
+> - **Anti-tearing reminder:** Enable **VSync** in Victoria 3 graphics settings to avoid screen tearing when frame rates ramp back up during Speed-5 interactions.
+> - **Bilingual Steam one-click setup:** The standard ZIP now ships **9 files**, adding `Setup_Steam_Launch.cmd` and `设置Steam一键启动.cmd` to configure or restore Steam launch options with automatic backup.
+
+**Read the [installation guide](#installation) before copying files.** Keep any existing `version.dll` in `binaries` until you identify it. Launch the game with `V3Performance\Play.exe` (or configure Steam directly via the setup script).
 
 ## Benchmarks
 
@@ -92,7 +99,7 @@ The filename alone tells you nothing about plugin support. Check the component's
 
 1. Open the [latest release](https://github.com/NoFires/victoria3-performance-improvement/releases/latest). Under **Assets**, download the ZIP starting with `V3Performance-` and the matching `SHA256SUMS.txt`. Skip both `Source code` archives. [Verify the ZIP](docs/en/TROUBLESHOOTING.md#verify-the-download-and-installation).
 2. Extract the ZIP outside the game folder. Copy `version.dll` and the entire `V3Performance` folder into `binaries`. Cancel if prompted to merge folders or replace files.
-3. Check the layout below and skip to [launch and verification](#launch-and-verification). The archive contains six files. The game already supplies `victoria3.exe`.
+3. Check the layout below and skip to [launch and verification](#launch-and-verification). The archive contains **nine files**. The game already supplies `victoria3.exe`.
 
 ```text
 Victoria 3\binaries\
@@ -103,7 +110,10 @@ Victoria 3\binaries\
     ├── V3Performance.dll
     ├── V3Scheduler.dll
     ├── V3TaskQueue.dll
-    └── V3Memory.dll
+    ├── V3Memory.dll
+    ├── 设置Steam一键启动.cmd
+    ├── Setup_Steam_Launch.cmd
+    └── setup_steam_launch.ps1
 ```
 
 ### Chain forwarding
@@ -122,6 +132,11 @@ Check that your host can load `plugins\V3PerformanceLoader.dll` early in `victor
 
 Keep Steam open and run **`binaries\V3Performance\Play.exe`**. If the Paradox launcher appears, choose your playset and start the game within 15 minutes.
 
+- **One-click Steam launch setup (recommended).** **Close Steam completely first** (the script refuses to write while `steam.exe` is running), then run `V3Performance\Setup_Steam_Launch.cmd` (or `设置Steam一键启动.cmd` for Chinese). It backs up `localconfig.vdf.v3perf.bak`, preserves existing launch options and `%command%` wrappers, and supports one-click uninstall/restore. You can also set Steam launch options manually to `"<game-path>\binaries\V3Performance\Play.exe" --steam-wrap -- %command%`.
+- **Silent background auto-updater (default ON).** `Play.exe` uses native WinHTTP (loaded from `System32` with redirects disabled) to check GitHub for `1.15.3` releases in the background with **zero** networking from game DLLs (total probe budget ≤ 4 s; offline failures are silent and non-blocking). Proxy detection order: env vars (`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`) → Windows system proxy → direct → local proxy ports `127.0.0.1:{7890,7897,10808,10809}` (`200 ms`). Only official GitHub domains are allowed; downloads and members are verified with `BCrypt` SHA-256 against `SHA256SUMS.txt` (zip-slip and ZIP64 rejected). Updates wait until `victoria3.exe` exits, back up to `.update_backup\`, atomically swap only the 9 allowlisted files (never touching `version_orig.dll`, `chain_dll.txt`, or `update_config.txt`), roll back on failure, and write sanitized outcomes to `V3Performance\updater.log`.
+  - **Opt out:** Add `--no-update` (or `-no-update`) **before `--`** in Steam launch options (e.g. `"...Play.exe" --no-update --steam-wrap -- %command%`), set `V3PERF_NO_UPDATE=1`, or put `auto_update=off` in `V3Performance\update_config.txt`. **Keep all multiplayer players on the same version.**
+- **Anti-tearing.** Enable **VSync** in Victoria 3 graphics settings to prevent screen tearing during Speed-5 transitions.
+
 Find this launch by `timestamp_utc` in `V3Performance\v3perf_error.log`. Every mode requires **`stage=runtime` and `reason=session_active` in one record**. For the plugin, check that record for `bootstrap=plugin_entry`. When chain forwarding is configured, find a second record with the same `pid` and `stage=version_chain` (`reason=chain_ready`, or `reason=chain_loaded_no_overrides` if the partner exports none of the 17 APIs). Check the original component's behavior in the game as well.
 
 - **Launch options.** In v0.4.3, opening `Play.exe` launches through Steam by default, like `Play.exe --steam`. Use `--launcher` or `--dowser` to open the Paradox launcher. Arguments without a mode also go there. The Steam link accepts no arguments. With extra arguments after `--steam`, choose direct launch with those arguments or cancel.
@@ -134,7 +149,7 @@ Close the game and launcher and back up any logs you need. **Remove the old inst
 
 | Installed version | Removal |
 |---|---|
-| Standard | Match the original archive and remove only the six project files shown above. If chaining, remove `chain_dll.txt` (if created) and rename `version_orig.dll` (or your custom filename) back to `version.dll`. For scripted deployments use the [matching build](docs/en/CONTRIBUTING.md), which restores the partner DLL automatically. |
+| Standard | Match the original archive and remove only the nine project files shown above. If you used the Steam launch script, close Steam and run its uninstall option first (or remove `--steam-wrap -- %command%` manually); remove `updater.log`, `update_config.txt`, or `.update_backup\` if present. If chaining, remove `chain_dll.txt` (if created) and rename `version_orig.dll` (or your custom filename) back to `version.dll`. For scripted deployments use the [matching build](docs/en/CONTRIBUTING.md), which restores the partner DLL automatically. |
 | Plugin | Follow the [plugin instructions](docs/en/CONTRIBUTING.md#optional-plugin-entry-for-an-existing-third-party-versiondll) with `-Plugin -Uninstall` from the original build. Keep the third-party `version.dll` and other plugins. |
 
 If only logs remain in `V3Performance`, move them elsewhere and move the empty folder out before installing the standard package or plugin. Investigate any unfamiliar files first.
@@ -152,7 +167,7 @@ Open `V3Performance\v3perf_error.log` or, if the game folder is unwritable, `%TE
 | `chain_config_invalid` or `partner_*` when chaining | Check `V3Performance\chain_dll.txt` (UTF-8, single safe `.dll` filename, no paths or reserved names) and verify the target DLL exists and loads. Chain failures do not block `V3Performance`. |
 | Hook failure | Check for competing overlays or other injected modules. |
 
-See the [full troubleshooting guide](docs/en/TROUBLESHOOTING.md). To [report a problem](https://github.com/NoFires/victoria3-performance-improvement/issues/new?template=bug_report.md), include the time, steps to reproduce and a redacted log excerpt. Mention if no log was created.
+See the [full troubleshooting guide](docs/en/TROUBLESHOOTING.md). To [report a problem](https://github.com/NoFires/victoria3-performance-improvement/issues/new?template=bug_report.md), include the time, steps to reproduce and a redacted log excerpt (**for multiplayer, attach both host and client `V3Performance\v3perf_error.log`; for OOS, include `Documents\Paradox Interactive\Victoria 3\oos\`; for updater issues, include `V3Performance\updater.log`**). Release logs now record `ram_total_mb`, `ram_avail_mb`, `low_mem_mode`, `cpu_logical`, `cmd_taskthreads`, `env_overrides` (26 keys), `[diag_sync]`, 32-entry `oos_diff`, `[diag_mp_modules]`, `[diag_net_opt]` and up to 8 `discon` records. Mention if no log was created.
 
 ## FAQ
 
@@ -169,13 +184,20 @@ After the first four game days, idle single-player Speed 5 normally renders ever
 **What about mods and multiplayer?**
 
 - **Mods.** Tests include [Industry & Wealth](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737), [Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272), [Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030), [Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) and [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174). Mods that change the executable may fail validation.
-- **Multiplayer.** Use the same patch, game version, mods and load order on every machine. Fifteen optimizations apply to single-player, clients and hosts. `migration_direct_lookup` is single-player only. Desyncs are still possible. See the [two-player test](#v050-single-player-and-multiplayer-benchmarks).
+- **Multiplayer.** Use the same patch, game version, mods and load order on every machine. Fifteen optimizations apply to single-player, clients and hosts. `migration_direct_lookup` and `multicore_boost`'s `trade_grain`/`ai_lpt` are single-player only (`pool_rebalance` defaults OFF in `v0.5.4` to prevent shifting chunk boundaries). In our `v0.5.4` two-PC control test, pure vanilla `1.15.3` hit a native `MilitaryFormations` desync after `25 s` (game day 7, `1878.10.8.12`), while this patch ran **3,323 consecutive ticks (830.75 days / 22.6 min)** in sync. Desyncs are still possible. See the [two-player test](#v050-single-player-and-multiplayer-benchmarks) and [full results](docs/en/RESULTS.md).
 
 **Why is memory use similar?**
 
 DX11 driver allocations, terrain and loading buffers still account for much of the memory footprint. Tests with the original texture budget showed roughly 0.1%–2.0% lower memory use. On the 16 GB test laptop, low-memory mode enabled texture streaming automatically; steady-state Private Bytes fell by 2.70 GiB over the 60-day test, with graphics settings unchanged on disk. `v0.5.3` adds shader reflection slimming, read-only font mapping, SHA-256 texture deduplication and unified `(10, 100)` decommit delays; see [v0.5.3 highlights](docs/en/CHANGELOG.md#v053--2026-12-30) and [desktop re-tests](docs/en/RESULTS.md#v053-tier-1-memory-and-stability).
 
 ## Optimizations
+
+**Changes in `v0.5.4`** ([changelog](docs/en/CHANGELOG.md#v054--2026-12-30) · [test results and conditions](docs/en/RESULTS.md))
+
+- **Auto-updater and bilingual Steam launch scripts (9 files).** `Play.exe` checks GitHub Releases silently in the background (native WinHTTP, allowlisted hosts, `BCrypt` SHA-256, 9-file atomic swap on exit with rollback, zero DLL networking; opt out via `--no-update` / `V3PERF_NO_UPDATE=1` / `update_config.txt`). Adds `Setup_Steam_Launch.cmd`, `设置Steam一键启动.cmd` and `setup_steam_launch.ps1`.
+- **Stage B smoothness, zoom streaming and war response.** `tex_upload_pace` (`0x3c89120` token bucket, default `24 MiB/16 ms`) cuts zoom-burst upload time by **`-51.6%` (`326.54 → 158.07 ms`) / count `-65.9%`**; `marker_diff` hits rise **`722×`** (`119 → 85,937`); `military_cache` expands to 7 `0x2315890` bindings; adds `formation_astar_fast` and `navy_ai_prep_fast` (`0` shadow mismatches) plus missing `supply_astar_fast` callers; smooth EWMA frame ramp and single-player `QS_ALLINPUT` wake.
+- **Physical 16 GB laptop verification and direct-launch `mimalloc` fix.** Auto Clean Release on VC 1878 60d achieved **`14,377.7 MiB`** steady `Private Bytes` (`-1.20 GiB` vs `v0.5.1`, `~-3.90 GiB` vs `v0.5.0`), **`15,305.4 MiB`** autosave peak (`-1.92 GiB` vs `v0.5.1`, inside 16 GB RAM), and `pf_60d` **`359,704`** (`-22.8%` after the direct-launch fix).
+- **Multiplayer sync tightening, public-net transfer and Release Debug logs.** Pure vanilla `1.15.3` desynced on day 7 (`25 s`, `MilitaryFormations`); `pool_rebalance` now defaults OFF (`V3PERF_POOL_REBALANCE=1` SP opt-in) and `trade_grain`/`ai_lpt` are SP-only, restoring **`3,323` ticks (`830.75` days)** in sync. Release `join_transfer` enables `16 ms` early polling and `5 → 1 ms` sleeps (`V3PERF_MP_NET_OPT=0` disables). Release `v3perf_error.log` adds host/client environment fields, `[diag_sync]`, 32-entry `oos_diff`, `[diag_mp_modules]`, `[diag_net_opt]` and 8-entry `discon`.
 
 **Changes in `v0.5.3`** ([test results and conditions](docs/en/RESULTS.md#v053-tier-1-memory-and-stability))
 
@@ -187,7 +209,7 @@ DX11 driver allocations, terrain and loading buffers still account for much of t
 - Low-memory mode reduces temporary storage for single-player saves and map borders. When memory allows, city rendering can briefly reuse one idle segment. This mode is automatic on systems with up to 17 GiB of RAM.
 - Pathfinding, construction scoring, population updates and migration sorting use less temporary memory. Multiplayer keeps the v0.5.1 infrastructure fix.
 
-There is one `v0.5.3` release package with built-in chain forwarding. Run `Play.exe` as usual. The [original mask](native/scheduling/features.hpp) still selects **27 features**, alongside automatic role-based optimizations:
+There is one `v0.5.4` release package with built-in chain forwarding (9 files). Run `Play.exe` as usual. The [original mask](native/scheduling/features.hpp) still selects **27 features**, alongside automatic role-based optimizations:
 
 - **Lock-free OOS checksum acceleration (`oos_checksum_fast`).** Hooks `0x3e4b180` (skips the global RWLock with inline 2B Fletcher-16) and `0x3de69f0` (`<= 8 B` unrolled path plus `4096 B` chunked folding preserving `0xffff`) as zero-frame leaf functions, cutting client `check6_ms` compared with `v0.4.4` from `589.4 ms` to **`136.4 ms`** (`4.32×`) and host from `223.6 ms` to **`67.8 ms`** (`3.30×`) while also speeding up binary saves.
 - **Wave 3 autonomous investment parallelism (`invest_priority_fast`).** Hooks `0x166b2d0` (with `queue_eval_fast`, deferred under `wall_profile`, now single-player only in source) to precompute `64–512`-state countries in parallel and commit PRNG-bearing state serially in original order, cutting single-player VC 1878 60-day runtime from `55.26 s` in `v0.4.2` to **`51.17 s`** (**`3.06×`** vs vanilla).

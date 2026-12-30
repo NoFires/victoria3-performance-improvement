@@ -34,7 +34,9 @@ labels: bug
 请只贴事发前后的日志，先遮盖个人路径、用户名、SteamID 和其他玩家信息。未生成日志时请注明。
 Share only relevant lines. Remove personal paths, usernames, Steam IDs and other players' details. If no log was created, say so.
 
-`Victoria 3\binaries\V3Performance\v3perf_error.log` 或 / or `%TEMP%\v3perf_error.log`
+- 常规问题：`Victoria 3\binaries\V3Performance\v3perf_error.log` 或 / or `%TEMP%\v3perf_error.log`
+- 联机问题（OOS / 卡顿 / 断线）：请一并附上**房主与客机双方**的 `V3Performance\v3perf_error.log`；若出现失步（OOS），同时附上游戏 `Documents\Paradox Interactive\Victoria 3\oos\` 文件夹 / Multiplayer issues: attach `V3Performance\v3perf_error.log` from **both host and client**, plus `Documents\Paradox Interactive\Victoria 3\oos\` on OOS.
+- 自动更新问题：请附上 `V3Performance\updater.log` / Auto-update issues: attach `V3Performance\updater.log`.
 
 ```text
 

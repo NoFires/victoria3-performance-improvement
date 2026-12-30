@@ -2,7 +2,7 @@
 
 **简体中文** | [English](en/TROUBLESHOOTING.md) · [首页](../README.md)
 
-适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。`v0.4.3` 双击 `Play.exe` 默认请求 Steam 启动游戏。用 `--launcher` 或 `--dowser` 可直接打开 Paradox 启动器。
+适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。标准包共 **9 个文件**（新增中英文 Steam 一键启动脚本 `设置Steam一键启动.cmd`、`Setup_Steam_Launch.cmd` 及 `setup_steam_launch.ps1`）。`Play.exe` 启动游戏后默认在后台静默检查更新并在退出后替换；无参数双击 `Play.exe` 默认请求 Steam 启动游戏，用 `--launcher` 或 `--dowser` 可直接打开 Paradox 启动器。
 
 ## 如何确认补丁已生效
 
@@ -32,7 +32,31 @@
   ```
 
 - 将输出的 `Hash` 与校验文件中 **ZIP 文件名对应的一行** 比较，忽略大小写。若不一致，停止安装并重新下载。校验文件也列出了各个 DLL 的哈希值，切勿用 ZIP 的哈希值核对 DLL。
-- 标准包共 6 个文件。`binaries\` 下应并列放置 `victoria3.exe`、`version.dll` 和 `V3Performance\`。如果其他插件已占用 `version.dll`，请勿覆盖。目录结构见[安装与使用](../README.md#安装与使用)。
+- 标准包共 **9 个文件**。`binaries\` 下应并列放置 `victoria3.exe`、`version.dll` 和 `V3Performance\`（含 `Play.exe`、4 个核心 DLL、`设置Steam一键启动.cmd`、`Setup_Steam_Launch.cmd`、`setup_steam_launch.ps1`）。如果其他插件已占用 `version.dll`，请勿覆盖。目录结构见[安装与使用](../README.md#安装与使用)。
+
+## 自动更新、Steam 一键启动与画面防撕裂
+
+- **静默自动更新（默认开启）**：仅 `Play.exe` 在后台检查更新，游戏 DLL 绝不联网。日志写入 `V3Performance\updater.log`（无代理密码或个人路径）。若更新失败，会自动回滚且不影响游玩。
+  - **关闭方法**：Steam 启动项中在 `--` **之前**加入 `--no-update`（或 `-no-update`），或设置环境变量 `V3PERF_NO_UPDATE=1`，或在 `V3Performance\update_config.txt` 中写入 `auto_update=off`。
+  - **联机提醒**：自动更新会在游戏退出后生效，**多人联机请确认房主与全部客机处于同一版本**。
+- **双语 Steam 一键启动脚本**：先**完全关闭 Steam**，再双击 `V3Performance\设置Steam一键启动.cmd`（中文）或 `Setup_Steam_Launch.cmd`（英文），按提示安装或卸载。脚本会首次备份 `localconfig.vdf.v3perf.bak` 并保留你原有的启动参数。若 Steam 提示仍未关闭（退出码 `2`），请彻底退出系统托盘 Steam 后重试。
+- **画面撕裂提醒**：若在无边框或全屏模式感到横向撕裂，请在游戏图形设置开启**垂直同步（VSync）**或在显卡驱动面板开启 G-Sync / FreeSync / 垂直同步。
+
+## 正式版联机 Debug 日志速读（`v3perf_error.log`）
+
+`v0.5.4` 起正式版（Release）即可输出以下脱敏字段，无需切换诊断构建：
+
+| 字段或段落 | 含义与排查方向 |
+|---|---|
+| `ram_total_mb` / `ram_avail_mb` / `low_mem_mode` / `cpu_logical` / `cmd_taskthreads` / `env_overrides` | 会话启动时的硬件内存、低内存模式判定、`-taskthreads` 数值与显式 `V3PERF_*` 覆写开关。 |
+| `[diag_runtime]` 末尾 `last_h` / `gen` | 最后观测到的游戏内逻辑小时与热加入/读档会话代次。 |
+| `[diag_sync]` | `checks`/`equal`/`first_tick`/`last_tick`/`first_diff_tick`/`first_diff_h`/`oos_role`/`oos_gen`（房主仅触发 `oos_detected` 时也会保留 `first_diff_h`）。 |
+| `oos_diff:` | 最多完整输出 **32 项**失配类别 `[idx:cat local!=remote]`（超限追加 `(+N_more)`；数组长度不等输出 `cnt_mismatch=L:R`）。 |
+| `[diag_mp_modules]` | 实际挂载状态：`infra_fix`、`oos_fast`、`multicore_boost`（`pool_hook`/`trade_hook`/`lpt_hook`）、`form_astar_cfg`/`navy_prep_cfg`/`bldg_eval_cfg`、`low_mem`、`shader_mini`、`font_ro`。 |
+| `[diag_net_opt]` | `net_opt`/`cfg`/`polls`/`xfer_standalone`（公网传输优化状态与轮询计数）。 |
+| `discon`（最多 **8 条**） | 连续断线/重连序列（含原因码、游戏小时、时间及匿名 `peer` 哈希）。 |
+
+> 提交联机问题时，请同时附上**房主与客机双方**的 `V3Performance\v3perf_error.log`；遇失步请附游戏 `Documents\Paradox Interactive\Victoria 3\oos\` 文件夹；遇自动更新问题请附 `V3Performance\updater.log`。
 
 ## 启动与加载错误
 
@@ -83,6 +107,8 @@
 | `V3PERF_BUILDING_EVAL_FAST` | 默认在单机与联机均开启。`0` 关闭 `0x1868f70` 原子引用计数合并。 |
 | `V3PERF_STREAM_SAVE` | 默认跟随 `compact_save`，玩家配置开启。仅对符合条件的单机压缩存档边压缩边释放分段。`0` 单独关闭流式保存，保留原有缓冲预留优化。`1` 请求启用，联机仍走原路径。 |
 | `V3PERF_SPIN_PARK_US` | 普通工作池线程休眠前的自旋上限，接受 0～200 微秒的整数。默认和无效值均为 `0`，不安装自旋钩子。非零值会额外消耗 CPU 周期，建议保持 `0`。 |
+| `V3PERF_POOL_REBALANCE` | 启动期工作池配比调整（`pool_rebalance`）。`v0.5.4` 起默认关闭（`0`）以避免改变 `0x147fa50` 分片诱发联机 `tick=3288` 失步；仅单机高级用户可显式设 `1`（或设 `V3PERF_TASK_N`/`V3PERF_TASK_BN`）启用。 |
+| `V3PERF_NO_UPDATE` | 设 `1` 时禁用 `Play.exe` 后台自动更新（等价于在 `--` 前加 `--no-update` 或 `update_config.txt` 写 `auto_update=off`）。 |
 
 用 `-TaskTiming` 诊断摘要核对实际效果。`[low_mem_gfx]` 的 `active=1` 只表示进入低内存模式，`tex_applied=1` 才表示补丁覆盖过参数，`tex_stream_late=1` 表示渲染后端已创建，错过了挂钩时机，`tex_share_hits`/`tex_share_bytes`/`tex_share_full` 反映纹理去重状况。另可核对 `[shader_reflect_mini]`（`replaced`/`unexpected`）、`[font_map_ro]`（`mapped`/`fallbacks`/`sharing_denied`）、`[load_crash_guard]`（`hook`/`guarded`）、`[building_eval_fast]`（`calls`/`shadow_mismatches`）、`[stream_save]`（`saves_streamed`）以及 `[multicore_boost]` 的默认值 `park_hook=0 spin_us=0`。Release 不输出上述摘要。
 

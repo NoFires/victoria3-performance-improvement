@@ -222,7 +222,7 @@ static void test_ring_wrap_and_formatting() {
     char buf[256]{};
     assert(st::format_summary(buf, sizeof(buf), small, true, w) > 0u);
     assert(std::string(buf) ==
-           "[diag_seed_trace] enabled=1 win=60277752,60277796 written=12 nonzero=3 reentrant=0 dropped=4\n");
+           "[diag_seed_trace] enabled=1 win=60277752,60277796 written=12 nonzero=3 reentrant=0 dropped=4 only_nz=0 filtered=0\n");
     assert(st::format_entry(buf, sizeof(buf), rows[1]) > 0u);
     assert(std::string(buf).find("dseed=12") != std::string::npos);
 
@@ -330,14 +330,98 @@ static void test_ring_concurrent_wrap() {
     assert(ring.write_seq.load() == kTotalWrites && snapshots.load() > 0u && rows_checked.load() > 0u);
 }
 
+static void test_only_nonzero_and_file_dump() {
+    static_assert(st::kRingCap == 16384u);
+    assert(!st::is_valid_out_path(nullptr));
+    assert(!st::is_valid_out_path(L""));
+    assert(!st::is_valid_out_path(L"bad|name.log"));
+    assert(!st::is_valid_out_path(L"C:\\bad:colon.log"));
+    assert(!st::is_valid_out_path(L"bad\nname.log"));
+    assert(st::is_valid_out_path(L"C:\\safe\\seed_trace_out.log"));
+
+    static unsigned char img[0x5c9d600]{};
+    unsigned char logic[0x120]{};
+    unsigned char task[0x20]{};
+    std::uint32_t serial[16]{};
+    put(logic, st::kLogicHourOff, std::uint32_t{60277780u});
+    put(logic, st::kLogicSerialPtrOff, serial);
+    put(logic, st::kLogicSerialCapOff, std::int32_t{16});
+    put(logic, st::kLogicSerialSizeOff, std::int32_t{14});
+    put(task, st::kTaskKeyOff, reinterpret_cast<std::uintptr_t>(img) + 0x5c880c0ULL);
+    put(img, st::kRvaMpFlag, std::uint8_t{2u});
+
+    st::Window win{};
+    st::Ring<st::kRingCap> ring;
+    std::atomic<DWORD> owner{0};
+    // Emit 20,000 zero-delta tasks and 300 non-zero tasks with only_nonzero=true -> dropped==0!
+    std::uint32_t seed = 1u;
+    for (unsigned i = 0; i < 20000u; ++i) {
+        put(img, st::kRvaSeedCount, seed);
+        st::ExecGuard g(true, win, img, logic, task, ring, owner, true);
+        assert(g.active);
+    }
+    for (unsigned i = 0; i < 300u; ++i) {
+        put(img, st::kRvaSeedCount, seed);
+        st::ExecGuard g(true, win, img, logic, task, ring, owner, true);
+        assert(g.active);
+        seed += (i % 5u) + 1u;
+        put(img, st::kRvaSeedCount, seed);
+    }
+    assert(ring.write_seq.load() == 300u);
+    assert(ring.nonzero_deltas.load() == 300u);
+    assert(ring.filtered_zero.load() == 20000u);
+
+    wchar_t tmp_dir[MAX_PATH]{};
+    const DWORD dn = GetTempPathW(MAX_PATH, tmp_dir);
+    assert(dn > 0u && dn < MAX_PATH - 48u);
+    std::wstring path = std::wstring(tmp_dir) + L"v3_seed_trace_test_" +
+                        std::to_wstring(GetCurrentProcessId()) + L".log";
+    const std::size_t flushed = st::flush_ring_to_file(path.c_str(), ring, true, win, true);
+    assert(flushed == 300u);
+
+    // Active window guard: empty ring or fewer rows must never overwrite an existing file.
+    st::Window active_win{true, 60277536u, 60277620u};
+    st::Ring<st::kRingCap> empty_ring;
+    assert(st::flush_ring_to_file(path.c_str(), empty_ring, true, active_win, true, 0u) == 0u);
+    assert(st::flush_ring_to_file(path.c_str(), empty_ring, true, active_win, true, 300u) == 0u);
+    assert(st::flush_ring_to_file(path.c_str(), ring, true, active_win, true, 301u) == 0u);
+    std::wstring empty_path = std::wstring(tmp_dir) + L"v3_seed_trace_empty_" +
+                              std::to_wstring(GetCurrentProcessId()) + L".log";
+    DeleteFileW(empty_path.c_str());
+    assert(st::flush_ring_to_file(empty_path.c_str(), empty_ring, true, active_win, true, 0u) == 0u);
+    assert(GetFileAttributesW(empty_path.c_str()) == INVALID_FILE_ATTRIBUTES);
+
+    FILE* fp = _wfopen(path.c_str(), L"rb");
+    assert(fp != nullptr);
+    char line[512]{};
+    std::size_t header_cnt = 0u, row_cnt = 0u;
+    while (std::fgets(line, sizeof(line), fp)) {
+        if (std::strncmp(line, "[diag_seed_trace] ", 18) == 0) {
+            ++header_cnt;
+            assert(std::strstr(line, "written=300") != nullptr);
+            assert(std::strstr(line, "dropped=0") != nullptr);
+            assert(std::strstr(line, "only_nz=1") != nullptr);
+            assert(std::strstr(line, "filtered=20000") != nullptr);
+        } else if (std::strncmp(line, "[seed_trace] ", 13) == 0) {
+            if (row_cnt == 0u) assert(std::strstr(line, "seq=0 ") != nullptr);
+            if (row_cnt == 299u) assert(std::strstr(line, "seq=299 ") != nullptr);
+            ++row_cnt;
+        }
+    }
+    std::fclose(fp);
+    DeleteFileW(path.c_str());
+    assert(header_cnt == 1u && row_cnt == 300u);
+}
+
 int main() {
     test_env_and_window();
     test_serial_and_task_rva();
     test_guard_wrap_and_reentrancy();
     test_ring_wrap_and_formatting();
     test_ring_concurrent_wrap();
+    test_only_nonzero_and_file_dump();
     test_prepare_gates();
-    std::puts("PASS seed_trace env, window, serial, wraparound delta, reentrancy, ring wrap, concurrent wrap, format, prepare");
+    std::puts("PASS seed_trace env, window, serial, wraparound delta, reentrancy, ring wrap, concurrent wrap, only_nonzero/file dump, format, prepare");
     return 0;
 }
 

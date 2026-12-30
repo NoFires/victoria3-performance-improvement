@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <climits>
 #include <cstdint>
+#include <cstring>
 #include <cwchar>
 #include "low_mem_gfx.hpp"
 
@@ -60,9 +61,13 @@ inline int expected_segment_delay() noexcept {
     return kDefaultSegmentDelay;
 }
 
+inline bool env_is_set(const wchar_t* name) noexcept {
+    return GetEnvironmentVariableW(name, nullptr, 0) != 0 ||
+           GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+}
+
 inline bool set_default(const wchar_t* name, const wchar_t* value) noexcept {
-    if (GetEnvironmentVariableW(name, nullptr, 0) != 0 ||
-        GetLastError() != ERROR_ENVVAR_NOT_FOUND) return true;
+    if (env_is_set(name)) return true;
     return SetEnvironmentVariableW(name, value) != FALSE;
 }
 
@@ -74,6 +79,53 @@ inline bool prepare_environment() noexcept {
            set_default(L"MIMALLOC_ABANDONED_PAGE_DECOMMIT", L"1") &&
            set_default(kPageDelay, L"10") &&
            set_default(kSegmentDelay, kDefaultSegmentDelayText);
+}
+
+struct MemoryDefaultSpec {
+    int index;
+    std::uintptr_t name_rva;
+    const wchar_t* env_name;
+    const wchar_t* default_text;
+    int value;
+};
+
+// Verified Victoria 3 1.15.3 mimalloc options table (0x5436bb0 + index * 0x20).
+inline constexpr MemoryDefaultSpec kMemoryDefaults[4] = {
+    {3, 0x4666800u, L"MIMALLOC_EAGER_COMMIT", L"0", 0},
+    {12, 0x46668e0u, L"MIMALLOC_ABANDONED_PAGE_DECOMMIT", L"1", 1},
+    {15, 0x4666948u, kPageDelay, L"10", 10},
+    {23, 0x46669d8u, kSegmentDelay, kDefaultSegmentDelayText, kDefaultSegmentDelay},
+};
+
+// Apply default when env var is unset or already holds our default text (covers
+// late StartPerformance env setup after early mi_option_init), while leaving
+// any custom user-supplied MIMALLOC_* override untouched.
+inline bool should_apply_memory_default(const wchar_t* env_name,
+                                        const wchar_t* default_text) noexcept {
+    wchar_t buf[32]{};
+    const DWORD n = GetEnvironmentVariableW(env_name, buf, 32);
+    if (n == 0) return GetLastError() == ERROR_ENVVAR_NOT_FOUND;
+    if (n >= 32) return false;
+    return std::wcscmp(buf, default_text) == 0;
+}
+
+inline bool apply_memory_defaults_to_table(unsigned char* table, std::uintptr_t base) noexcept {
+    if (!table) return false;
+    for (const auto& spec : kMemoryDefaults) {
+        const unsigned char* entry = table + static_cast<std::size_t>(spec.index) * 32u;
+        int idx = -1;
+        std::uintptr_t name_ptr = 0;
+        std::memcpy(&idx, entry + 8, sizeof(idx));
+        std::memcpy(&name_ptr, entry + 16, sizeof(name_ptr));
+        if (idx != spec.index || name_ptr != base + spec.name_rva) return false;
+    }
+    for (const auto& spec : kMemoryDefaults) {
+        if (!should_apply_memory_default(spec.env_name, spec.default_text)) continue;
+        unsigned char* entry = table + static_cast<std::size_t>(spec.index) * 32u;
+        __atomic_store_n(reinterpret_cast<int*>(entry + 0), spec.value, __ATOMIC_RELAXED);
+        __atomic_store_n(reinterpret_cast<int*>(entry + 4), 2, __ATOMIC_RELEASE);
+    }
+    return true;
 }
 
 } // namespace v3::memory

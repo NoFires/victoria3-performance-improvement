@@ -153,7 +153,7 @@ int main() {
     assert(tune(cfg, 2, 1) && cfg.chunk == 16000 && cfg.simultaneous == 3 && !tune(cfg, 2, 1));
     cfg.chunk = -1;
     assert(!tune(cfg, 2, 2));
-    assert(!due(-1) && !due(0.0079) && due(0.008) && due(1.0 / 12) && !due(0.1));
+    assert(!due(-1) && !due(0.0159) && due(0.016) && due(1.0 / 12) && !due(0.1));
     for (int n : {1, 2, 3, 6, 12, 33, 64, 96, 128}) {
         std::vector<v3::WaitSlot> slots(n);
         v3::Batch batch{slots.data(), n};

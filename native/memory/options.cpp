@@ -7,6 +7,25 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3PrepareMemory() {
     return v3::memory::prepare_environment();
 }
 
+// Called once after executable verification and before releasing startup sync.
+// Writes verified writable .data option entries (0x5436bb0) only when the
+// corresponding MIMALLOC_* env var is unset or matches our default text.
+extern "C" __declspec(dllexport) BOOL WINAPI V3ApplyMemoryDefaults() {
+    const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    auto* const table = reinterpret_cast<void*>(base + 0x5436bb0);
+    MEMORY_BASIC_INFORMATION region{};
+    if (!VirtualQuery(table, &region, sizeof(region)) || region.Type != MEM_IMAGE ||
+        region.AllocationBase != GetModuleHandleW(nullptr)) return FALSE;
+    const DWORD prot = region.Protect & 0xffu;
+    if (prot != PAGE_READWRITE && prot != PAGE_WRITECOPY &&
+        prot != PAGE_EXECUTE_READWRITE && prot != PAGE_EXECUTE_WRITECOPY) {
+        return FALSE;
+    }
+    return v3::memory::apply_memory_defaults_to_table(static_cast<unsigned char*>(table), base)
+               ? TRUE
+               : FALSE;
+}
+
 // Read back only after the host has verified the executable. No allocator writes.
 extern "C" __declspec(dllexport) BOOL WINAPI V3MemorySnapshot(int* values) {
     if (!values) return FALSE;

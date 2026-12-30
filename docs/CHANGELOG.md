@@ -6,6 +6,39 @@
 
 ## [Unreleased]
 
+## [v0.5.4] - 2026-12-30
+
+适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。标准发布包由 6 个文件扩充为 **9 个文件**（内置链式转发与双语 Steam 一键启动脚本）。
+
+> **重要提醒与维护节奏说明**
+> - **更新节奏放缓**：随着 `v0.5.4` 完成，作者近期的优化灵感已基本掏空，**接下来更新不会再这么频繁**，后续将以维护、游戏大版本适配和社区反馈 Bug 修复为主。
+> - **自动更新默认开启**：`Play.exe` 启动游戏后默认在后台静默检查 GitHub 官方 `1.15.3` 发布（游戏 DLL 绝不联网，总探测超时 ≤ 4 秒，离线零阻塞），并在游戏完全退出后原子替换 9 个白名单文件。关闭方式：在 Steam 启动项 `--` 前加 `--no-update`（或 `-no-update`）、设环境变量 `V3PERF_NO_UPDATE=1`，或在 `V3Performance/update_config.txt` 写 `auto_update=off`。**多人联机请务必保持房主与全部客机版本一致。**
+> - **Steam 一键启动**：新增 `V3Performance/设置Steam一键启动.cmd` 与 `V3Performance/Setup_Steam_Launch.cmd`；使用前先关闭 Steam，脚本自动备份 `localconfig.vdf.v3perf.bak` 并保留原有启动参数，支持一键还原。
+> - **画面防撕裂**：建议在游戏图形设置中开启 **垂直同步（VSync）**，减少五速与交互切帧时的画面撕裂。
+
+### 自动更新与双语 Steam 一键脚本
+
+- **`Play.exe` 后台静默自动更新（默认开启）**：仅在 `Play.exe` 内运行（全部游戏 DLL 零联网）。使用动态加载 `System32` 的原生 WinHTTP（禁用重定向），按 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` → Windows 系统代理 → 直连 → 本机常见代理端口 `127.0.0.1:{7890,7897,10808,10809}`（200 ms 探测）自适应连接；仅放行官方 GitHub 域名白名单，严格校对语义化版本与 `1.15.3` 匹配，使用 `BCrypt` 流式核验 `SHA256SUMS.txt`（压缩包与成员双重校验，拒绝 zip-slip / ZIP64）；等待 `victoria3.exe` 完全退出后备份至 `.update_backup/` 并仅原子替换 9 个白名单文件（绝不触碰 `version_orig.dll`、`chain_dll.txt`、`update_config.txt`），失败全量回滚，脱敏结果写入 `V3Performance/updater.log`。
+- **双语 Steam 一键启动（9 文件）**：新增 `V3Performance/设置Steam一键启动.cmd`、`V3Performance/Setup_Steam_Launch.cmd` 与 `V3Performance/setup_steam_launch.ps1`（`-Lang auto|zh|en`、`-Action menu|install|uninstall|status`）。完整 VDF 解析器检测运行中的 `steam.exe` 拒绝并发写入、剥离旧 BOM 并以无 BOM UTF-8 原子替换写入、识别并保留 `--no-update`/`-no-update`/`--steam-wrap`/`-steam-wrap` 及原有 `%command%` 包装器；亦支持手工配置 `"<游戏路径>\binaries\V3Performance\Play.exe" --steam-wrap -- %command%`。
+
+### 流畅度、放大流送与战争动员响应（Stage B）
+
+- **纹理上传令牌桶（`tex_upload_pace`）**：拦截 `0x3c89120` 对低内存模式上传流量限速（默认 `24 MiB / 16 ms` 或 `6` 次/`16 ms`，淘汰释放零延迟，`V3PERF_TEX_UPLOAD_BUDGET_MB=0` 关闭），放大突发 `pk_tex_up` 耗时压降 **`-51.6%`（`326.54 → 158.07 ms`）/ 上传次数 `-65.9%`（`246 → 84`）**。
+- **帧率平滑与零丢点击唤醒（`pace`）**：改用平滑 EWMA 帧率斜坡（`clamp_pace_max_ms >= 16 ms`）、单机 `MsgWaitForMultipleObjects(..., QS_ALLINPUT)` 立即响应点击并保持 `yield=256`；保留五速挂机默认 `50/150 ms`（防止 45 W 笔记本高帧数额外功耗，`frames_rendered` 由 `2,819` 回落至 `1,638`，`-41.9%`）。
+- **远景休眠滞回与只读缓存扩展**：`diorama_opt` 增加隐藏侧 10% 滞回区间 `[cutoff, 1.1*cutoff]`（拉近当帧即恢复）并修复 `logic+0x114 → logic+0x08`（`CDate`）失效读取；`marker_diff` 阈值由 `8 → 0`（VC 1878 60 天命中 `119 → 85,937`，**`722×`**）；`military_cache` 由 4 处扩至 7 处 `0x2315890` 绑定（`0x1a86b90`、`0x1a87350`、`0x1a87440`，隔离 Mode 5/6）并同步修复 `logic+0x08`。
+- **战争动员与舰队出发加速（SP+MP）**：新增 `formation_astar_fast`（`0xcbff00`，`891/891` 影子校验 `0` 失配、`0` 回退）与 `navy_ai_prep_fast`（`0x167e0f0`，`15,782/15,782` 影子校验 `0` 失配、`0` 回退），并补齐 `supply_astar_fast`（`0xcbe060`）缺失调用点 `0xcc145d`/`0x1558183` 与 `self+0x28=0` 清零。
+
+### 16 GB 物理笔记本验证与直启 `mimalloc` 修复
+
+- **直启 `mimalloc` 环境变量修复**：在 `version.cpp` `DllMain`（`kActivateByEnv`）调用 `v3::memory::prepare_environment()` 并在 `options.cpp`/`engine.cpp` 接通 `V3ApplyMemoryDefaults()`，根治直启时 `mimalloc_opts_mismatch`（恢复 `mem_ready=1`、`0,10,100`、`aband=1`）。
+- **16 GB 笔记本实测（14C/20T、16 GB RAM、VC 1878 60 天 + `SAV0103` 纯 `auto` 默认，磁盘画质文件未改）**：稳态 `Private Bytes` **`14,377.7 MiB`**（较 `v0.5.1` `15,609.1 MiB` 降 **`-1.20 GiB`**，较 `v0.5.0` 累计 **`-3.90 GiB`**）、自动存档峰值 **`15,305.4 MiB`**（较 `v0.5.1` `17,276.0 MiB` 降 **`-1.92 GiB`**，压入 16 GB 物理内存线内）、`WS 3,309.8 / 3,612.0 MiB`、`pf_60d` **`359,704`**（较修复前 `466,003` 降 **`-22.8%`**，较 `v0.5.1` 降 `-9.1%`）。详见 [RESULTS.md](RESULTS.md)。
+
+### 多人联机同步、公网传输与正式版 Debug 日志
+
+- **纯原版 vs `v0.5.4` 对照定性**：纯原版 `1.15.3`（`V3PERF_ACTIVE=0`）实测启动后仅 **`25 s`（第 7 游戏日 `1878.10.8.12`）**即爆 `55:MilitaryFormations` 原生 OOS；4 向 `seed_trace`（`593/593`）与 PE `0x147fa50` 分析证实 `pool_rebalance`（`12,6 → 14,4`）会改变 `[pool+0x648]+1` 分片边界（`15` vs `13` vs `11`）并在 `tick=3288 (1881.1.1.6)` 确定性触发 7 类失步（两轮独立校验和逐位一致）。`v0.5.4` 将 `pool_rebalance` 改为**默认关闭**（`V3PERF_POOL_REBALANCE=1` 显式单机启用）并将 `multicore_boost` 的 `trade_grain`/`ai_lpt` 收紧至纯单机，恢复 **`3,323` 刻（`830.75` 游戏日 / `22.6` 分钟，约原版游戏日数的 `>118×`）** 连续零失步，随后复现既有 `tick=3324` 失步。
+- **公网入房传输优化（`join_transfer`）**：正式版默认启用 `due()=16 ms` 早轮询、`0x3677837` `5 → 1 ms` 休眠与 `chunk <= 491,520 B` / `sim 2 → 3`（`V3PERF_MP_NET_OPT=0` 可关闭；原版 `0x3670689` 已将 `NetTick` 设为 `THREAD_PRIORITY_ABOVE_NORMAL`，本版未额外声称线程提权收益）。复用 `mp_gui_diag::kHookXferStart` 避免 `0x366bae0` 重复挂钩。
+- **正式版联机 Debug 日志补强**：`v3perf_error.log` 新增脱敏 `ram_total_mb`、`ram_avail_mb`、`low_mem_mode`、`cpu_logical`、`cmd_taskthreads`、`env_overrides`（26 个 `V3PERF_*` 键），`oos_diff` 展示上限 `16 → 32`（超额追加 `(+N_more)` 与 `cnt_mismatch`），新增正式版 `[diag_sync]`（含房主 `first_diff_h`）、`[diag_runtime]` `last_h`/`gen`、`[diag_mp_modules]`、`[diag_net_opt]`，并将 `discon` 展示上限由 `4 → 8`。Issue 模板同步提醒提交双端 `v3perf_error.log`、`oos/` 与 `updater.log`。
+
 ## [v0.5.3] - 2026-12-30
 
 适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。本版在 `v0.5.2` 基础上新增五项零画质/规则损失的内存与稳定性优化，并统一内存回收延迟为 `(10, 100)`（`v0.5.2` 历史章节保持不变）。详见[实测记录](RESULTS.md#v053-内存与稳定性补强tier-1)与[架构说明](ARCHITECTURE.md#16-gb-机器的内存峰值控制)。
