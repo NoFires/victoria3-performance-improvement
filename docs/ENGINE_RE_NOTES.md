@@ -445,6 +445,18 @@ foreach ($year in 1894, 1902) {
    - 在开局第 1 天即启用 `smart_pace` 或 `gui_update_skip` 会导致异步初始化 UI 命令（如 `CGenerateDnaCommand`）落入不同的 tick 边界从而产生模拟漂移；`pace` 与 `gui_update_fast` 统一强制保留 16 tick（96 游戏小时 = 4 天）满帧宽限期。
 10. **前导 AVX VEX 指令入口（如 `0x28A4E40`）**：
     - MinHook 的 HDE64 解码器对部分前导 VEX `vmovss` 重定位存在风险，禁止在未验证蹦床重定位前挂钩此类入口。
+11. **`font_map_ro` 与 `0x3e43270` 陷阱（已解决）**：
+    - `0x3e43270` 实为 `OpenFileStream`，**并非**路径解析器。在 `0x3ab0cd8` 处 `[rsp+0x40]` 已经是完整的 UTF-8 OS 路径 `std::string`（SSO 或堆指针），直接读取无需触碰 `VFS_mtx`（避免与 `0x5d3efd0` 自旋锁死锁）。`edi = 0xffffffff` 跨越 `0x3ab0cd8..0x3ab0d28` 存活，裸 stub 须完整保护全部 14 个 GPR 与 `eflags`。`0x5439dc0` 虚表（`0x46ab458`）仅 `[0]` dtor、`[1]` alloc、`[2]` free、`[3]` `xor al, al`（非 realloc）。使用 `FILE_SHARE_READ` 打开即可由 NT 内核禁止并发写入，免去临时拷盘；实测 52/52 字体共 `180.0 MiB` 完整只读映射、`fallbacks=0`。
+12. **`shader_reflect_mini` 结论（已解决）**：
+    - `D3DReflect` IAT `0x456f058` 全 `.text` 仅 `0x3c9ca99` 一处调用，`[shader+0x28]` 仅调用 `Release`、`GetDesc`、`GetInputParameterDesc` 与 `GetResourceBindingDescByName`（`IID` 在 `0x4b12920`，`d3dcompiler_47` 结构体尺寸 `160/40/40`）。保留 `[shader+0x30]` VS DXBC 不动，替换为单块 `std::malloc` 轻量 COM 对象后实测 5,039 着色器全部替换（仅占 `6.31 MiB`，剔除 19,553 cbuffer / 436,324 死变量，`unexpected=0`）。
+13. **`tex_share`、`load_crash_guard`、`building_eval_fast` 与 `MIMALLOC_SEGMENT_DECOMMIT_DELAY=0` 踩坑**：
+    - `0x3c94d80` 为唯一 `CreateTexture2D` 包装（`kBlockSize`/`kPixelBytes` 67/67 对齐 `0x544fc81` / `0x3c64540` 跳表）。`64 MiB` 首访拷池在前 426 张唯一纹理即打满（`full=3860`）；改为标量 SHA-256 + `8,192` 槽表（`< 2 MiB`）后 `full=0`、`hits=80` / `32.92 MiB`。
+    - `0x1925d40` 读档期 `[logic+0x120]` 未初始化时返回引擎自有 `0xf0 B` 无效哨兵 `[0x5ca72f8]`。`0x1868f70` 存在双份冗余 `shared_ptr` `lock inc` / `lock xadd -1`，减半为 `2` 次原子指令后 988,696 次影子校验 `0` 失配。
+    - `MIMALLOC_SEGMENT_DECOMMIT_DELAY=0` 在释放约 `245 MiB` 后若恰好落在 32 MiB 段边界，会引发每秒持续 `16,000–24,000` 次软缺页震荡（60 天窗口 `pf60 4.14×`、耗时 `+0.90 s`）；统一改回 `(10, 100)` 即彻底根治。
+14. **后续调研边界（本轮未落地）**：
+    - `CCountryManager`（`0x9c6fc0`）下 `526 × 80 KiB` 数组共 `41.1 MiB`、`99.91%` 空置，但占比 `< 1%` 且需新探针与新挂钩，已果断跳过。
+    - `CTerrainData+0x368`（`aux1`，`113 MiB`，2/6 月仅驻留 `3.40 / 13.38 MiB`）理论上可做 `MEM_RESERVE` + 脏矩形按需提交（`0x32274d0 → 0x18fe800 → 0x32271c0`），需先完整证实 `0x3226a50` 等全分支写入边界后才可实施。
+    - `CObjectModifier+0x18`（`block-3670016`，`301.1 MiB` 子缓冲含 `100.9 MiB` 重复/全零驻留页）静态反汇编尚无法区分是跨对象只读共享表还是稀疏哈希桶，须先抓样本再决定优化方向。
 
 ---
 

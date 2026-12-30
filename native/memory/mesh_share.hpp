@@ -50,6 +50,7 @@ struct Session {
     Entry slots[8192];
 };
 inline SRWLOCK lock = SRWLOCK_INIT;
+inline SRWLOCK close_lock = SRWLOCK_INIT;
 inline Session* state;
 inline std::atomic<Tag> last{};
 inline std::atomic<bool> done{true};
@@ -132,15 +133,19 @@ inline Byte try_share(void* device, IUnknown** out, const Desc* desc, unsigned b
 }
 
 // The first device owns the only loading window. Never reopen on replacement.
+// Serialize teardown so every caller waits for in-flight releases to finish.
 inline void close() noexcept {
-    if (done.exchange(true, std::memory_order_acq_rel)) return;
+    done.store(true, std::memory_order_release);
+    AcquireSRWLockExclusive(&close_lock);
     AcquireSRWLockExclusive(&lock);
     Session* s = state;
     state = nullptr;
     ReleaseSRWLockExclusive(&lock);
-    if (!s) return;
-    for (auto& e : s->slots) if (e.object) e.object->Release();
-    VirtualFree(s, 0, MEM_RELEASE);
+    if (s) {
+        for (auto& e : s->slots) if (e.object) e.object->Release();
+        VirtualFree(s, 0, MEM_RELEASE);
+    }
+    ReleaseSRWLockExclusive(&close_lock);
 }
 
 inline void idle(Tag now) noexcept {

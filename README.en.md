@@ -173,7 +173,7 @@ After the first four game days, idle single-player Speed 5 normally renders ever
 
 **Why is memory use similar?**
 
-DX11 driver allocations, terrain and loading buffers still account for much of the memory footprint. Tests with the original texture budget showed roughly 0.1%–2.0% lower memory use. On the 16 GB test laptop, low-memory mode enabled texture streaming automatically. Steady-state Private Bytes fell by 2.70 GiB over the 60-day test, with graphics settings unchanged on disk.
+DX11 driver allocations, terrain and loading buffers still account for much of the memory footprint. Tests with the original texture budget showed roughly 0.1%–2.0% lower memory use. On the 16 GB test laptop, low-memory mode enabled texture streaming automatically; steady-state Private Bytes fell by 2.70 GiB over the 60-day test, with graphics settings unchanged on disk. Unreleased development work adds shader reflection slimming, read-only font mapping, SHA-256 texture deduplication and unified `(10, 100)` decommit delays; see [Unreleased highlights](docs/en/CHANGELOG.md#unreleased) and [desktop re-tests](docs/en/RESULTS.md#unreleased-tier-1-memory-and-stability).
 
 ## Optimizations
 

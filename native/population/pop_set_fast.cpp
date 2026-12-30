@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <unordered_map>
 #include "pop_set_fast.hpp"
 #include "../scheduling/session_reset.hpp"
@@ -305,8 +306,11 @@ bool prepare(unsigned char* base, bool enabled) {
         return false;
     }
 
-    if (!g_ig_table) g_ig_table = new ShadowTable();
-    if (!g_mov_table) g_mov_table = new ShadowTable();
+    if (!g_ig_table) g_ig_table = new (std::nothrow) ShadowTable();
+    if (!g_mov_table) g_mov_table = new (std::nothrow) ShadowTable();
+    if (!g_ig_table || !g_mov_table) {
+        return false;
+    }
 
     image = base;
     native_get_country = reinterpret_cast<GetCountryFn>(base + rva_get_country);

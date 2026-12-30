@@ -102,6 +102,64 @@ void test_mesh_share() {
     for (auto& o : objects) assert(!o.refs);
     assert(request(&device, a.data()) == &objects[8] && !state);
 }
+
+struct BlockingBuffer final : IUnknown {
+    HANDLE entered = nullptr;
+    HANDLE proceed = nullptr;
+    std::atomic<ULONG> refs{1};
+    std::atomic<unsigned> release_calls{0};
+    std::atomic<unsigned> release_finished{0};
+    ULONG WINAPI AddRef() override { return refs.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG WINAPI Release() override {
+        release_calls.fetch_add(1, std::memory_order_relaxed);
+        if (entered) SetEvent(entered);
+        if (proceed) WaitForSingleObject(proceed, 5000);
+        release_finished.fetch_add(1, std::memory_order_release);
+        return refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    }
+    HRESULT WINAPI QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+};
+
+DWORD WINAPI close_thread_proc(LPVOID) {
+    v3::mesh_share::close();
+    return 0;
+}
+
+void test_mesh_share_close_waits() {
+    BlockingBuffer buf;
+    buf.entered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    buf.proceed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    assert(buf.entered && buf.proceed);
+
+    int device = 0;
+    state = start(&device, 65536);
+    assert(state);
+    state->slots[0] = {1, 4096, 1, nullptr, &buf};
+    done.store(false, std::memory_order_release);
+
+    HANDLE t1 = CreateThread(nullptr, 0, close_thread_proc, nullptr, 0, nullptr);
+    assert(t1);
+    assert(WaitForSingleObject(buf.entered, 5000) == WAIT_OBJECT_0);
+
+    HANDLE t2 = CreateThread(nullptr, 0, close_thread_proc, nullptr, 0, nullptr);
+    assert(t2);
+    // Second caller must wait until the first caller finishes Release().
+    assert(WaitForSingleObject(t2, 50) == WAIT_TIMEOUT);
+    assert(buf.release_finished.load(std::memory_order_acquire) == 0);
+
+    assert(SetEvent(buf.proceed));
+    assert(WaitForSingleObject(t1, 5000) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(t2, 5000) == WAIT_OBJECT_0);
+    CloseHandle(t1);
+    CloseHandle(t2);
+    CloseHandle(buf.entered);
+    CloseHandle(buf.proceed);
+
+    assert(buf.release_calls.load(std::memory_order_acquire) == 1);
+    assert(buf.release_finished.load(std::memory_order_acquire) == 1);
+    assert(buf.refs.load(std::memory_order_acquire) == 0);
+    assert(!state && done.load(std::memory_order_acquire));
+}
 } // namespace
 
 static void test_modifier_pool() {
@@ -306,6 +364,7 @@ static void test_city_reuse() {
 int main() {
     test_city_reuse();
     test_mesh_share();
+    test_mesh_share_close_waits();
     test_modifier_pool();
     test_mode_and_threshold();
     test_tex_stream_override_guard();

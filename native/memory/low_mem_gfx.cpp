@@ -10,6 +10,7 @@
 #include "modifier_pool.hpp"
 #include "segment_reuse.hpp"
 #include "mesh_share.hpp"
+#include "tex_share.hpp"
 #include "options.hpp"
 
 namespace v3::low_mem_gfx {
@@ -27,12 +28,14 @@ Dx11ShutdownFn g_orig_dx11_shutdown = nullptr;
 Dx11DtorFn g_orig_dx11_dtor = nullptr;
 
 bool g_low_mem_active = false;
+bool g_want_tex_stream = false;
 bool g_tex_hooked = false;
 bool g_tex_late = false;
 std::atomic<bool> g_tex_applied{false};
 unsigned g_tex_cache_mb = kDefaultTexStreamCacheMb;
 std::atomic<bool> g_trim_enabled{false};
 bool g_trim_hooks_ok = false;
+bool g_tex_share_hooked = false;
 
 // Raw non-owning pointer to the live Clausewitz DX11 backend (0x5c71208).
 // Cleared strictly BEFORE vtbl[3] shutdown releases +0x2d8/+0x2c8/+0x2c0,
@@ -87,7 +90,8 @@ std::uint8_t WINAPI hook_create_render_backend(unsigned char* render_cfg) {
     const bool valid_site =
         ret == reinterpret_cast<std::uintptr_t>(g_image) + kRetCreateRenderBackend;
     if (valid_site && g_low_mem_active) modifier_pool::configure(g_image);
-    TexStreamOverrideGuard guard(valid_site ? render_cfg : nullptr, valid_site, g_tex_cache_mb);
+    TexStreamOverrideGuard guard(
+        valid_site ? render_cfg : nullptr, valid_site && g_want_tex_stream, g_tex_cache_mb);
     if (guard.applied) g_tex_applied.store(true, std::memory_order_relaxed);
     return g_orig_create_backend(render_cfg);
 }
@@ -100,7 +104,10 @@ std::uint8_t WINAPI hook_dx11_init(unsigned char* self, void* desc, void* a3, vo
             __ATOMIC_ACQUIRE);
         if (live == self) {
             auto* previous = g_dx11_backend.exchange(self, std::memory_order_acq_rel);
-            if (previous && previous != self) mesh_share::close();
+            if (previous && previous != self) {
+                mesh_share::close();
+                tex_share::close();
+            }
         }
     }
     return ok;
@@ -134,6 +141,56 @@ void prepare_mesh(unsigned char* base) noexcept {
         mesh_share::done.store(false, std::memory_order_release);
 }
 
+tex_share::Byte WINAPI hook_tex2d(unsigned char* self, const tex_share::SubresEntry* entries,
+                                  unsigned count) {
+    if (!tex_share::done.load(std::memory_order_acquire) &&
+        __builtin_return_address(0) == g_image + tex_share::kRetTexCreate2D) {
+        auto* backend = g_dx11_backend.load(std::memory_order_acquire);
+        if (backend && backend == __atomic_load_n(
+                reinterpret_cast<unsigned char* const*>(g_image + kRvaDx11BackendPtr),
+                __ATOMIC_ACQUIRE)) {
+            auto* device = __atomic_load_n(reinterpret_cast<void* const*>(backend + kDx11DeviceOff),
+                                           __ATOMIC_ACQUIRE);
+            tex_share::Plan plan{};
+            if (device && tex_share::build_plan(self, entries, count, plan)) {
+                return tex_share::try_share(device, self, entries, count, plan);
+            }
+        }
+    }
+    return tex_share::original(self, entries, count);
+}
+
+void prepare_tex(unsigned char* base) noexcept {
+    char opt[16]{};
+    if (read_env("V3PERF_TEX_SHARE", opt, sizeof(opt)) && env_is_zero(opt)) return;
+    if (!tex_share::verify_block_table(base) ||
+        !matches(base, tex_share::kRvaTexCreate2D,
+                 "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x48\x89\x7c\x24\x18\x55\x41\x54\x41\x55\x41\x56\x41\x57") ||
+        !matches(base, tex_share::kRvaTexCreate2DCall,
+                 "\xe8\xdc\x3b\x00\x00\xeb\x13\x44\x8b\x84\x24\xe0\x00\x00\x00\x48\x8b\xd6\x48\x8b\xcb\xe8\xe7\x42") ||
+        !matches(base, tex_share::kRvaTexDtor,
+                 "\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x20\x8b\xfa\x48\x8b\xd9\x48\x8d\x05\xb2\xdb\xe7\x00\x48\x89") ||
+        !matches(base, tex_share::kRvaSubresHelper,
+                 "\x48\x89\x5c\x24\x20\x4c\x89\x44\x24\x18\x55\x57\x41\x54\x41\x56\x41\x57\x48\x83\xec\x20\x44\x0f") ||
+        !matches(base, tex_share::kRvaUsageMap,
+                 "\x44\x0f\xb6\x4b\x2d\x41\x8b\xc9\x45\x85\xc9\x74\x1b\x41\x2b\xca\x74\x0a\x41\x2b\xca\x74\x0a\x41") ||
+        !matches(base, tex_share::kRvaDeviceCall,
+                 "\x49\x8b\x8f\xc0\x02\x00\x00\x48\x8b\x01\x4c\x8b\x45\x50\x83\x7d\x5c\x00\x4d\x0f\x44\xc4\x4c\x8d") ||
+        !matches(base, tex_share::kRvaStoreTex,
+                 "\x48\x8b\x45\xd0\x48\x89\x43\x30\xb3\x01\x48\x8b\x55\x50\x48\x85") ||
+        !matches(base, tex_share::kRvaBppFn,
+                 "\x0f\xb6\xc1\xff\xc8\x83\xf8\x44\x77\x4d\x48\x8d\x15\xaf\xba\x39\xfc\x48\x98\x0f\xb6\x84\x02\xbc") ||
+        !matches(base, tex_share::kRvaOwnsFlag,
+                 "\x48\x89\x03\x4c\x89\x73\x30\xc6\x43\x38\x01\x48\x89\x9c\x24\x80")) {
+        return;
+    }
+    if (MH_CreateHook(base + tex_share::kRvaTexCreate2D, reinterpret_cast<void*>(hook_tex2d),
+                      reinterpret_cast<void**>(&tex_share::original)) == MH_OK) {
+        g_tex_share_hooked = true;
+        tex_share::done.store(false, std::memory_order_release);
+    }
+}
+
 void prepare_city_reuse(unsigned char* base) noexcept {
     if (!matches(base, 0x4401230, "\x48\x83\xec\x28\x83\xf9\x19\x77\x30\x48\x89\x5c\x24\x20\x48\x63\xd9\x48\x8d\x0d\x68\x59\x03\x01") ||
         !matches(base, 0x440a7bd, "\xe8\x6e\x1b\x00\x00\x84\xc0\x0f\x84\x6a\x01\x00\x00\x48\x8b\x44\x24\x68\x4c\x89\x64\x24\x60\x4c") ||
@@ -151,8 +208,10 @@ void prepare_city_reuse(unsigned char* base) noexcept {
 
 void retire_backend(unsigned char* backend) noexcept {
     // An old device's late destructor must not retire its replacement.
-    if (g_dx11_backend.compare_exchange_strong(backend, nullptr, std::memory_order_release))
+    if (g_dx11_backend.compare_exchange_strong(backend, nullptr, std::memory_order_release)) {
         mesh_share::close();
+        tex_share::close();
+    }
 }
 
 void WINAPI hook_dx11_shutdown(unsigned char* self) {
@@ -205,11 +264,12 @@ bool invoke_dxgi_trim(unsigned char* backend, bool physical) noexcept {
     return false;
 }
 
-void prepare_tex_stream(unsigned char* base, bool want_tex) noexcept {
-    if (!want_tex) return;
+void prepare_tex_stream(unsigned char* base, bool want_tex, bool want_modifier_pool) noexcept {
+    g_want_tex_stream = false;
+    if (!want_tex && !want_modifier_pool) return;
     if (__atomic_load_n(reinterpret_cast<const void* const*>(base + kRvaDx11BackendPtr),
                         __ATOMIC_ACQUIRE) != nullptr) {
-        g_tex_late = true;
+        if (want_tex) g_tex_late = true;
         return;
     }
     if (!matches(base, kRvaCreateRenderBackend,
@@ -220,7 +280,8 @@ void prepare_tex_stream(unsigned char* base, bool want_tex) noexcept {
     if (MH_CreateHook(base + kRvaCreateRenderBackend,
                       reinterpret_cast<void*>(&hook_create_render_backend),
                       reinterpret_cast<void**>(&g_orig_create_backend)) == MH_OK) {
-        g_tex_hooked = true;
+        g_want_tex_stream = want_tex;
+        g_tex_hooked = want_tex;
     } else {
         g_orig_create_backend = nullptr;
     }
@@ -281,10 +342,11 @@ bool prepare(unsigned char* base, bool enabled, bool graphics_tick) noexcept {
     const bool want_trim = !(has_trim && env_is_zero(opt)) &&
                            (g_low_mem_active || (has_trim && env_is_one(opt)));
 
-    prepare_tex_stream(base, want_tex);
+    prepare_tex_stream(base, want_tex, g_low_mem_active);
     prepare_trim_hooks(base, want_trim);
     if (g_low_mem_active && g_trim_hooks_ok && graphics_tick) {
         prepare_mesh(base);
+        prepare_tex(base);
         prepare_city_reuse(base);
     }
     return true;
@@ -295,6 +357,7 @@ bool active() noexcept { return g_low_mem_active; }
 void maybe_trim_on_render_thread(bool paused, std::uint64_t now_ms,
                                  std::uint64_t session_gen) noexcept {
     mesh_share::idle(now_ms);
+    tex_share::idle(now_ms);
     if (!g_trim_enabled.load(std::memory_order_relaxed)) return;
     unsigned char* const backend = g_dx11_backend.load(std::memory_order_acquire);
     if (!backend) return;
@@ -324,10 +387,13 @@ void maybe_trim_on_render_thread(bool paused, std::uint64_t now_ms,
 
 std::size_t format_summary(char* buf, std::size_t cap) noexcept {
     if (!buf || !cap) return 0;
+    const auto ts = tex_share::snapshot_stats();
     const int n = std::snprintf(
         buf, cap,
         "[low_mem_gfx] active=%u tex_hook=%u tex_stream_late=%u tex_applied=%u cache_mb=%u "
-        "trim_hook=%u trims=%llu physical_trims=%llu\n",
+        "trim_hook=%u trims=%llu physical_trims=%llu "
+        "tex_share_hook=%u tex_share_hits=%llu tex_share_bytes=%llu tex_share_stored=%llu "
+        "tex_share_full=%llu\n",
         g_low_mem_active ? 1u : 0u,
         g_tex_hooked ? 1u : 0u,
         g_tex_late ? 1u : 0u,
@@ -335,7 +401,12 @@ std::size_t format_summary(char* buf, std::size_t cap) noexcept {
         g_tex_cache_mb,
         g_trim_hooks_ok ? 1u : 0u,
         g_trim_calls.load(std::memory_order_relaxed),
-        g_physical_trims.load(std::memory_order_relaxed));
+        g_physical_trims.load(std::memory_order_relaxed),
+        g_tex_share_hooked ? 1u : 0u,
+        ts.hits,
+        ts.dedup_bytes,
+        ts.stored,
+        ts.budget_full);
     if (n < 0 || static_cast<std::size_t>(n) >= cap) {
         buf[0] = '\0';
         return 0;

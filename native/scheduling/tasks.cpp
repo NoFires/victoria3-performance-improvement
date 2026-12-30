@@ -12,13 +12,17 @@
 #include "join_transfer.hpp"
 #include "../diag_log.hpp"
 #include "../diag/infra_sync_fix.hpp"
+#include "../diag/load_crash_guard.hpp"
 #include "../diag/mp_gui_diag.hpp"
 #include "../memory/oos_checksum_fast.hpp"
 #include "../memory/low_mem_gfx.hpp"
+#include "../memory/shader_reflect_mini.hpp"
+#include "../memory/font_map_ro.hpp"
 #include "../memory/particle_pages.hpp"
 #include "../map/state_adjacency.hpp"
 #include "../map/border_scratch.hpp"
 #include "../memory/stream_save.hpp"
+#include "../economy/building_eval_fast.hpp"
 #include "../economy/invest_priority_fast.hpp"
 #include "../economy/invest_eval_fast.hpp"
 #include "multicore_boost.hpp"
@@ -473,6 +477,26 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         MH_Uninitialize();
         return FALSE;
     }
+    if (!v3::load_crash_guard::prepare(image, mode != feature::memory_only)) {
+        log_task_fail("prepare_load_crash_guard", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (!v3::building_eval_fast::prepare(image, mode != feature::memory_only)) {
+        log_task_fail("prepare_building_eval_fast", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (!v3::shader_reflect_mini::prepare(image, mode != feature::memory_only)) {
+        log_task_fail("prepare_shader_reflect_mini", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (!v3::font_map_ro::prepare(image, v3::low_mem_gfx::active())) {
+        log_task_fail("prepare_font_map_ro", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
 #ifdef V3_PROFILE
     const bool stream_hook_zip = (mode & feature::mp_join_fast) == 0;
 #else
@@ -752,6 +776,62 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
             buf[n] = '\0';
         } else {
             n += static_cast<std::size_t>(ss_w);
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::shader_reflect_mini::format_summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::font_map_ro::format_summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::load_crash_guard::format_summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::building_eval_fast::summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
         }
     }
 #endif
