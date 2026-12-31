@@ -337,7 +337,7 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
         if (prov_mgr && prov_id != 0u &&
             static_cast<std::int32_t>(prov_id) < load_u<std::int32_t>(prov_mgr + 0x2ac)) {
             const auto* arr = load_u<const unsigned char* const*>(prov_mgr + 0x2a0);
-            if (arr) prov = arr[prov_id];
+            if (arr && arr[prov_id]) prov = arr[prov_id];
         }
         return call_prov_vt6(prov);
     };
@@ -479,9 +479,7 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
 #endif
 
     const auto prov_state_id = [&](std::uint16_t prov_id) noexcept -> std::uint32_t {
-        const unsigned char* prov = (static_cast<std::int32_t>(prov_id) < prov_count)
-            ? prov_data[prov_id]
-            : null_prov;
+        const auto* prov = astar_fast::province_or_null(prov_data, prov_count, prov_id, null_prov);
         return load_u<std::uint32_t>(prov + 0x18);
     };
 
@@ -540,6 +538,11 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
     const std::uint32_t open_mark = tl_search.generation;
     const std::uint32_t closed_mark = open_mark + 1u;
     const auto initial_visited = load_u<std::int32_t>(self + 0x28);
+    const auto retry_native = [&] {
+        store_u(self + 0x28, initial_visited);
+        stat_fb_cbe060.fetch_add(1, std::memory_order_relaxed);
+        return orig_cbe060(self, query);
+    };
     // Matches 0xcbe060 -> 0xcbea40 -> 0xcbea57: reset visited count after early exits.
     store_u<std::int32_t>(self + 0x28, 0);
 
@@ -562,9 +565,11 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
 
         const auto* const* edges = load_u<const unsigned char* const*>(cur.node + 0x18);
         const std::int32_t edge_count = load_u<std::int32_t>(cur.node + 0x24);
+        if (edge_count < 0 || (edge_count && !edges)) return retry_native();
         for (std::int32_t i = 0; i < edge_count; ++i) {
             const unsigned char* edge = edges[i];
-            const auto* edge_meta = load_u<const unsigned char*>(edge + 8);
+            const auto* edge_meta = astar_fast::graph_meta(edge);
+            if (!edge_meta) continue;
             const std::uint8_t edge_type = load_u<std::uint8_t>(edge_meta + 4);
             if (edge_type == 6u) continue;
             const unsigned char* nbr = edge_other(edge, cur.node);
@@ -574,8 +579,8 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
                 load_u<std::int32_t>(nbr + 0x10) != goal_region) {
                 continue;
             }
-            const std::int32_t nbr_id = load_u<std::int32_t>(nbr);
-            if (nbr_id < 0 || nbr_id >= node_count) continue;
+            const auto nbr_id = astar_fast::node_index(nbr, node_count);
+            if (nbr_id < 0) continue;
             if (tl_search.mark[nbr_id] == closed_mark) continue;
 
             const std::int64_t new_g = cur.g + load_u<std::int64_t>(edge + 0x20);
@@ -591,10 +596,8 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
                                                    goal_x, goal_y, wrap,
                                                    half_w_scaled, neg_half_w_scaled, full_w_scaled);
             if (!heap_push(tl_search.heap, HeapNode{nbr_id, 0, nbr, new_g, new_g + h})) {
-                store_u(self + 0x28, initial_visited);
                 tl_search = {};
-                stat_fb_cbe060.fetch_add(1, std::memory_order_relaxed);
-                return orig_cbe060(self, query);
+                return retry_native();
             }
         }
     }
@@ -605,19 +608,22 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
     }
 
     // 5. Reconstruct path: start_port -> reversed A* segments -> goal_port (0xcbe363..0xcbe480 + 0xcbebd0).
-    if (start_port) {
-        const unsigned char* orig_start = edge_other(start_port, start_node);
-        if (orig_start) push_edge_seg(query, orig_start, start_node, start_port);
-    }
+    const auto valid_port = [](const unsigned char* port, const unsigned char* sea,
+                               const unsigned char* land) {
+        return !port || (astar_fast::graph_meta(port) && astar_fast::graph_meta(land) &&
+                         edge_other(port, sea) == land);
+    };
+    if (!valid_port(start_port, start_node, raw_start) ||
+        !valid_port(goal_port, goal_node, raw_goal) ||
+        !tl_search.complete_path(start_node, goal_node, node_count)) return retry_native();
+    if (start_port) push_edge_seg(query, raw_start, start_node, start_port);
 
     const std::int64_t old_len = load_u<std::int32_t>(query + 0x4c);
     const unsigned char* walk = goal_node;
     while (walk != start_node) {
         const std::int32_t wid = load_u<std::int32_t>(walk);
         const unsigned char* e = tl_search.came_from[wid];
-        if (!e) break;
         const unsigned char* prev = edge_other(e, walk);
-        if (!prev) break;
         push_edge_seg(query, prev, walk, e);
         walk = prev;
     }
@@ -627,10 +633,7 @@ bool WINAPI on_cbe060(unsigned char* self, unsigned char* query) {
         native_reverse(arr + old_len, arr + new_len);
     }
 
-    if (goal_port) {
-        const unsigned char* orig_goal = edge_other(goal_port, goal_node);
-        if (orig_goal) push_edge_seg(query, goal_node, orig_goal, goal_port);
-    }
+    if (goal_port) push_edge_seg(query, goal_node, raw_goal, goal_port);
 
     stat_fast_cbe060.fetch_add(1, std::memory_order_relaxed);
     return true;

@@ -128,9 +128,7 @@ bool invoke_fast(unsigned char* self,
         ep_cache ? nullptr : astar_fast::tls_search_pass_cache();
 
     const auto prov_state_id = [&](std::uint16_t prov_id) noexcept -> std::uint32_t {
-        const unsigned char* prov = (static_cast<std::int32_t>(prov_id) < prov_count)
-            ? prov_data[prov_id]
-            : null_prov;
+        const auto* prov = astar_fast::province_or_null(prov_data, prov_count, prov_id, null_prov);
         return load_u<std::uint32_t>(prov + 0x18u);
     };
 

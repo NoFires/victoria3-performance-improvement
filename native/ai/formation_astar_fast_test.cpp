@@ -193,6 +193,61 @@ void test_sea_path_and_filters_and_tiebreak() {
     assert(load_u<const unsigned char*>(q.hdr + 0x18) == reinterpret_cast<const unsigned char*>(&n0));
     assert(load_u<const unsigned char*>(q.hdr + 0x38) == reinterpret_cast<const unsigned char*>(&n3));
 
+    // Losing the first edge must not publish the final segment as a complete route.
+    FakeQuery partial{};
+    partial.hdr[0] = 17;
+    partial.push(&q.storage[0]);
+    partial.f58 = 50;
+    partial.f60 = 100;
+    const auto expect_fallback = [&](const unsigned char* predecessor) {
+        store_u<std::int32_t>(self + 0x28, 99);
+        const auto result = run_dijkstra(
+            self, e01.a, reinterpret_cast<unsigned char*>(&partial), 0, 4, true, 1000, scratch,
+            [&](const unsigned char* cur) {
+                if (cur != e13.b) return false;
+                scratch.came_from[1] = predecessor;
+                return true;
+            },
+            [](const unsigned char*, const unsigned char*, std::uint8_t) { return true; },
+            [&](unsigned char*, const Seg80* s) { partial.push(s); },
+            [](Seg80* b, Seg80* e) { std::reverse(b, e); }, goal);
+        assert(result == SearchStatus::fallback && !goal);
+        assert(load_u<std::int32_t>(self + 0x28) == 99);
+        assert(partial.hdr[0] == 17 && !partial.hdr[0x10] && !partial.hdr[0x30]);
+        assert(partial.len == 1 && partial.f58 == 50 && partial.f60 == 100);
+    };
+    expect_fallback(nullptr);
+    expect_fallback(adj0[1]); // disconnected predecessor
+    expect_fallback(adj1[0]); // cycle n3 -> n1 -> n3
+
+    // Skip empty slots and incomplete objects, but do not infer a route from a missing table.
+    FakeEdge missing = e01;
+    missing.meta = nullptr;
+    const unsigned char* sparse[] = {nullptr, reinterpret_cast<const unsigned char*>(&missing),
+                                     adj0[1], adj0[2]};
+    n0.edges = sparse;
+    n0.edge_count = 4;
+    n2.meta = nullptr;
+    int predicates = 0;
+    const auto search = [&] {
+        return run_dijkstra(
+            self, e01.a, nullptr, 0, 4, true, 1000, scratch,
+            [&](const unsigned char* cur) { ++predicates; return cur == e13.b; },
+            [](const unsigned char*, const unsigned char*, std::uint8_t) { return true; },
+            [](unsigned char*, const Seg80*) { assert(false); },
+            [](Seg80*, Seg80*) { assert(false); }, goal);
+    };
+    assert(search() == SearchStatus::ok && goal == e13.b && predicates == 3);
+    n0.edges = nullptr;
+    expect_fallback(nullptr);
+    n0.edge_count = -1;
+    expect_fallback(nullptr);
+    n0.edge_count = 0;
+    assert(search() == SearchStatus::ok && !goal && predicates == 4);
+    n0.edges = adj0;
+    n0.edge_count = 3;
+    n2.meta = &sea_m2;
+
     // max_cost cutoff stops before incrementing visited for pruned goal.
     store_u<std::int32_t>(self + 0x28u, 0);
     st = run_dijkstra(

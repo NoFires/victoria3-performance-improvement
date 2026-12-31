@@ -35,6 +35,38 @@ struct Seg80 {
 };
 static_assert(sizeof(Seg80) == 80);
 
+inline const unsigned char* graph_meta(const unsigned char* object) noexcept {
+    const unsigned char* meta = nullptr;
+    if (object) std::memcpy(&meta, object + 8, sizeof(meta));
+    return meta;
+}
+
+inline const unsigned char* edge_other(const unsigned char* edge,
+                                       const unsigned char* cur) noexcept {
+    const unsigned char* ends[2];
+    std::memcpy(ends, edge + 0x10, sizeof(ends));
+    if (ends[0] == cur) return ends[1];
+    return ends[1] == cur ? ends[0] : nullptr;
+}
+
+// Only mixed land/sea searches offset sea IDs. Check the local ID before adding it.
+inline int32_t node_index(const unsigned char* node, int32_t count, int32_t sea_offset = -1) noexcept {
+    const auto* meta = graph_meta(node);
+    if (!meta) return -1;
+    int32_t id;
+    std::memcpy(&id, node, sizeof(id));
+    if (id < 0) return -1;
+    if (sea_offset < 0) return id < count ? id : -1;
+    if (meta[4] & 0x7f) return id < sea_offset ? id : -1;
+    return id < count - sea_offset ? id + sea_offset : -1;
+}
+
+inline const unsigned char* province_or_null(const unsigned char* const* provinces,
+                                            int32_t count, uint16_t id,
+                                            const unsigned char* null_prov) noexcept {
+    return id < count && provinces[id] ? provinces[id] : null_prov;
+}
+
 // Exact native priority order matching 0xCEE370 & 0xCEAAE0 / 0xD02DC0.
 // Returns true iff `a` has strictly lower priority (worse) than `b`.
 inline bool node_worse(const HeapNode& a, const HeapNode& b) noexcept {
@@ -66,6 +98,26 @@ struct SearchScratch {
     std::vector<int64_t> g_score;
     std::vector<const unsigned char*> came_from;
     uint32_t generation = 0;
+
+    // Validate before any native segment push: it may reallocate the caller's buffer.
+    bool complete_path(const unsigned char* start, const unsigned char* goal,
+                       int32_t count, int32_t sea_offset = -1) const noexcept {
+        if (count <= 0 || static_cast<size_t>(count) > mark.size()) return false;
+        const unsigned char* walk = goal;
+        for (int32_t left = count; walk != start; --left) {
+            if (left <= 1) return false;
+            const int32_t id = node_index(walk, count, sea_offset);
+            if (id < 0) return false;
+            // A* stops before closing the goal. Dijkstra closes it first.
+            if (mark[id] != generation + 1u && !(walk == goal && mark[id] == generation))
+                return false;
+            const auto* edge = came_from[id];
+            if (!graph_meta(edge)) return false;
+            walk = edge_other(edge, walk);
+            if (!walk) return false;
+        }
+        return node_index(start, count, sea_offset) >= 0;
+    }
 
     bool begin(size_t count, const HeapNode& start) noexcept {
         if (start.id < 0 || static_cast<size_t>(start.id) >= count) return false;

@@ -120,13 +120,7 @@ struct SearchPassProbe {
 unsigned long long schedule_reuses() noexcept;
 #endif
 
-inline const unsigned char* edge_other(const unsigned char* edge,
-                                       const unsigned char* cur) noexcept {
-    const auto* a = load_u<const unsigned char*>(edge + 0x10);
-    if (a == cur) return load_u<const unsigned char*>(edge + 0x18);
-    const auto* b = load_u<const unsigned char*>(edge + 0x18);
-    return (b == cur) ? a : nullptr;
-}
+using astar_fast::edge_other;
 
 // Resolves port jump for 0x0cbe060 (0xcbe160..0xcbe1dc / 0xcbe2cb..0xcbe33b).
 // When is_sea && node is land ((flags & 0x7f) != 0), scans incident edges for first edge_type == 6.
@@ -145,10 +139,13 @@ inline const unsigned char* resolve_endpoint_node(const unsigned char* raw_node,
         if (!edges || edge_count <= 0) return nullptr;
         for (std::int32_t i = 0; i < edge_count; ++i) {
             const unsigned char* e = edges[i];
-            const auto* em = load_u<const unsigned char*>(e + 8);
-            if (load_u<std::uint8_t>(em + 4) == 6u) {
+            const auto* em = astar_fast::graph_meta(e);
+            if (em && load_u<std::uint8_t>(em + 4) == 6u) {
+                const auto* other = edge_other(e, raw_node);
+                const auto* other_meta = astar_fast::graph_meta(other);
+                if (!other_meta || (other_meta[4] & 0x7fu)) return nullptr;
                 out_port = e;
-                return edge_other(e, raw_node);
+                return other;
             }
         }
         return nullptr;

@@ -71,13 +71,7 @@ inline bool parse_shadow_env(const char* value) noexcept {
     return value != nullptr && value[0] == '1' && value[1] == '\0';
 }
 
-inline const unsigned char* edge_other(const unsigned char* edge,
-                                       const unsigned char* cur) noexcept {
-    const auto* a = load_u<const unsigned char*>(edge + 0x10u);
-    if (a == cur) return load_u<const unsigned char*>(edge + 0x18u);
-    const auto* b = load_u<const unsigned char*>(edge + 0x18u);
-    return (b == cur) ? a : nullptr;
-}
+using astar_fast::edge_other;
 
 inline astar_fast::Seg80 make_seg80(const unsigned char* from_node,
                                     const unsigned char* to_node,
@@ -124,7 +118,7 @@ inline SearchStatus run_dijkstra(unsigned char* self,
     using astar_fast::heap_push;
 
     out_goal = nullptr;
-    const auto* start_meta = load_u<const unsigned char*>(start + 8u);
+    const auto* start_meta = astar_fast::graph_meta(start);
     if (!start_meta) return SearchStatus::fallback;
     const bool start_is_sea = (load_u<std::uint8_t>(start_meta + 4u) & 0x7fu) == 0u;
     if (start_is_sea != is_sea || node_count == 0) return SearchStatus::ok;
@@ -139,6 +133,10 @@ inline SearchStatus run_dijkstra(unsigned char* self,
     const std::uint32_t open_mark = scratch.generation;
     const std::uint32_t closed_mark = open_mark + 1u;
     const std::int32_t initial_visited = load_u<std::int32_t>(self + 0x28u);
+    const auto fallback = [&] {
+        store_u<std::int32_t>(self + 0x28u, initial_visited);
+        return SearchStatus::fallback;
+    };
     // Matches 0xcbff71 -> 0xcbea40 -> 0xcbea57: reset visited count AFTER early exits.
     store_u<std::int32_t>(self + 0x28u, 0);
 
@@ -154,6 +152,7 @@ inline SearchStatus run_dijkstra(unsigned char* self,
 
         if (goal_pred(cur.node)) {
             if (out_query != nullptr) {
+                if (!scratch.complete_path(start, cur.node, node_count)) return fallback();
                 store_u<const unsigned char*>(out_query + 0x18u, start);
                 std::memcpy(out_query + 0x00u, start_meta + 0x10u, 16u);
                 if (out_query[0x10u] == 0u) out_query[0x10u] = 1u;
@@ -168,9 +167,7 @@ inline SearchStatus run_dijkstra(unsigned char* self,
                 while (walk != start) {
                     const std::int32_t wid = load_u<std::int32_t>(walk);
                     const unsigned char* e = scratch.came_from[wid];
-                    if (!e) break;
                     const unsigned char* prev = edge_other(e, walk);
-                    if (!prev) break;
                     const astar_fast::Seg80 seg = make_seg80(prev, walk, e);
                     store_u<std::int64_t>(
                         out_query + 0x60u,
@@ -193,9 +190,11 @@ inline SearchStatus run_dijkstra(unsigned char* self,
 
         const auto* const* edges = load_u<const unsigned char* const*>(cur.node + 0x18u);
         const std::int32_t edge_count = load_u<std::int32_t>(cur.node + 0x24u);
+        if (edge_count < 0 || (edge_count && !edges)) return fallback();
         for (std::int32_t i = 0; i < edge_count; ++i) {
             const unsigned char* edge = edges[i];
-            const auto* edge_meta = load_u<const unsigned char*>(edge + 8u);
+            const auto* edge_meta = astar_fast::graph_meta(edge);
+            if (!edge_meta) continue;
             const std::uint8_t edge_type = load_u<std::uint8_t>(edge_meta + 4u);
             if (edge_type == 6u) continue;
             if (!is_sea && load_u<std::int32_t>(edge + 0x34u) == 0 &&
@@ -208,8 +207,8 @@ inline SearchStatus run_dijkstra(unsigned char* self,
                 load_u<std::int32_t>(nbr + 0x10u) != start_region) {
                 continue;
             }
-            const std::int32_t nbr_id = load_u<std::int32_t>(nbr);
-            if (nbr_id < 0 || nbr_id >= node_count) continue;
+            const auto nbr_id = astar_fast::node_index(nbr, node_count);
+            if (nbr_id < 0) continue;
             if (scratch.mark[nbr_id] == closed_mark) continue;
 
             const std::int64_t new_g = cur.g + load_u<std::int64_t>(edge + 0x20u);
@@ -220,9 +219,8 @@ inline SearchStatus run_dijkstra(unsigned char* self,
             scratch.g_score[nbr_id] = new_g;
             scratch.came_from[nbr_id] = edge;
             if (!heap_push(scratch.heap, HeapNode{nbr_id, 0u, nbr, new_g, new_g})) {
-                store_u<std::int32_t>(self + 0x28u, initial_visited);
                 scratch = {};
-                return SearchStatus::fallback;
+                return fallback();
             }
         }
     }

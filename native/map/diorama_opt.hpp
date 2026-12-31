@@ -3,8 +3,35 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace v3::map_opt {
+
+template<class T>
+inline T load(const void* p) noexcept {
+    T val;
+    std::memcpy(&val, p, sizeof(val));
+    return val;
+}
+
+enum class NavalFog : uint8_t { visible, hidden, invalid };
+
+inline NavalFog naval_fog(const unsigned char* captured, const unsigned char* current,
+                          const unsigned char* side, uint8_t side_index) noexcept {
+    // A map update may replace its visibility data without changing the session.
+    if (current != captured) return NavalFog::invalid;
+    if (!current) return NavalFog::visible;
+    const auto* tbl = load<const unsigned char*>(current + 8);
+    const int32_t idx = load<int32_t>(current + 0x118);
+    if (!tbl || idx < 0) return NavalFog::invalid;
+    const auto* entry = tbl + static_cast<size_t>(idx) * 0x78u;
+    const int32_t cnt = load<int32_t>(entry + 0xc);
+    const auto* arr = load<const unsigned char*>(entry);
+    const unsigned char* diorama = side - (side_index ? 0xa0u : 0x40u);
+    const uint16_t prov = load<uint16_t>(diorama + 2);
+    if (!arr || prov >= cnt) return NavalFog::invalid;
+    return arr[prov] ? NavalFog::visible : NavalFog::hidden;
+}
 
 struct NavalSideKey {
     uintptr_t side = 0;
@@ -20,6 +47,13 @@ public:
     static constexpr size_t kSize = 64;
     static constexpr size_t kMask = kSize - 1;
     static constexpr size_t kWays = 4;
+
+    void begin_frame(const unsigned char* fog) noexcept {
+        if (fog != fog_) clear();
+        fog_ = fog;
+    }
+
+    const unsigned char* fog() const noexcept { return fog_; }
 
     bool is_synced(uintptr_t side, uintptr_t battle, uint8_t side_index,
                    uint32_t logic_ver, uint64_t cmd_epoch) const noexcept {
@@ -37,6 +71,7 @@ public:
 
     void mark_synced(uintptr_t side, uintptr_t battle, uint8_t side_index,
                      uint32_t logic_ver, uint64_t cmd_epoch) noexcept {
+        populated_ = true;
         const size_t base = hash(side, side_index) & kMask;
         for (size_t i = 0; i < kWays; ++i) {
             auto& e = entries_[(base + i) & kMask];
@@ -51,8 +86,10 @@ public:
     }
 
     void clear() noexcept {
+        if (!populated_) return;
         entries_.fill(NavalSideKey{});
         evict_cursor_ = 0;
+        populated_ = false;
     }
 
 private:
@@ -66,6 +103,8 @@ private:
 
     std::array<NavalSideKey, kSize> entries_{};
     size_t evict_cursor_ = 0;
+    const unsigned char* fog_ = nullptr;
+    bool populated_ = false;
 };
 
 constexpr bool is_height_dormant(bool cam_valid, float cam_h, float cutoff, bool strict_gt) noexcept {

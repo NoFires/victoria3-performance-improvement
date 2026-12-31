@@ -149,6 +149,14 @@ static void test_border_scratch() {
 }
 
 int main() {
+    {
+        using v3::astar_fast::province_or_null;
+        unsigned char valid{}, missing{};
+        const unsigned char* provinces[] = {&valid, nullptr};
+        assert(province_or_null(provinces, 2, 0, &missing) == &valid);
+        assert(province_or_null(provinces, 2, 1, &missing) == &missing);
+        assert(province_or_null(provinces, 2, 2, &missing) == &missing);
+    }
     test_border_scratch();
     test_state_adjacency();
     {

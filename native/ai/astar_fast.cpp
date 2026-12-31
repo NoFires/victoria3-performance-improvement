@@ -62,21 +62,6 @@ inline bool call_is_valid(const unsigned char* country) noexcept {
     return reinterpret_cast<IsValidFn>(vt[1])(sub);
 }
 
-inline int32_t node_index(const unsigned char* n, int32_t land_count) noexcept {
-    int32_t idx = load<int32_t>(n);
-    const auto* meta = load<const unsigned char*>(n + 8);
-    if ((load<uint8_t>(meta + 4) & 0x7fu) == 0) idx += land_count;
-    return idx;
-}
-
-inline const unsigned char* edge_other(const unsigned char* edge,
-                                       const unsigned char* cur) noexcept {
-    const auto* a = load<const unsigned char*>(edge + 0x10);
-    if (a == cur) return load<const unsigned char*>(edge + 0x18);
-    const auto* b = load<const unsigned char*>(edge + 0x18);
-    return (b == cur) ? a : nullptr;
-}
-
 template <typename T>
 __attribute__((noinline)) T* alloc_tls_once() noexcept {
     struct Holder {
@@ -122,11 +107,12 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
 
     const int32_t land_count = load<int32_t>(graph + 0x1c);
     const int32_t sea_count = load<int32_t>(graph + 0x4c);
-    const int32_t total = land_count + sea_count;
-    if (land_count < 0 || sea_count < 0 || total <= 0) {
+    if (land_count < 0 || sea_count < 0 || land_count > INT32_MAX - sea_count ||
+        (land_count == 0 && sea_count == 0)) {
         astar_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return orig_astar(self, query);
     }
+    const int32_t total = land_count + sea_count;
 
     if (load<int32_t>(image + 0x54658c8) == 0) {
         astar_fallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -237,9 +223,7 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
     EpochStatePassCache* ep_cache = ai_epoch ? tls_epoch_pass_cache() : nullptr;
     StatePassCache* local_cache = ep_cache ? nullptr : tls_search_pass_cache();
     const auto prov_state_id = [&](uint16_t prov_id) noexcept -> uint32_t {
-        const unsigned char* prov = (static_cast<int32_t>(prov_id) < prov_count)
-            ? prov_data[prov_id]
-            : null_prov;
+        const auto* prov = province_or_null(prov_data, prov_count, prov_id, null_prov);
         return load<uint32_t>(prov + 0x18);
     };
 
@@ -285,7 +269,7 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
         return true;
     };
 
-    const int32_t start_id = node_index(start, land_count);
+    const int32_t start_id = node_index(start, total, land_count);
     const int64_t h0 = heuristic_exact(load<int64_t>(start_meta + 0x10),
                                        load<int64_t>(start_meta + 0x18),
                                        goal_x, goal_y, wrap,
@@ -297,6 +281,11 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
     const uint32_t open_mark = tl_search.generation;
     const uint32_t closed_mark = open_mark + 1u;
     const auto initial_visited = load<int32_t>(self + 0x28);
+    const auto retry_native = [&] {
+        store(self + 0x28, initial_visited);
+        astar_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return orig_astar(self, query);
+    };
     while (!tl_search.heap.empty()) {
         const HeapNode cur = heap_pop(tl_search.heap);
         if (cur.g > max_cost) {
@@ -305,14 +294,13 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
         }
         if (tl_search.mark[cur.id] == closed_mark) continue;
         if (cur.node == goal) {
+            if (!tl_search.complete_path(start, goal, total, land_count)) return retry_native();
             const int64_t init_count = load<int32_t>(query + 0x4c);
             const unsigned char* walk = goal;
             while (walk != start) {
-                const int32_t wid = node_index(walk, land_count);
+                const int32_t wid = node_index(walk, total, land_count);
                 const unsigned char* e = tl_search.came_from[wid];
-                if (!e) break;
                 const unsigned char* prev = edge_other(e, walk);
-                if (!prev) break;
                 const auto* prev_meta = load<const unsigned char*>(prev + 8);
                 const auto* walk_meta = load<const unsigned char*>(walk + 8);
                 const auto* edge_meta = load<const unsigned char*>(e + 8);
@@ -350,11 +338,13 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
 
         const auto* const* edges = load<const unsigned char* const*>(cur.node + 0x18);
         const int32_t edge_count = load<int32_t>(cur.node + 0x24);
+        if (edge_count < 0 || (edge_count && !edges)) return retry_native();
         for (int32_t i = 0; i < edge_count; ++i) {
             const unsigned char* edge = edges[i];
+            const auto* edge_meta = graph_meta(edge);
+            if (!edge_meta) continue;
             const unsigned char* nbr = edge_other(edge, cur.node);
             if (!nbr) continue;
-            const auto* edge_meta = load<const unsigned char*>(edge + 8);
             const uint8_t edge_type = load<uint8_t>(edge_meta + 4);
             const bool is_sea_edge = (edge_type == 1 || edge_type == 2 || edge_type == 8);
             if (is_sea_edge && goal_region != -1 && load<int32_t>(edge + 0x34) == 0 &&
@@ -362,8 +352,8 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
                 load<int32_t>(nbr + 0x10) != goal_region) {
                 continue;
             }
-            const int32_t nbr_id = node_index(nbr, land_count);
-            if (nbr_id < 0 || nbr_id >= total) continue;
+            const int32_t nbr_id = node_index(nbr, total, land_count);
+            if (nbr_id < 0) continue;
             if (tl_search.mark[nbr_id] == closed_mark) continue;
 
             const int64_t edge_cost = load<int64_t>(edge + 0x20);
@@ -382,10 +372,8 @@ bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
                                               half_w_scaled, neg_half_w_scaled, full_w_scaled);
             const uint8_t next_flag = (both_land && (cur.flag == 1 || edge_type == 6)) ? 1u : 0u;
             if (!heap_push(tl_search.heap, HeapNode{nbr_id, next_flag, nbr, new_g, new_g + h})) {
-                store(self + 0x28, initial_visited);
                 tl_search = {};
-                astar_fallbacks.fetch_add(1, std::memory_order_relaxed);
-                return orig_astar(self, query);
+                return retry_native();
             }
         }
     }

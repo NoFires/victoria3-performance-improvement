@@ -50,9 +50,12 @@
 |---|---|
 | `ram_total_mb` / `ram_avail_mb` / `low_mem_mode` / `cpu_logical` / `cmd_taskthreads` / `env_overrides` | 会话启动时的硬件内存、低内存模式判定、`-taskthreads` 数值与显式 `V3PERF_*` 覆写开关。 |
 | `[diag_runtime]` 末尾 `last_h` / `gen` | 最后观测到的游戏内逻辑小时与热加入/读档会话代次。 |
+| `[diag_pdx_logs]` 中的 `xN` | 按源文件名、行号、类别和级别合并计数，只显示该组首条消息。不能据此判断最后一条错误或某个对象的报错次数。 |
 | `[diag_sync]` | `checks`/`equal`/`first_tick`/`last_tick`/`first_diff_tick`/`first_diff_h`/`oos_role`/`oos_gen`（房主仅触发 `oos_detected` 时也会保留 `first_diff_h`）。 |
 | `oos_diff:` | 最多完整输出 **32 项**失配类别 `[idx:cat local!=remote]`（超限追加 `(+N_more)`；数组长度不等输出 `cnt_mismatch=L:R`）。 |
-| `[diag_mp_modules]` | 实际挂载状态：`infra_fix`、`oos_fast`、`multicore_boost`（`pool_hook`/`trade_hook`/`lpt_hook`）、`form_astar_cfg`/`navy_prep_cfg`/`bldg_eval_cfg`、`low_mem`、`shader_mini`、`font_ro`。 |
+| `[diag_mp_modules]` | `form_astar_cfg`、`navy_prep_cfg`、`bldg_eval_cfg` 只反映配置，不能证明挂钩已安装或本次调用命中。另列 `infra_fix`、`oos_fast`、`load_guard`、`low_mem`、`shader_mini`、`font_ro`。多核挂钩见 `[multicore_boost]` 的 `pool_hook`、`trade_hook`、`lpt_hook`。 |
+| `astar_hits` / `sup_astar_hits` | 普通和补给寻路由补丁处理的次数，包括返回不可达的查询。总部找不到港口位置时，需结合同一存档中的省份控制权和海路连接排查。 |
+| `naval_skips` | 因镜头距离、战争迷雾或重复刷新而跳过的海战地图模型更新次数。该计数不反映战力计算是否成功。 |
 | `[diag_net_opt]` | `net_opt`/`cfg`/`polls`/`xfer_standalone`（公网传输优化状态与轮询计数）。 |
 | `discon`（最多 **8 条**） | 连续断线/重连序列（含原因码、游戏小时、时间及匿名 `peer` 哈希）。 |
 
@@ -115,5 +118,7 @@
 ## 提交反馈
 
 在[问题模板](https://github.com/NoFires/victoria3-performance-improvement/issues/new?template=bug_report.md)填写复现步骤、预期和实际结果。只附相关时间段的日志。若当前文件缺少事发记录，也可查看同目录下的 `v3perf_error.prev.log`。
+
+闪退时，`reason=diag_alert` 只表示触发了诊断快照。若没有 `stage=runtime_crash`，请按出错时间查找 `文档\Paradox Interactive\Victoria 3\crashes\` 下对应的文件夹，附上 `exception.txt` 中的异常码和调用栈，以及 `logs\error.log` 末段。注明当时打开的面板、执行的操作和 Mod 加载顺序。
 
 提交前检查日志和截图，遮盖用户名、个人路径、SteamID、聊天内容和其他玩家信息。保留版本、时间、错误码及模块名。无需公开完整存档或整份日志。

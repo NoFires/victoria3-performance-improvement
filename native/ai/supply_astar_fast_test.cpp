@@ -203,6 +203,44 @@ int main() {
         const unsigned char* r5 =
             resolve_endpoint_node(reinterpret_cast<const unsigned char*>(&land_n), true, port);
         assert(r5 == nullptr && port == nullptr);
+
+        // Do not publish a port edge without a usable opposite endpoint.
+        land_n.edge_count = 2;
+        e_port.b = nullptr;
+        assert(!resolve_endpoint_node(e_port.a, true, port) && !port);
+        e_port.b = reinterpret_cast<const unsigned char*>(&sea_n);
+        sea_n.meta = nullptr;
+        assert(!resolve_endpoint_node(e_port.a, true, port) && !port);
+        sea_n.meta = &land_m;
+        assert(!resolve_endpoint_node(e_port.a, true, port) && !port);
+        sea_n.meta = &sea_m;
+        land_edges[0] = nullptr;
+        assert(resolve_endpoint_node(e_port.a, true, port) == e_port.b && port == land_edges[1]);
+        land_edges[0] = reinterpret_cast<const unsigned char*>(&e_land);
+        e_land.meta = nullptr;
+        assert(resolve_endpoint_node(e_port.a, true, port) == e_port.b && port == land_edges[1]);
+
+        // Mixed graphs index each partition locally, even if one partition is empty.
+        using v3::astar_fast::node_index;
+        land_n.id = sea_n.id = 0;
+        assert(node_index(e_port.a, 1, 0) == -1 && node_index(e_port.b, 1, 0) == 0);
+        assert(node_index(e_port.a, 1, 1) == 0 && node_index(e_port.b, 1, 1) == -1);
+        assert(node_index(e_port.a, 2, 1) == 0 && node_index(e_port.b, 2, 1) == 1);
+        sea_n.id = -1;
+        assert(node_index(e_port.b, 2, 1) == -1);
+        sea_n.id = INT32_MAX;
+        assert(node_index(e_port.b, 2, 1) == -1);
+        sea_n.id = 0;
+        v3::astar_fast::SearchScratch scratch;
+        assert(scratch.begin(2, {0, 0, e_port.a, 0, 0}));
+        scratch.mark[1] = scratch.generation;
+        scratch.came_from[1] = port;
+        alloc_limit = 0;
+        assert(scratch.complete_path(e_port.a, e_port.b, 2, 1));
+        assert(!scratch.complete_path(e_port.a, e_port.b, 1, 1));
+        assert(scratch.begin(2, {0, 0, e_port.a, 0, 0}));
+        assert(!scratch.complete_path(e_port.a, e_port.b, 2, 1)); // stale edge
+        alloc_limit = SIZE_MAX;
     }
 
     // 3. EpochStatePassCache isolation across epoch, land_country, sea_country, state_id, is_sea.

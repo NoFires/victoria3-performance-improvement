@@ -31,7 +31,6 @@ unsigned char* image = nullptr;
 thread_local bool in_map_update = false;
 thread_local bool cur_cam_valid = false;
 thread_local float cur_cam_h = 0.0f;
-thread_local const unsigned char* cur_fow = nullptr;
 thread_local NavalSideCache naval_cache{};
 thread_local HysteresisState map430_hyst{};
 thread_local HysteresisState naval_hyst{};
@@ -56,13 +55,6 @@ long long ensure_ft_hz() noexcept {
 }
 #endif
 
-template<class T>
-T load(const void* p) noexcept {
-    T val;
-    std::memcpy(&val, p, sizeof(val));
-    return val;
-}
-
 template<size_t N>
 bool matches(const unsigned char* base, size_t rva, const char (&bytes)[N]) noexcept {
     return std::memcmp(base + rva, bytes, N - 1) == 0;
@@ -74,7 +66,7 @@ struct MapFrameGuard {
         in_map_update = true;
         cur_cam_valid = false;
         cur_cam_h = 0.0f;
-        cur_fow = nullptr;
+        naval_cache.begin_frame(map ? load<const unsigned char*>(map + 0x400) : nullptr);
         active = true;
         if (map) {
             const auto* cam = load<const unsigned char*>(map + 0x480);
@@ -94,14 +86,12 @@ struct MapFrameGuard {
 #endif
                 }
             }
-            cur_fow = load<const unsigned char*>(map + 0x400);
         }
     }
     ~MapFrameGuard() noexcept {
         if (active) {
             cur_cam_valid = false;
             cur_cam_h = 0.0f;
-            cur_fow = nullptr;
             in_map_update = false;
         }
     }
@@ -174,22 +164,14 @@ void WINAPI on_naval_side(unsigned char* side, unsigned char* battle, unsigned c
         return;
     }
 
-    if (cur_fow) {
-        const unsigned char* diorama = side - (side_index ? 0xa0u : 0x40u);
-        const uint16_t prov = load<uint16_t>(diorama + 2);
-        const int32_t idx = load<int32_t>(cur_fow + 0x118);
-        const auto* tbl = load<const unsigned char*>(cur_fow + 8);
-        if (tbl && idx >= 0) {
-            const auto* entry = tbl + static_cast<size_t>(idx) * 0x78u;
-            const int32_t cnt = load<int32_t>(entry + 0xc);
-            const auto* arr = load<const unsigned char*>(entry);
-            const bool fow_vis = cnt > 0 && static_cast<uint32_t>(prov) < static_cast<uint32_t>(cnt) &&
-                                 arr && arr[prov] != 0;
-            if (!fow_vis) {
-                naval_fow_skips.fetch_add(1, std::memory_order_relaxed);
-                return;
-            }
-        }
+    const auto fog = naval_fog(naval_cache.fog(), load<const unsigned char*>(tl_map + 0x400), side, side_index);
+    if (fog == NavalFog::invalid) {
+        naval_cache.clear();
+        return orig_naval_side(side, battle, side_index, shared, update);
+    }
+    if (fog == NavalFog::hidden) {
+        naval_fow_skips.fetch_add(1, std::memory_order_relaxed);
+        return;
     }
 
     const auto* logic = tl_owner.logic;
@@ -212,7 +194,12 @@ void WINAPI on_naval_side(unsigned char* side, unsigned char* battle, unsigned c
                                                 ensure_ft_hz());
     }
 #endif
-    if (live_frame() && v3::pace::command_epoch() == ce && load<uint32_t>(logic + 0x08) == logic_ver) {
+    if (!live_frame()) return;
+    if (load<const unsigned char*>(tl_map + 0x400) != naval_cache.fog()) {
+        naval_cache.clear();
+        return;
+    }
+    if (v3::pace::command_epoch() == ce && load<uint32_t>(logic + 0x08) == logic_ver) {
         naval_cache.mark_synced(reinterpret_cast<uintptr_t>(side),
                                 reinterpret_cast<uintptr_t>(battle),
                                 side_index, logic_ver, ce);

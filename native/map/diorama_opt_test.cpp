@@ -5,10 +5,44 @@
 #endif
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 #include <limits>
+
+static void test_naval_fog() {
+    using namespace v3::map_opt;
+    unsigned char rows[2 * 0x78]{}, fog[0x11c]{}, model[0xa1]{}, seen[]{0, 1};
+    const unsigned char* table = rows;
+    const unsigned char* data = seen;
+    std::memcpy(fog + 8, &table, sizeof(table));
+    fog[0x118] = 1;
+    auto* row = rows + 0x78;
+    std::memcpy(row, &data, sizeof(data));
+    row[0x0c] = 2;
+    const auto* side = model + 0x40;
+    assert(naval_fog(nullptr, nullptr, side, 0) == NavalFog::visible);
+    assert(naval_fog(fog, fog, side, 0) == NavalFog::hidden);
+    model[2] = 1;
+    assert(naval_fog(fog, fog, model + 0xa0, 1) == NavalFog::visible);
+    assert(naval_fog(fog, nullptr, side, 0) == NavalFog::invalid);
+    assert(naval_fog(nullptr, fog, side, 0) == NavalFog::invalid);
+    unsigned char replacement[0x11c]{};
+    assert(naval_fog(fog, replacement, side, 0) == NavalFog::invalid);
+    assert(naval_fog(replacement, replacement, side, 0) == NavalFog::invalid);
+    model[2] = 2;
+    assert(naval_fog(fog, fog, side, 0) == NavalFog::invalid);
+    model[2] = 0;
+    row[0x0c] = 0;
+    assert(naval_fog(fog, fog, side, 0) == NavalFog::invalid);
+    row[0x0c] = 2;
+    std::memset(row, 0, sizeof(data));
+    assert(naval_fog(fog, fog, side, 0) == NavalFog::invalid);
+    std::memset(fog + 0x118, 0xff, 4);
+    assert(naval_fog(fog, fog, side, 0) == NavalFog::invalid);
+}
 
 int main() {
     using namespace v3::map_opt;
+    test_naval_fog();
     const float nan = std::numeric_limits<float>::quiet_NaN();
 
     // Strict > (naval fleet diorama cutoff)
@@ -56,6 +90,13 @@ int main() {
 
     // NavalSideCache behavior
     NavalSideCache cache;
+    unsigned char fog{}, new_fog{};
+    cache.begin_frame(&fog);
+    assert(!cache.is_synced(0x1000, 0x2000, 0, 10, 5));
+    cache.mark_synced(0x1000, 0x2000, 0, 10, 5);
+    cache.begin_frame(&fog);
+    assert(cache.is_synced(0x1000, 0x2000, 0, 10, 5));
+    cache.begin_frame(&new_fog);
     assert(!cache.is_synced(0x1000, 0x2000, 0, 10, 5));
     cache.mark_synced(0x1000, 0x2000, 0, 10, 5);
     assert(cache.is_synced(0x1000, 0x2000, 0, 10, 5));
