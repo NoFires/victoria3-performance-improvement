@@ -58,7 +58,7 @@ python -B -m unittest tests.bootstrap
 
 源码构建还会生成独立的 `dist-plugin/`。仅当你已有可信的插件宿主，能在 `victoria3.exe` 启动早期加载 `binaries\plugins\V3PerformanceLoader.dll` 并保持加载至进程退出时，才选用此入口。仅凭存在 `version.dll` 无法判断宿主能力。项目不安装或配置宿主，标准发布包仍使用 `dist/`。
 
-两个输出目录各有十个文件，入口不同，`V3Performance\` 内的九个文件相同。用 `V3Performance\Play.exe --licenses` 查看内嵌的项目和 MinHook 许可。增量构建会清理两个输出目录中的旧版 `MinHook-LICENSE.txt`。卸载旧版时，若旧构建与安装目录中都有该文件，脚本会在移动任何文件前一并校验它。若只有安装目录中有该文件，脚本会保留它。
+两个输出目录各有十个文件，入口不同，`V3Performance\` 内的九个文件相同。用 `V3Performance\Play.exe --licenses` 查看内嵌的项目、MinHook 和 V3ModFramework 许可。增量构建会清理两个输出目录中的旧版 `MinHook-LICENSE.txt`。卸载旧版时，若旧构建与安装目录中都有该文件，脚本会在移动任何文件前一并校验它。若只有安装目录中有该文件，脚本会保留它。
 
 按上方步骤完成离线检查，跳过默认部署命令。保留同一次构建的两个输出目录，在游戏关闭时执行插件部署。
 

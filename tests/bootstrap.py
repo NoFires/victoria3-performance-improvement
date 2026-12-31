@@ -30,7 +30,7 @@ class BootstrapTest(unittest.TestCase):
             for name in shared:
                 self.assertEqual((ROOT / 'dist' / name).read_bytes(), (root / name).read_bytes())
             launcher = (root / CORE / 'Play.exe').read_bytes()
-            for notice in ('LICENSE', 'third_party/minhook/LICENSE.txt'):
+            for notice in ('LICENSE', 'third_party/minhook/LICENSE.txt', 'src/framework/LICENSE'):
                 self.assertTrue((ROOT / notice).read_bytes() in launcher, f'{folder} missing {notice}')
         entry_bytes = (ROOT / 'dist/version.dll').read_bytes()
         self.assertNotIn(b'CryptUnprotectData', entry_bytes)

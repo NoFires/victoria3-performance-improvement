@@ -534,7 +534,7 @@ int offer_direct_fallback_prompt(const v3::play_launch::LaunchPaths& paths,
 INT_PTR CALLBACK license_dialog(HWND dialog, UINT message, WPARAM wp, LPARAM) {
     if (message == WM_INITDIALOG) {
         std::wstring text;
-        for (int id : {101, 102}) {
+        for (int id : {101, 102, 105}) {
             const auto resource = FindResourceW(nullptr, MAKEINTRESOURCEW(id), MAKEINTRESOURCEW(10));
             const auto data = resource ? LoadResource(nullptr, resource) : nullptr;
             const auto bytes = data ? static_cast<const char*>(LockResource(data)) : nullptr;

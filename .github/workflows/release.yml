@@ -156,7 +156,7 @@ jobs:
               'V3Performance/setup_steam_launch.ps1',
           ]
           launcher = (dist / 'V3Performance/Play.exe').read_bytes()
-          for notice in ('LICENSE', 'third_party/minhook/LICENSE.txt'):
+          for notice in ('LICENSE', 'third_party/minhook/LICENSE.txt', 'src/framework/LICENSE'):
               if pathlib.Path(notice).read_bytes() not in launcher:
                   raise ValueError(f'Missing embedded notice: {notice}')
           out_dir = pathlib.Path('release_out')

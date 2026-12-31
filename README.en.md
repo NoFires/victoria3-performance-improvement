@@ -300,4 +300,4 @@ Scheduling and allocation work draws on [TrueMultiThreadingStellaris](https://gi
 
 Run `Play.exe --licenses` to read the project and third-party licenses without starting the game.
 
-[MIT + No Capture 1.1](LICENSE) is a source-available license with additional use restrictions. MinHook retains its [BSD-2-Clause license](third_party/minhook/LICENSE.txt).
+[MIT + No Capture 1.1](LICENSE) is a source-available license with additional use restrictions. V3ModFramework uses the [MIT license](src/framework/LICENSE). MinHook retains its [BSD-2-Clause license](third_party/minhook/LICENSE.txt).

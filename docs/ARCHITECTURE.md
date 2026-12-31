@@ -33,7 +33,7 @@
 >
 > **`--steam-wrap -- <target> [args...]`**：`src/launcher/steam/setup_steam_launch.ps1` 将 Steam `529340` 的 `LaunchOptions` 包装为 `"<Play.exe>" --steam-wrap -- %command%`（已有 `%command%` 包装则前置；修改前备份一次 `localconfig.vdf.v3perf.bak`）。`Play.exe` 先清理 `Play.exe.old`、读 `V3PERF_NO_UPDATE`（先于 `clear_experiment_env()`），校验游戏/DLL、设 `V3PERF_ACTIVE=1` 并写 `.launch_armed`，原样透传 `--` 后全部参数启动目标程序（裸 `PATH` 包装传 `lpApplicationName=nullptr`），退出时应用待装更新（启动器关闭未开游戏约 `10 s` 宽限退出）。
 
-许可原文由 `src/launcher/licenses.rc` 直接读取仓库中的 `LICENSE` 和 `third_party/minhook/LICENSE.txt`，作为资源嵌入 `Play.exe`。在仓库根目录构建，确保 `windres.exe` 能定位两份原文。运行 `Play.exe --licenses` 可在游戏校验前查看。打包时检查两份原文是否完整，旧版七文件基准仍可在 `scripts/compare.py` 中读取。
+许可原文由 `src/launcher/licenses.rc` 直接读取仓库中的 `LICENSE`、`third_party/minhook/LICENSE.txt` 和 `src/framework/LICENSE`，作为资源嵌入 `Play.exe`。在仓库根目录构建，确保 `windres.exe` 能定位三份原文。运行 `Play.exe --licenses` 可在游戏校验前查看。打包时检查三份原文是否完整，旧版七文件基准仍可在 `scripts/compare.py` 中读取。
 
 **可选插件入口**。源码构建的 `dist-plugin/` 也有 10 个文件。它用 `plugins\V3PerformanceLoader.dll` 替代本项目的 `version.dll`，共用 `V3Performance\` 中的 9 个文件。仅当已有可信的第三方 `version.dll` 和兼容宿主，能在游戏启动早期加载插件并保留至进程退出时，才按[贡献指南](CONTRIBUTING.md)部署插件。不要同时安装两个入口。插件不转发系统 API，沿用相同的激活条件。在本次 `session_active` 记录中核对 `bootstrap=plugin_entry`。
 
