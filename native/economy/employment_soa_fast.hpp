@@ -63,6 +63,15 @@ constexpr std::uint32_t kMinActiveJobsFast = 2u;
 constexpr std::int32_t kMinJobsBbf269Fast = 8;
 constexpr std::int32_t kMinPopsBbf5fdFast = 32;
 
+// Nested native calls still hit both inner hooks. Only the outer call owns their scratch.
+struct BbeCall {
+    unsigned& depth;
+    explicit BbeCall(unsigned& current) noexcept : depth(current) { ++depth; }
+    BbeCall(const BbeCall&) = delete;
+    ~BbeCall() noexcept { --depth; }
+    bool outermost() const noexcept { return depth == 1u; }
+};
+
 // Output packet written by v3_emp_bbf5fd_entry and restored in hook_bbf5fd.
 struct Bbf5fdOut {
     std::int64_t rdi_sum = 0;

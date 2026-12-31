@@ -20,6 +20,7 @@ import shutil
 import struct
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from typing import Any
 
 # Windows 10/11 标准 version.dll 全部 17 个导出函数名
@@ -713,13 +714,16 @@ def compile_plugin_target(
     if werror:
         cmd.append("-Werror")
 
-    _run_compiler(cmd, tc.env, f"插件 {out_dll.name} ({'C++' if is_cpp else 'C'})")
-    _cleanup_link_artifacts(out_dll)
-
-    errors = check_pe_compliance(out_dll, is_host=False, strict_imports=strict_imports)
-    if errors:
-        detail = "\n  - ".join(errors)
-        raise RuntimeError(f"插件 PE 合规检查失败 ({out_dll.name}):\n  - {detail}")
+    # Keep linker sidecars away from existing files in the plugin directory.
+    with TemporaryDirectory(dir=out_dll.parent) as tmp:
+        built = Path(tmp) / out_dll.name
+        cmd[cmd.index("-o") + 1] = str(built)
+        _run_compiler(cmd, tc.env, f"插件 {out_dll.name} ({'C++' if is_cpp else 'C'})")
+        errors = check_pe_compliance(built, is_host=False, strict_imports=strict_imports)
+        if errors:
+            detail = "\n  - ".join(errors)
+            raise RuntimeError(f"插件 PE 合规检查失败 ({out_dll.name}):\n  - {detail}")
+        built.replace(out_dll)
 
     info = inspect_pe(out_dll)
     print(
@@ -814,7 +818,7 @@ def run_tests(repo_root: Path, tc: Toolchain, werror: bool = False) -> bool:
         _run_compiler(cmd, tc.env, f"测试 {test_src.name}")
 
         print(f"[运行] {out_exe.name}")
-        proc = subprocess.run([str(out_exe)], cwd=str(repo_root), check=False)
+        proc = subprocess.run([str(out_exe)], cwd=str(repo_root), env=tc.env, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"原生测试失败: {test_src.name} (退出码={proc.returncode})")
         print(f"[通过] {test_src.name}")

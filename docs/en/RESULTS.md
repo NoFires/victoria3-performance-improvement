@@ -2,20 +2,27 @@
 
 [简体中文](../RESULTS.md) | **English** · [Home](../../README.en.md) · [Reproduction guide](BENCHMARKING.md)
 
-## v0.6.0 benchmarks and unified framework verification
+## v0.5.5 wartime regression
 
-Same-machine, same-day single-player *Victorian Century* 1878 60-day runs for the 10-file `v0.6.0` bundle (`V3ModFramework.dll` + `state_trades_soa` Phase 1+2, `employment_soa_fast` Phase 1+2, `goods_price_fast` AVX2/SSE2, `action_runtime_fast`, `Wave3Pool`, and `invest_eval_fast` `PrologueGuard`):
+On 1.15.3 with DX11, Naval Treaty Expanded and Iron & Steam, one `--war 1` run per build completed normally. After a one-month warm-up, 120 days took 33.898 s on vanilla and 22.517 s on the release candidate. Observed peak private commit was 14,890.9 and 14,717.4 MiB respectively. These figures compare the full patch to vanilla.
 
-| Build / configuration | 60d time (`d/s`) | Speedup / CPU cycles | Steady / peak `Private` (MiB) | `page_faults` | Normalized `265,129,405 B` save SHA-256 |
-|---|---:|---|---:|---:|---|
-| `Stock vanilla 1.15.3` | **140.966 s** (`0.426`) | `1.00×` / `1,552.29 Gcyc` | `18,962.2` / `21,436.8` | `330,753` | `a95289d21aba...82a4a` |
-| `71e116f` (Phase 1 baseline) | **55.470 s** (`1.082`) | **2.54×** / `-52.6%` | `18,858.3` / `21,236.9` | `140,451` | `a95289d21aba...82a4a` (byte-exact) |
-| `Phase 2 Round 1` (serial pack pool + employment P2) | **55.230 s** (`1.086`) | **2.55×** / `-51.9%` | `18,856.5` / `21,207.4` | `152,046` | `a95289d21aba...82a4a` (byte-exact) |
-| `v0.6.0 Triple Shadow ON` (all 3 `*_SHADOW=1`) | **55.171 s** (`1.088`) | **2.56×** / `-51.6%` | `18,861.5` / `21,280.2` | `157,975` | `a95289d21aba...82a4a` (byte-exact) |
-| `v0.6.0 Clean Release` (serial + parallel pools active) | **54.409 s** (`1.103`) | **2.59×** / **−52.6%** | **18,814.8** / **21,201.2** | **163,532** (**−50.6%**) | `a95289d21aba...82a4a` (byte-exact) |
+The July 1, 1902 saves differed in 110 naval tooltip tokens after header and clock normalization (`same_save_state=false`). Both matched the existing simulation reference after the scenario-specific token check (`same_simulation=true`). No errors were added or removed. This scenario did not use RA or multiplayer.
 
-- **3,167,740 online shadow checks (`0` mismatches, `0` trips, `0` fallbacks):** `invest_eval_fast` `1,807,827`, `state_trades_soa` `1,037,387` (`calls=344,067`, `pack_hits=693,320`, `pack_fb=0`), and `employment_soa_fast` `322,526` (`fast_hits=17,682`, `p2a_hits=290,498`, `p2b_hits=14,346`). Raw byte comparison between stock and `v0.6.0 Clean Release` across the `265,129,405 B` `1879.1.1` `autosave.v3` differed in only 28 bytes of header/clock/tooltip metadata (`265,129,377 B` simulation state identical).
-- **Live `V3ModFramework.dll` verification:** `V3Performance.dll` automatically loaded `V3ModFramework.dll` (`stage=mod_framework`, `reason=framework_loaded`), running `binaries\V3Performance\plugins\01_hello_tick_c\hello_tick.dll` and `content_load.json` Paradox mod `02_mod_with_dll_cpp\native\mod_companion.dll` (`status=200 script_linked=1`) together without conflict.
+## v0.5.5 pre-merge single-player comparison
+
+The author of [PR #28](https://github.com/NoFires/victoria3-performance-improvement/pull/28) ran the *Victorian Century* 1878 save on the same PC on the same day, **one 60-day run per configuration**. These pre-merge results cover the PR build only. The final release and multiplayer require separate verification.
+
+| Configuration | Time (s) | CPU cycles (billions) | Steady / peak private commit (MiB) | Page faults |
+|---|---:|---:|---:|---:|
+| Vanilla 1.15.3 | 140.966 | 1,552.29 | 18,962.2 / 21,436.8 | 330,753 |
+| Pre-merge baseline `71e116f` | 55.470 | 735.51 | 18,858.3 / 21,236.9 | 140,451 |
+| Serial buffer pool and employment changes | 55.230 | 746.25 | 18,856.5 / 21,207.4 | 152,046 |
+| Three result comparisons enabled | 55.171 | 751.67 | 18,861.5 / 21,280.2 | 157,975 |
+| PR build with serial and parallel buffer reuse, comparisons off | 54.409 | 736.38 | 18,814.8 / 21,201.2 | 163,532 |
+
+Relative to `71e116f`, elapsed time fell by 1.061 s (about 1.9%), peak private commit fell by 35.7 MiB, and faults **rose by 23,081** (about 16.4%). The roughly 50% drop in faults applies only to the vanilla comparison. The total includes soft and hard faults and cannot establish disk traffic. A single run cannot establish repeatable gains or isolate individual changes.
+
+The author also reported 3,167,740 comparisons across three modules with no recorded mismatches. Vanilla and PR autosaves differed in 28 bytes of header, local time and naval tooltip data. Their normalized hashes matched. The author also loaded the two example plugins together in one process.
 
 ## v0.5.4 verification and multiplayer control
 

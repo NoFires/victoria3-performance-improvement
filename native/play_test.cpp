@@ -173,7 +173,8 @@ int main() {
                                     L"V3PERF_WAVE3", L"V3PERF_OOS_CHECKSUM_FAST", L"V3PERF_ACTIVE",
                                     L"V3PERF_PACE_MS_EXTRA"};
         const wchar_t* kept[] = {L"v3perf_pace_ms", L"V3PERF_PACE_MAX_MS", L"V3PERF_MP_PACE_MS",
-                                 L"V3PERF_GUI_TICKS", L"V3PERF_AUTO_TASKTHREADS", L"V3PERF_LOW_MEM", L"SteamAppId"};
+                                 L"V3PERF_GUI_TICKS", L"V3PERF_AUTO_TASKTHREADS", L"V3PERF_LOW_MEM",
+                                 L"V3PERF_MOD_FRAMEWORK", L"SteamAppId"};
         for (auto name : removed) assert(SetEnvironmentVariableW(name, L"0"));
         for (auto name : kept) assert(SetEnvironmentVariableW(name, L"0"));
         assert(clear_experiment_env() == ERROR_SUCCESS);
@@ -184,6 +185,17 @@ int main() {
             wchar_t value[2]{};
             assert(GetEnvironmentVariableW(name, value, 2) == 1 && value[0] == L'0');
         }
+        assert(framework_disabled());
+        assert(SetEnvironmentVariableW(L"V3PERF_MOD_FRAMEWORK", L"1") && !framework_disabled());
+        assert(SetEnvironmentVariableW(L"V3PERF_MOD_FRAMEWORK", nullptr) && !framework_disabled());
+    }
+
+    {
+        wchar_t loader[MAX_PATH]{};
+        assert(GetTempFileNameW(std::filesystem::temp_directory_path().c_str(), L"v3p", 0, loader));
+        assert(!can_apply_standard_update(loader));
+        assert(DeleteFileW(loader));
+        assert(can_apply_standard_update(loader));
     }
 
     // Unified (10, 100) mimalloc delay policy across standard and low-memory modes,

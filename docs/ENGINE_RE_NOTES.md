@@ -467,7 +467,7 @@ foreach ($year in 1894, 1902) {
     - `CCountryManager`（`0x9c6fc0`）下 `526 × 80 KiB` 数组共 `41.1 MiB`、`99.91%` 空置，但占比 `< 1%` 且需新探针与新挂钩，已果断跳过。
     - `CTerrainData+0x368`（`aux1`，`113 MiB`，2/6 月仅驻留 `3.40 / 13.38 MiB`）理论上可做 `MEM_RESERVE` + 脏矩形按需提交（`0x32274d0 → 0x18fe800 → 0x32271c0`），需先完整证实 `0x3226a50` 等全分支写入边界后才可实施。
     - `CObjectModifier+0x18`（`block-3670016`，`301.1 MiB` 子缓冲含 `100.9 MiB` 重复/全零驻留页）静态反汇编尚无法区分是跨对象只读共享表还是稀疏哈希桶，须先抓样本再决定优化方向。
-18. **`v0.6.0` 新增 Project Alice 风格 SoA/SIMD 模块与已排除候选（`1.15.3`）**：
+18. **`v0.5.5` 新增 Project Alice 风格 SoA/SIMD 模块与已排除候选（`1.15.3`）**：
     - **`state_trades_soa`（Phase 1 + Phase 2，`role <= 2`）**：
       - Phase 1 挂钩串行 `0xdd7670`（调用点 `0xda600b`、`ret = 0xda6010`），复用 `batch1`（`0xdd70d1`）已算好的 `[state+0x1dd0]` 跳过 64 次重复 `0xdd5320` 调用，并用有符号 `64×64→128` 定点乘法 `0x29f16b11c6d1e109` 精确内联 `0xdd5b80(state, 0)` 写入 `[state+0x1dd4]`；同步补齐 `state_trades_fast` `0xdd6260` 的 3 处遗漏返回点（`0xd1c6ff`、`0xdd7300`、`0xdd5d57`）。
       - Phase 2 核实 `GoodsMap`（`0x50 B`：`+0x00 vptr`、`+0x08..+0x1f sub1(8B)`、`+0x20 bitmap(16B)`、`+0x30..+0x47 arr(32B)`、`+0x48 u32`；`0x67c340` 证实无自引用 SBO 指针且 `src.len <= dst.cap` 零分配覆盖）。全 `.text` 扫描确认 `0xda5940` 共有且仅有两处调用点：串行 `0xda5b4b`（`ret = 0xda5b50`，对应 `0xda6033` 调 `0x8a2ce0`）与并行 `0xde1acb`（`ret = 0xde1ad0`，对应 `0xde1b8a` 调 `0x8a2ce0`）。通过 `FlsAlloc` 每线程 4 槽 `8 × 0x50 B` `PackFramePool`（带栈水位异常回卷清理与 `g_image + 0x148b170` 链式调用 `goods_price_fast`），彻底消除 60 天内约 `693,320 × 16 ≈ 1,109 万` 次堆分配/释放（含并行阶段 554 万次跨核 mimalloc 争用）。

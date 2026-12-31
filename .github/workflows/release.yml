@@ -117,7 +117,7 @@ jobs:
         run: python -B -m unittest tests.bootstrap tests.chain
       - name: Build and verify V3ModFramework
         if: matrix.build == 'Standard'
-        run: python -B V3ModFramework/tools/v3mf_build.py --all --no-update-manifest --werror
+        run: python -B -X utf8 V3ModFramework/tools/v3mf_build.py --all --no-update-manifest --werror
       - name: Verify both loader layouts and embedded notices
         if: matrix.build == 'TaskTiming'
         run: python -B -m unittest tests.bootstrap

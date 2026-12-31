@@ -143,6 +143,16 @@ try {
     Assert-Fixture (!(Test-Path -LiteralPath $version) -and !(Test-Path -LiteralPath $core)) 'Standard files left behind'
     Assert-Fixture ([IO.File]::ReadAllText($other) -eq 'unrelated') 'Unrelated plugin removed'
 
+    # The v0.5.4 updater ignores the new framework. Verify it if present, allow its absence.
+    & $deploy -GameDir $game
+    $framework = Join-Path $core 'V3ModFramework.dll'
+    Write-Fixture $framework 'changed'
+    Assert-Rejected { & $deploy -GameDir $game -Uninstall } 'Different installed build'
+    Assert-Fixture (Test-Path -LiteralPath $version) 'Entry moved before framework verification'
+    Remove-Item -LiteralPath $framework
+    & $deploy -GameDir $game -Uninstall
+    Assert-Fixture (!(Test-Path -LiteralPath $version) -and !(Test-Path -LiteralPath $core)) 'Nine-file uninstall failed'
+
     # Unified chain mode: missing / self-matching / existing target rejections.
     Assert-Rejected { & $deploy -GameDir $game -ChainName 'version_orig.dll' } 'third-party version.dll'
     Write-Fixture $version 'normal'

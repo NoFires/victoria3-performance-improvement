@@ -1,11 +1,7 @@
-v0.6.0
+v0.5.5
 支持单机与多人联机。工坊订阅仅提供说明，补丁需手动安装。
 下载最新补丁 https://github.com/NoFires/victoria3-performance-improvement/releases/latest
-【重要提醒】Play.exe 默认开启后台静默自动更新（游戏 DLL 零联网，退出后原子替换 10 个白名单文件；Steam 启动项 -- 前加 --no-update 或 update_config.txt 写 auto_update=off 可关闭；联机请全员保持同版）。请在游戏内开启垂直同步（VSync）防止画面撕裂。
 
-- 内置统一原生 Mod 框架（标准包扩为 10 文件）：新增 V3Performance\V3ModFramework.dll，免链式配置自动加载 V3Performance\plugins\ 与已启用 Paradox Mod 自带的 native\*.dll（支持帧级 SEH 故障隔离回滚，V3PERF_MOD_FRAMEWORK=0 可关闭）。
-- Project Alice 风格 SoA / SIMD 深化（SP+MP 确定性）：新增 state_trades_soa 二期串行+并行双池（60 天消除约 1,109 万次 GoodsMap 堆分配/释放，pack_fb=0）、employment_soa_fast 二期扁平 CSR SoA 与两处 O(N²) 扫描消除、goods_price_fast 运行时 AVX2/SSE2 向量分发与有序归并、action_runtime_fast AI 动作加速、Wave3Pool 精准唤醒（-53.6% 等待）及 invest_eval_fast PrologueGuard 第三方钩子兼容保护。
-- 实测与逐字节一致性：VC 1878 60 天累计 3,167,740 次三重在线影子核验 0 失配；同机同日 Clean Release 由原版 140.97 秒降至 54.41 秒（2.59×，CPU 周期 -52.6%，缺页 -50.6%，较 v0.5.4 再快 1.52 秒），265 MB 存档逐字节一致。
-
-Victorian Century (VC)
-https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272
+- 改进编队和补给寻路检查，修正海战地图模型在切换视角时的刷新判断。
+- 减少州贸易的临时分配和就业计算中的重复扫描，修复嵌套计算时的数据复用问题。
+- 标准包新增原生 Mod 框架。若从 v0.5.4 自动升级后缺少框架，请手动安装完整包。联机请全员使用同一版本。

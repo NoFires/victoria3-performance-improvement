@@ -410,6 +410,25 @@ struct MockAllocator {
     bool is_sbo(const void* p) const noexcept { return p == sbo_ptr; }
 };
 
+void test_phase2_reentry() {
+    unsigned depth = 0;
+    {
+        es::BbeCall outer(depth);
+        assert(outer.outermost());
+        {
+            es::BbeCall nested(depth);
+            assert(!nested.outermost());
+            {
+                es::BbeCall third(depth);
+                assert(!third.outermost());
+            }
+            assert(!nested.outermost());
+        }
+        assert(outer.outermost());
+    }
+    assert(depth == 0);
+}
+
 void test_phase2_point_a() {
     const int profs[4]{10, 20, 30, 40};
     const void* const def_prof = &profs[3];
@@ -688,6 +707,7 @@ int main() {
     test_fixed_point_math();
     test_csr_order_and_soa_equivalence();
     test_flat_job_index_and_fallbacks();
+    test_phase2_reentry();
     test_phase2_point_a();
     test_phase2_point_b_sbo_and_oom();
     test_phase2_fuzz_1000();

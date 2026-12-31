@@ -106,7 +106,7 @@ Build-Target -shared native/bootstrap/version.cpp -Wno-cast-function-type -o dis
 $pyCmd = Get-Command python -ErrorAction SilentlyContinue
 if (-not $pyCmd) { $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue }
 if (-not $pyCmd) { throw "Python 3.11+ is required to build V3ModFramework.dll." }
-& $pyCmd.Source -B V3ModFramework/tools/v3mf_build.py --bootstrap-zig --host --no-update-manifest --werror
+& $pyCmd.Source -B -X utf8 V3ModFramework/tools/v3mf_build.py --bootstrap-zig --host --no-update-manifest --werror
 if ($LASTEXITCODE -ne 0) { throw "V3ModFramework host build failed" }
 Copy-Item -LiteralPath 'V3ModFramework\dist\v3mod_framework.dll' -Destination "$out\V3ModFramework.dll" -Force
 # Keep the optional adapter out of dist, including for scripts/benchmark.py's file checks.

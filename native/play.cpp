@@ -582,7 +582,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int show) {
     const bool env_no_update = (no_update_len > 0 && no_update_len < 16 &&
                                 v3::updater::env_disables_update(no_update_env));
     const v3::updater::WrapArgs wrap = v3::updater::parse_wrap_args(arguments ? arguments : L"");
-    const bool disable_update = wrap.no_update || env_no_update;
+    const auto plugin_loader = paths.bin_dir / L"plugins" / L"V3PerformanceLoader.dll";
+    const bool disable_update = wrap.no_update || env_no_update ||
+                                !v3::play_launch::can_apply_standard_update(plugin_loader);
     const v3::play_launch::ParsedArgs parsed =
         v3::play_launch::parse_launch_args(wrap.remaining_args);
 
@@ -627,24 +629,24 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int show) {
         std::filesystem::path file;
         const char* label_utf8;
         const wchar_t* label_w;
-        bool optional = false;
+        bool enabled = true;
     };
+    const auto framework = paths.play_dir / L"V3ModFramework.dll";
     const RequiredDll required_dlls[] = {
         {paths.version_dll, "binaries/version.dll", L"binaries\\version.dll"},
         {paths.play_dir / L"V3Memory.dll", "V3Performance/V3Memory.dll", L"V3Performance\\V3Memory.dll"},
         {paths.play_dir / L"V3Scheduler.dll", "V3Performance/V3Scheduler.dll", L"V3Performance\\V3Scheduler.dll"},
         {paths.play_dir / L"V3TaskQueue.dll", "V3Performance/V3TaskQueue.dll", L"V3Performance\\V3TaskQueue.dll"},
         {paths.play_dir / L"V3Performance.dll", "V3Performance/V3Performance.dll", L"V3Performance\\V3Performance.dll"},
-        {paths.play_dir / L"V3ModFramework.dll", "V3Performance/V3ModFramework.dll", L"V3Performance\\V3ModFramework.dll", true},
-        {paths.bin_dir / L"plugins" / L"V3PerformanceLoader.dll",
-         "plugins/V3PerformanceLoader.dll", L"plugins\\V3PerformanceLoader.dll", true},
+        {framework, "V3Performance/V3ModFramework.dll", L"V3Performance\\V3ModFramework.dll",
+         !v3::play_launch::framework_disabled() && file_exists(framework.wstring())},
+        {plugin_loader, "plugins/V3PerformanceLoader.dll", L"plugins\\V3PerformanceLoader.dll",
+         file_exists(plugin_loader.wstring())},
     };
     constexpr size_t count = sizeof(required_dlls) / sizeof(required_dlls[0]);
     uint64_t ver_size = 0;
     for (size_t i = 0; i < count; ++i) {
-        if (required_dlls[i].optional && !file_exists(required_dlls[i].file.wstring())) {
-            continue;
-        }
+        if (!required_dlls[i].enabled) continue;
         const DllCheck dc = verify_dll_image(required_dlls[i].file);
         if (i == 0) ver_size = dc.size;
         if (!dc.ok) {

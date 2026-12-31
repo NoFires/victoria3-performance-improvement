@@ -67,7 +67,7 @@ struct WorkerState {
     std::uint32_t match_cap = 0u;
     unsigned char** shadow_match_ref = nullptr;
     std::uint32_t shadow_match_cap = 0u;
-    bool in_bbe860 = false;
+    unsigned bbe_depth = 0u;
     const void* bbe_jobs_raw = nullptr;
     const void* bbe_pops_raw = nullptr;
     ArrayView<unsigned char> bbe_jobs{};
@@ -294,7 +294,7 @@ void WINAPI on_bbd2d0(const void* people_raw, const void* jobs_raw) {
 }
 
 void WINAPI on_bbe860(const void* jobs_raw, const void* pops_raw, void* out_changes, void* ctx) {
-    if (!g_bbe_enabled || !g_image || !jobs_raw || !pops_raw ||
+    if (!g_bbe_enabled || !g_image ||
         g_shadow_tripped.load(std::memory_order_relaxed) != 0u ||
         role() > 2u) {
         return orig_bbe860(jobs_raw, pops_raw, out_changes, ctx);
@@ -306,15 +306,9 @@ void WINAPI on_bbe860(const void* jobs_raw, const void* pops_raw, void* out_chan
         return orig_bbe860(jobs_raw, pops_raw, out_changes, ctx);
     }
 
-    // Re-entrancy bypass: temporarily suspend outer scope and run vanilla cleanly.
-    if (w->in_bbe860) {
+    BbeCall call(w->bbe_depth);
+    if (!call.outermost() || !jobs_raw || !pops_raw) {
         g_fallbacks.fetch_add(1u, std::memory_order_relaxed);
-        struct ReentryGuard {
-            WorkerState* state;
-            bool old_flag;
-            ~ReentryGuard() noexcept { state->in_bbe860 = old_flag; }
-        } guard{w, w->in_bbe860};
-        w->in_bbe860 = false;
         return orig_bbe860(jobs_raw, pops_raw, out_changes, ctx);
     }
 
@@ -332,7 +326,6 @@ void WINAPI on_bbe860(const void* jobs_raw, const void* pops_raw, void* out_chan
     struct ScopeGuard {
         WorkerState* state;
         ~ScopeGuard() noexcept {
-            state->in_bbe860 = false;
             state->bbe_jobs_raw = nullptr;
             state->bbe_pops_raw = nullptr;
             state->bbe_jobs = {};
@@ -342,7 +335,6 @@ void WINAPI on_bbe860(const void* jobs_raw, const void* pops_raw, void* out_chan
         }
     } scope{w};
 
-    w->in_bbe860 = true;
     w->bbe_jobs_raw = jobs_raw;
     w->bbe_pops_raw = pops_raw;
     w->bbe_jobs = jobs_view;
@@ -459,7 +451,7 @@ extern "C" unsigned char v3_emp_bbf269_entry(unsigned char* rbp,
     }
 
     WorkerState* const w = get_worker();
-    if (!w || !w->in_bbe860) return 0u;
+    if (!w || w->bbe_depth != 1u || !w->bbe_jobs_raw) return 0u;
     if (load_u<const void*>(rbp + 0x1100) != w->bbe_jobs_raw) return 0u;
 
     ArrayView<unsigned char> cur_jobs{};
@@ -530,7 +522,7 @@ extern "C" unsigned char v3_emp_bbf5fd_entry(unsigned char* rbp,
     }
 
     WorkerState* const w = get_worker();
-    if (!w || !w->in_bbe860) return 0u;
+    if (!w || w->bbe_depth != 1u || !w->bbe_pops_raw) return 0u;
     // Major C3: check [rbp + 0x1108] (pops_raw); [rbp + 0x1100] has been overwritten at 0xbbf3a5.
     if (load_u<const void*>(rbp + 0x1108) != w->bbe_pops_raw) return 0u;
     if (load_u<std::int32_t>(rbp - 0x74) != 0 ||

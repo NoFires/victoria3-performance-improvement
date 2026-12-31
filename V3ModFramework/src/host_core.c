@@ -1964,7 +1964,9 @@ static void discover_and_load_plugins(void) {
     scan_dir_for_plugins(cands, &cand_count, &order_seq, primary_plugins_w, 1, 0);
 
     /* Channel 2: enabledMods from content_load.json -> <mod>\native\ */
-    int scan_mods = v3mf_ini_get_bool(g_ini_text, g_ini_len, "discovery", "scan_enabled_mods", 1);
+    /* Updating V3Performance must not opt existing subscriptions into native code. */
+    int bundled = GetModuleHandleW(L"V3ModFramework.dll") == g_self_module;
+    int scan_mods = v3mf_ini_get_bool(g_ini_text, g_ini_len, "discovery", "scan_enabled_mods", !bundled);
     if (scan_mods) {
         scan_enabled_mods(cands, &cand_count, &order_seq);
     }

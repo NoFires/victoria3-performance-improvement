@@ -260,12 +260,11 @@ static const char *find_host_dll(void) {
     return NULL;
 }
 
-static int compile_fixture_dll(const char *py_zig_dir, const char *src_path, const char *inc_dir,
-                               const char *flag_macro, const char *out_dll) {
+static int compile_fixture_dll(const char *flag_macro, const char *out_dll) {
     char cmd[2048];
     snprintf(cmd, sizeof(cmd),
-             "cmd.exe /c \"set PYTHONPATH=%s && python -m ziglang cc -shared -O2 -std=c11 -I\"%s\" -D%s \"%s\" -o \"%s\"\"",
-             py_zig_dir, inc_dir, flag_macro, src_path, out_dll);
+             "python -m ziglang cc -shared -O2 -std=c11 -Iinclude -D%s "
+             "tests\\test_safe_hook_and_rollback.c -o \"%s\"", flag_macro, out_dll);
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si));
@@ -326,15 +325,6 @@ static int run_child_rollback_test(const char *host_dll) {
 }
 
 static void test_seh_rollback_subprocess(const char *self_exe, const char *host_dll) {
-    char py_zig[MAX_PATH] = "d:\\Bot\\Vic3\\V3ModFramework\\.local\\py_zig";
-    char inc_dir[MAX_PATH] = "d:\\Bot\\Vic3\\V3ModFramework\\include";
-    char src_path[MAX_PATH] = "d:\\Bot\\Vic3\\V3ModFramework\\tests\\test_safe_hook_and_rollback.c";
-
-    if (GetFileAttributesA(py_zig) == INVALID_FILE_ATTRIBUTES || !file_exists_a(src_path)) {
-        printf("  SKIP subprocess SEH rollback fixture compile (.local/py_zig or source not present)\n");
-        return;
-    }
-
     char tmp_root[MAX_PATH];
     GetTempPathA(MAX_PATH, tmp_root);
     char sandbox[MAX_PATH];
@@ -349,9 +339,9 @@ static void test_seh_rollback_subprocess(const char *self_exe, const char *host_
     snprintf(dll_fail, sizeof(dll_fail), "%s\\02_fail.dll", plugins_dir);
     snprintf(dll_crash, sizeof(dll_crash), "%s\\03_crash.dll", plugins_dir);
 
-    int c1 = compile_fixture_dll(py_zig, src_path, inc_dir, "V3MF_FIXTURE_GOOD", dll_good);
-    int c2 = compile_fixture_dll(py_zig, src_path, inc_dir, "V3MF_FIXTURE_FAIL", dll_fail);
-    int c3 = compile_fixture_dll(py_zig, src_path, inc_dir, "V3MF_FIXTURE_CRASH", dll_crash);
+    int c1 = compile_fixture_dll("V3MF_FIXTURE_GOOD", dll_good);
+    int c2 = compile_fixture_dll("V3MF_FIXTURE_FAIL", dll_fail);
+    int c3 = compile_fixture_dll("V3MF_FIXTURE_CRASH", dll_crash);
     EXPECT(c1 == 0 && c2 == 0 && c3 == 0, "compiled SEH rollback fixture DLLs");
 
     if (c1 == 0 && c2 == 0 && c3 == 0) {

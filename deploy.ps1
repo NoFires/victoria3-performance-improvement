@@ -138,6 +138,11 @@ if ($Uninstall) {
     if ((Get-Item -LiteralPath $core -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "Refusing to remove files through a directory link: $core"
     }
+    # v0.5.4's updater skips the new framework when upgrading directly from nine files.
+    $framework = 'V3Performance\V3ModFramework.dll'
+    if (!(Test-Path -LiteralPath (Join-Path $bin $framework))) {
+        $files = @($files | Where-Object { $_ -ne $framework })
+    }
     # Older builds deployed a separate notice. Only move a verified matching copy.
     $legacy = 'V3Performance\MinHook-LICENSE.txt'
     if ((Test-Path -LiteralPath (Join-Path $release $legacy)) -and

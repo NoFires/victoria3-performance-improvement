@@ -425,49 +425,62 @@ int main(int argc, char **argv) {
         SetEnvironmentVariableW(L"V3MF_FRAMEWORK_DIR", fw_dir);
         SetEnvironmentVariableW(L"V3MF_USER_DIR", user_dir);
         SetEnvironmentVariableW(L"V3MF_TEST_TRACE_FILE", trace_path);
-        SetEnvironmentVariableW(L"V3MF_HOST_DLL", whost);
+        wchar_t bundled[MAX_PATH];
+        swprintf(bundled, MAX_PATH, L"%s\\V3ModFramework.dll", v3p_dir);
+        EXPECT(CopyFileW(whost, bundled, TRUE), "copied bundled framework");
+        for (int mode = 0; mode < 3; ++mode) {
+            DeleteFileW(trace_path);
+            SetEnvironmentVariableW(L"V3MF_HOST_DLL", mode == 0 ? whost : bundled);
+            if (mode == 2) {
+                EXPECT(WritePrivateProfileStringW(L"discovery", L"scan_enabled_mods", L"1", ini_file),
+                       "opted into native code from enabled mods");
+            }
+            wchar_t cmd_w[1024];
+            swprintf(cmd_w, 1024, L"\"%s\" --child-discovery", child_exe);
+            STARTUPINFOW si;
+            PROCESS_INFORMATION pi;
+            memset(&si, 0, sizeof(si));
+            memset(&pi, 0, sizeof(pi));
+            si.cb = sizeof(si);
+            BOOL ok = CreateProcessW(NULL, cmd_w, NULL, NULL, TRUE, 0, NULL, sandbox, &si, &pi);
+            EXPECT(ok == TRUE, "spawned child discovery process inside simulated binaries/");
+            if (ok) {
+                WaitForSingleObject(pi.hProcess, 30000);
+                DWORD code = 999;
+                GetExitCodeProcess(pi.hProcess, &code);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                EXPECT(code == 0, "child discovery process exited 0");
+            }
 
-        wchar_t cmd_w[1024];
-        swprintf(cmd_w, 1024, L"\"%s\" --child-discovery", child_exe);
-        STARTUPINFOW si;
-        PROCESS_INFORMATION pi;
-        memset(&si, 0, sizeof(si));
-        memset(&pi, 0, sizeof(pi));
-        si.cb = sizeof(si);
-        BOOL ok = CreateProcessW(NULL, cmd_w, NULL, NULL, TRUE, 0, NULL, sandbox, &si, &pi);
-        EXPECT(ok == TRUE, "spawned child discovery process inside simulated binaries/");
-        if (ok) {
-            WaitForSingleObject(pi.hProcess, 30000);
-            DWORD code = 999;
-            GetExitCodeProcess(pi.hProcess, &code);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            EXPECT(code == 0, "child discovery process exited 0");
-        }
+            /* 校验 trace.txt 中的加载顺序、plugin_dir_utf8 中文目录、disabled 列表、V3NL 兼容与循环依赖跳过 */
+            HANDLE tf = CreateFileW(trace_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            EXPECT(tf != INVALID_HANDLE_VALUE, "trace.txt written by loaded plugins");
+            if (tf != INVALID_HANDLE_VALUE) {
+                char buf[4096];
+                DWORD got = 0;
+                ReadFile(tf, buf, sizeof(buf) - 1, &got, NULL);
+                buf[got] = '\0';
+                CloseHandle(tf);
 
-        /* 校验 trace.txt 中的加载顺序、plugin_dir_utf8 中文目录、disabled 列表、V3NL 兼容与循环依赖跳过 */
-        HANDLE tf = CreateFileW(trace_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        EXPECT(tf != INVALID_HANDLE_VALUE, "trace.txt written by loaded plugins");
-        if (tf != INVALID_HANDLE_VALUE) {
-            char buf[4096];
-            DWORD got = 0;
-            ReadFile(tf, buf, sizeof(buf) - 1, &got, NULL);
-            buf[got] = '\0';
-            CloseHandle(tf);
-
-            const char *pos_a = strstr(buf, "test.dep.a|");
-            const char *pos_b = strstr(buf, "test.dep.b|");
-            EXPECT(pos_a != NULL, "test.dep.a loaded");
-            EXPECT(pos_b != NULL, "test.dep.b loaded from Chinese UTF-8 mod path");
-            EXPECT(pos_a && pos_b && pos_a < pos_b, "DAG order respected: test.dep.a loaded before test.dep.b");
-            EXPECT(strstr(buf, "test.cycle.x|") == NULL, "cycle_x skipped safely");
-            EXPECT(strstr(buf, "test.cycle.y|") == NULL, "cycle_y skipped safely");
-            EXPECT(strstr(buf, "test.disabled.one|") == NULL, "plugin in [plugins] disabled = ... skipped");
-            EXPECT(strstr(buf, "v3nl_compat|NULL") != NULL, "V3NL_PluginInit(NULL) loaded and received NULL");
-            if (pos_b) {
-                EXPECT(strstr(pos_b, cn_mod_utf8) != NULL, "plugin_dir_utf8 returned Chinese UTF-8 mod directory");
+                const char *pos_a = strstr(buf, "test.dep.a|");
+                const char *pos_b = strstr(buf, "test.dep.b|");
+                EXPECT(pos_a != NULL, "test.dep.a loaded");
+                if (mode == 1) {
+                    EXPECT(!pos_b, "bundled host skips mod native directories by default");
+                } else {
+                    EXPECT(pos_b && pos_a && pos_a < pos_b, "enabled mod loads in dependency order");
+                }
+                EXPECT(strstr(buf, "test.cycle.x|") == NULL, "cycle_x skipped safely");
+                EXPECT(strstr(buf, "test.cycle.y|") == NULL, "cycle_y skipped safely");
+                EXPECT(strstr(buf, "test.disabled.one|") == NULL, "plugin in [plugins] disabled = ... skipped");
+                EXPECT(strstr(buf, "v3nl_compat|NULL") != NULL, "V3NL_PluginInit(NULL) loaded and received NULL");
+                if (pos_b) {
+                    EXPECT(strstr(pos_b, cn_mod_utf8) != NULL, "plugin_dir_utf8 returned Chinese UTF-8 mod directory");
+                }
             }
         }
+        DeleteFileW(bundled);
     }
 
     wchar_t log_w[MAX_PATH];

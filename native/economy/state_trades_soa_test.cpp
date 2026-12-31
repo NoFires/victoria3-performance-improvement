@@ -428,17 +428,46 @@ void simulate_unwound_frame(PackFramePool& pool,
                             const unsigned char* srcs) {
     alignas(16) unsigned char leaked_out[kPackedMapsSize]{};
     volatile std::uintptr_t sp_anchor = 0u;
-    PackFrame* f = pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor));
+    PackFrame* f = pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor), leaked_out);
     assert(f != nullptr);
     pool.fill_frame(*f, self,
                     srcs + 0 * kGoodsMapSize, srcs + 1 * kGoodsMapSize,
                     srcs + 2 * kGoodsMapSize, srcs + 3 * kGoodsMapSize,
                     srcs + 4 * kGoodsMapSize, srcs + 5 * kGoodsMapSize,
                     mock_init_8maps, mock_copy_map, mock_sub_assign);
-    std::memcpy(leaked_out, f->buf, kPackedMapsSize);
-    f->active_out = leaked_out;
+    f->publish();
     // Simulate C++ exception unwind skipping try_release().
     (void)leaked_out[0];
+}
+
+void test_pack_reservation() {
+    PackFramePool pool{};
+    alignas(16) unsigned char out[kPackedMapsSize]{};
+    alignas(16) unsigned char self[0x100]{};
+    alignas(16) unsigned char nested[kPackedMapsSize]{};
+    PackFrame* outer = pool.acquire_free(0, out);
+    assert(outer);
+    auto copy = [&](unsigned char* dst, const void* src) {
+        assert(!pool.try_release(out));
+        PackFrame* inner = pool.acquire_free(0, nested);
+        assert(inner && inner != outer);
+        inner->publish();
+        assert(pool.try_release(nested));
+        mock_copy_map(dst, src);
+    };
+    pool.fill_frame(*outer, self, self, self, self, self, self, self,
+                    mock_init_8maps, copy, mock_sub_assign);
+    outer->publish();
+    // An unwind skipped destruction, then the same call site reused the stack slot.
+    PackFrame* next = pool.acquire_free(0, out);
+    assert(next && !next->inited && !next->published);
+    next->publish();
+    assert(pool.try_release(out));
+    assert(!pool.try_release(out));
+    // The next call can also fall back to native at the very same address.
+    pool.acquire_free(0, out)->publish();
+    pool.reap_stale(0, out);
+    assert(!pool.try_release(out));
 }
 
 void test_pack_frame_pool_and_shadow() {
@@ -459,7 +488,7 @@ void test_pack_frame_pool_and_shadow() {
     // 1) Warm-up round 0 + expansion round 10 + 100 steady-state rounds with 0 alloc/free!
     for (int r = 0; r < 116; ++r) {
         volatile std::uintptr_t sp_anchor = 0u;
-        PackFrame* f = pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor));
+        PackFrame* f = pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor), out);
         assert(f != nullptr);
         // Trigger capacity expansion once at r == 10.
         if (r == 10) {
@@ -487,8 +516,7 @@ void test_pack_frame_pool_and_shadow() {
         std::memcpy(&s7, f->buf + 0x230u + kScalarU32Off, sizeof(s7));
         assert(s6 == 105u && s7 == 104u);
 
-        std::memcpy(out, f->buf, kPackedMapsSize);
-        f->active_out = out;
+        f->publish();
         assert(pool.try_release(out));
         assert_vptr_and_allocs_preserved(out);
 
@@ -505,7 +533,7 @@ void test_pack_frame_pool_and_shadow() {
     {
         alignas(16) unsigned char empty_src[kGoodsMapSize]{};
         volatile std::uintptr_t sp_anchor = 0u;
-        PackFrame* f = pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor));
+        PackFrame* f = pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor), out);
         assert(f != nullptr);
         pool.fill_frame(*f, self,
                         empty_src, srcs + 1 * kGoodsMapSize,
@@ -524,6 +552,8 @@ void test_pack_frame_pool_and_shadow() {
                         srcs + 2 * kGoodsMapSize, srcs + 3 * kGoodsMapSize,
                         srcs + 4 * kGoodsMapSize, srcs + 5 * kGoodsMapSize,
                         mock_init_8maps, mock_copy_map, mock_sub_assign);
+        f->publish();
+        assert(pool.try_release(out));
     }
 
     // 2) Reentrancy: 4 active layers succeed, 5th returns nullptr (fallback).
@@ -531,19 +561,18 @@ void test_pack_frame_pool_and_shadow() {
     PackFrame* acquired[4]{};
     for (int i = 0; i < 4; ++i) {
         volatile std::uintptr_t sp_anchor = 0u;
-        acquired[i] = pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor));
+        acquired[i] = pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor), nested[i]);
         assert(acquired[i] != nullptr);
         pool.fill_frame(*acquired[i], self,
                         srcs + 0 * kGoodsMapSize, srcs + 1 * kGoodsMapSize,
                         srcs + 2 * kGoodsMapSize, srcs + 3 * kGoodsMapSize,
                         srcs + 4 * kGoodsMapSize, srcs + 5 * kGoodsMapSize,
                         mock_init_8maps, mock_copy_map, mock_sub_assign);
-        std::memcpy(nested[i], acquired[i]->buf, kPackedMapsSize);
-        acquired[i]->active_out = nested[i];
+        acquired[i]->publish();
     }
     {
         volatile std::uintptr_t sp_anchor = 0u;
-        assert(pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor)) == nullptr);
+        assert(pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor), nested[4]) == nullptr);
     }
     for (int i = 3; i >= 0; --i) {
         assert(pool.try_release(nested[i]));
@@ -603,7 +632,7 @@ void test_pack_frame_pool_and_shadow() {
             std::memcpy(&raw_ptrs[i * 2], pool.frames[0].buf + i * kGoodsMapSize + kSub1DataOff, sizeof(void*));
             std::memcpy(&raw_ptrs[i * 2 + 1], pool.frames[0].buf + i * kGoodsMapSize + kArrDataOff, sizeof(void*));
         }
-        pool.reap_stale(cur_sp);
+        pool.reap_stale(cur_sp, nullptr);
         assert(g_counters.free_calls.load(std::memory_order_relaxed) == frees_before_stale);
         assert(pool.frames[0].active_out == nullptr && !pool.frames[0].inited);
         assert(stale_p1 != nullptr && stale_p2 != nullptr);
@@ -647,15 +676,14 @@ void test_multithreaded_parallel_pack_pool() {
             // Warm-up pass (mirrors first 0xde1acb -> 0xde1b8a iteration on worker thread).
             {
                 volatile std::uintptr_t sp_anchor = 0u;
-                PackFrame* f = tls_pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor));
+                PackFrame* f = tls_pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor), stack_out);
                 assert(f != nullptr);
                 tls_pool.fill_frame(*f, self,
                                     srcs + 0 * kGoodsMapSize, srcs + 1 * kGoodsMapSize,
                                     srcs + 2 * kGoodsMapSize, srcs + 3 * kGoodsMapSize,
                                     srcs + 4 * kGoodsMapSize, srcs + 5 * kGoodsMapSize,
                                     mock_init_8maps, mock_copy_map, mock_sub_assign);
-                std::memcpy(stack_out, f->buf, kPackedMapsSize);
-                f->active_out = stack_out;
+                f->publish();
                 assert(compare_packed_8maps(stack_out, expected));
                 assert(tls_pool.try_release(stack_out));
             }
@@ -667,15 +695,14 @@ void test_multithreaded_parallel_pack_pool() {
 
             for (int r = 0; r < 200; ++r) {
                 volatile std::uintptr_t sp_anchor = 0u;
-                PackFrame* f = tls_pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor));
+                PackFrame* f = tls_pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor), stack_out);
                 assert(f != nullptr);
                 tls_pool.fill_frame(*f, self,
                                     srcs + 0 * kGoodsMapSize, srcs + 1 * kGoodsMapSize,
                                     srcs + 2 * kGoodsMapSize, srcs + 3 * kGoodsMapSize,
                                     srcs + 4 * kGoodsMapSize, srcs + 5 * kGoodsMapSize,
                                     mock_init_8maps, mock_copy_map, mock_sub_assign);
-                std::memcpy(stack_out, f->buf, kPackedMapsSize);
-                f->active_out = stack_out;
+                f->publish();
                 assert(compare_packed_8maps(stack_out, expected));
                 assert(tls_pool.try_release(stack_out));
             }
@@ -717,6 +744,7 @@ int main() {
     test_env_gating_and_summary();
     test_dd5b80_edge_cases();
     test_soa_cache_and_dirty_versions();
+    test_pack_reservation();
     test_pack_frame_pool_and_shadow();
     test_multithreaded_parallel_pack_pool();
     std::puts("state_trades_soa_test PASS");

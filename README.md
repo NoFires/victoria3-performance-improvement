@@ -21,9 +21,10 @@
 V3 Performance 加快建造、投资、贸易、人口与战争动员计算，缩短后期大存档每周结算等待并压低 16 GB 机器内存峰值。补丁通过 MinHook 在运行时优化线程调度、五速渲染、资源流送和联机校验，**单机和多人联机都能用**。
 
 > [!IMPORTANT]
-> **v0.6.0 重要说明与统一原生 Mod 框架提示**
-> - **内置统一原生 Mod 框架（标准包扩为 10 个文件）**：`v0.6.0` 内置 `V3Performance\V3ModFramework.dll`，无需 `chain_dll.txt` 二次配置即可自动加载 `binaries\V3Performance\plugins\` 下的原生插件及已启用 Paradox Mod 自带的 `<mod>\native\*.dll`（`V3PERF_MOD_FRAMEWORK=0` 可关闭；兼容旧 `binaries\V3ModFramework\plugins\`）。
-> - **默认开启自动更新**：`Play.exe` 启动后默认在后台静默检查 GitHub 更新（游戏 DLL **绝不联网**，探测总超时 ≤ 4 秒，离线零阻塞），并在游戏完全退出后原子替换 10 个白名单文件（向后兼容旧 9 文件包）。关闭方式：在 Steam 启动项 `--` 前加 `--no-update`、设置环境变量 `V3PERF_NO_UPDATE=1`，或在 `V3Performance\update_config.txt` 写入 `auto_update=off`。**多人联机务必保持房主与全部客机版本一致**。
+> **v0.5.5 安装与升级提示**
+> - **从 `v0.5.4` 升级**　旧更新器会漏掉新增的 `V3ModFramework.dll`。游戏仍能启动，请按[升级指南](#升级与卸载)手动完整安装一次 10 文件标准包。
+> - **原生插件**　内置框架默认加载手动安装在 `binaries\V3Performance\plugins\` 或旧目录 `binaries\V3ModFramework\plugins\` 的兼容插件。默认不扫描已启用 Mod 的 `native\` 目录。如需开启，请在 `binaries\V3ModFramework\framework.ini` 的 `[discovery]` 节设置 `scan_enabled_mods=1`。只加载可信插件。设置 `V3PERF_MOD_FRAMEWORK=0` 可关闭框架。
+> - **自动更新**　标准版的 `Play.exe` 默认在后台检查更新，游戏退出后安装。普通插件版跳过标准包自动更新。**联机时请保持所有玩家的补丁和插件版本一致。**
 > - **画面防撕裂**：建议在游戏图形设置中开启 **垂直同步（VSync）**，避免五速与操作切换高帧率时出现画面撕裂。
 > - **双语 Steam 一键启动**：包内附带 `设置Steam一键启动.cmd` 与 `Setup_Steam_Launch.cmd`，可自动备份并配置或还原 Steam 启动项。
 
@@ -131,14 +132,14 @@ Victoria 3\binaries\
 
 ### 普通插件版
 
-确认已有工具能在 `victoria3.exe` 启动早期加载 `plugins\V3PerformanceLoader.dll`，并保持加载到游戏退出。按[插件版说明](docs/CONTRIBUTING.md#已有第三方-versiondll-时使用插件入口)从源码构建，使用 `-Plugin` 部署，再按该工具的说明启用插件。保留同次构建的 `dist` 和 `dist-plugin` 供卸载。标准 ZIP 不含此插件。
+确认已有工具能在 `victoria3.exe` 启动早期加载 `plugins\V3PerformanceLoader.dll`，并保持加载到游戏退出。按[插件版说明](docs/CONTRIBUTING.md#已有第三方-versiondll-时使用插件入口)从源码构建，使用 `-Plugin` 部署，再按该工具的说明启用插件。保留同次构建的 `dist` 和 `dist-plugin` 供卸载。标准 ZIP 不含此插件。 请从源码更新普通插件版，避免覆盖第三方入口。
 
 ### 启动与验证
 
 保持 Steam 运行，双击 **`binaries\V3Performance\Play.exe`**。若出现 Paradox 启动器，选择播放集并在 15 分钟内进入游戏。
 
 - **Steam 一键启动脚本（推荐）**　**先完全关闭 Steam**（脚本在检测到 `steam.exe` 运行时会拒绝写入），再双击 `V3Performance\设置Steam一键启动.cmd`（英文版为 `Setup_Steam_Launch.cmd`）。脚本会自动备份 `localconfig.vdf.v3perf.bak`、保留已有启动参数，并支持菜单一键安装、查看状态或卸载还原。也可手工在 Steam 启动项填入 `"<游戏路径>\binaries\V3Performance\Play.exe" --steam-wrap -- %command%`。
-- **自动更新（默认开启）**　`Play.exe` 在后台通过原生 WinHTTP 静默检查 GitHub 官方 `1.15.3` 发布（游戏 DLL 绝不联网，总探测超时 ≤ 4 秒，失败静默跳过），代理探测顺序为环境变量（`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`）→ Windows 系统代理 → 直连 → 本机常见端口 `127.0.0.1:{7890,7897,10808,10809}`（200 ms）；严格限制官方 GitHub 域名白名单，使用 `BCrypt` 对压缩包与包内成员逐一核对 `SHA256SUMS.txt` 并拦截 zip-slip / ZIP64。发现新版后等待 `victoria3.exe` 完全退出，备份到 `.update_backup\`，仅原子替换 10 个白名单文件（**绝不碰** `version_orig.dll`、`chain_dll.txt`、`update_config.txt` 及 `plugins\`），失败自动全量回滚，结果写入 `V3Performance\updater.log`。
+- **标准版自动更新（默认开启）**　`Play.exe` 从官方 GitHub 发布页检查更新，按 `SHA256SUMS.txt` 校验压缩包与文件。游戏退出后，更新器先备份到 `.update_backup\`，只替换标准包中的 10 个白名单文件，保留链式转发设置、更新配置和用户插件。失败时回滚，记录见 `V3Performance\updater.log`。
   - **关闭自动更新**：在 Steam 启动项 `--` 前加 `--no-update`（如 `"...Play.exe" --no-update --steam-wrap -- %command%`，也识别 `-no-update`），或设 `V3PERF_NO_UPDATE=1`，或在 `V3Performance\update_config.txt` 中写入 `auto_update=off`。**多人联机请务必保持房主与全部客机版本一致。**
 - **画面防撕裂**　建议在游戏图形设置中开启 **垂直同步（VSync）**，减少五速推进与鼠标操作切回高帧率时的画面撕裂。
 
@@ -150,7 +151,9 @@ Victoria 3\binaries\
 
 ### 升级与卸载
 
-先退出游戏和启动器，备份日志。升级或切换时，**先用原来的方式卸载，再安装新包**。源码版请在重新构建前用旧构建卸载。
+先退出游戏和启动器，备份日志。手动升级或切换时，**先用原来的方式卸载，再安装新包**。源码版请在重新构建前用旧构建卸载。
+
+从 `v0.5.4` 自动升级后，请检查 `binaries\V3Performance\V3ModFramework.dll`。旧更新器只处理原有 9 个文件。缺少框架时，请按上面的[标准版步骤](#标准版)安装完整包，保留原有第三方组件。
 
 | 目前安装的版本 | 如何移除 |
 |---|---|
@@ -211,7 +214,7 @@ Victoria 3\binaries\
 <summary><b>兼容大型 Mod 与多人联机吗？</b></summary>
 
 - **已测试的 Mod** 包括 *[工业与财富](https://steamcommunity.com/sharedfiles/filedetails/?id=3860404737)*、*[Victorian Century](https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272)*、*[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)*、*[海军条约拓展](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983)* 和 *[铁与蒸汽：海军大修](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174)*。改写游戏 EXE 的 Mod 可能无法通过版本校验。
-- **多人联机时**，建议房主和所有客户端使用同一份补丁、游戏版本、Mod 和加载顺序。15 项优化对单机、客机和房主均生效，`migration_direct_lookup` 及 `multicore_boost` 的 `trade_grain`/`ai_lpt` 仅限单机（`pool_rebalance` 自 `v0.5.4` 起默认关闭，以免改变分片边界提前触发失步）。`v0.5.4` 双机对照中，纯原版 `1.15.3` 在第 7 游戏日（`25 s`、`1878.10.8.12`）即触发 `MilitaryFormations` 失步，而本补丁可连续同步 **3,323 刻（830.75 游戏日 / 22.6 分钟）**。联机仍可能失步，详见[双机实测](#v050-单机与多人联机实测)与[完整测试记录](docs/RESULTS.md)。
+- **多人联机时**，请让房主和客机使用相同版本的游戏、补丁、原生插件、Mod 及加载顺序。`v0.5.5` 的州贸易、就业及 AI 新优化默认也在联机启用，尚未完成双机验证。`migration_direct_lookup`、`trade_grain` 和 `ai_lpt` 仍限单机，`pool_rebalance` 默认关闭。[此前的双机结果](docs/RESULTS.md#v054-实测与双机验证)来自 `v0.5.4`。
 
 </details>
 
@@ -224,15 +227,11 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 
 ## 核心优化一览
 
-**`v0.6.0` 的主要变化**（[更新日志](docs/CHANGELOG.md#v060---2026-12-31) · [实测与统一框架验证](docs/RESULTS.md#v060-实测与统一框架验证)）
+**`v0.5.5` 的主要变化**（[更新日志](docs/CHANGELOG.md#v055---2026-12-31) · [合入前单机对照](docs/RESULTS.md#v055-合入前单机对照)）
 
-- **内置统一原生 Mod 框架底座（标准包扩为 10 文件）**：`V3Performance.dll` 启动后自动按需加载同级 `V3ModFramework.dll`（`V3PERF_MOD_FRAMEWORK=0` 可关闭），免链式配置支持 `binaries\V3Performance\plugins\`（兼容 `binaries\V3ModFramework\plugins\`）及 `<userdir>\content_load.json` 中已启用 Paradox Mod 自带的 `<mod>\native\*.dll`（原子 `PeekMessageW` 主线程唤醒、Kahn DAG 排序、W^X 永久 Trampoline 池与帧级 SEH 故障回滚；完整 C/C++ SDK 位于 [V3ModFramework/](V3ModFramework/README.md)）。
-- **Project Alice 风格 SoA / SIMD 硬骨头优化（SP+MP 100% 确定性）**：
-  - `state_trades_soa`（Phase 1 + Phase 2）：串行 `0xdd7670` 定点内联 + `0xda5940` 串行/并行双调用点（`0xda5b4b` / `0xde1acb`）`FlsAlloc` 零堆分配 8-`GoodsMap` 缓冲池（VC 1878 60 天 **`693,320/693,320` 100% 命中，`pack_fb=0`**，消除约 1,109 万次堆分配/释放）；
-  - `employment_soa_fast`（Phase 1 + Phase 2）：`0xbbd2d0` 扁平 CSR SoA + `0xbbe860` 内两处 `O(N²)` 扫描消除（`0xbbf269` `FlatJobIndex` 与 `0xbbf5fd` SBO 保真组扫描）；
-  - `goods_price_fast`：CPUID/XGETBV 运行时分发隔离 AVX2/SSE2 稠密向量加减与双指针有序归并（零新增钩子）；
-  - 新增全 Mod 通用 `action_runtime_fast`（`0x1638b90`）、`Wave3Pool` 精准唤醒（`-53.6%` 助手等待）及 `invest_eval_fast` `PrologueGuard` 第三方延迟钩子兼容保护。
-- **316.8 万次在线影子零失配与提速实证**：VC 1878 60 天三项 `_SHADOW=1` 累计 **`3,167,740` 次**逐位比对 **`0` 失配、`0` 熔断**；同机同日 Clean Release 由原版 `140.966 s`（`0.426 d/s`）与 Phase 1 基线 `55.470 s` 进一步降至 **`54.409 s`（`1.103 d/s`，`2.59×`，CPU 周期 `-52.6%`，缺页 `-50.6%`，较 `v0.5.4` 交接基线 `55.925 s` 再快 `-1.516 s`）**，265 MB 存档逐字节一致。
+- 寻路写入前检查路线和补给港口连接，海战地图模型遇到异常可见性数据时由原版刷新。[#27 的 RA 战时闪退](https://github.com/NoFires/victoria3-performance-improvement/issues/27)原因仍待确认。
+- 州贸易复用串行和并行计算的临时缓冲，就业按建筑和职业缩小匹配范围，AI 分批筛选到期行动。针对 [#26 的 Freight 联用反馈](https://github.com/NoFires/victoria3-performance-improvement/issues/26)，相关价格函数入口被其他插件改写后，投资估价回退到原版。
+- PR #28 作者合入前用 VC 1878 存档对每组各跑一轮 60 个游戏日。相对 `71e116f`，耗时从 55.470 秒降至 54.409 秒，缺页从 140,451 次增至 163,532 次。单轮数据仅供参考。
 
 **`v0.5.4` 的主要变化**（[更新日志](docs/CHANGELOG.md#v054---2026-12-30) · [实测与适用条件](docs/RESULTS.md)）
 
@@ -251,7 +250,7 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 - 低内存模式下，单机压缩存档按任务预留缓冲，地图边界按需分配临时表。内存余量充足时，城市地图可短暂复用一个空闲内存段。物理内存不超过 17 GiB 时自动启用。详见[内存排查](docs/TROUBLESHOOTING.md#16-gb-机器内存不足存档峰值或-cpu-占用偏高)。
 - 减少寻路、建造估价、人口计算和迁移排序的临时内存。联机继续使用 v0.5.1 的基础设施同步修复。
 
-`v0.6.0` 只发布一份正式包（已内置统一原生 Mod 框架与链式转发，共 10 个文件）。照常运行 `Play.exe` 即可。除[原有掩码](native/scheduling/features.hpp)中的 **27 项生产特性** 外，还会按当前角色自动启用下列优化，无需设置环境变量：
+`v0.5.5` 只发布一份正式包（已内置原生 Mod 框架与链式转发，共 10 个文件）。照常运行 `Play.exe` 即可。除[原有掩码](native/scheduling/features.hpp)中的 **27 项生产特性** 外，还会按当前角色自动启用下列优化，无需设置环境变量：
 
 - **OOS 校验无锁加速（`oos_checksum_fast`）**：`0x3e4b180` 跳过全局读写锁并内联 2B Fletcher-16，`0x3de69f0` 小包展开加 `4096 B` 分块折叠（保留 `0xffff`），双钩均为零栈帧叶函数，与 `v0.4.4` 相比，客机 `check6_ms` 由 `589.4 ms` 降至 **`136.4 ms`**（`4.32×`），房主 `223.6 → 67.8 ms`（`3.30×`），顺带加速二进制存档序列化。
 - **Wave 3 自治投资并行（`invest_priority_fast`）**：拦截 `0x166b2d0`（随 `queue_eval_fast` 挂载，避让 `wall_profile`，当前源码仅单机执行），`64–512` 州大国并行预计算、按原序严格串行消费 PRNG 并提交；单机 VC 1878 60 天由 `v0.4.2` 的 `55.26 s` 降至 **`51.17 s`**（较原版 **`3.06×`**）。
@@ -279,7 +278,7 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 | | `market_delta_fast` | 零堆分配内联市场商品增量评估，复用未变商品中间项并严格复现原版定点数溢出与裁剪语义 |
 | | `pricing_grain`、`market_grain` | 细分州价格与市场更新并行粒度，不改变作业数与归并顺序 |
 | **人口与政治** | `migration_commit_fast`、`migration_direct_lookup`、`copy_slots` | 经济迁移提交批处理与零拷贝直查，消除内循环双份哈希表分配、拷贝与逐州重复提交开销 |
-| | `pop_set_fast` | 为利益集团与政治运动人口集合移除维护精确影子索引，将 `O(N)` 线性扫描优化为 `O(1)` 原位尾交换并保持完全一致顺序 |
+| | `pop_set_fast` | 按索引定位利益集团和政治运动的人口集合成员，减少移除时的重复扫描 |
 | | `cnpm_fast` | 文化/政治运动生成评估的并行化与线程状态安全绑定，保持确定性归并顺序 |
 | | `pop_qual_fast` | 人口职业资格转移快路径，避免逐职业重复查询与拆分乘法 |
 | **AI 与寻路** | `astar_fast`、`supply_astar_fast` | 陆海补给与路径双套 A* 寻路世代标记数组、州通行缓存、`UpdateAI` 只读阶段补给路线缓存与精确堆比较 |
@@ -303,7 +302,7 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 | `V3Performance/V3Scheduler.dll` | 动态匹配活跃线程与物理核心（Windows 首选处理器提示） |
 | `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验、原有特性位与按角色启用的优化 |
 | `V3Performance/V3Memory.dll` | 配置 mimalloc 按需提交及回收延迟 |
-| `V3Performance/V3ModFramework.dll` | 内置统一原生 Mod 框架宿主：自动扫描 `V3Performance\plugins\` 与已启用 Mod 的 `native\*.dll`，提供跨插件服务与帧级 SEH 回滚（`V3PERF_MOD_FRAMEWORK=0` 可关闭） |
+| `V3Performance/V3ModFramework.dll` | 加载手动安装的兼容原生插件。扫描已启用 Mod 的 `native\` 目录需另行开启 |
 | `V3Performance/设置Steam一键启动.cmd` | 中文入口：一键配置、查询或还原 Steam 启动项（需先关闭 Steam） |
 | `V3Performance/Setup_Steam_Launch.cmd` | 英文入口：一键配置、查询或还原 Steam 启动项（需先关闭 Steam） |
 | `V3Performance/setup_steam_launch.ps1` | Steam `localconfig.vdf` 安全解析、自动备份与原子写入脚本 |
@@ -371,8 +370,8 @@ python -B -m unittest
 | `0x1592910`、`0x996AD0`、`0x15997F0`、`0x15D40F0` | `copy_slots`、`migration_direct_lookup`、`migration_commit_fast`：经济迁移临时表零拷贝直查与提交快路径 |
 | `0xCBEE30`、`0xCBE060`、`0xCC14C0`、`0x165C4C0`、`0x16E1E40` | `astar_fast`、`supply_astar_fast`：双套 A* 世代标记数组、`UpdateAI` 作用域持续通行缓存与补给路线缓存 |
 | `0xDE08E0`、`0x941960`、`0xDD6260`、`0x10434D0`、`0xC89450` | `state_trades_fast`、`market_delta_fast`：州贸易作用域查询缓存与零堆分配市场增量快路径 |
-| `0x918E00`、`0x8F78F0`、`0xDDA1C0`、`0x1867BA0`、`0x8C60A0`、`0x9649B0`、`0x8F72B0` | `queue_eval_fast`：建造队列与投资池评估 O(1) 计数索引、跨国投资分桶索引与无提示快路径 |
-| `0xE5C1F0`、`0xE5D210`、`0xFB4C60`、`0xFB4E10`、`0xE65B10`、`0xE65CD0` | `cnpm_fast`、`pop_set_fast`：政治运动生成并行评估与利益集团/运动人口集合 `O(1)` 移除索引 |
+| `0x918E00`、`0x8F78F0`、`0xDDA1C0`、`0x1867BA0`、`0x8C60A0`、`0x9649B0`、`0x8F72B0` | `queue_eval_fast`：建造队列与投资池评估 计数索引、跨国投资分桶索引与无提示快路径 |
+| `0xE5C1F0`、`0xE5D210`、`0xFB4C60`、`0xFB4E10`、`0xE65B10`、`0xE65CD0` | `cnpm_fast`、`pop_set_fast`：政治运动生成并行评估与利益集团/运动人口集合移除索引 |
 | `0xE83730` | `pop_qual_fast`：人口职业资格转移快路径 |
 | `0x17B3E40`、`0x3E5F330` | `diplomacy_fast`、`fast_isqrt`：外交条件零分配快路径与 MXCSR 精确 SSE2 开方 |
 | `0x15B96B0`、`0x14B0CA0`、`0x14B0F00`、`0x99B360`、`0x99C180`–`0x99CD60` | `modifiers`、`pricing_grain`、`market_grain`、`construction_grain`：细分并行粒度 |

@@ -1,11 +1,7 @@
-v0.6.0
+v0.5.5
 Supports single-player and multiplayer. The Workshop item contains instructions only. Install the patch manually.
 Download the latest patch at https://github.com/NoFires/victoria3-performance-improvement/releases/latest
-[Important] Play.exe enables silent background auto-update by default (zero DLL networking; 10-file atomic swap on exit; opt out via --no-update before -- or auto_update=off in update_config.txt; keep all MP players on the same version). Enable VSync in game settings to prevent screen tearing.
 
-- Built-in unified native mod framework (10-file standard ZIP): ships V3Performance\V3ModFramework.dll, automatically loading plugins from V3Performance\plugins\ and <mod>\native\*.dll in enabled Paradox mods with frame-level SEH rollback (V3PERF_MOD_FRAMEWORK=0 disables).
-- Project Alice-style SoA & SIMD optimizations (100% SP+MP deterministic): adds state_trades_soa Phase 1+2 serial & parallel GoodsMap pools (eliminating ~11.09M heap alloc/free pairs over 60d, pack_fb=0), employment_soa_fast Phase 1+2 flat CSR SoA & dual O(N^2) scan elimination, goods_price_fast runtime AVX2/SSE2 vector dispatch & sorted merge, action_runtime_fast, Wave3Pool targeted wake (-53.6% helper wait), and invest_eval_fast PrologueGuard for third-party late hooks.
-- Verified parity & speedup: 3,167,740 online shadow comparisons across VC 1878 60d recorded 0 mismatches; same-day Clean Release dropped VC 1878 60d runtime from 140.97 s stock to 54.41 s (2.59x, -52.6% CPU cycles, -50.6% page faults, 1.52 s faster than v0.5.4) with byte-exact 265 MB saves.
-
-Victorian Century (VC)
-https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272
+- Added formation and supply path checks and fixed naval battle model refresh checks.
+- Reduced temporary allocations in state trades and repeated employment scans. Fixed buffer reuse during nested calls.
+- The standard package now includes the native mod framework. If it is missing after an automatic update from v0.5.4, install the full package manually. All multiplayer participants should use the same version.

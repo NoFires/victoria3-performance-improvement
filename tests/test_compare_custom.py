@@ -147,6 +147,14 @@ class CustomComparisonTest(unittest.TestCase):
             (folder / 'run.json').write_text(json.dumps(meta))
         self.assertTrue(compare.compare(self.base, self.tuned)['same_simulation'])
 
+    def test_bundled_framework_manifest(self):
+        name = str(Path('V3Performance/V3ModFramework.dll'))
+        hashes = self.right['files_verified'] | {name: 'a' * 64}
+        compare.engine_proof(self.right | dict(files_verified=hashes), [engine_row()])
+        hashes[name] = 'bad'
+        with self.assertRaisesRegex(ValueError, 'module hashes'):
+            compare.engine_proof(self.right | dict(files_verified=hashes), [engine_row()])
+
     def test_archived_seven_file_runs_and_inconsistent_manifests(self):
         notice = str(Path('V3Performance/MinHook-LICENSE.txt'))
         files = self.right['files_verified']

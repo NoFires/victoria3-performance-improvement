@@ -81,6 +81,8 @@ inline constexpr char kSigParallelDestroyCallSite[] =
     "\xe8\x51\x11\xac\xff";
 inline constexpr char kSig91b6e0[] =
     "\x40\x53\x55\x56\x48\x83\xec\x20\x48\x8b\xea\x48\x8b\xf1\x48\x83\xc2\x08\x48\x83\xc1\x08\xe8\xd5";
+inline constexpr char kSig148b170[] =
+    "\x48\x89\x5c\x24\x08\x48\x89\x6c\x24\x10\x48\x89\x74\x24\x18\x48\x89\x7c\x24\x20\x41\x56\x48\x83";
 
 inline bool parse_enabled_env(const char* value) noexcept {
     return !(value != nullptr && value[0] == '0' && value[1] == '\0');
@@ -224,28 +226,35 @@ struct PackFrame {
     alignas(16) unsigned char buf[kPackedMapsSize]{};
     unsigned char* active_out = nullptr;
     bool inited = false;
+    bool published = false;
+
+    void publish() noexcept {
+        std::memcpy(active_out, buf, kPackedMapsSize);
+        published = true;
+    }
 };
 
 struct PackFramePool {
     PackFrame frames[kMaxPackFrames]{};
 
-    // Discard frames whose stack out buffer sits below current SP (unwound without on_8a2ce0).
+    // A new pack at the same stack depth can reuse out without crossing the SP watermark.
     // Never call native 0x8a2ce0 on stale slots to avoid double-free on corrupted/reused pointers.
-    void reap_stale(std::uintptr_t cur_sp) noexcept {
+    void reap_stale(std::uintptr_t cur_sp, unsigned char* out) noexcept {
         for (auto& f : frames) {
             if (f.active_out != nullptr &&
-                reinterpret_cast<std::uintptr_t>(f.active_out) < cur_sp) {
-                f.active_out = nullptr;
-                f.inited = false;
-                std::memset(f.buf, 0, sizeof(f.buf));
+                (f.active_out == out || reinterpret_cast<std::uintptr_t>(f.active_out) < cur_sp)) {
+                f = {};
             }
         }
     }
 
-    PackFrame* acquire_free(std::uintptr_t cur_sp) noexcept {
-        reap_stale(cur_sp);
+    PackFrame* acquire_free(std::uintptr_t cur_sp, unsigned char* out) noexcept {
+        reap_stale(cur_sp, out);
         for (auto& f : frames) {
-            if (f.active_out == nullptr) return &f;
+            if (f.active_out != nullptr) continue;
+            // Reserve before native callbacks can reenter. Only publish transfers ownership.
+            f.active_out = out;
+            return &f;
         }
         return nullptr;
     }
@@ -253,10 +262,11 @@ struct PackFramePool {
     bool try_release(unsigned char* maps) noexcept {
         if (!maps) return false;
         for (auto& f : frames) {
-            if (f.active_out == maps) {
+            if (f.active_out == maps && f.published) {
                 std::memcpy(f.buf, maps, kPackedMapsSize);
                 clear_packed_dynamic_segments(maps);
                 f.active_out = nullptr;
+                f.published = false;
                 return true;
             }
         }

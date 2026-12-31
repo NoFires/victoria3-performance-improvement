@@ -21,7 +21,7 @@ using PackMapsFn = void* (WINAPI*)(unsigned char*, unsigned char*,
 using Init8MapsFn = void* (WINAPI*)(unsigned char*);
 using Destroy8MapsFn = void (WINAPI*)(unsigned char*);
 using CopyMapFn = void (WINAPI*)(unsigned char*, const void*);
-using SubAssignMapFn = void (WINAPI*)(unsigned char*, const void*);
+using SubAssignMapFn = unsigned char* (WINAPI*)(unsigned char*, const unsigned char*);
 using RtlDllShutdownFn = BOOLEAN (NTAPI*)();
 
 UpdateCapUsedFn orig_dd7670 = nullptr;
@@ -168,8 +168,11 @@ void* WINAPI on_da5940(unsigned char* self,
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
         reinterpret_cast<std::uintptr_t>(g_image));
     const bool tripped = g_tripped.load(std::memory_order_relaxed) != 0u;
+    volatile std::uintptr_t sp_anchor = 0u;
+    const std::uintptr_t cur_sp = reinterpret_cast<std::uintptr_t>(&sp_anchor);
     if (!gate_da5940(g_pack_enabled, tripped, role(), ret_rva,
                      self, out, arg3_r8, arg4_r9, arg5, arg6, arg7, arg8)) {
+        if (auto* pool = peek_worker()) pool->reap_stale(cur_sp, out);
         g_pack_fallbacks.fetch_add(1u, std::memory_order_relaxed);
         return orig_da5940(self, out, arg3_r8, arg4_r9, arg5, arg6, arg7, arg8);
     }
@@ -180,9 +183,7 @@ void* WINAPI on_da5940(unsigned char* self,
         return orig_da5940(self, out, arg3_r8, arg4_r9, arg5, arg6, arg7, arg8);
     }
 
-    volatile std::uintptr_t sp_anchor = 0u;
-    const std::uintptr_t cur_sp = reinterpret_cast<std::uintptr_t>(&sp_anchor);
-    PackFrame* frame = pool->acquire_free(cur_sp);
+    PackFrame* frame = pool->acquire_free(cur_sp, out);
     if (!frame) {
         g_pack_fallbacks.fetch_add(1u, std::memory_order_relaxed);
         return orig_da5940(self, out, arg3_r8, arg4_r9, arg5, arg6, arg7, arg8);
@@ -205,7 +206,7 @@ void* WINAPI on_da5940(unsigned char* self,
             g_shadow_mismatches.fetch_add(1u, std::memory_order_relaxed);
             g_tripped.store(1u, std::memory_order_release);
             // Hand ref_buf directly to caller so 0xda6033 releases it naturally.
-            // Do not set frame->active_out and do not destroy ref_buf here.
+            frame->active_out = nullptr;
             std::memcpy(out, ref_buf, kPackedMapsSize);
             g_pack_fallbacks.fetch_add(1u, std::memory_order_relaxed);
             return out;
@@ -213,8 +214,7 @@ void* WINAPI on_da5940(unsigned char* self,
         orig_8a2ce0(ref_buf);
     }
 
-    std::memcpy(out, frame->buf, kPackedMapsSize);
-    frame->active_out = out;
+    frame->publish();
     g_pack_hits.fetch_add(1u, std::memory_order_relaxed);
     return out;
 }
@@ -274,7 +274,7 @@ bool prepare(unsigned char* base, bool enable) {
         return true;
     }
 
-    // Do not check raw bytes at kRvaSubAssignMap (0x148b170) because goods_price_fast may hook it.
+    // Check before hooks are enabled, including builds without goods_price_fast.
     if (!matches(base, kRvaPackMaps, kSigDa5940) ||
         !matches(base, kRvaPackCallSite, kSigPackCallSite) ||
         !matches(base, kRvaParallelPackCallSite, kSigParallelPackCallSite) ||
@@ -282,7 +282,8 @@ bool prepare(unsigned char* base, bool enable) {
         !matches(base, kRvaDestroy8Maps, kSig8a2ce0) ||
         !matches(base, kRvaDestroyCallSite, kSigDestroyCallSite) ||
         !matches(base, kRvaParallelDestroyCallSite, kSigParallelDestroyCallSite) ||
-        !matches(base, kRvaCopyMap, kSig91b6e0)) {
+        !matches(base, kRvaCopyMap, kSig91b6e0) ||
+        !matches(base, kRvaSubAssignMap, kSig148b170)) {
         return true;
     }
 

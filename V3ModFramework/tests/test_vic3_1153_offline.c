@@ -70,12 +70,12 @@ static const char *find_hello_tick_dll(void) {
 int main(void) {
     const char *exe_path = getenv("V3MF_VIC3_EXE");
     if (!exe_path || exe_path[0] == '\0') {
-        exe_path = "D:\\SteamLibrary\\steamapps\\common\\Victoria 3\\binaries\\victoria3.exe";
-    }
-
-    if (!file_exists_utf8(exe_path)) {
-        printf("SKIP: victoria3.exe not found at %s\n", exe_path);
+        printf("SKIP: set V3MF_VIC3_EXE to run the game image checks\n");
         return 0;
+    }
+    if (!file_exists_utf8(exe_path)) {
+        fprintf(stderr, "V3MF_VIC3_EXE does not name a file\n");
+        return 1;
     }
 
     printf("[test_vic3_1153_offline] mapping read-only: %s\n", exe_path);
