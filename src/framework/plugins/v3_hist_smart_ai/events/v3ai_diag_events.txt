@@ -1,0 +1,11 @@
+﻿namespace = v3ai_diag
+
+# 控制台手动调试探针事件 (`event v3ai_diag.1`) — 严格对齐原版 debug_events.txt 使用 `orphan = yes`，零经济数值修改。
+v3ai_diag.1 = {
+	type = country_event
+	hidden = yes
+	orphan = yes
+
+	immediate = {
+	}
+}

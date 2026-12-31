@@ -1,0 +1,5 @@
+# 本地 Champion 快照归档仓
+.champions/
+
+# 运行时导出的临时遥测快照
+telemetry_dump_*.json

@@ -1,0 +1,407 @@
+﻿# Victoria 3 Historical & Smart AI - Pure Read-Only Telemetry Script Values
+# 所有词条均严格核对 Victoria 3 1.15.3 原版 common/script_values 与 common/laws 定义。
+# 严禁修改任何游戏状态；所有入口默认作用域均为 Country。
+
+# 作用域: Country -> 是否为 AI 控制 (1 = AI, 0 = 人类玩家)
+v3ai_sv_is_ai = {
+	value = 0
+	if = {
+		limit = {
+			is_player = no
+		}
+		value = 1
+	}
+}
+
+# 作用域: Country -> 国家实力等级数值
+v3ai_sv_country_rank = {
+	value = country_rank
+}
+
+# 作用域: Country -> 全国总人口
+v3ai_sv_total_pop = {
+	value = total_population
+}
+
+# 作用域: Country -> 国内生产总值 (GDP)
+v3ai_sv_gdp = {
+	value = gdp
+}
+
+# 作用域: Country -> 人均 GDP (防零除保护)
+v3ai_sv_gdp_per_capita = {
+	value = gdp
+	if = {
+		limit = {
+			total_population > 0
+		}
+		divide = total_population
+	}
+}
+
+# 作用域: Country -> 全国平均生活水平 (SoL)
+v3ai_sv_avg_sol = {
+	value = average_sol
+}
+
+# 作用域: Country -> 国家识字率 [0.0, 1.0]
+v3ai_sv_literacy = {
+	value = literacy_rate
+}
+
+# 作用域: Country -> 拥有州总数
+v3ai_sv_state_count = {
+	value = 0
+	# Country -> State 作用域跳转
+	every_scope_state = {
+		add = 1
+	}
+}
+
+# 作用域: Country -> 存在基础设施缺口的州数量 (infrastructure < infrastructure_usage)
+v3ai_sv_infra_deficit_states = {
+	value = 0
+	# Country -> State 作用域跳转
+	every_scope_state = {
+		if = {
+			limit = {
+				infrastructure < infrastructure_usage
+			}
+			add = 1
+		}
+	}
+}
+
+# 作用域: Country -> 全国各州基础设施缺口总和 (仅累加缺口州 usage - infra)
+v3ai_sv_infra_deficit_total = {
+	value = 0
+	# Country -> State 作用域跳转
+	every_scope_state = {
+		if = {
+			limit = {
+				infrastructure < infrastructure_usage
+			}
+			add = infrastructure_usage
+			subtract = infrastructure
+		}
+	}
+}
+
+# 作用域: Country -> 市场接入度不足 (< 0.95) 的州数量
+v3ai_sv_low_market_access_states = {
+	value = 0
+	# Country -> State 作用域跳转
+	every_scope_state = {
+		if = {
+			limit = {
+				market_access < 0.95
+			}
+			add = 1
+		}
+	}
+}
+
+# 作用域: Country -> 债务占信用上限比例 (scaled_debt)
+v3ai_sv_scaled_debt = {
+	value = scaled_debt
+}
+
+# 作用域: Country -> 是否处于破产违约状态 (1 = 违约, 0 = 正常)
+v3ai_sv_in_default = {
+	value = 0
+	if = {
+		limit = {
+			in_default = yes
+		}
+		value = 1
+	}
+}
+
+# 作用域: Country -> 所属市场 8 大核心工业品硬短缺位掩码
+# bit0(1)=coal, bit1(2)=iron, bit2(4)=steel, bit3(8)=tools,
+# bit4(16)=wood, bit5(32)=engines, bit6(64)=transportation, bit7(128)=paper
+v3ai_sv_core_shortage_mask = {
+	value = 0
+	# Country -> Market 作用域跳转
+	market ?= {
+		# Market -> MarketGoods 作用域跳转
+		mg:coal ?= {
+			if = {
+				limit = { market_goods_has_goods_shortage = yes }
+				add = 1
+			}
+		}
+		mg:iron ?= {
+			if = {
+				limit = { market_goods_has_goods_shortage = yes }
+				add = 2
+			}
+		}
+		mg:steel ?= {
+			if = {
+				limit = { market_goods_has_goods_shortage = yes }
+				add = 4
+			}
+		}
+		mg:tools ?= {
+			if = {
+				limit = { market_goods_has_goods_shortage = yes }
+				add = 8
+			}
+		}
+		mg:wood ?= {
+			if = {
+				limit = { market_goods_has_goods_shortage = yes }
+				add = 16
+			}
+		}
+		mg:engines ?= {
+			if = {
+				limit = { market_goods_has_goods_shortage = yes }
+				add = 32
+			}
+		}
+		mg:transportation ?= {
+			if = {
+				limit = { market_goods_has_goods_shortage = yes }
+				add = 64
+			}
+		}
+		mg:paper ?= {
+			if = {
+				limit = { market_goods_has_goods_shortage = yes }
+				add = 128
+			}
+		}
+	}
+}
+
+# 作用域: Country -> 所属市场 8 大核心工业品高溢价紧缺 (> +35% 基价) 位掩码
+v3ai_sv_core_high_price_mask = {
+	value = 0
+	# Country -> Market 作用域跳转
+	market ?= {
+		# Market -> MarketGoods 作用域跳转
+		mg:coal ?= {
+			if = {
+				limit = {
+					market_goods_buy_orders > 0
+					market_goods_pricier > 0.35
+				}
+				add = 1
+			}
+		}
+		mg:iron ?= {
+			if = {
+				limit = {
+					market_goods_buy_orders > 0
+					market_goods_pricier > 0.35
+				}
+				add = 2
+			}
+		}
+		mg:steel ?= {
+			if = {
+				limit = {
+					market_goods_buy_orders > 0
+					market_goods_pricier > 0.35
+				}
+				add = 4
+			}
+		}
+		mg:tools ?= {
+			if = {
+				limit = {
+					market_goods_buy_orders > 0
+					market_goods_pricier > 0.35
+				}
+				add = 8
+			}
+		}
+		mg:wood ?= {
+			if = {
+				limit = {
+					market_goods_buy_orders > 0
+					market_goods_pricier > 0.35
+				}
+				add = 16
+			}
+		}
+		mg:engines ?= {
+			if = {
+				limit = {
+					market_goods_buy_orders > 0
+					market_goods_pricier > 0.35
+				}
+				add = 32
+			}
+		}
+		mg:transportation ?= {
+			if = {
+				limit = {
+					market_goods_buy_orders > 0
+					market_goods_pricier > 0.35
+				}
+				add = 64
+			}
+		}
+		mg:paper ?= {
+			if = {
+				limit = {
+					market_goods_buy_orders > 0
+					market_goods_pricier > 0.35
+				}
+				add = 128
+			}
+		}
+	}
+}
+
+# 作用域: Country -> 全国空置非生计建筑总等级 (level >= 1 且 occupancy < 0.25)
+v3ai_sv_empty_building_levels = {
+	value = 0
+	# Country -> Building 作用域跳转
+	every_scope_building = {
+		limit = {
+			is_subsistence_building = no
+			level >= 1
+			occupancy < 0.25
+		}
+		add = this.level
+	}
+}
+
+# 作用域: Country -> 全国非生计建筑总等级 (分母，用于计算真实空厂率)
+v3ai_sv_non_sub_building_levels = {
+	value = 0
+	# Country -> Building 作用域跳转
+	every_scope_building = {
+		limit = {
+			is_subsistence_building = no
+			level >= 1
+		}
+		add = this.level
+	}
+}
+
+# 作用域: Country -> 现行经济体制法律编码 (核对 01_economic_system.txt)
+# 1=traditionalism, 2=agrarianism, 3=interventionism, 4=laissez_faire,
+# 5=command_economy, 6=cooperative_ownership, 7=industry_banned, 8=extraction_economy
+v3ai_sv_econ_law_code = {
+	value = 0
+	if = {
+		limit = { has_law_or_variant = law_type:law_traditionalism }
+		value = 1
+	}
+	else_if = {
+		limit = { has_law_or_variant = law_type:law_agrarianism }
+		value = 2
+	}
+	else_if = {
+		limit = { has_law_or_variant = law_type:law_interventionism }
+		value = 3
+	}
+	else_if = {
+		limit = { has_law_or_variant = law_type:law_laissez_faire }
+		value = 4
+	}
+	else_if = {
+		limit = { has_law_or_variant = law_type:law_command_economy }
+		value = 5
+	}
+	else_if = {
+		limit = { has_law_or_variant = law_type:law_cooperative_ownership }
+		value = 6
+	}
+	else_if = {
+		limit = { has_law_or_variant = law_type:law_industry_banned }
+		value = 7
+	}
+	else_if = {
+		limit = { has_law_or_variant = law_type:law_extraction_economy }
+		value = 8
+	}
+}
+
+# 作用域: Country -> 现行土地改革法律编码 (核对 01_land_reform.txt 含变体)
+# 1=serfdom/manorialism, 2=tenant_farmers/latifundias, 3=peasant_proprietorship/homesteading,
+# 4=commercialized_agriculture, 5=collectivized_agriculture
+v3ai_sv_land_law_code = {
+	value = 0
+	if = {
+		limit = { has_law_or_variant = law_type:law_serfdom }
+		value = 1
+	}
+	else_if = {
+		limit = { has_law_or_variant = law_type:law_tenant_farmers }
+		value = 2
+	}
+	else_if = {
+		limit = { has_law_or_variant = law_type:law_peasant_proprietorship }
+		value = 3
+	}
+	else_if = {
+		limit = { has_law_or_variant = law_type:law_commercialized_agriculture }
+		value = 4
+	}
+	else_if = {
+		limit = { has_law_or_variant = law_type:law_collectivized_agriculture }
+		value = 5
+	}
+}
+
+# 作用域: Country -> 8 大利益集团在朝掌权位掩码
+# bit0(1)=landowners, bit1(2)=devout, bit2(4)=armed_forces, bit3(8)=rural_folk,
+# bit4(16)=petty_bourgeoisie, bit5(32)=industrialists, bit6(64)=intelligentsia, bit7(128)=trade_unions
+v3ai_sv_gov_ig_mask = {
+	value = 0
+	# Country -> InterestGroup 作用域跳转
+	ig:ig_landowners ?= {
+		if = {
+			limit = { is_in_government = yes }
+			add = 1
+		}
+	}
+	ig:ig_devout ?= {
+		if = {
+			limit = { is_in_government = yes }
+			add = 2
+		}
+	}
+	ig:ig_armed_forces ?= {
+		if = {
+			limit = { is_in_government = yes }
+			add = 4
+		}
+	}
+	ig:ig_rural_folk ?= {
+		if = {
+			limit = { is_in_government = yes }
+			add = 8
+		}
+	}
+	ig:ig_petty_bourgeoisie ?= {
+		if = {
+			limit = { is_in_government = yes }
+			add = 16
+		}
+	}
+	ig:ig_industrialists ?= {
+		if = {
+			limit = { is_in_government = yes }
+			add = 32
+		}
+	}
+	ig:ig_intelligentsia ?= {
+		if = {
+			limit = { is_in_government = yes }
+			add = 64
+		}
+	}
+	ig:ig_trade_unions ?= {
+		if = {
+			limit = { is_in_government = yes }
+			add = 128
+		}
+	}
+}

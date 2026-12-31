@@ -1,0 +1,4 @@
+﻿l_english:
+ v3_hist_smart_ai_mod_name:0 "Victoria 3 Historical & Smart AI"
+ v3ai_diag.1.t:0 "V3AI Diagnostic Telemetry Probe"
+ v3ai_diag.1.d:0 "Read-only diagnostic snapshot written to debug log."
