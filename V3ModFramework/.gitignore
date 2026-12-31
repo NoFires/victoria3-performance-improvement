@@ -1,0 +1,9 @@
+﻿.local/
+build/
+dist/
+release_out/
+__pycache__/
+*.pyc
+*.lib
+*.dll
+*.exe

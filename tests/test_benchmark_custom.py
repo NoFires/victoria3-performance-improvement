@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 import benchmark
 from benchmark_install import MODULES
 import compare
+from tests import mock_startupinfo
 import v3
 
 
@@ -275,6 +276,7 @@ class CustomRun(unittest.TestCase):
     @patch('v3.psutil.Popen')
     @patch('v3.check_game')
     def test_process_only_launch(self, _, start):
+        mock_startupinfo(self)
         with patch.dict(os.environ, {'V3PERF_ACTIVE': '1', 'V3PERF_TEST_TRACE': 'other'}):
             before = os.environ.copy()
             v3.launch(v3.EXE, tuned=False, test_args=['-handsoff'], visible=True)

@@ -1,0 +1,15 @@
+{
+  "name": "V3MF Demo Companion Mod",
+  "id": "example.v3mf_demo_mod",
+  "version": "1.0.0",
+  "supported_game_version": "1.15.*",
+  "short_description": "Demonstration Victoria 3 script mod paired with a native C++20 V3ModFramework DLL.",
+  "tags": [
+    "Utilities",
+    "Gameplay"
+  ],
+  "relationships": [],
+  "game_custom_data": {
+    "multiplayer_synchronized": true
+  }
+}

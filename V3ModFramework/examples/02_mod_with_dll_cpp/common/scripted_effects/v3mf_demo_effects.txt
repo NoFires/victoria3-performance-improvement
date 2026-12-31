@@ -1,0 +1,5 @@
+# V3ModFramework 联动示例脚本效果（适用 Victoria 3 1.15.3）
+# 作用域：任意（debug_log 为原版通用日志 Effect）
+v3mf_demo_ping_effect = {
+	debug_log = "v3mf_demo_ping_effect executed"
+}

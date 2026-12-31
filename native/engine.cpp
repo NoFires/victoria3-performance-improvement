@@ -49,6 +49,34 @@ void signal_tasks_ready_event() noexcept {
         CloseHandle(h);
     }
 }
+void maybe_load_mod_framework(const std::wstring& log_dir, bool record) noexcept {
+    wchar_t opt[16]{};
+    const DWORD n = GetEnvironmentVariableW(L"V3PERF_MOD_FRAMEWORK", opt, 16);
+    const bool explicit_on = (n == 1 && opt[0] == L'1');
+    const bool explicit_off = (n == 1 && opt[0] == L'0');
+    if (explicit_off) return;
+    if (record && !explicit_on) return;
+
+    if (GetModuleHandleW(L"V3ModFramework.dll") || GetModuleHandleW(L"v3mod_framework.dll")) {
+        v3::diag::append_error_log(log_dir, "mod_framework", "framework_already_loaded", 0, {});
+        return;
+    }
+
+    const std::wstring fw_path = v3::diag::join_path(log_dir, L"V3ModFramework.dll");
+    const DWORD attr = GetFileAttributesW(fw_path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return;
+    }
+
+    HMODULE h = LoadLibraryExW(fw_path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!h) {
+        v3::diag::append_error_log(log_dir, "mod_framework", "framework_load_failed",
+                                   GetLastError(), "dll=V3ModFramework.dll\n");
+        return;
+    }
+    v3::diag::append_error_log(log_dir, "mod_framework", "framework_loaded",
+                               0, "dll=V3ModFramework.dll\n");
+}
 } // namespace
 
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
@@ -121,6 +149,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
     }
     signal_tasks_ready_event();
     if (mode != v3::feature::memory_only) v3::diag::runtime::mark_tasks_ready();
+    maybe_load_mod_framework(log_dir, record);
     bool run_scheduler = !length;
     if (record && length && (mode & v3::feature::mp_resync_guard)) {
         wchar_t opt[2]{};

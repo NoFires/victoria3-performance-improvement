@@ -34,6 +34,37 @@ def digest(path):
         return hashlib.file_digest(file, 'sha256').hexdigest()
 
 
+def attach_shadercache(run, target=None):
+    if os.name != 'nt':
+        return False
+    if target is None:
+        target = LOCAL / 'shadercache'
+        if target.resolve() != target or not run.resolve().is_relative_to(LOCAL):
+            return False
+    else:
+        target = target.resolve()
+    link = run / 'shadercache'
+    try:
+        run_resolved = run.resolve()
+        if target.is_relative_to(run_resolved) or run_resolved.is_relative_to(target):
+            return False
+        target.mkdir(parents=True, exist_ok=True)
+        if not target.is_dir():
+            return False
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+        if link.is_junction() and link.is_dir():
+            return True
+    except OSError:
+        pass
+    try:
+        if not link.exists() and not link.is_symlink() and not link.is_junction():
+            link.mkdir(exist_ok=True)
+    except OSError:
+        pass
+    return False
+
+
 def check_game(exe):
     if exe.name.lower() != 'victoria3.exe' or digest(exe) != EXE_HASH:
         raise ValueError('游戏版本与本机验证的 1.15.3 不同，已取消启动。')

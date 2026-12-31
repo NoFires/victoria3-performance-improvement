@@ -143,6 +143,78 @@ void test_env_and_summary() {
         "shadow_checked=5 shadow_mismatches=0\n") == 0);
     assert(format_summary(buf, 8, 1u, 0u, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL) == 0);
     assert(buf[0] == '\0');
+
+    const std::size_t nc = format_summary_compact(
+        buf, sizeof(buf), 1u, 1u, 1u, 1u, 42ULL, 1ULL, kDiffPriceCtx | kDiffSeedMoved);
+    assert(nc > 0);
+    assert(std::strcmp(
+        buf,
+        "[diag_invest_eval] enabled=1 shadow=1 ext_hook=1 tripped=1 "
+        "shadow_checked=42 shadow_mismatches=1 diff_mask=0x24\n") == 0);
+    assert(format_summary_compact(buf, 12, 1u, 0u, 0u, 0u, 0ULL, 0ULL, 0u) == 0);
+    assert(buf[0] == '\0');
+}
+
+void test_prologue_guard_and_shadow_trip() {
+    // Allocate a fake sparse image covering only the 3 inlined prologue RVAs via vector offsets.
+    // Test capture/intact/tamper detection for each of the 3 guarded prologues.
+    std::vector<unsigned char> fake_img(kRvaApplyOrders + 16u, 0x90u);
+    store_pod<std::uint64_t>(fake_img.data() + kRvaInitPriceCtx, 0x1122334455667788ULL);
+    store_pod<std::uint64_t>(fake_img.data() + kRvaInitMarketCtx, 0x2233445566778899ULL);
+    store_pod<std::uint64_t>(fake_img.data() + kRvaApplyOrders, 0x33445566778899aaULL);
+
+    const PrologueGuard g = capture_prologue_guard(fake_img.data());
+    assert(g.valid);
+    assert(prologue_guard_intact(fake_img.data(), g));
+    assert(!prologue_guard_intact(nullptr, g));
+    assert(!prologue_guard_intact(fake_img.data(), PrologueGuard{}));
+
+    // Simulate a delayed E9 jmp hook on each of the 3 inlined functions.
+    for (std::uintptr_t rva : {kRvaInitPriceCtx, kRvaInitMarketCtx, kRvaApplyOrders}) {
+        const std::uint64_t saved = load_pod<std::uint64_t>(fake_img.data() + rva);
+        fake_img[rva] = 0xE9u;
+        assert(!prologue_guard_intact(fake_img.data(), g));
+        store_pod<std::uint64_t>(fake_img.data() + rva, saved);
+        assert(prologue_guard_intact(fake_img.data(), g));
+    }
+
+    // Shadow compare: exact match with zero RNG advance -> diff == 0.
+    alignas(16) unsigned char rbp_buf[0x500]{};
+    unsigned char* const rbp = rbp_buf + 0x40u;
+    alignas(16) unsigned char r13[0x1c0]{};
+    std::uint32_t seed_cursor = 123456u;
+    std::uint32_t diff = run_shadow_compare(
+        rbp, r13, &seed_cursor,
+        [&]() noexcept { store_pod<std::int64_t>(r13 + 0x08u, 42LL); },
+        [&]() noexcept { store_pod<std::int64_t>(r13 + 0x08u, 42LL); });
+    assert(diff == 0u);
+    assert(seed_cursor == 123456u);
+
+    // Output mismatch: diff records kDiffR13Acc and leaves authoritative ref output in place.
+    diff = run_shadow_compare(
+        rbp, r13, &seed_cursor,
+        [&]() noexcept { store_pod<std::int64_t>(r13 + 0x08u, 999LL); },
+        [&]() noexcept { store_pod<std::int64_t>(r13 + 0x08u, 777LL); });
+    assert(diff == kDiffR13Acc);
+    assert(load_pod<std::int64_t>(r13 + 0x08u) == 777LL);
+
+    // RNG cursor movement in fast pass sets kDiffSeedMoved (never mutates global seed on restore).
+    diff = run_shadow_compare(
+        rbp, r13, &seed_cursor,
+        [&]() noexcept { seed_cursor += 1u; },
+        [&]() noexcept {});
+    assert((diff & kDiffSeedMoved) != 0u);
+
+    // RNG cursor movement in ref pass sets both kDiffSeed and kDiffSeedMoved.
+    seed_cursor = 100u;
+    diff = run_shadow_compare(
+        rbp, r13, &seed_cursor,
+        [&]() noexcept {},
+        [&]() noexcept { seed_cursor += 1u; });
+    assert((diff & kDiffSeed) != 0u && (diff & kDiffSeedMoved) != 0u);
+
+    // Disable toggle verified explicitly (V3PERF_INVEST_EVAL_FAST=0).
+    assert(!parse_enabled_env("0"));
 }
 
 void test_c1_r15_vs_rsi() {
@@ -434,6 +506,7 @@ void test_eval_loop_fast_and_shadow() {
 
 int main() {
     test_env_and_summary();
+    test_prologue_guard_and_shadow_trip();
     test_c1_r15_vs_rsi();
     test_c2_delta_b_64bit_nonzero();
     test_c3_map_order_and_inline_c8d8a0();

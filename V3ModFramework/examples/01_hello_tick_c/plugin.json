@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "id": "example.hello_tick",
+  "name": "Hello Tick (C11 Anchor Observer)",
+  "version": "1.0.0",
+  "author": "V3MF",
+  "description": "Counts frames and resolves real Victoria 3 1.15.3 engine anchors",
+  "dll": "hello_tick.dll",
+  "min_api_version": 1,
+  "game_builds": [
+    "release/1.15*"
+  ],
+  "dependencies": [],
+  "capabilities": [
+    "hook"
+  ],
+  "multiplayer_safe": true,
+  "require_build": false,
+  "dll_sha256": "fdfd2be4faf91a8c0e747811bb37cc54bcea978e470cde8bbd5bbc42e00f7255"
+}

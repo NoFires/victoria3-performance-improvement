@@ -23,8 +23,11 @@
 #include "../map/border_scratch.hpp"
 #include "../memory/stream_save.hpp"
 #include "../economy/building_eval_fast.hpp"
+#include "../economy/employment_soa_fast.hpp"
 #include "../economy/invest_priority_fast.hpp"
 #include "../economy/invest_eval_fast.hpp"
+#include "../economy/state_trades_soa.hpp"
+#include "../ai/action_runtime_fast.hpp"
 #include "../ai/formation_astar_fast.hpp"
 #include "../ai/navy_ai_prep_fast.hpp"
 #include "multicore_boost.hpp"
@@ -362,12 +365,25 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     if (!failed_module && !v3::pop_fast::prepare(image, mode)) failed_module = "prepare_pop_fast";
     if (!failed_module && !v3::employment_commit_fast::prepare(image, (mode & feature::pop_qual_fast) != 0))
         failed_module = "prepare_employment_commit_fast";
+#ifdef V3_PROFILE
+    // Guard 0xbbd2d0 against double-hooking with employment_runtime or timing stages.cpp.
+    const bool emp_soa_enable =
+        (mode & feature::pop_qual_fast) != 0 &&
+        (mode & feature::timing) == 0 &&
+        v3::employment_runtime::option.load(std::memory_order_acquire) == 0u;
+#else
+    const bool emp_soa_enable = (mode & feature::pop_qual_fast) != 0;
+#endif
+    if (!failed_module && !v3::employment_soa_fast::prepare(image, emp_soa_enable))
+        failed_module = "prepare_employment_soa_fast";
     if (!failed_module && (mode & (feature::migration | feature::copy_slots | feature::migration_direct_lookup)) &&
         !v3::migration::prepare(image, mode, record)) failed_module = "prepare_migration";
     if (!failed_module && !v3::migration_commit::prepare(image, (mode & feature::migration_commit_fast) != 0))
         failed_module = "prepare_migration_commit";
     if (!failed_module && !v3::state_trades_fast::prepare(image, (mode & feature::state_trades_fast) != 0))
         failed_module = "prepare_state_trades_fast";
+    if (!failed_module && !v3::state_trades_soa::prepare(image, (mode & feature::state_trades_fast) != 0))
+        failed_module = "prepare_state_trades_soa";
 #ifdef V3_PROFILE
     if (!failed_module && !v3::state_trades_fast::prepare_review(image, mode, record != FALSE))
         failed_module = "prepare_trade_review";
@@ -499,6 +515,12 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     }
     if (!v3::formation_astar_fast::prepare(image, mode != feature::memory_only)) {
         log_task_fail("prepare_formation_astar_fast", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    // Must verify 0x167e0f0 prologue before navy_ai_prep_fast installs the single hook.
+    if (!v3::action_runtime_fast::prepare(image, mode != feature::memory_only, false)) {
+        log_task_fail("prepare_action_runtime_fast", mode);
         MH_Uninitialize();
         return FALSE;
     }
@@ -783,6 +805,48 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
             n += added;
         }
     }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::invest_eval_fast::summary_compact(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::state_trades_soa::summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::employment_soa_fast::summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
 #endif
 #ifdef V3_PROFILE
     if (buf && n < cap && v3::mp_unlock::has_activity()) {
@@ -876,6 +940,48 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
             buf[n] = '\0';
         }
         const std::size_t added = v3::navy_ai_prep_fast::summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::action_runtime_fast::summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::state_trades_soa::summary(buf + n, cap - n);
+        if (added == 0 && n != prev) {
+            n = prev;
+            buf[n] = '\0';
+        } else {
+            n += added;
+        }
+    }
+    if (buf && n < cap) {
+        const std::size_t prev = n;
+        if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+            buf[n++] = '\n';
+            buf[n] = '\0';
+        }
+        const std::size_t added = v3::employment_soa_fast::summary(buf + n, cap - n);
         if (added == 0 && n != prev) {
             n = prev;
             buf[n] = '\0';

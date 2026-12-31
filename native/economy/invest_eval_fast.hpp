@@ -30,6 +30,7 @@ constexpr std::uintptr_t kRvaMarketExtraVal = 0x10498e0u;
 constexpr std::uintptr_t kRvaStateExtraVal = 0x0dac620u;
 
 constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
+constexpr std::uintptr_t kRvaSeedCount = 0x5c70d8cu;
 constexpr std::uintptr_t kRvaEmptyMapPtr = 0x5ca8288u;
 constexpr std::uintptr_t kRvaPriceCtxVtbl = 0x46fd1e0u;
 constexpr std::uintptr_t kRvaEmptyGoodPtr = 0x5caa440u;
@@ -435,20 +436,56 @@ inline unsigned long long eval_loop_fast(unsigned char* rbp,
     return goods_visited;
 }
 
+struct PrologueGuard {
+    std::uint64_t init_price_ctx = 0;
+    std::uint64_t init_market_ctx = 0;
+    std::uint64_t apply_orders = 0;
+    bool valid = false;
+};
+
+// Captures the first 8 bytes of the 3 inlined native price functions so delayed
+// third-party hooks (e.g. chain/plugin DLLs) can be detected in ~2 ns on entry.
+inline PrologueGuard capture_prologue_guard(const unsigned char* base) noexcept {
+    PrologueGuard g{};
+    if (!base) return g;
+    g.init_price_ctx = market_delta_fast::load_pod<std::uint64_t>(base + kRvaInitPriceCtx);
+    g.init_market_ctx = market_delta_fast::load_pod<std::uint64_t>(base + kRvaInitMarketCtx);
+    g.apply_orders = market_delta_fast::load_pod<std::uint64_t>(base + kRvaApplyOrders);
+    g.valid = true;
+    return g;
+}
+
+inline bool prologue_guard_intact(const unsigned char* base, const PrologueGuard& g) noexcept {
+    if (!base || !g.valid) return false;
+    return market_delta_fast::load_pod<std::uint64_t>(base + kRvaInitPriceCtx) == g.init_price_ctx &&
+           market_delta_fast::load_pod<std::uint64_t>(base + kRvaInitMarketCtx) == g.init_market_ctx &&
+           market_delta_fast::load_pod<std::uint64_t>(base + kRvaApplyOrders) == g.apply_orders;
+}
+
+inline constexpr std::uint32_t kDiffR13Acc = 1u << 0;
+inline constexpr std::uint32_t kDiffR13Min = 1u << 1;
+inline constexpr std::uint32_t kDiffPriceCtx = 1u << 2;
+inline constexpr std::uint32_t kDiffIt = 1u << 3;
+inline constexpr std::uint32_t kDiffSeed = 1u << 4;
+inline constexpr std::uint32_t kDiffSeedMoved = 1u << 5;
+
 struct ShadowSnapshot {
     unsigned char r13_acc[0x48u]{};
     unsigned char r13_min[0x10u]{};
     unsigned char price_ctx[kPriceCtxSize]{}; // Includes rbp+0x288 and rbp+0x290.
     const unsigned char* const* it = nullptr;
+    std::uint32_t seed_count = 0;
 };
 
 inline void capture_shadow(ShadowSnapshot& out,
                            const unsigned char* rbp,
-                           const unsigned char* r13) noexcept {
+                           const unsigned char* r13,
+                           const std::uint32_t* seed_ptr = nullptr) noexcept {
     std::memcpy(out.r13_acc, r13 + 0x00u, sizeof(out.r13_acc));
     std::memcpy(out.r13_min, r13 + kR13Min0Off, sizeof(out.r13_min));
     std::memcpy(out.price_ctx, rbp + kRbpPriceCtxOff, sizeof(out.price_ctx));
     out.it = market_delta_fast::load_pod<const unsigned char* const*>(rbp + kRbpItOff);
+    out.seed_count = seed_ptr ? market_delta_fast::load_pod<std::uint32_t>(seed_ptr) : 0u;
 }
 
 inline void restore_shadow(const ShadowSnapshot& in,
@@ -460,11 +497,42 @@ inline void restore_shadow(const ShadowSnapshot& in,
     market_delta_fast::store_pod<const unsigned char* const*>(rbp + kRbpItOff, in.it);
 }
 
+inline std::uint32_t shadow_diff_mask(const ShadowSnapshot& a, const ShadowSnapshot& b) noexcept {
+    std::uint32_t mask = 0u;
+    if (std::memcmp(a.r13_acc, b.r13_acc, sizeof(a.r13_acc)) != 0) mask |= kDiffR13Acc;
+    if (std::memcmp(a.r13_min, b.r13_min, sizeof(a.r13_min)) != 0) mask |= kDiffR13Min;
+    if (std::memcmp(a.price_ctx, b.price_ctx, sizeof(a.price_ctx)) != 0) mask |= kDiffPriceCtx;
+    if (a.it != b.it) mask |= kDiffIt;
+    if (a.seed_count != b.seed_count) mask |= kDiffSeed;
+    return mask;
+}
+
 inline bool shadow_equal(const ShadowSnapshot& a, const ShadowSnapshot& b) noexcept {
-    return std::memcmp(a.r13_acc, b.r13_acc, sizeof(a.r13_acc)) == 0 &&
-           std::memcmp(a.r13_min, b.r13_min, sizeof(a.r13_min)) == 0 &&
-           std::memcmp(a.price_ctx, b.price_ctx, sizeof(a.price_ctx)) == 0 &&
-           a.it == b.it;
+    return shadow_diff_mask(a, b) == 0u;
+}
+
+// Runs fast then authoritative ref after restore; returns mismatch bitmask (0 = exact match).
+// Sets kDiffSeedMoved if either pass changed the RNG cursor relative to pre.
+template <typename FastFn, typename RefFn>
+inline std::uint32_t run_shadow_compare(unsigned char* rbp,
+                                        unsigned char* r13,
+                                        const std::uint32_t* seed_ptr,
+                                        FastFn&& run_fast,
+                                        RefFn&& run_ref) noexcept {
+    ShadowSnapshot pre{};
+    ShadowSnapshot fast_out{};
+    ShadowSnapshot ref_out{};
+    capture_shadow(pre, rbp, r13, seed_ptr);
+    run_fast();
+    capture_shadow(fast_out, rbp, r13, seed_ptr);
+    restore_shadow(pre, rbp, r13);
+    run_ref();
+    capture_shadow(ref_out, rbp, r13, seed_ptr);
+    std::uint32_t diff = shadow_diff_mask(fast_out, ref_out);
+    if (seed_ptr && (fast_out.seed_count != pre.seed_count || ref_out.seed_count != pre.seed_count)) {
+        diff |= kDiffSeedMoved;
+    }
+    return diff;
 }
 
 inline std::size_t format_summary(char* buf, std::size_t cap,
@@ -487,7 +555,27 @@ inline std::size_t format_summary(char* buf, std::size_t cap,
     return static_cast<std::size_t>(n);
 }
 
+inline std::size_t format_summary_compact(char* buf, std::size_t cap,
+                                          unsigned enabled, unsigned shadow,
+                                          unsigned ext_hook, unsigned tripped,
+                                          unsigned long long shadow_checked,
+                                          unsigned long long shadow_mismatches,
+                                          std::uint32_t first_diff_mask) noexcept {
+    if (!buf || !cap) return 0;
+    const int n = std::snprintf(
+        buf, cap,
+        "[diag_invest_eval] enabled=%u shadow=%u ext_hook=%u tripped=%u "
+        "shadow_checked=%llu shadow_mismatches=%llu diff_mask=0x%x\n",
+        enabled, shadow, ext_hook, tripped, shadow_checked, shadow_mismatches, first_diff_mask);
+    if (n < 0 || static_cast<std::size_t>(n) >= cap) {
+        buf[0] = '\0';
+        return 0;
+    }
+    return static_cast<std::size_t>(n);
+}
+
 bool prepare(unsigned char* base, bool enable);
+std::size_t summary_compact(char* buf, std::size_t cap);
 #ifdef V3_PROFILE
 std::size_t summary(char* buf, std::size_t cap);
 #endif

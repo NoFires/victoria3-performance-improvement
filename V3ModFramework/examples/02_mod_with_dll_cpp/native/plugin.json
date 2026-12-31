@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "id": "example.mod_companion",
+  "name": "V3MF Companion C++20 DLL",
+  "version": "1.0.0",
+  "author": "V3MF",
+  "description": "Companion C++20 DLL demonstrating Paradox script mod linkage and shared service bus",
+  "dll": "mod_companion.dll",
+  "min_api_version": 1,
+  "game_builds": [
+    "release/1.15*"
+  ],
+  "dependencies": [],
+  "capabilities": [
+    "script"
+  ],
+  "multiplayer_safe": true,
+  "require_build": false,
+  "dll_sha256": "88683b72f2d815a609b4e3f512b1b449aadbb205474a9597ffbbba801ddc6d98"
+}

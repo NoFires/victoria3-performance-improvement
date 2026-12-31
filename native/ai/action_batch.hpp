@@ -125,7 +125,7 @@ constexpr bool fits(int used,int capacity,unsigned need) noexcept {
 }
 
 constexpr bool eligible(unsigned role, std::uintptr_t caller, bool nested, int access) noexcept {
-    return !role && !nested && access && (caller==0x165be55 || caller==0x165c565);
+    return role<=2u && !nested && access && (caller==0x165be55 || caller==0x165c565);
 }
 
 enum class State : unsigned { empty, filling, ready, failed };

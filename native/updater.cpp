@@ -27,6 +27,7 @@ constexpr const char* kAllowlistedMembers[] = {
     "V3Performance/V3Scheduler.dll",
     "V3Performance/V3TaskQueue.dll",
     "V3Performance/V3Memory.dll",
+    "V3Performance/V3ModFramework.dll",
     // UTF-8 bytes for "V3Performance/设置Steam一键启动.cmd"
     "V3Performance/\xE8\xAE\xBE\xE7\xBD\xAESteam\xE4\xB8\x80\xE9\x94\xAE\xE5\x90\xAF\xE5\x8A\xA8.cmd",
     "V3Performance/Setup_Steam_Launch.cmd",

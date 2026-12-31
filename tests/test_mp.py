@@ -1052,6 +1052,20 @@ class MPTests(unittest.TestCase):
         self.assertEqual(run.worker_counts(self.base), {'normal': 12, 'below_normal': 6})
 
     @unittest.skipUnless(os.name == 'nt', 'Windows NTFS junction')
+    def test_reuse_cache_across_isolated_runs(self):
+        with patch.object(run.v3, 'LOCAL', self.base.resolve()):
+            first = self.base / 'mp' / 'first'
+            second = self.base / 'experiment' / 'second'
+            first.mkdir(parents=True)
+            second.mkdir(parents=True)
+            args = run.parse(['client', '--mode', '0'])
+            self.assertTrue(run.attach_shadercache(args, first))
+            (first / 'shadercache/seed.scache').write_bytes(b'warm')
+            self.assertTrue(run.v3.attach_shadercache(second))
+            self.assertEqual((second / 'shadercache/seed.scache').read_bytes(), b'warm')
+            self.assertFalse((second / 'save games').exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows NTFS junction')
     def test_shared_shadercache_junction(self):
         import shutil
         cache = self.base / 'shared shader cache'

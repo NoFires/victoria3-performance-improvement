@@ -24,6 +24,7 @@ constexpr std::uintptr_t kRvaFn148a570 = 0x148a570u;
 constexpr std::uintptr_t kRvaFn148acc0 = 0x148acc0u;
 constexpr std::uintptr_t kRvaFn148ad90 = 0x148ad90u;
 constexpr std::uintptr_t kRvaFn1489b80 = 0x1489b80u;
+constexpr std::uintptr_t kRvaFn1489e00 = 0x1489e00u;
 constexpr std::uintptr_t kRvaFn1489920 = 0x1489920u;
 constexpr std::uintptr_t kRvaFn1489980 = 0x1489980u;
 constexpr std::uintptr_t kRvaFn7d0400 = 0x7d0400u;
@@ -128,10 +129,14 @@ bool prepare(unsigned char* base, bool enabled) {
                  "\x48\x89\x5c\x24\x08\x48\x89\x6c\x24\x10\x48\x89\x74\x24\x18\x48\x89\x7c\x24\x20\x41\x56\x48\x83") ||
         !matches(base, 0x148b0abu, "\xe8\x10\xfc\xff\xff") ||
         !matches(base, 0x148b120u, "\x41\xb8\xa0\x86\x01\x00") ||
+        !matches(base, 0x148b12cu, "\xe8\xcf\xec\xff\xff") ||
         !matches(base, kRvaFn148b170,
                  "\x48\x89\x5c\x24\x08\x48\x89\x6c\x24\x10\x48\x89\x74\x24\x18\x48\x89\x7c\x24\x20\x41\x56\x48\x83") ||
         !matches(base, 0x148b1ebu, "\xe8\xa0\xfb\xff\xff") ||
         !matches(base, 0x148b260u, "\x49\xc7\xc0\x60\x79\xfe\xff") ||
+        !matches(base, 0x148b26du, "\xe8\x8e\xeb\xff\xff") ||
+        !matches(base, kRvaFn1489e00,
+                 "\x48\x89\x5c\x24\x08\x48\x89\x6c\x24\x10\x48\x89\x74\x24\x18\x57\x41\x54\x41\x55\x41\x56\x41\x57") ||
         !matches(base, kRvaFn148a380,
                  "\x4c\x8b\xdc\x45\x88\x43\x18\x53\x56\x57\x48\x83\xec\x40\x49\x8d\x43\x18\x49\xc7\x43\x08\x00\x00") ||
         !matches(base, kRvaFn148a570,
@@ -154,6 +159,8 @@ bool prepare(unsigned char* base, bool enabled) {
     }
 
     fn_7d0400 = reinterpret_cast<GetGoodsMgrFn>(base + kRvaFn7d0400);
+    // Warm the lock-free CPUID/XGETBV cache once at startup.
+    (void)has_avx2();
 
     const std::uintptr_t hooks[4] = {
         kRvaFn148b030, kRvaFn148b170, kRvaFn148a380, kRvaFn148a570

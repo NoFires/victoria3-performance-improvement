@@ -233,19 +233,7 @@ def state_digest(save, date='1894.7.1', *, war_check=False):
     return result.hexdigest()
 
 
-def tick_times(folder, start, days):
-    if (folder / 'overlap.txt').exists():
-        raise ValueError('另一 V3 实例与本轮重叠')
-    ticks = []
-    speed = None
-    for line in (folder / 'ticks.csv').read_text().splitlines():
-        if 'Changing game speed to:' in line:
-            speed = int(line.split()[-1])
-        if 'Processing Tick:' in line:
-            if speed != 4:
-                raise ValueError('未能确认五速')
-            ticks.append((dt.datetime(*map(int, line.split()[-1].split('.'))),
-                          float(line.split(',')[0])))
+def _expected_ticks(start, days):
     # The game uses a 365-day calendar, including in 1908.
     expected = [start]
     for _ in range(4 * days):
@@ -253,6 +241,23 @@ def tick_times(folder, start, days):
         if tick.month == 2 and tick.day == 29:
             tick += dt.timedelta(days=1)
         expected.append(tick)
+    return expected
+
+
+def tick_times(folder, start, days):
+    if (folder / 'overlap.txt').exists():
+        raise ValueError('另一 V3 实例与本轮重叠')
+    ticks = []
+    speed = None
+    for line in (folder / 'ticks.csv').read_text('utf8').splitlines():
+        if 'Changing game speed to:' in line:
+            speed = int(line.split()[-1])
+        if 'Processing Tick:' in line:
+            if speed != 4:
+                raise ValueError('未能确认五速')
+            ticks.append((dt.datetime(*map(int, line.split()[-1].split('.'))),
+                          float(line.split(',')[0])))
+    expected = _expected_ticks(start, days)
     window = [(date, t) for date, t in ticks if start <= date <= expected[-1]]
     if [date for date, _ in window] != expected:
         raise ValueError('测量区间存在缺失、重复或乱序 tick')
@@ -264,7 +269,67 @@ def tick_times(folder, start, days):
     return times
 
 
-def measure(folder, start=START, days=DAYS):
+def tick_times_any_speed(folder, start, days):
+    """Validate contiguous 6-hour ticks across speeds 0..4, switches and pauses."""
+    if (folder / 'overlap.txt').exists():
+        raise ValueError('另一 V3 实例与本轮重叠')
+    expected = _expected_ticks(start, days)
+    end = expected[-1]
+    window = []
+    tick_speeds = []
+    speeds = []
+    speed = None
+    paused = False
+    pause_events = 0
+    in_window = False
+    pause_re = re.compile(r'Paused:\s*(true|false)\b', re.I)
+    for line in (folder / 'ticks.csv').read_text('utf8').splitlines():
+        if 'Changing game speed to:' in line:
+            try:
+                parsed_speed = int(line.split()[-1])
+            except ValueError as exc:
+                raise ValueError('无法解析游戏速度') from exc
+            if parsed_speed not in (0, 1, 2, 3, 4):
+                raise ValueError('游戏速度索引超出 0..4 范围')
+            speed = parsed_speed
+            if in_window and speeds[-1] != speed:
+                speeds.append(speed)
+        if 'Paused:' in line:
+            match = pause_re.search(line)
+            if not match:
+                raise ValueError('无法解析暂停状态')
+            now_paused = match.group(1).lower() == 'true'
+            if in_window and now_paused and not paused:
+                pause_events += 1
+            paused = now_paused
+        if 'Processing Tick:' in line:
+            if speed not in (0, 1, 2, 3, 4):
+                raise ValueError('未能确认游戏速度')
+            date = dt.datetime(*map(int, line.split()[-1].split('.')))
+            stamp = float(line.split(',')[0])
+            if start <= date <= end:
+                if not in_window:
+                    in_window = True
+                    speeds.append(speed)
+                window.append((date, stamp))
+                tick_speeds.append(speed)
+                if date == end:
+                    in_window = False
+    if [date for date, _ in window] != expected:
+        raise ValueError('测量区间存在缺失、重复或乱序 tick')
+    times = [t for _, t in window]
+    if (not all(map(math.isfinite, times)) or times[-1] <= times[0] or
+            any(b < a for a, b in zip(times, times[1:]))):
+        raise ValueError('采样时间未单调递增')
+    return dict(times=times,
+                dates=[f'{d.year}.{d.month}.{d.day}.{d.hour}' for d, _ in window],
+                speeds=speeds,
+                tick_speeds=tick_speeds,
+                speed_switches=max(0, len(speeds) - 1),
+                pause_events=pause_events)
+
+
+def measure(folder, start=START, days=DAYS, *, rss_only=False):
     times = tick_times(folder, start, days)
     samples = []
     peak_private = peak_working_set = 0
@@ -274,7 +339,7 @@ def measure(folder, start=START, days=DAYS):
             if times[0] <= t < times[-1]:
                 samples.append(row)
             # Windows high-water marks can advance during loading or after the last timed tick.
-            if len(row) >= 6:
+            if not rss_only and len(row) >= 6 and row[4] and row[5]:
                 private, working = int(row[4]), int(row[5])
                 if private > peak_private:
                     peak_private, peak_at = private, t
@@ -283,10 +348,14 @@ def measure(folder, start=START, days=DAYS):
     if len(samples) < 2 or any(b < a or b - a > 1 for a, b in zip(boundaries, boundaries[1:])):
         raise ValueError('内存采样不完整')
     seconds = times[-1] - times[0]
-    result = dict(seconds=round(seconds, 3), days_per_second=round(days / seconds, 3),
-                  private_mib=round(statistics.median(int(row[2]) for row in samples) / 2**20, 1),
-                  working_set_mib=round(statistics.median(int(row[3]) for row in samples) / 2**20, 1),
-                  samples=len(samples))
+    result = dict(seconds=round(seconds, 3), days_per_second=round(days / seconds, 3))
+    resident = round(statistics.median(int(row[3]) for row in samples) / 2**20, 1)
+    if rss_only:
+        result['rss_mib'] = resident
+    else:
+        result['private_mib'] = round(statistics.median(int(row[2]) for row in samples) / 2**20, 1)
+        result['working_set_mib'] = resident
+    result['samples'] = len(samples)
     if peak_private and peak_working_set:
         result.update(peak_private_mib=round(peak_private / 2**20, 1),
                       peak_working_set_mib=round(peak_working_set / 2**20, 1),

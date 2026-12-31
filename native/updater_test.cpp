@@ -235,6 +235,7 @@ void test_sha256_and_zip_and_rollback() {
     assert(!up::is_safe_zip_entry_path("V3Performance\\Play.exe"));
     assert(up::is_allowlisted_member("version.dll"));
     assert(up::is_allowlisted_member("V3Performance/Play.exe"));
+    assert(up::is_allowlisted_member("V3Performance/V3ModFramework.dll"));
     assert(up::is_allowlisted_member("V3Performance/Setup_Steam_Launch.cmd"));
     assert(up::is_allowlisted_member("V3Performance/setup_steam_launch.ps1"));
     assert(!up::is_allowlisted_member("version_orig.dll"));
@@ -291,6 +292,7 @@ void test_sha256_and_zip_and_rollback() {
         {"V3Performance/Play.exe", {'P', 'L', 'A', 'Y'}, {}, 0u, 0u, false},
         {"V3Performance/V3Performance.dll", {'P', 'E', 'R', 'F'}, {}, 0u, 0u, false},
         {"V3Performance/V3Memory.dll", new_mem, defl_hello, 8u, 0u, false},
+        {"V3Performance/V3ModFramework.dll", {'V', '3', 'M', 'F'}, {}, 0u, 0u, false},
         {"V3Performance/V3Scheduler.dll", fixed_raw, fixed_comp, 8u, 0u, false},
         {"V3Performance/V3TaskQueue.dll", dyn_raw, dyn_comp, 8u, 0u, false},
         {utf8_cmd, {'@', 'e', 'c', 'h', 'o'}, {}, 0u, 0u, false},
@@ -303,7 +305,8 @@ void test_sha256_and_zip_and_rollback() {
     std::vector<std::string> members;
     std::string err;
     assert(up::extract_allowlisted_zip(zip_file, staging, sums, members, err));
-    assert(members.size() == 9u);
+    assert(members.size() == 10u);
+    assert(read_text(staging / L"V3Performance" / L"V3ModFramework.dll") == "V3MF");
     assert(read_text(staging / L"V3Performance" / L"V3Scheduler.dll") == fixed_str);
     assert(read_text(staging / L"V3Performance" / L"V3TaskQueue.dll") == dyn_str);
     assert(read_text(staging / L"V3Performance" / L"Setup_Steam_Launch.cmd") == "@rem");

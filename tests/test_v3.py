@@ -10,6 +10,7 @@ from unittest.mock import patch
 import benchmark
 from benchmark_errors import ErrorHistory, read_errors
 import compare
+from tests import mock_startupinfo
 import v3
 
 
@@ -29,6 +30,7 @@ class LauncherTest(unittest.TestCase):
     @patch('v3.psutil.Popen')
     @patch('v3.check_game')
     def test_process_only(self, _, start):
+        mock_startupinfo(self)
         before = v3.os.environ.copy()
         v3.launch(v3.EXE)
         args, kw = start.call_args
@@ -930,3 +932,216 @@ class MeasureTest(unittest.TestCase):
             (folder / 'overlap.txt').touch()
             with self.assertRaises(ValueError):
                 benchmark.measure(folder)
+
+
+class MultiSpeedComparisonTest(unittest.TestCase):
+    @staticmethod
+    def _save_bytes(date, pop=45):
+        header = f'meta_data={{\n\tgame_date={date}\n}}\n'
+        return (f'SAV0100abcdef12{len(header):08x}\n' + header +
+                f'local_date_time={{\n\tpacked_date_time=123\n}}\npopulation={pop}\n').encode()
+
+    @classmethod
+    def _make_run(cls, folder, *, pid, speed_lines, tick_step=1.0, pop=45,
+                  error_text='', v3perf_log=None):
+        (folder / 'save games').mkdir(parents=True)
+        (folder / 'logs').mkdir()
+        err = folder / 'logs/error.log'
+        err.write_text(error_text, encoding='utf8')
+        src = folder / 'save games/input.v3'
+        src.write_bytes(cls._save_bytes('1843.1.15'))
+        (folder / 'save games/autosave.v3').write_bytes(cls._save_bytes('1843.7.1', pop=pop))
+        (folder / 'input_content.json').write_text('{"enabledMods":[]}', encoding='utf8')
+        (folder / 'input_settings.json').write_text('{}', encoding='utf8')
+        (folder / 'logs/debug.log').write_text(
+            'gfx_dx11_master_context.cpp Selected adapter:\n'
+            '[virtualfilesystem_physfs.cpp:460]: Mounted Data: <install>/game\n'
+            'DLC:\nExample DLC|dlc/one.dlc\nMod:\nExample mod|1.0\n', encoding='utf8')
+        (folder / 'ticks.csv').write_text('\n'.join(speed_lines), encoding='utf8')
+        if v3perf_log is not None:
+            p = folder / 'V3Performance/v3perf_error.log'
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(v3perf_log, encoding='utf8')
+        meta = dict(pid=pid, custom_save=True, year=1843, month=1, exit_code=0,
+                    start='1843-02-01', end='1843-02-02', days=1, checkpoint='1843.7.1',
+                    exe_sha256=v3.EXE_HASH, save_sha256=v3.digest(src),
+                    mods_sha256='b' * 64, settings_sha256='c' * 64,
+                    error_log_sha256=[v3.digest(err)])
+        (folder / 'run.json').write_text(json.dumps(meta), encoding='utf8')
+        return meta
+
+    def test_tick_times_any_speed_and_original_strictness(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            start = dt.datetime(1843, 2, 1)
+            dates = [start + dt.timedelta(hours=6 * i) for i in range(5)]
+            lines = [
+                '0.0,Changing game speed to: 0',
+                f'1.0,Processing Tick: {dates[0]:%Y.%m.%d.%H}',
+                '1.5,Paused: true',
+                '2.0,Paused: false',
+                '2.1,Changing game speed to: 2',
+                f'3.0,Processing Tick: {dates[1]:%Y.%m.%d.%H}',
+                '3.1,Paused: true',
+                '3.2,Paused: true',  # duplicate pause stays 1 transition
+                '3.5,Paused: false',
+                f'4.0,Processing Tick: {dates[2]:%Y.%m.%d.%H}',
+                '4.1,Changing game speed to: 4',
+                '4.2,Changing game speed to: 2',
+                '4.3,Changing game speed to: 4',
+                f'5.0,Processing Tick: {dates[3]:%Y.%m.%d.%H}',
+                f'6.0,Processing Tick: {dates[4]:%Y.%m.%d.%H}',
+            ]
+            (folder / 'ticks.csv').write_text('\n'.join(lines), encoding='utf8')
+            info = benchmark.tick_times_any_speed(folder, start, days=1)
+            self.assertEqual(info['speeds'], [0, 2, 4, 2, 4])
+            self.assertEqual(info['tick_speeds'], [0, 2, 2, 4, 4])
+            self.assertEqual(info['speed_switches'], 4)
+            self.assertEqual(info['pause_events'], 2)
+            self.assertEqual(info['times'], [1.0, 3.0, 4.0, 5.0, 6.0])
+            # Original Speed-5 verifier must still reject non-Speed-5 ticks.
+            with self.assertRaisesRegex(ValueError, '五速'):
+                benchmark.tick_times(folder, start, days=1)
+            # Speed 1 (0) and Speed 3 (2) both pass any-speed, fail Speed-5.
+            for idx in (0, 2):
+                s_lines = [f'0.0,Changing game speed to: {idx}'] + [
+                    f'{i + 1}.0,Processing Tick: {d:%Y.%m.%d.%H}' for i, d in enumerate(dates)]
+                (folder / 'ticks.csv').write_text('\n'.join(s_lines), encoding='utf8')
+                self.assertEqual(benchmark.tick_times_any_speed(folder, start, days=1)['speeds'], [idx])
+                with self.assertRaisesRegex(ValueError, '五速'):
+                    benchmark.tick_times(folder, start, days=1)
+            # Reject invalid speed index, gap, duplicate, reversal, and overlap.
+            for bad in (
+                ['0.0,Changing game speed to: 5', f'1.0,Processing Tick: {dates[0]:%Y.%m.%d.%H}'],
+                [f'1.0,Processing Tick: {d:%Y.%m.%d.%H}' for d in dates],
+                ['0.0,Changing game speed to: 2',
+                 f'1.0,Processing Tick: {dates[0]:%Y.%m.%d.%H}',
+                 f'2.0,Processing Tick: {dates[2]:%Y.%m.%d.%H}'],
+                ['0.0,Changing game speed to: 2',
+                 f'2.0,Processing Tick: {dates[0]:%Y.%m.%d.%H}',
+                 f'1.0,Processing Tick: {dates[1]:%Y.%m.%d.%H}',
+                 f'3.0,Processing Tick: {dates[2]:%Y.%m.%d.%H}',
+                 f'4.0,Processing Tick: {dates[3]:%Y.%m.%d.%H}',
+                 f'5.0,Processing Tick: {dates[4]:%Y.%m.%d.%H}'],
+                ['0.0,Changing game speed to: 2',
+                 f'1.0,Processing Tick: {dates[0]:%Y.%m.%d.%H}',
+                 f'2.0,Processing Tick: {dates[0]:%Y.%m.%d.%H}',
+                 f'3.0,Processing Tick: {dates[1]:%Y.%m.%d.%H}',
+                 f'4.0,Processing Tick: {dates[2]:%Y.%m.%d.%H}',
+                 f'5.0,Processing Tick: {dates[3]:%Y.%m.%d.%H}',
+                 f'6.0,Processing Tick: {dates[4]:%Y.%m.%d.%H}'],
+            ):
+                (folder / 'ticks.csv').write_text('\n'.join(bad), encoding='utf8')
+                with self.assertRaises(ValueError):
+                    benchmark.tick_times_any_speed(folder, start, days=1)
+            (folder / 'ticks.csv').write_text('\n'.join(lines), encoding='utf8')
+            (folder / 'overlap.txt').touch()
+            with self.assertRaisesRegex(ValueError, '重叠'):
+                benchmark.tick_times_any_speed(folder, start, days=1)
+
+    def test_compare_multi_speed_alignment_and_fast_path_attribution(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            start = dt.datetime(1843, 2, 1)
+            dates = [start + dt.timedelta(hours=6 * i) for i in range(5)]
+            s1_lines = ['0.0,Changing game speed to: 0'] + [
+                f'{(i + 1) * 4.0},Processing Tick: {d:%Y.%m.%d.%H}' for i, d in enumerate(dates)]
+            s5_lines = [
+                '0.0,Changing game speed to: 4',
+                f'1.0,Processing Tick: {dates[0]:%Y.%m.%d.%H}',
+                '1.1,Paused: true',
+                '1.2,Paused: false',
+                '1.3,Changing game speed to: 2',
+                f'2.0,Processing Tick: {dates[1]:%Y.%m.%d.%H}',
+                '2.1,Changing game speed to: 4',
+                f'3.0,Processing Tick: {dates[2]:%Y.%m.%d.%H}',
+                f'4.0,Processing Tick: {dates[3]:%Y.%m.%d.%H}',
+                f'5.0,Processing Tick: {dates[4]:%Y.%m.%d.%H}',
+            ]
+            chain_log = (
+                '===== V3Performance Version Chain (v0.5.4) =====\n'
+                'pid=20\nstage=version_chain\nreason=chain_ready\n'
+                'partner_name=C:\\secret\\path\\freight.dll\n'
+                'partner_exports=1\nsystem_fallbacks=16\n'
+                '===== V3Performance Runtime Session (v0.5.4) =====\n'
+                'pid=20\nstage=runtime\nreason=session_active\n'
+                'activate_via=token\nenv_overrides=INVEST_EVAL_SHADOW=1\n'
+                '[diag_mp_modules] infra_fix=1 oos_fast=1/1/1\n'
+                '[diag_invest_eval] enabled=1 ext_hook=0 shadow_mismatch=0\n'
+            )
+            vanilla_dir = root / 'vanilla_s1'
+            chained_dir = root / 'v3perf_s5'
+            self._make_run(vanilla_dir, pid=10, speed_lines=s1_lines)
+            self._make_run(chained_dir, pid=20, speed_lines=s5_lines, v3perf_log=chain_log)
+            res = compare.compare_multi_speed(vanilla_dir, chained_dir)
+            self.assertTrue(res['ticks_aligned'])
+            self.assertTrue(res['same_save_state'])
+            self.assertTrue(res['same_simulation'])
+            self.assertFalse(res['same_fast_paths'])
+            self.assertEqual(res['aligned_ticks'], 5)
+            self.assertEqual(res['left']['speeds'], [0])
+            self.assertEqual(res['right']['speeds'], [4, 2, 4])
+            self.assertEqual(res['right']['speed_switches'], 2)
+            self.assertEqual(res['right']['pause_events'], 1)
+            self.assertEqual(res['attribution'], 'vanilla_vs_v3perf_chained')
+            # Partner path must be reduced to basename (no private path leak).
+            self.assertEqual(res['right']['v3perf']['chain_events'][0]['partner_name'], 'freight.dll')
+            self.assertEqual(res['right']['v3perf']['chain_events'][0]['partner_exports'], '1')
+            self.assertEqual(res['right']['v3perf']['chain_events'][0]['system_fallbacks'], '16')
+            self.assertNotIn('secret', json.dumps(res))
+            self.assertEqual(res['right']['v3perf']['diag_mp_modules']['infra_fix'], '1')
+            self.assertEqual(res['right']['v3perf']['diag_invest_eval']['shadow_mismatch'], '0')
+            # Also verify chain-only (Freight without V3Performance session_active).
+            chain_only_dir = root / 'chain_only_s3'
+            s3_lines = ['0.0,Changing game speed to: 2'] + [
+                f'{(i + 1) * 2.0},Processing Tick: {d:%Y.%m.%d.%H}' for i, d in enumerate(dates)]
+            chain_only_log = (
+                '===== V3Performance Version Chain (v0.5.4) =====\n'
+                'pid=30\nstage=version_chain\nreason=chain_ready\npartner_name=freight.dll\n'
+                'partner_exports=1\nsystem_fallbacks=16\n'
+            )
+            self._make_run(chain_only_dir, pid=30, speed_lines=s3_lines, v3perf_log=chain_only_log)
+            res2 = compare.compare_multi_speed(chain_only_dir, chained_dir)
+            self.assertEqual(res2['attribution'], 'chain_only_vs_v3perf_chained')
+            # Failed chain load (e.g. partner_missing) must NOT count as chained.
+            miss_vanilla = root / 'miss_vanilla'
+            miss_v3perf = root / 'miss_v3perf'
+            no_exp_dir = root / 'no_exp_chain'
+            no_exp_v3_dir = root / 'no_exp_v3perf'
+            self._make_run(
+                miss_vanilla, pid=50, speed_lines=s1_lines,
+                v3perf_log='===== V3Performance Version Chain (v0.5.4) =====\n'
+                           'pid=50\nstage=version_chain\nreason=partner_missing\n'
+                           'partner_name=freight.dll\npartner_exports=0\nsystem_fallbacks=17\n')
+            self._make_run(
+                miss_v3perf, pid=51, speed_lines=s5_lines,
+                v3perf_log='===== V3Performance Version Chain (v0.5.4) =====\n'
+                           'pid=51\nstage=version_chain\nreason=partner_missing\n'
+                           'partner_name=freight.dll\npartner_exports=0\nsystem_fallbacks=17\n'
+                           '===== V3Performance Runtime Session (v0.5.4) =====\n'
+                           'pid=51\nstage=runtime\nreason=session_active\n')
+            res_miss = compare.compare_multi_speed(miss_vanilla, miss_v3perf)
+            self.assertEqual(res_miss['attribution'], 'vanilla_vs_v3perf_only')
+            self.assertEqual(res_miss['left']['v3perf']['chain_events'][0]['reason'], 'partner_missing')
+            # chain_loaded_no_overrides IS a loaded partner DLL.
+            self._make_run(
+                no_exp_dir, pid=52, speed_lines=s3_lines,
+                v3perf_log='===== V3Performance Version Chain (v0.5.4) =====\n'
+                           'pid=52\nstage=version_chain\nreason=chain_loaded_no_overrides\n'
+                           'partner_name=v3mod_framework.dll\npartner_exports=0\nsystem_fallbacks=17\n')
+            self._make_run(
+                no_exp_v3_dir, pid=53, speed_lines=s5_lines,
+                v3perf_log='===== V3Performance Version Chain (v0.5.4) =====\n'
+                           'pid=53\nstage=version_chain\nreason=chain_loaded_no_overrides\n'
+                           'partner_name=v3mod_framework.dll\npartner_exports=0\nsystem_fallbacks=17\n'
+                           '===== V3Performance Runtime Session (v0.5.4) =====\n'
+                           'pid=53\nstage=runtime\nreason=session_active\n')
+            res_no_exp = compare.compare_multi_speed(no_exp_dir, no_exp_v3_dir)
+            self.assertEqual(res_no_exp['attribution'], 'chain_only_vs_v3perf_chained')
+            # Diverging save state is flagged cleanly.
+            diff_dir = root / 'diff_s5'
+            self._make_run(diff_dir, pid=40, speed_lines=s5_lines, pop=46, v3perf_log=chain_log)
+            res3 = compare.compare_multi_speed(vanilla_dir, diff_dir)
+            self.assertTrue(res3['ticks_aligned'])
+            self.assertFalse(res3['same_save_state'])
+            self.assertFalse(res3['same_simulation'])

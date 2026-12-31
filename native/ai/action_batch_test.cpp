@@ -60,8 +60,11 @@ static void test_navy_prepare() {
     const auto plan=prepare_navy(first);
     for (auto caller:{0x165c565u,0x165be54u,0x165be56u})
         assert(!select_navy(plan,first,0,caller,false,1,3,never,unchanged));
-    assert(!select_navy(plan,first,1,0x165be55,false,1,3,never,unchanged));
-    assert(!select_navy(plan,first,2,0x165be55,false,1,3,never,unchanged));
+    Mask mp_out=0;
+    auto mp_period=[](unsigned i) { return i==22 ? 12 : 30; };
+    assert(select_navy(plan,first,1,0x165be55,false,1,3,mp_period,mp_out));
+    assert(select_navy(plan,first,2,0x165be55,false,1,3,mp_period,mp_out));
+    assert(!select_navy(plan,first,3,0x165be55,false,1,3,never,unchanged));
     assert(!select_navy(plan,first,0,0x165be55,true,1,3,never,unchanged));
     assert(!select_navy(plan,first,0,0x165be55,false,0,3,never,unchanged));
     Slot other;
@@ -112,7 +115,8 @@ int main() {
     static_assert(alternate(0x16)==1 && alternate(0x26)==1);
     static_assert(alternate(0x19)==4 && alternate(0x1a)==30);
     assert(eligible(0,0x165be55,false,1) && eligible(0,0x165c565,false,2));
-    assert(!eligible(1,0x165be55,false,1) && !eligible(2,0x165c565,false,2));
+    assert(eligible(1,0x165be55,false,1) && eligible(2,0x165c565,false,2));
+    assert(!eligible(3,0x165be55,false,1) && !eligible(3,0x165c565,false,2));
     assert(!eligible(0,0x165be54,false,1) && !eligible(0,0x165be55,true,1));
     assert(!eligible(0,0x165be55,false,0));
     assert(fits(0,0,0) && fits(3,6,3) && !fits(3,6,4) && !fits(-1,6,1));

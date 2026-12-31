@@ -56,14 +56,17 @@ ExtraValFn fn_state_extra_val = nullptr;
 unsigned char* g_image = nullptr;
 bool g_enabled = false;
 bool g_shadow = false;
+PrologueGuard g_prologue_guard{};
+std::atomic<std::uint8_t> g_ext_hook_detected{0};
 std::atomic<std::uint8_t> g_shadow_tripped{0};
+std::atomic<unsigned long long> g_shadow_checked{0};
+std::atomic<unsigned long long> g_shadow_mismatches{0};
+std::atomic<std::uint32_t> g_first_diff_mask{0};
 
 #ifdef V3_PROFILE
 std::atomic<unsigned long long> g_calls{0};
 std::atomic<unsigned long long> g_goods{0};
 std::atomic<unsigned long long> g_fallbacks{0};
-std::atomic<unsigned long long> g_shadow_checked{0};
-std::atomic<unsigned long long> g_shadow_mismatches{0};
 #endif
 
 bool read_env(const char* name, char* out, DWORD cap) noexcept {
@@ -153,7 +156,6 @@ LoopCallbacks make_callbacks() noexcept {
     return cb;
 }
 
-#ifdef V3_PROFILE
 std::int64_t read_goods_map_val_ref(const unsigned char* map_base, std::int32_t good_id) noexcept {
     if (fn_is_valid_good_id(good_id) == 0u) return 0LL;
     const auto uid = static_cast<std::uint32_t>(good_id);
@@ -165,6 +167,7 @@ std::int64_t read_goods_map_val_ref(const unsigned char* map_base, std::int32_t 
 }
 
 // Reference loop invoking real native 0x1489980 / 0xc8d450 / 0xc8d8a0 / 0xc8cfa0.
+// Enabled in Release as well so V3PERF_INVEST_EVAL_SHADOW=1 can verify parity live.
 void eval_loop_ref(unsigned char* rbp,
                    unsigned char* r13,
                    std::int64_t old_scale_r14,
@@ -242,7 +245,6 @@ void eval_loop_ref(unsigned char* rbp,
 
     store_pod<const unsigned char* const*>(rbp + kRbpItOff, it_end);
 }
-#endif
 
 // Naked x64 stub at 0x0c87400 (C4):
 // On entry from 0x0c86710, rsp is 16B-aligned (7 pushes + sub rsp, 0x500).
@@ -298,7 +300,12 @@ bool prepare(unsigned char* base, bool enable) {
     g_image = base;
     g_enabled = false;
     g_shadow = false;
+    g_prologue_guard = {};
+    g_ext_hook_detected.store(0u, std::memory_order_relaxed);
     g_shadow_tripped.store(0u, std::memory_order_relaxed);
+    g_shadow_checked.store(0u, std::memory_order_relaxed);
+    g_shadow_mismatches.store(0u, std::memory_order_relaxed);
+    g_first_diff_mask.store(0u, std::memory_order_relaxed);
     if (!enable || !base) return true;
 
     char env_buf[16]{};
@@ -307,11 +314,9 @@ bool prepare(unsigned char* base, bool enable) {
         return true;
     }
 
-#ifdef V3_PROFILE
     if (read_env("V3PERF_INVEST_EVAL_SHADOW", env_buf, sizeof(env_buf))) {
         g_shadow = parse_shadow_env(env_buf);
     }
-#endif
 
     // Graceful degradation (return true with g_enabled=false) so a sig mismatch
     // (e.g., wall_profile hooking 0xc86710) or MH_CreateHook failure never rolls back other hooks.
@@ -349,14 +354,29 @@ bool prepare(unsigned char* base, bool enable) {
     fn_market_extra_val = reinterpret_cast<ExtraValFn>(base + kRvaMarketExtraVal);
     fn_state_extra_val = reinterpret_cast<ExtraValFn>(base + kRvaStateExtraVal);
     g_v3_invest_eval_exit = base + kRvaLoopExit;
+    g_prologue_guard = capture_prologue_guard(base);
 
     void* orig = nullptr;
     if (MH_CreateHook(base + kRvaLoopEntry, reinterpret_cast<void*>(&hook_c87400), &orig) != MH_OK) {
+        g_prologue_guard = {};
         return true;
     }
     g_v3_invest_eval_orig = orig;
     g_enabled = true;
     return true;
+}
+
+std::size_t summary_compact(char* buf, std::size_t cap) {
+    if (!g_image) return 0;
+    return format_summary_compact(
+        buf, cap,
+        g_enabled ? 1u : 0u,
+        g_shadow ? 1u : 0u,
+        g_ext_hook_detected.load(std::memory_order_relaxed),
+        g_shadow_tripped.load(std::memory_order_relaxed),
+        g_shadow_checked.load(std::memory_order_relaxed),
+        g_shadow_mismatches.load(std::memory_order_relaxed),
+        g_first_diff_mask.load(std::memory_order_relaxed));
 }
 
 #ifdef V3_PROFILE
@@ -385,6 +405,16 @@ extern "C" unsigned char v3_invest_eval_entry(unsigned char* rbp,
     using v3::market_delta_fast::load_pod;
 
     if (!rbp || !r13 || !g_enabled || g_shadow_tripped.load(std::memory_order_relaxed) != 0u) {
+#ifdef V3_PROFILE
+        g_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+#endif
+        return 0u;
+    }
+    // ~2 ns L1 check: if a third-party chain/plugin DLL patched any of the 3 inlined
+    // price functions after prepare(), trip cleanly and fall back to native 0x0c87400.
+    if (__builtin_expect(!prologue_guard_intact(g_image, g_prologue_guard), 0)) {
+        g_ext_hook_detected.store(1u, std::memory_order_release);
+        g_shadow_tripped.store(1u, std::memory_order_release);
 #ifdef V3_PROFILE
         g_fallbacks.fetch_add(1u, std::memory_order_relaxed);
 #endif
@@ -424,30 +454,36 @@ extern "C" unsigned char v3_invest_eval_entry(unsigned char* rbp,
     const std::int32_t goods_count = load_pod<std::int32_t>(db + kGoodsDbCountOff);
     const LoopCallbacks cb = make_callbacks();
 
-#ifdef V3_PROFILE
-    if (g_shadow) {
-        ShadowSnapshot pre{};
-        ShadowSnapshot fast_out{};
-        ShadowSnapshot ref_out{};
-        capture_shadow(pre, rbp, r13);
+    if (__builtin_expect(g_shadow, 0)) {
+        const auto* const seed_ptr = reinterpret_cast<const std::uint32_t*>(g_image + kRvaSeedCount);
+        unsigned long long visited = 0;
+        const std::uint32_t diff = run_shadow_compare(
+            rbp, r13, seed_ptr,
+            [&]() noexcept {
+                visited = eval_loop_fast(rbp, r13, old_scale_r14, new_scale_rsi,
+                                         scale_r15, goods_count, cb);
+            },
+            [&]() noexcept {
+                eval_loop_ref(rbp, r13, old_scale_r14, new_scale_rsi, scale_r15, cb);
+            });
 
-        const unsigned long long visited =
-            eval_loop_fast(rbp, r13, old_scale_r14, new_scale_rsi, scale_r15, goods_count, cb);
-        capture_shadow(fast_out, rbp, r13);
-
-        restore_shadow(pre, rbp, r13);
-        eval_loop_ref(rbp, r13, old_scale_r14, new_scale_rsi, scale_r15, cb);
-        capture_shadow(ref_out, rbp, r13);
-
-        g_calls.fetch_add(1u, std::memory_order_relaxed);
-        g_goods.fetch_add(visited, std::memory_order_relaxed);
         g_shadow_checked.fetch_add(1u, std::memory_order_relaxed);
-        if (!shadow_equal(fast_out, ref_out)) {
+        if (diff != 0u) {
+            std::uint32_t expected_zero = 0u;
+            g_first_diff_mask.compare_exchange_strong(expected_zero, diff,
+                                                      std::memory_order_acq_rel);
             g_shadow_mismatches.fetch_add(1u, std::memory_order_relaxed);
             g_shadow_tripped.store(1u, std::memory_order_release);
         }
+#ifdef V3_PROFILE
+        g_calls.fetch_add(1u, std::memory_order_relaxed);
+        g_goods.fetch_add(visited, std::memory_order_relaxed);
+#else
+        (void)visited;
+#endif
         return 1u;
     }
+#ifdef V3_PROFILE
     const unsigned long long visited =
         eval_loop_fast(rbp, r13, old_scale_r14, new_scale_rsi, scale_r15, goods_count, cb);
     g_calls.fetch_add(1u, std::memory_order_relaxed);

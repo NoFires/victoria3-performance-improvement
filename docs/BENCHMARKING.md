@@ -205,6 +205,7 @@ python -B scripts/mp_compare.py <房主本轮目录> <客户端本轮目录>
 - 复现时按会话和逻辑小时配对，在 [1878 存档的首差窗口](RESULTS.md#v050-联机与单机实测) 核对 `60268560` 的区域列表与 `60268566` 的 `travel_connection`、随机数及同步类别。确认有有效比较、无漏样，继续检查 `60277776` 之后的独立分叉。交替运行对照组和实验组，比较共同推进区间的天数每秒和周结算耗时。实验摘要的 `work_us` 包含暂存分配、原生计算及等待，`commit_us` 统计汇合后的有序写回，均为累计微秒。
 
 - **共享着色器缓存与显示模式**：`scripts/mp_run.py` 提供 `--shadercache <dir>` / `--no-shared-shadercache`，默认通过 Windows NTFS 目录联结复用共享 `shadercache`，在保持独立 `-userdir` 隔离的同时免去每次约 3 分钟的冷启着色器编译（如 VC 1878 房主冷启加读档建房缩至约 51 秒）。`--display-mode` 支持 `borderless_fullscreen`、`windowed`、`fullscreen`（默认 `borderless_fullscreen`），避免 1080p 窗口化标题栏裁切底部 `Start` 按钮。
+  在 Windows 上，联机和本地自定义测试用 `v3.attach_shadercache(run)` 将新建的独立运行目录下的 `shadercache` 联结到 `.local/shadercache`，不要复制历史运行目录的缓存。首次运行或清理后需要预热。检查联机元数据 `shared_shadercache=true`，并确认两次运行的缓存联结指向同一目录。联结失败时使用独立缓存。冷启动测量用 `--no-shared-shadercache`。标准单机基准仍独占借用并归还夹具缓存，DX11 和 Vulkan 分开。
 - **优雅退出踩坑**：若游戏仍未暂停就直接向联机客机窗口发送 `WM_CLOSE`，原生日志会记录 `Quit: Quit event from OS`，并在随后数秒触发尾段 `[3:Misc]` 假性分歧。验收零失步时应先在发送关闭前抓取实时 `[diag_sync]` 快照（或先暂停对局再退出）。
 
 示例为 bit 32、62。改跑存档时，以 `--save <存档.v3>` 替换房主的 `--new-game`，两端仅按相同顺序添加所需的 `--mod <目录>`。启动前同样检查核心和任务模块的诊断接口是否配套。指定非零掩码还须安装带联机快照的 `-TaskTiming` 版本，仅有 `mp_snapshot` 标记无法通过新旧混装检查。选择 `--mode 0` 时仍要求安装完整的本项目代理和四个性能模块，清除子进程实验变量并设 `V3PERF_ACTIVE=0`，每 10 秒只核对这些 DLL 的进程占用，结合激活日志和引擎追踪判断是否停用。
@@ -355,6 +356,8 @@ python -B scripts/tick_timer.py --live
 python -B scripts/tick_timer.py --history "<logs>\dedicated_server.1.log" "<logs>\dedicated_server.log" --start 1894-02-01 --days 120
 ```
 
-- 实时模式要求只有一个运行中的游戏进程，并且 `dedicated_server.log` 持续记录 Tick。默认查找 Windows 文档目录下的游戏日志，可用 `--log` 指定文件。若没有五速记录，先切到四速再切回五速。计时从新观察到的首个五速 Tick 的下个月 1 日开始，120 个游戏日共有 481 个时间点。暂停、变速或中断会重置窗口，10 分钟超时仅停止计时器。
+- 实时模式要求只有一个运行中的游戏进程，并且 `dedicated_server.log` 持续记录 Tick。在 Windows 上默认查找文档目录下的游戏日志，可用 `--log` 指定文件。若没有五速记录，先切到四速再切回五速。计时从新观察到的首个五速 Tick 的下个月 1 日开始，120 个游戏日共有 481 个时间点。暂停、变速或中断会重置窗口，10 分钟超时仅停止计时器。
+- macOS 上安装 Python 3.11+ 和 `psutil` 后也可运行 `python3 -B scripts/tick_timer.py --live`。实时模式识别原生 `victoria3` 进程，默认读取 `~/Documents/Paradox Interactive/Victoria 3/logs/dedicated_server.log`。如使用独立用户目录，请用 `--log` 指向该局日志。内存只报告驻留集的中位数 `rss_mib`，`data.csv` 保持原有列顺序，Windows 专有内存列留空。计时器不会加载 Win64 补丁。
 - 历史模式按从旧到新的顺序读取同一局的一份或多份日志，时间精度为整秒。省略 `--start` 时也从下个月 1 日起算。`--days` 默认为 120。两种模式都按每年 365 天计算。
 - 查看 `days_per_second` 获取每秒推进的游戏天数。实时模式按日志到达时间计时，可能受写入缓冲影响。它将筛选出的时间点、进程资源样本和 `results.json` 写入本地 `.local/ticks_*/`。历史模式只输出结果。这些记录无法验证补丁是否激活或两组模拟结果是否一致。
+- **跨倍速正确性对照**：原 `tick_times()` 与五速基准仍只接受速度索引 `4`。排查跨倍速（1–5 速、途中切速、反复暂停）或第三方链式 DLL（如 Freight）联用一致性时，改用 `python -B scripts/compare.py --multi-speed <run_a> <run_b>`（底层调用 `tick_times_any_speed()`），按相同游戏日期与 6 小时 tick 对齐核对存档、错误日志，并从 `v3perf_error.log` 提取 `session_active`、`stage=version_chain`、`[diag_mp_modules]`、`[diag_invest_eval]` 以区分原版、链式 DLL 与补丁影响。

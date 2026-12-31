@@ -1,13 +1,14 @@
 """Compare two completed Victoria 3 runs, including the actual mod load and binding errors."""
 
 import argparse
+import datetime as dt
 from itertools import combinations
 import json
 from pathlib import Path
 import re
 
 from benchmark import (DAYS, IW1920_MOD_NAME, VC1878_MOD_NAME, custom_plan, fixture_save,
-                       measure, state_digest, window, window_days)
+                       measure, state_digest, tick_times_any_speed, window, window_days)
 from benchmark_config import scheduler_metrics, selected_renderer, verify_config
 from benchmark_errors import read_errors
 from benchmark_install import LEGACY_NOTICE, MODULES
@@ -461,13 +462,179 @@ def compare(base, candidate):
                 added_errors=after-before, removed_errors=before-after)
 
 
+def _parse_kv_tokens(text):
+    return {k: v for k, v in re.findall(r'([A-Za-z0-9_]+)=([^\s]+)', text)}
+
+
+def extract_v3perf_evidence(folder, pid=None):
+    """Extract active fast paths and chain-loader status from v3perf_error.log without exposing local paths."""
+    candidates = (folder / 'v3perf_error.log',
+                  folder / 'logs/v3perf_error.log',
+                  folder / 'V3Performance/v3perf_error.log')
+    log_path = next((p for p in candidates if p.is_file()), None)
+    result = dict(present=log_path is not None, session_active=False, version=None,
+                  activate_via=None, env_overrides=None, chain_events=[],
+                  diag_mp_modules={}, diag_invest_eval={}, attribution='vanilla')
+    if log_path is None:
+        return result
+    data = log_path.read_text('utf8', errors='replace')
+    pid_tag = f'pid={pid}' if pid is not None else None
+    safe_chain_keys = ('reason', 'partner_name', 'partner_exports', 'system_fallbacks', 'win32_error')
+    for block in re.split(r'(?m)^=====', data):
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if not lines:
+            continue
+        kv = {}
+        for line in lines[1:]:
+            if '=' in line and not line.startswith('['):
+                key, _, val = line.partition('=')
+                kv[key.strip()] = val.strip()
+        if pid_tag is not None and kv.get('pid') != str(pid):
+            continue
+        if kv.get('stage') == 'version_chain':
+            event = {}
+            for key in safe_chain_keys:
+                if key in kv:
+                    val = kv[key]
+                    if key == 'partner_name' and ('\\' in val or '/' in val):
+                        val = Path(val.replace('\\', '/')).name
+                    event[key] = val
+            if event:
+                result['chain_events'].append(event)
+        if kv.get('stage') == 'runtime' and kv.get('reason') == 'session_active':
+            result['session_active'] = True
+            header_match = re.search(r'Runtime Session \((v[^)\s]+)\)', lines[0])
+            if header_match:
+                result['version'] = header_match.group(1)
+            result['activate_via'] = kv.get('activate_via')
+            result['env_overrides'] = kv.get('env_overrides')
+        for line in lines:
+            if line.startswith('[diag_mp_modules]'):
+                result['diag_mp_modules'] = _parse_kv_tokens(line[len('[diag_mp_modules]'):])
+            elif line.startswith('[diag_invest_eval]'):
+                result['diag_invest_eval'] = _parse_kv_tokens(line[len('[diag_invest_eval]'):])
+    chained = any(e.get('reason') in ('chain_ready', 'chain_loaded_no_overrides')
+                  for e in result['chain_events'])
+    if result['session_active']:
+        result['attribution'] = 'v3perf_chained' if chained else 'v3perf_only'
+    elif chained:
+        result['attribution'] = 'chain_only'
+    return result
+
+
+def _inspect_multi_speed_run(folder, meta, start=None, days=None, checkpoint=None):
+    if type(meta.get('exit_code')) is not int or meta['exit_code'] != 0:
+        raise ValueError('Game did not exit cleanly')
+    if (folder / 'mods-changed.txt').exists():
+        raise ValueError('Mod files changed while testing')
+    if start is not None and days is not None:
+        run_start, run_days, run_checkpoint = start, days, checkpoint or meta.get('checkpoint')
+        year, month = meta.get('year', run_start.year), meta.get('month', run_start.month)
+    elif meta.get('custom_save') is True:
+        run_start = dt.datetime.fromisoformat(meta['start'])
+        run_days = int(meta['days'])
+        run_checkpoint = meta['checkpoint']
+        year, month = meta.get('year', run_start.year), meta.get('month', run_start.month)
+    else:
+        year = meta.get('year', 1894)
+        month = meta.get('month', 1)
+        run_start, run_checkpoint, _ = window(year, month)
+        run_days = window_days(year, month)
+    if not run_checkpoint:
+        raise ValueError('Missing checkpoint date for multi-speed comparison')
+    if 'save_sha256' in meta and (folder / 'save games/input.v3').is_file():
+        if digest(folder / 'save games/input.v3') != meta['save_sha256']:
+            raise ValueError('Input save digest mismatch')
+    tick_info = tick_times_any_speed(folder, run_start, run_days)
+    seconds = tick_info['times'][-1] - tick_info['times'][0]
+    save_path = folder / 'save games/autosave.v3'
+    state_sha = state_digest(save_path, run_checkpoint)
+    war_scenario = (not meta.get('custom_save') and
+                    ((year in (1902, 1908) and month == 1) or
+                     (year == 1878 and month == 10) or
+                     (year == 1920 and month == 7)))
+    sim_sha = state_digest(save_path, run_checkpoint, war_check=True) if war_scenario else state_sha
+    manifest = meta.get('error_log_sha256')
+    errors = read_errors(folder, manifest) if (manifest is not None or (folder / 'logs/error.log').is_file()) else {}
+    content_info = None
+    if (folder / 'logs/debug.log').is_file() or (folder / 'debug-startup').is_dir():
+        retained = '\n\n'.join(p.read_text('utf8', errors='replace') for p in debug_logs(folder / 'logs'))
+        startup = [p.read_text('utf8', errors='replace') for p in startup_logs(folder, meta)]
+        debug = '\n\n'.join([*startup, retained])
+        inventory, mounted, mods = loaded_content(debug)
+        content_info = dict(dlc=inventory, mounted_dlc=mounted, mods=mods,
+                            renderer=selected_renderer(debug))
+    ev = extract_v3perf_evidence(folder, meta.get('pid'))
+    info = dict(run=folder.name,
+                seconds=round(seconds, 3),
+                days_per_second=round(run_days / seconds, 3),
+                speeds=tick_info['speeds'],
+                speed_switches=tick_info['speed_switches'],
+                pause_events=tick_info['pause_events'],
+                state_sha256=state_sha,
+                simulation_sha256=sim_sha,
+                v3perf=ev)
+    return info, errors, content_info, tick_info['dates'], (run_start, run_days, run_checkpoint)
+
+
+def compare_multi_speed(left_dir, right_dir, *, start=None, days=None, checkpoint=None):
+    """Compare two runs with differing speeds or pauses aligned by game date and 6-hour tick."""
+    left_meta, right_meta = (json.loads((d / 'run.json').read_text('utf8')) for d in (left_dir, right_dir))
+    for key in ('exe_sha256', 'save_sha256', 'mods_sha256', 'settings_sha256'):
+        if key in left_meta or key in right_meta:
+            if left_meta.get(key) != right_meta.get(key):
+                raise ValueError(f'Different {key} between multi-speed runs')
+    left_info, left_err, left_content, left_dates, left_win = _inspect_multi_speed_run(
+        left_dir, left_meta, start=start, days=days, checkpoint=checkpoint)
+    right_info, right_err, right_content, right_dates, right_win = _inspect_multi_speed_run(
+        right_dir, right_meta, start=start, days=days, checkpoint=checkpoint)
+    if left_win != right_win:
+        raise ValueError('Different measurement windows or checkpoints between multi-speed runs')
+    if left_dates != right_dates:
+        raise ValueError('Aligned game dates and ticks do not match')
+    if (left_content is None) != (right_content is None):
+        raise ValueError('Missing debug content evidence on one side')
+    if left_content is not None:
+        if left_content['mods'] != right_content['mods']:
+            raise ValueError('Mod load differs')
+        if (left_content['dlc'] != right_content['dlc'] or
+                left_content['mounted_dlc'] != right_content['mounted_dlc']):
+            raise ValueError('DLC load differs')
+        if (left_content['renderer'] or right_content['renderer']) and (
+                left_content['renderer'] != right_content['renderer']):
+            raise ValueError('Different or unverified graphics backends')
+    from collections import Counter
+    before, after = Counter(left_err), Counter(right_err)
+    same_paths = (left_info['v3perf']['session_active'] == right_info['v3perf']['session_active'] and
+                  left_info['v3perf']['diag_mp_modules'] == right_info['v3perf']['diag_mp_modules'] and
+                  left_info['v3perf']['diag_invest_eval'] == right_info['v3perf']['diag_invest_eval'] and
+                  left_info['v3perf']['chain_events'] == right_info['v3perf']['chain_events'])
+    run_start, run_days, run_checkpoint = left_win
+    return dict(mode='multi_speed',
+                start=run_start.date().isoformat(),
+                days=run_days,
+                checkpoint=run_checkpoint,
+                aligned_ticks=len(left_dates),
+                ticks_aligned=True,
+                left=left_info,
+                right=right_info,
+                same_save_state=left_info['state_sha256'] == right_info['state_sha256'],
+                same_simulation=left_info['simulation_sha256'] == right_info['simulation_sha256'],
+                same_fast_paths=same_paths,
+                added_errors=after - before,
+                removed_errors=before - after,
+                attribution=f"{left_info['v3perf']['attribution']}_vs_{right_info['v3perf']['attribution']}")
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('base', type=Path)
     parser.add_argument('tuned', type=Path)
+    parser.add_argument('--multi-speed', action='store_true',
+                        help='Compare runs with different speeds/pauses aligned by game date and tick')
     args = parser.parse_args()
     try:
-        result = compare(args.base, args.tuned)
+        result = compare_multi_speed(args.base, args.tuned) if args.multi_speed else compare(args.base, args.tuned)
     except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
         parser.exit(1, f'Cannot compare benchmark runs: {exc}\n')
     print(json.dumps(result, indent=2))

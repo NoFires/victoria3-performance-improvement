@@ -1,4 +1,4 @@
-"""Offline tests for measuring Victoria 3 ticks from completed log files."""
+"""Offline tests for the live and historical Victoria 3 tick timer."""
 
 import datetime as dt
 from contextlib import redirect_stderr, redirect_stdout
@@ -119,6 +119,22 @@ class HistoryTest(unittest.TestCase):
 
 
 class LiveTest(unittest.TestCase):
+    @patch('tick_timer.MACOS', True)
+    @patch('tick_timer.psutil.process_iter')
+    def test_macos_default_log_and_process(self, processes):
+        with patch('tick_timer.Path.home', return_value=Path('home')):
+            self.assertEqual(default_log(), Path(
+                'home/Documents/Paradox Interactive/Victoria 3/logs/dedicated_server.log'))
+        game = SimpleNamespace(info={'name': 'victoria3'})
+        windows = SimpleNamespace(info={'name': 'victoria3.exe'})
+        for games in ([], [windows], [game, game]):
+            processes.return_value = games
+            with self.assertRaises(ValueError):
+                find_game()
+        processes.return_value = [game, windows, SimpleNamespace(info={'name': None})]
+        self.assertIs(find_game(), game)
+
+    @patch('tick_timer.MACOS', False)
     @patch('tick_timer.ctypes.windll', create=True)
     def test_default_log_uses_windows_documents_folder(self, windows):
         def documents(_, folder_id, token, flags, buf):
@@ -129,6 +145,7 @@ class LiveTest(unittest.TestCase):
         windows.shell32.SHGetFolderPathW.side_effect = documents
         self.assertEqual(default_log(), Path('Documents/Paradox Interactive/Victoria 3/logs/dedicated_server.log'))
 
+    @patch('tick_timer.MACOS', False)
     @patch('tick_timer.psutil.process_iter')
     def test_unique_game_required(self, processes):
         game = SimpleNamespace(info={'name': 'Victoria3.EXE'})
@@ -155,10 +172,18 @@ class LiveTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(tail.poll())
 
+    @patch('tick_timer.MACOS', False)
+    def test_windows_live(self):
+        self.check_live(macos=False)
+
+    @patch('tick_timer.MACOS', True)
+    def test_macos_live(self):
+        self.check_live(macos=True)
+
     @patch('tick_timer.find_game')
     @patch('tick_timer.time.sleep')
     @patch('tick_timer.time.perf_counter')
-    def test_live_uses_arrival_times_and_author_measure(self, clock, sleep, find):
+    def check_live(self, clock, sleep, find, *, macos):
         # Identical in-game clock strings must not affect the live result.
         with scratch() as temp:
             path = Path(temp) / 'dedicated_server.log'
@@ -167,9 +192,12 @@ class LiveTest(unittest.TestCase):
             folder = Path(temp) / 'timed'
             game = find.return_value = Mock(pid=123)
             game.is_running.return_value = True
-            game.memory_info.return_value = SimpleNamespace(
-                private=2**20, rss=2**21, peak_pagefile=0, peak_wset=0)
             game.cpu_times.return_value = SimpleNamespace(user=1, system=1)
+            if macos:
+                game.memory_info.return_value = SimpleNamespace(rss=2**21)
+            else:
+                game.memory_info.return_value = SimpleNamespace(
+                    private=2**20, rss=2**21, peak_pagefile=3, peak_wset=4)
             index = -2
             clock.side_effect = lambda: (index + 2) / 20
 
@@ -184,7 +212,20 @@ class LiveTest(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 report = live(path, folder, timeout=30)
             self.assertEqual((report['seconds'], report['days_per_second']), (24, 5))
-            self.assertEqual((report['working_set_mib'], report['ticks']), (2, 481))
+            self.assertEqual(report['ticks'], 481)
+            self.assertEqual(report['cpu_seconds_per_second'], 0)
+            row = (folder / 'data.csv').read_text().splitlines()[0].split(',')
+            self.assertEqual(len(row), 7)
+            self.assertEqual((row[1], row[6]), ('', '2.0000000'))
+            if macos:
+                self.assertEqual(report['rss_mib'], 2)
+                self.assertNotIn('working_set_mib', report)
+                self.assertNotIn('private_mib', report)
+                self.assertEqual(row[2:6], ['', str(2**21), '', ''])
+            else:
+                self.assertEqual(row[2:6], [str(2**20), str(2**21), '3', '4'])
+                self.assertEqual((report['private_mib'], report['working_set_mib']), (1, 2))
+                self.assertNotIn('rss_mib', report)
             self.assertEqual(report['start'], '1838-03-01')
             self.assertEqual(len((folder / 'ticks.csv').read_text().splitlines()), 482)
             self.assertNotIn('private', (folder / 'ticks.csv').read_text())

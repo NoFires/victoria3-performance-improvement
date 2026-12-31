@@ -1,0 +1,393 @@
+/*
+ * V3ModFramework Test 3: V3Performance Chain-Load Compatibility, Dual Discovery,
+ * Chinese UTF-8 content_load.json Paths, DAG Dependency Ordering & Cycle Rejection
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * 同时支持作为 Fixture DLL 编译：
+ *   -DV3MF_FIXTURE_DEP_A    -> 插件 test.dep.a（无依赖）
+ *   -DV3MF_FIXTURE_DEP_B    -> 插件 test.dep.b（依赖 test.dep.a，位于中文 Mod 的 native/ 目录）
+ *   -DV3MF_FIXTURE_CYCLE_X  -> 循环依赖插件 test.cycle.x（依赖 test.cycle.y）
+ *   -DV3MF_FIXTURE_CYCLE_Y  -> 循环依赖插件 test.cycle.y（依赖 test.cycle.x）
+ *   -DV3MF_FIXTURE_DISABLED -> 被 framework.ini [plugins] disabled = ... 禁用的插件
+ *   -DV3MF_FIXTURE_V3NL     -> 仅导出 DWORD WINAPI V3NL_PluginInit(LPVOID) 的兼容插件
+ */
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "v3mf.h"
+
+#if defined(V3MF_FIXTURE_V3NL)
+
+__declspec(dllexport) DWORD WINAPI V3NL_PluginInit(LPVOID reserved) {
+    char trace_path[MAX_PATH];
+    DWORD n = GetEnvironmentVariableA("V3MF_TEST_TRACE_FILE", trace_path, (DWORD)sizeof(trace_path));
+    if (n > 0 && n < sizeof(trace_path)) {
+        HANDLE hf = CreateFileA(trace_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            const char *msg = (reserved == NULL) ? "v3nl_compat|NULL\n" : "v3nl_compat|NON_NULL\n";
+            DWORD written = 0;
+            WriteFile(hf, msg, (DWORD)strlen(msg), &written, NULL);
+            CloseHandle(hf);
+        }
+    }
+    return (reserved == NULL) ? 0u : 1u;
+}
+
+#elif defined(V3MF_FIXTURE_DEP_A) || defined(V3MF_FIXTURE_DEP_B) || \
+      defined(V3MF_FIXTURE_CYCLE_X) || defined(V3MF_FIXTURE_CYCLE_Y) || \
+      defined(V3MF_FIXTURE_DISABLED)
+
+static void append_trace_line(const char *id, const char *plugin_dir_utf8) {
+    char trace_path[MAX_PATH];
+    DWORD n = GetEnvironmentVariableA("V3MF_TEST_TRACE_FILE", trace_path, (DWORD)sizeof(trace_path));
+    if (n == 0 || n >= sizeof(trace_path)) {
+        return;
+    }
+    HANDLE hf = CreateFileA(trace_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    char line[2048];
+    int len = snprintf(line, sizeof(line), "%s|%s\n", id, plugin_dir_utf8 ? plugin_dir_utf8 : "");
+    if (len > 0) {
+        DWORD written = 0;
+        WriteFile(hf, line, (DWORD)len, &written, NULL);
+    }
+    CloseHandle(hf);
+}
+
+#if defined(V3MF_FIXTURE_DEP_A)
+V3MF_PLUGIN_MANIFEST_EX("test.dep.a", "1.0.0", "V3MF", "DAG root A", "*", NULL, NULL, 0u, 1u);
+#define THIS_ID "test.dep.a"
+#elif defined(V3MF_FIXTURE_DEP_B)
+V3MF_PLUGIN_MANIFEST_EX("test.dep.b", "1.0.0", "V3MF", "DAG child B", "*", "test.dep.a", NULL, 0u, 1u);
+#define THIS_ID "test.dep.b"
+#elif defined(V3MF_FIXTURE_CYCLE_X)
+V3MF_PLUGIN_MANIFEST_EX("test.cycle.x", "1.0.0", "V3MF", "Cycle X", "*", "test.cycle.y", NULL, 0u, 1u);
+#define THIS_ID "test.cycle.x"
+#elif defined(V3MF_FIXTURE_CYCLE_Y)
+V3MF_PLUGIN_MANIFEST_EX("test.cycle.y", "1.0.0", "V3MF", "Cycle Y", "*", "test.cycle.x", NULL, 0u, 1u);
+#define THIS_ID "test.cycle.y"
+#elif defined(V3MF_FIXTURE_DISABLED)
+V3MF_PLUGIN_MANIFEST_EX("test.disabled.one", "1.0.0", "V3MF", "Disabled by INI list", "*", NULL, NULL, 0u, 1u);
+#define THIS_ID "test.disabled.one"
+#endif
+
+V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
+    if (!api) return V3MF_EFAIL;
+    const char *pdir = V3MF_HAS(api, plugin_dir_utf8) ? api->plugin_dir_utf8() : "";
+    append_trace_line(THIS_ID, pdir);
+    return V3MF_OK;
+}
+
+#else /* ---------------- Main test harness ---------------- */
+
+static int g_checks = 0;
+static int g_failures = 0;
+
+#define EXPECT(cond, msg)                                                              \
+    do {                                                                               \
+        ++g_checks;                                                                    \
+        if (!(cond)) {                                                                 \
+            ++g_failures;                                                              \
+            fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));          \
+        }                                                                              \
+    } while (0)
+
+static int file_exists_a(const char *p) {
+    DWORD a = GetFileAttributesA(p);
+    return (a != INVALID_FILE_ATTRIBUTES) && ((a & FILE_ATTRIBUTE_DIRECTORY) == 0);
+}
+
+static const char *find_host_dll(void) {
+    const char *env = getenv("V3MF_HOST_DLL");
+    if (env && file_exists_a(env)) return env;
+    static const char *cands[] = {
+        "dist\\v3mod_framework.dll",
+        "..\\dist\\v3mod_framework.dll",
+        "v3mod_framework.dll",
+        NULL
+    };
+    for (int i = 0; cands[i]; ++i) {
+        if (file_exists_a(cands[i])) return cands[i];
+    }
+    return NULL;
+}
+
+static int compile_fixture_w(const wchar_t *py_zig, const wchar_t *src, const wchar_t *inc,
+                             const wchar_t *macro, const wchar_t *out_dll) {
+    wchar_t cmd[2048];
+    swprintf(cmd, 2048,
+             L"cmd.exe /c \"set PYTHONPATH=%s && python -m ziglang cc -shared -O2 -std=c11 -I\"%s\" -D%s \"%s\" -o \"%s\"\"",
+             py_zig, inc, macro, src, out_dll);
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        return -1;
+    }
+    WaitForSingleObject(pi.hProcess, 60000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (code == 0) ? 0 : -1;
+}
+
+static void json_escape_utf8(const char *src, char *dst, size_t cap) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0' && j + 2 < cap; ++i) {
+        if (src[i] == '\\' || src[i] == '"') {
+            dst[j++] = '\\';
+        }
+        dst[j++] = src[i];
+    }
+    dst[j] = '\0';
+}
+
+static int resolve_full_wpath(const char *utf8_path, wchar_t *out_full, DWORD cap) {
+    wchar_t wrel[2048];
+    if (!utf8_path || MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, wrel, 2048) <= 0) {
+        return 0;
+    }
+    DWORD n = GetFullPathNameW(wrel, cap, out_full, NULL);
+    return (n > 0 && n < cap) ? 1 : 0;
+}
+
+static int run_child_discovery(const char *host_dll) {
+    SetEnvironmentVariableA("V3MF_ALLOW_HOST", "1");
+
+    wchar_t whost[2048];
+    if (!resolve_full_wpath(host_dll, whost, 2048)) return 1;
+
+    /* 与 V3Performance v0.5.4 完全一致的链式加载旗标（要求完整绝对反斜杠路径） */
+    HMODULE h = LoadLibraryExW(whost, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    EXPECT(h != NULL, "child: LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32) succeeded");
+    if (!h) return 1;
+
+    v3mf_get_api_fn get_api = (v3mf_get_api_fn)GetProcAddress(h, "v3mf_get_api");
+    v3mf_host_init_sync_fn init_fn = (v3mf_host_init_sync_fn)GetProcAddress(h, "v3mf_host_init_sync");
+    EXPECT(get_api != NULL && init_fn != NULL, "child: host exports v3mf_get_api and v3mf_host_init_sync");
+    if (!get_api || !init_fn) return 1;
+
+    int rc = init_fn();
+    EXPECT(rc == V3MF_OK, "child: v3mf_host_init_sync succeeded with DAG + cycle plugins");
+
+    const V3MF_API *api = get_api();
+    EXPECT(api != NULL, "child: get_api non-null");
+    if (api) {
+        EXPECT(api->load_mode() == V3MF_MODE_CHAINED_PARTNER,
+               "child: detected V3MF_MODE_CHAINED_PARTNER via binaries\\V3Performance\\chain_dll.txt");
+        EXPECT(strcmp(api->game_version(), "release/1.15.3") == 0,
+               "child: read ..\\caligula_branch.txt game_version == release/1.15.3");
+        const char *bid = api->game_build_id();
+        EXPECT(bid != NULL && strchr(bid, '-') != NULL, "child: valid game_build_id format");
+    }
+
+    return (g_failures == 0) ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    const char *host_dll = find_host_dll();
+    if (!host_dll) {
+        printf("SKIP: dist/v3mod_framework.dll not found (set V3MF_HOST_DLL after building src/)\n");
+        return 0;
+    }
+
+    if (argc > 1 && strcmp(argv[1], "--child-discovery") == 0) {
+        return run_child_discovery(host_dll);
+    }
+
+    /* 1. 直接验证 V3Performance v0.5.4 链式 LoadLibraryExW 旗标 */
+    wchar_t whost[2048];
+    EXPECT(resolve_full_wpath(host_dll, whost, 2048) == 1, "resolved full path for host_dll");
+    HMODULE h = LoadLibraryExW(whost, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    EXPECT(h != NULL, "LoadLibraryExW(host_dll, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32) succeeded");
+    if (h) {
+        EXPECT(GetProcAddress(h, "v3mf_get_api") != NULL, "v3mf_get_api exported under LOAD_LIBRARY_SEARCH_SYSTEM32");
+        EXPECT(GetProcAddress(h, "v3mf_host_init_sync") != NULL, "v3mf_host_init_sync exported");
+        FreeLibrary(h);
+    }
+
+    /* 2. 准备隔离临时沙盒：全局 plugins/ + 中文 UTF-8 Mod + content_load.json */
+    const wchar_t *py_zig = L"d:\\Bot\\Vic3\\V3ModFramework\\.local\\py_zig";
+    const wchar_t *inc_dir = L"d:\\Bot\\Vic3\\V3ModFramework\\include";
+    const wchar_t *src_path = L"d:\\Bot\\Vic3\\V3ModFramework\\tests\\test_chain_and_discovery.c";
+    if (GetFileAttributesW(py_zig) == INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesW(src_path) == INVALID_FILE_ATTRIBUTES) {
+        printf("  SKIP DAG/Chinese discovery compile (.local/py_zig or source not present)\n");
+        return (g_failures == 0) ? 0 : 1;
+    }
+
+    wchar_t tmp_root[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp_root);
+    wchar_t sandbox_root[MAX_PATH], sandbox[MAX_PATH], v3p_dir[MAX_PATH], fw_dir[MAX_PATH], plugins_dir[MAX_PATH];
+    wchar_t user_dir[MAX_PATH], cn_mod_dir[MAX_PATH], cn_native_dir[MAX_PATH];
+    swprintf(sandbox_root, MAX_PATH, L"%sv3mf_disc_%lu", tmp_root, (unsigned long)GetCurrentProcessId());
+    swprintf(sandbox, MAX_PATH, L"%s\\binaries", sandbox_root);
+    swprintf(v3p_dir, MAX_PATH, L"%s\\V3Performance", sandbox);
+    swprintf(fw_dir, MAX_PATH, L"%s\\V3ModFramework", sandbox);
+    swprintf(plugins_dir, MAX_PATH, L"%s\\plugins", fw_dir);
+    swprintf(user_dir, MAX_PATH, L"%s\\userdir", sandbox_root);
+    swprintf(cn_mod_dir, MAX_PATH, L"%s\\沙盒Mod_中文测试", user_dir);
+    swprintf(cn_native_dir, MAX_PATH, L"%s\\native", cn_mod_dir);
+
+    CreateDirectoryW(sandbox_root, NULL);
+    CreateDirectoryW(sandbox, NULL);
+    CreateDirectoryW(v3p_dir, NULL);
+    CreateDirectoryW(fw_dir, NULL);
+    CreateDirectoryW(plugins_dir, NULL);
+    CreateDirectoryW(user_dir, NULL);
+    CreateDirectoryW(cn_mod_dir, NULL);
+    CreateDirectoryW(cn_native_dir, NULL);
+
+    /* 写入真实的 ..\caligula_branch.txt、V3Performance\chain_dll.txt 与管理器格式的 framework.ini */
+    wchar_t branch_file[MAX_PATH], chain_file[MAX_PATH], ini_file[MAX_PATH], child_exe[MAX_PATH];
+    swprintf(branch_file, MAX_PATH, L"%s\\caligula_branch.txt", sandbox_root);
+    swprintf(chain_file, MAX_PATH, L"%s\\chain_dll.txt", v3p_dir);
+    swprintf(ini_file, MAX_PATH, L"%s\\framework.ini", fw_dir);
+    swprintf(child_exe, MAX_PATH, L"%s\\child_host.exe", sandbox);
+    {
+        HANDLE hb = CreateFileW(branch_file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hb != INVALID_HANDLE_VALUE) { DWORD w = 0; WriteFile(hb, "release/1.15.3\r\n", 16, &w, NULL); CloseHandle(hb); }
+        HANDLE hc = CreateFileW(chain_file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hc != INVALID_HANDLE_VALUE) { DWORD w = 0; WriteFile(hc, "v3mod_framework.dll\n", 20, &w, NULL); CloseHandle(hc); }
+        const char *ini_txt = "[general]\nenabled = true\nlog_level = info\n\n[plugins]\ndisabled = test.disabled.one\n";
+        HANDLE hi = CreateFileW(ini_file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hi != INVALID_HANDLE_VALUE) { DWORD w = 0; WriteFile(hi, ini_txt, (DWORD)strlen(ini_txt), &w, NULL); CloseHandle(hi); }
+        wchar_t self_exe_w[MAX_PATH];
+        GetModuleFileNameW(NULL, self_exe_w, MAX_PATH);
+        CopyFileW(self_exe_w, child_exe, FALSE);
+    }
+
+    wchar_t dll_a[MAX_PATH], dll_b[MAX_PATH], dll_x[MAX_PATH], dll_y[MAX_PATH], dll_dis[MAX_PATH], dll_v3nl[MAX_PATH];
+    swprintf(dll_a, MAX_PATH, L"%s\\plugin_a.dll", plugins_dir);
+    swprintf(dll_b, MAX_PATH, L"%s\\plugin_b.dll", cn_native_dir);
+    swprintf(dll_x, MAX_PATH, L"%s\\cycle_x.dll", plugins_dir);
+    swprintf(dll_y, MAX_PATH, L"%s\\cycle_y.dll", plugins_dir);
+    swprintf(dll_dis, MAX_PATH, L"%s\\disabled_one.dll", plugins_dir);
+    swprintf(dll_v3nl, MAX_PATH, L"%s\\v3nl_legacy.dll", plugins_dir);
+
+    int ca = compile_fixture_w(py_zig, src_path, inc_dir, L"V3MF_FIXTURE_DEP_A", dll_a);
+    int cb = compile_fixture_w(py_zig, src_path, inc_dir, L"V3MF_FIXTURE_DEP_B", dll_b);
+    int cx = compile_fixture_w(py_zig, src_path, inc_dir, L"V3MF_FIXTURE_CYCLE_X", dll_x);
+    int cy = compile_fixture_w(py_zig, src_path, inc_dir, L"V3MF_FIXTURE_CYCLE_Y", dll_y);
+    int cd = compile_fixture_w(py_zig, src_path, inc_dir, L"V3MF_FIXTURE_DISABLED", dll_dis);
+    int cv = compile_fixture_w(py_zig, src_path, inc_dir, L"V3MF_FIXTURE_V3NL", dll_v3nl);
+    EXPECT(ca == 0 && cb == 0 && cx == 0 && cy == 0 && cd == 0 && cv == 0,
+           "compiled DAG, cycle, disabled, and V3NL fixture DLLs");
+
+    /* 写入 UTF-8 content_load.json */
+    char cn_mod_utf8[1024], cn_mod_escaped[2048];
+    WideCharToMultiByte(CP_UTF8, 0, cn_mod_dir, -1, cn_mod_utf8, sizeof(cn_mod_utf8), NULL, NULL);
+    json_escape_utf8(cn_mod_utf8, cn_mod_escaped, sizeof(cn_mod_escaped));
+
+    wchar_t cl_path[MAX_PATH], trace_path[MAX_PATH];
+    swprintf(cl_path, MAX_PATH, L"%s\\content_load.json", user_dir);
+    swprintf(trace_path, MAX_PATH, L"%s\\trace.txt", sandbox);
+
+    char json_buf[2560];
+    int jlen = snprintf(json_buf, sizeof(json_buf),
+                        "{\n  \"enabledMods\": [\n    { \"path\": \"%s\", \"enabled\": true }\n  ]\n}\n",
+                        cn_mod_escaped);
+    HANDLE hf = CreateFileW(cl_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    EXPECT(hf != INVALID_HANDLE_VALUE, "created content_load.json");
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(hf, json_buf, (DWORD)jlen, &written, NULL);
+        CloseHandle(hf);
+    }
+
+    if (ca == 0 && cb == 0 && cx == 0 && cy == 0 && cd == 0 && cv == 0) {
+        SetEnvironmentVariableW(L"V3MF_FRAMEWORK_DIR", fw_dir);
+        SetEnvironmentVariableW(L"V3MF_USER_DIR", user_dir);
+        SetEnvironmentVariableW(L"V3MF_TEST_TRACE_FILE", trace_path);
+        SetEnvironmentVariableW(L"V3MF_HOST_DLL", whost);
+
+        wchar_t cmd_w[1024];
+        swprintf(cmd_w, 1024, L"\"%s\" --child-discovery", child_exe);
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof(si));
+        memset(&pi, 0, sizeof(pi));
+        si.cb = sizeof(si);
+        BOOL ok = CreateProcessW(NULL, cmd_w, NULL, NULL, TRUE, 0, NULL, sandbox, &si, &pi);
+        EXPECT(ok == TRUE, "spawned child discovery process inside simulated binaries/");
+        if (ok) {
+            WaitForSingleObject(pi.hProcess, 30000);
+            DWORD code = 999;
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            EXPECT(code == 0, "child discovery process exited 0");
+        }
+
+        /* 校验 trace.txt 中的加载顺序、plugin_dir_utf8 中文目录、disabled 列表、V3NL 兼容与循环依赖跳过 */
+        HANDLE tf = CreateFileW(trace_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        EXPECT(tf != INVALID_HANDLE_VALUE, "trace.txt written by loaded plugins");
+        if (tf != INVALID_HANDLE_VALUE) {
+            char buf[4096];
+            DWORD got = 0;
+            ReadFile(tf, buf, sizeof(buf) - 1, &got, NULL);
+            buf[got] = '\0';
+            CloseHandle(tf);
+
+            const char *pos_a = strstr(buf, "test.dep.a|");
+            const char *pos_b = strstr(buf, "test.dep.b|");
+            EXPECT(pos_a != NULL, "test.dep.a loaded");
+            EXPECT(pos_b != NULL, "test.dep.b loaded from Chinese UTF-8 mod path");
+            EXPECT(pos_a && pos_b && pos_a < pos_b, "DAG order respected: test.dep.a loaded before test.dep.b");
+            EXPECT(strstr(buf, "test.cycle.x|") == NULL, "cycle_x skipped safely");
+            EXPECT(strstr(buf, "test.cycle.y|") == NULL, "cycle_y skipped safely");
+            EXPECT(strstr(buf, "test.disabled.one|") == NULL, "plugin in [plugins] disabled = ... skipped");
+            EXPECT(strstr(buf, "v3nl_compat|NULL") != NULL, "V3NL_PluginInit(NULL) loaded and received NULL");
+            if (pos_b) {
+                EXPECT(strstr(pos_b, cn_mod_utf8) != NULL, "plugin_dir_utf8 returned Chinese UTF-8 mod directory");
+            }
+        }
+    }
+
+    wchar_t log_w[MAX_PATH];
+    swprintf(log_w, MAX_PATH, L"%s\\v3mf.log", fw_dir);
+    DeleteFileW(log_w);
+    DeleteFileW(trace_path);
+    DeleteFileW(cl_path);
+    DeleteFileW(dll_a);
+    DeleteFileW(dll_b);
+    DeleteFileW(dll_x);
+    DeleteFileW(dll_y);
+    DeleteFileW(dll_dis);
+    DeleteFileW(dll_v3nl);
+    DeleteFileW(ini_file);
+    DeleteFileW(chain_file);
+    DeleteFileW(branch_file);
+    DeleteFileW(child_exe);
+    RemoveDirectoryW(cn_native_dir);
+    RemoveDirectoryW(cn_mod_dir);
+    RemoveDirectoryW(user_dir);
+    RemoveDirectoryW(plugins_dir);
+    RemoveDirectoryW(fw_dir);
+    RemoveDirectoryW(v3p_dir);
+    RemoveDirectoryW(sandbox);
+    RemoveDirectoryW(sandbox_root);
+
+    if (g_failures > 0) {
+        fprintf(stderr, "[test_chain_and_discovery] FAILED: %d/%d checks failed\n", g_failures, g_checks);
+        return 1;
+    }
+    printf("[test_chain_and_discovery] PASS: %d/%d checks passed\n", g_checks, g_checks);
+    return 0;
+}
+
+#endif /* fixture selector */

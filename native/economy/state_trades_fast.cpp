@@ -30,6 +30,9 @@ using AdjustTradeFn = std::int64_t* (WINAPI*)(void*, std::int64_t*, const void*,
 constexpr std::uintptr_t kRvaUpdateStateTrades = 0xde08e0u;
 constexpr std::uintptr_t kRvaHasTrade = 0x941960u;
 constexpr std::uintptr_t kRvaGoodCost = 0xdd6260u;
+constexpr std::uintptr_t kRetDd6260SiteD1c6ff = 0xd1c6ffu;
+constexpr std::uintptr_t kRetDd6260SiteDd7300 = 0xdd7300u;
+constexpr std::uintptr_t kRetDd6260SiteDd5d57 = 0xdd5d57u;
 constexpr std::uintptr_t kRvaEvalTradeSim = 0xda4650u;
 constexpr std::uintptr_t kRvaCalcTradeBase = 0xc8c210u;
 constexpr std::uintptr_t kRvaAdjustTrade = 0xdafb90u;
@@ -45,6 +48,7 @@ ResolveStateFn fn_735760 = nullptr;
 CalcTradeBaseFn fn_c8c210 = nullptr;
 AdjustTradeFn fn_dafb90 = nullptr;
 unsigned char* image = nullptr;
+bool g_dd6260_extra_sites_ok = false;
 
 ScopeState g_scope{};
 alignas(64) std::atomic<unsigned long long> g_hits_941960{0};
@@ -186,7 +190,12 @@ std::int64_t* WINAPI on_dd6260(const void* state, std::int64_t* out, const void*
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
         reinterpret_cast<std::uintptr_t>(image));
     const auto mp_flag = role();
-    if (gate_dd6260(g_scope.usable(mp_flag), mp_flag, ret_rva, state, out, good))
+    const bool known_extra = g_dd6260_extra_sites_ok &&
+        (ret_rva == kRetDd6260SiteD1c6ff ||
+         ret_rva == kRetDd6260SiteDd7300 ||
+         ret_rva == kRetDd6260SiteDd5d57);
+    const std::uintptr_t gate_ret = known_extra ? kRetDd6260Site : ret_rva;
+    if (gate_dd6260(g_scope.usable(mp_flag), mp_flag, gate_ret, state, out, good))
         return cached_dd6260(state, out, good);
     return orig_dd6260(state, out, good);
 }
@@ -483,6 +492,12 @@ bool prepare(unsigned char* base, bool enable_cache) {
                  "\xe8\xb4\x1e\x03\x00\x4c\x8b\x00\x4d\x89\x46\x38")) {
         return false;
     }
+
+    // Verified extra 0xdd6260 call sites (0xd1c6fa/0xdd72fb/0xdd5d52 -> ret +5).
+    g_dd6260_extra_sites_ok =
+        matches(base, kRetDd6260SiteD1c6ff - 5u, "\xe8\x61\x9b\x0b\x00") &&
+        matches(base, kRetDd6260SiteDd7300 - 5u, "\xe8\x60\xef\xff\xff") &&
+        matches(base, kRetDd6260SiteDd5d57 - 5u, "\xe8\x09\x05\x00\x00");
 
     const std::uintptr_t hooks[3] = {kRvaUpdateStateTrades, kRvaHasTrade, kRvaGoodCost};
     void* detours[3] = {

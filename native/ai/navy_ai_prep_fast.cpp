@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include "action_runtime_fast.hpp"
 #include "navy_ai_prep_fast.hpp"
 
 namespace v3::navy_ai_prep_fast {
@@ -82,6 +83,17 @@ void WINAPI on_167e0f0(unsigned char* country_ai,
                        std::int32_t tick_offset) {
     const std::uintptr_t ret_rva =
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) - g_image_base;
+    if (ret_rva == v3::action_runtime_fast::kRvaGeneralRet) {
+        if (v3::action_runtime_fast::try_collect(
+                country_ai,
+                reinterpret_cast<unsigned char*>(out_vec_ptr),
+                reinterpret_cast<unsigned char*>(out_vec_id),
+                tick_offset,
+                ret_rva)) {
+            return;
+        }
+        return orig_167e0f0(country_ai, out_vec_ptr, out_vec_id, tick_offset);
+    }
     const auto role = g_image ? __atomic_load_n(g_image + kRvaMpFlag, __ATOMIC_RELAXED) : 0u;
     if (!g_enabled || g_shadow_tripped.load(std::memory_order_relaxed) != 0u ||
         role > 2u || ret_rva != kRvaRet165be55 || !country_ai || !out_vec_ptr) {

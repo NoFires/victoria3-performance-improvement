@@ -603,9 +603,9 @@ struct Job {
     std::atomic<std::int32_t> next_idx{0};
     std::atomic<unsigned> remaining{0};
     std::uint32_t generation = 0;
+    HelperAdmission admission;
 #ifdef V3_PROFILE
     wave3::Batch* sample = nullptr;
-    HelperAdmission admission;
 #endif
 };
 
@@ -653,8 +653,8 @@ public:
         AcquireSRWLockExclusive(&lock_);
 #ifdef V3_PROFILE
         job_.sample = sample;
-        job_.admission = {w - 1u};
 #endif
+        job_.admission = {w - 1u};
         job_.ctx = ctx;
         job_.orig_cand = orig_cand;
         job_.country = country;
@@ -666,7 +666,12 @@ public:
         job_.next_idx.store(0, std::memory_order_relaxed);
         job_.remaining.store(w - 1u, std::memory_order_relaxed);
         ++job_.generation;
-        WakeAllConditionVariable(&work_cv_);
+        // Any helper can enter. Cap entrants instead of depending on which ones wake.
+        if (w - 1u < num_helpers_) {
+            for (unsigned i = 1; i < w; ++i) WakeConditionVariable(&work_cv_);
+        } else {
+            WakeAllConditionVariable(&work_cv_);
+        }
         ReleaseSRWLockExclusive(&lock_);
 
         exec_loop(false);
@@ -674,16 +679,33 @@ public:
 #ifdef V3_PROFILE
         if (sample) sample->wait_begin = wave_clock();
 #endif
-        AcquireSRWLockExclusive(&lock_);
-#ifdef V3_PROFILE
-        // The caller exhausted the ticket queue. Late helpers must not touch this job.
-        if (auto skipped = job_.admission.close())
-            job_.remaining.fetch_sub(skipped, std::memory_order_acq_rel);
-#endif
-        while (job_.remaining.load(std::memory_order_acquire) != 0u) {
-            SleepConditionVariableSRW(&done_cv_, &lock_, INFINITE, 0);
+        // remaining == 0 implies all w-1 admissions were used and released.
+        if (job_.remaining.load(std::memory_order_acquire) != 0u) {
+            AcquireSRWLockExclusive(&lock_);
+            // Stop helpers that have not started. Entered helpers must still join.
+            if (auto skipped = job_.admission.close()) {
+                job_.remaining.fetch_sub(skipped, std::memory_order_acq_rel);
+            }
+            // After closing admission only workers that already entered can remain.
+            // Give short tails a bounded chance to finish without a kernel sleep.
+            // No lock is held during the pause. Recheck before sleeping.
+            if (job_.remaining.load(std::memory_order_acquire) != 0u) {
+                ReleaseSRWLockExclusive(&lock_);
+                for (unsigned n = 0; n < 512u; ++n) {
+                    if (!job_.remaining.load(std::memory_order_acquire)) break;
+                    YieldProcessor();
+                }
+                if (job_.remaining.load(std::memory_order_acquire) != 0u) {
+                    AcquireSRWLockExclusive(&lock_);
+                    while (job_.remaining.load(std::memory_order_acquire) != 0u) {
+                        SleepConditionVariableSRW(&done_cv_, &lock_, INFINITE, 0);
+                    }
+                    ReleaseSRWLockExclusive(&lock_);
+                }
+            } else {
+                ReleaseSRWLockExclusive(&lock_);
+            }
         }
-        ReleaseSRWLockExclusive(&lock_);
 
 #ifdef V3_PROFILE
         if (sample) sample->wait_end = wave_clock();
@@ -754,10 +776,7 @@ private:
                 SleepConditionVariableSRW(&self->work_cv_, &self->lock_, INFINITE, 0);
             }
             seen_gen = self->job_.generation;
-            bool assigned = arg->tid < self->job_.workers;
-#ifdef V3_PROFILE
-            if (assigned) assigned = self->job_.admission.enter();
-#endif
+            const bool assigned = self->job_.admission.enter();
             ReleaseSRWLockExclusive(&self->lock_);
 
             if (assigned) {

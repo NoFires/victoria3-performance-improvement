@@ -175,53 +175,10 @@ def save_json(path, data):
     tmp.replace(path)
 
 
-def has_entries(path):
-    try:
-        return path.is_dir() and any(path.iterdir())
-    except OSError:
-        return False
-
-
-def resolve_shadercache(a, run):
-    if os.name != 'nt' or a.no_shared_shadercache:
-        return None
-    if a.shadercache is not None:
-        return a.shadercache.resolve()
-    if run.parent != v3.LOCAL / 'mp':
-        return None
-    local_cache = v3.LOCAL / 'shadercache'
-    if has_entries(local_cache):
-        return local_cache.resolve()
-    docs_cache = Path.home() / 'Documents' / 'Paradox Interactive' / 'Victoria 3' / 'shadercache'
-    if has_entries(docs_cache):
-        return docs_cache.resolve()
-    return local_cache.resolve()
-
-
 def attach_shadercache(a, run):
-    target = resolve_shadercache(a, run)
-    if target is None:
+    if a.no_shared_shadercache:
         return False
-    link = run / 'shadercache'
-    try:
-        run_resolved = run.resolve()
-        if target.is_relative_to(run_resolved) or run_resolved.is_relative_to(target):
-            return False
-        target.mkdir(parents=True, exist_ok=True)
-        if not target.is_dir():
-            return False
-        import _winapi
-        _winapi.CreateJunction(str(target), str(link))
-        if link.is_junction() and link.is_dir():
-            return True
-    except OSError:
-        pass
-    try:
-        if not link.exists() and not link.is_symlink() and not link.is_junction():
-            link.mkdir(exist_ok=True)
-    except OSError:
-        pass
-    return False
+    return v3.attach_shadercache(run, a.shadercache)
 
 
 def prepare(a, run):
