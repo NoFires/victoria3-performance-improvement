@@ -26,7 +26,7 @@ Release v0.4.2 already collects `ungated_08c60a0_calls`, `ungated_09649b0_calls`
 **Step 2A. If scans dominate, add a read-only worker fast path keyed by `score_epoch`.** Target `0x167fca0(void* pool_rcx, int32_t mode_edx)` in single-player only (`[base+0x5c9d578] == 0`). The review requires both safeguards below.
 
 1. On entry, call `g_score_epoch.fetch_add(1, acq_rel)` before `g_score_depth.fetch_add(1, acq_rel)`. On exit, decrement `g_score_depth` before incrementing `g_score_epoch` again. Workers may use a separate `score_epoch` slot only when `!tl_scope.active() && g_score_depth.load(acquire) == 1 && mp_flag == 0`. Fall back immediately on reentry or concurrency with `depth > 1`. Never enable `0x0dda1c0`, `0x1867ba0` or `0x08f72b0` outside `0x0918e00`.
-2. Both `native/profiling/wall_profile.cpp` and `native/diag/mp_gui_diag.cpp` can own `0x167fca0`. Share a callback or enforce mutually exclusive ownership to prevent a second `MH_CreateHook`.
+2. Both `src/performance/profiling/wall_profile.cpp` and `src/performance/diag/mp_gui_diag.cpp` can own `0x167fca0`. Share a callback or enforce mutually exclusive ownership to prevent a second `MH_CreateHook`.
 
 **Step 2B. If arithmetic dominates,** profile frequent scalar queries in `0x164d390` (`0x1653190`, `0x148aa40`, `0x67f9d0`, `0x67c1e0` and `0x2c55170`). Check for redundant incremental recalculation when `0x167fca0` runs with `mode==2`.
 

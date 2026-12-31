@@ -104,6 +104,11 @@ class ChainTest(unittest.TestCase):
         self.run_case(age=1, request='0')
         self.run_case(age=950)
 
+    def test_custom_name_requires_explicit_selection(self):
+        name = 'My Loader-2.DLL'
+        self.run_case('none', request='1', partner_name=name)
+        self.run_case(request='1', partner_name=name, config_bytes=name.encode('utf-8'))
+
     def test_custom_chain_config_and_comment_fallback(self):
         cfg = b'\xef\xbb\xbf# comment line\r\n  \t \n  custom_partner.dll  \r\n# ignored\n'
         self.run_case(component='two', partner_name='custom_partner.dll', config_bytes=cfg)
@@ -117,6 +122,7 @@ class ChainTest(unittest.TestCase):
             b'sub\\a.dll\n',
             b'version.dll\n',
             b'V3Performance.dll\n',
+            b'V3ModFramework.dll\n',
             b'steam_api64.dll\n',
             b'foo.txt\n',
             b'\xff\xfeinvalid.dll\n',

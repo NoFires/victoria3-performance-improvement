@@ -2,7 +2,7 @@
 
 [简体中文](../TROUBLESHOOTING.md) | **English** · [Home](../../README.en.md)
 
-For Victoria 3 1.15.3 on Steam (Windows x64). The standard package contains **nine files** (adding bilingual Steam launch-option scripts `Setup_Steam_Launch.cmd`, `设置Steam一键启动.cmd`, and `setup_steam_launch.ps1`). `Play.exe` checks for updates silently in the background after launching the game and swaps files after exit. Opening `Play.exe` without arguments requests launch through Steam; use `--launcher` or `--dowser` to open the Paradox launcher directly.
+For Victoria 3 1.15.3 on Steam (Windows x64). The standard package contains **ten files** (including the built-in `V3ModFramework.dll` unified native mod host and bilingual Steam launch-option scripts `Setup_Steam_Launch.cmd`, `设置Steam一键启动.cmd`, and `setup_steam_launch.ps1`). `Play.exe` checks for updates silently in the background after launching the game and swaps files after exit. Opening `Play.exe` without arguments requests launch through Steam; use `--launcher` or `--dowser` to open the Paradox launcher directly.
 
 ## Check whether the patch is active
 
@@ -23,11 +23,11 @@ When using [built-in chain forwarding](../../README.en.md#chain-forwarding), fin
 - Close the game. Download the Windows ZIP and `SHA256SUMS.txt` from the [same release](https://github.com/NoFires/victoria3-performance-improvement/releases). Open PowerShell in the download folder and substitute the actual filename below.
 
   ```powershell
-  Get-FileHash -Algorithm SHA256 -LiteralPath '.\V3Performance-v0.4.3-win64-v3-1.15.3.zip'
+  Get-FileHash -Algorithm SHA256 -LiteralPath '.\V3Performance-v0.5.5-win64-v3-1.15.3.zip'
   ```
 
 - Compare `Hash` with the line for **that ZIP filename** in the checksum file, ignoring case. If they differ, stop and download the archive again. Each DLL has its own checksum in the same file.
-- The standard archive contains **nine files**. Check that `victoria3.exe`, `version.dll` and the `V3Performance\` folder (containing `Play.exe`, the four core DLLs, `Setup_Steam_Launch.cmd`, `设置Steam一键启动.cmd`, and `setup_steam_launch.ps1`) sit directly inside `binaries\`. Do not overwrite another plugin's `version.dll`. See the [installation instructions](../../README.en.md) for the folder layout.
+- The standard archive contains **ten files**. Check that `victoria3.exe`, `version.dll` and the `V3Performance\` folder (containing `Play.exe`, the four core DLLs, `V3ModFramework.dll`, `Setup_Steam_Launch.cmd`, `设置Steam一键启动.cmd`, and `setup_steam_launch.ps1`) sit directly inside `binaries\`. Do not overwrite another plugin's `version.dll`. See the [installation instructions](../../README.en.md) for the folder layout.
 
 ## Auto-updater, Steam one-click setup and screen tearing
 

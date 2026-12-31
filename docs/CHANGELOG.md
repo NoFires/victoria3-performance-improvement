@@ -6,6 +6,18 @@
 
 ## [Unreleased]
 
+## [v0.5.5] - 2027-01-01
+
+适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。
+
+**升级提醒**　标准包新增 `V3Performance/V3ModFramework.dll`，共 10 个文件。从 `v0.5.4` 自动升级后游戏仍能启动，但旧更新器会漏掉框架。请按[升级指南](../README.md#升级与卸载)手动完整安装一次。源码构建的普通插件版跳过标准包自动更新。
+
+- **战时闪退**　普通、编队和补给寻路在写入前检查路线，补给路线还核对港口连接。海战地图模型在战争迷雾对象更换时清除缓存，数据无效时交给原版刷新。[#27 报告的 RA 战时闪退](https://github.com/NoFires/victoria3-performance-improvement/issues/27)原因仍待确认。如仍会闪退，请按[排错指南](TROUBLESHOOTING.md)提供当时的操作、异常码和调用栈。
+- **插件兼容**　内置框架默认加载手动安装到 `plugins` 的兼容插件。只有在 `binaries\V3ModFramework\framework.ini` 的 `[discovery]` 节设置 `scan_enabled_mods=1` 后，才会扫描已启用 Mod 的 `native` 目录。设置 `V3PERF_MOD_FRAMEWORK=0` 可关闭框架。
+- **投资估价**　针对 [#26 的 Freight 联用反馈](https://github.com/NoFires/victoria3-performance-improvement/issues/26)，投资估价检测到相关价格函数入口在初始化后被改写时会回退到原版。[测试工具](BENCHMARKING.md)新增跨倍速对照。
+- **模拟计算**　州贸易在串行和并行阶段复用商品表缓冲。就业调整按建筑和职业缩小匹配范围。商品表按处理器能力选择 AVX2 或 SSE2，AI 分批筛选到期行动，投资优先级计算按需唤醒工作线程。
+- **联机与实测**　新增州贸易、就业及 AI 优化默认覆盖单机、房主和客机，本版尚未完成双机验证。[1902 年战争档 120 天对照](RESULTS.md#v055-战争档回归)的模拟校验一致，报错无增减。RA 10.9 新局正常推进至 1836 年 7 月，尚未验证报告中的闪退存档。[PR #28 合入前的单机数据](RESULTS.md#v055-合入前单机对照)仅供参考。
+
 ## [v0.5.4] - 2026-12-30
 
 适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。标准发布包由 6 个文件扩充为 **9 个文件**（内置链式转发与双语 Steam 一键启动脚本）。
@@ -202,7 +214,7 @@
 
 ### Added
 - 新增 8 项默认优化，涵盖地区贸易、经济迁移、五速节奏、界面刷新、政治运动评估、市场商品计算、补给寻路和人口集合操作。默认启用的优化共 26 项。详见 [实测结果](RESULTS.md)。
-- **游戏运行期崩溃与状态诊断日志**（[native/runtime_diag.hpp](../native/runtime_diag.hpp)、[native/engine.cpp](../native/engine.cpp)）：
+- **游戏运行期崩溃与状态诊断日志**（[src/performance/diag/runtime_diag.hpp](../src/performance/diag/runtime_diag.hpp)、[src/performance/engine.cpp](../src/performance/engine.cpp)）：
   - 全栈缓冲、零堆分配崩溃落盘：通过仅观察己方 5 个模块/调用栈的致命硬件异常 VEH + 链式 `SetUnhandledExceptionFilter`（绝不吞掉原版崩溃流程），发生闪退时自动在 `v3perf_error.log` 记录异常码、读写/执行违规地址、`module+RVA`、关键寄存器、16 帧调用栈以及崩溃瞬间的优化计数快照。
   - 启动生效快照与去重异常告警：挂钩成功后记录一次 `session_active`（`mode`、物理核数、`mimalloc_opts`、`launcher-settings.json` 版本），运行期首次检测到 `mimalloc` 选项异常、物理核调度持续归零或 `astar_fast` 回退时单次记录告警，热路径零 I/O。
   - 退出汇总与日志轮转：进程退出时记录核心优化命中汇总（`frames_paced`/`direct_lookups`/`astar_hits`/`qual_hits`/`gui_hits` 等）；`v3perf_error.log` 超过 256 KiB 时启动自动轮转至 `v3perf_error.prev.log`。
@@ -212,7 +224,7 @@
 ### Added
 - **启动与运行期诊断日志（`v3perf_error.log`）**：`Play.exe`、`version.dll`、`V3Performance.dll` 与 `V3TaskQueue.dll` 统一写入结构化错误日志（优先 `Victoria 3\binaries\V3Performance\v3perf_error.log`，无写权限自动回退 `%TEMP%\v3perf_error.log`），记录具体失败原因、路径、实测文件大小/SHA-256、PE 头信息、`launcher-settings.json` 版本号、Win32 错误码与失败的挂钩模块名，并在弹窗中直接给出日志路径。
 - **`Play.exe` 缺失 `version.dll` 启动前检测**：防止只解压 `V3Performance/` 漏放 `version.dll` 时静默未生效。
-- **GitHub Actions Windows 自动构建与发版工作流**（`.github/workflows/release.yml`）与 `native/build_id_test.cpp` 单元测试。
+- **GitHub Actions Windows 自动构建与发版工作流**（`.github/workflows/release.yml`）与 `src/shared/build_id_test.cpp` 单元测试。
 - **`deploy.ps1` 支持 `-GameDir` 参数与 `V3_GAME_DIR` 环境变量**，适配非默认 Steam 安装路径。
 
 ### Fixed

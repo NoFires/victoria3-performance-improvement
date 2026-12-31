@@ -1,7 +1,7 @@
 {
   "name": "Engine Performance Optimization",
   "id": "v3_performance_notice",
-  "version": "0.5.0",
+  "version": "0.5.5",
   "supported_game_version": "1.15.3",
   "short_description": "Shorter weekly pauses and faster campaigns in single-player and multiplayer for Victoria 3 1.15.3 (Steam Win64). Download and install the patch manually from GitHub Releases. Subscribing alone won’t activate it.",
   "tags": [

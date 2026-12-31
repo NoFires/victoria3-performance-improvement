@@ -2,6 +2,28 @@
 
 [简体中文](../RESULTS.md) | **English** · [Home](../../README.en.md) · [Reproduction guide](BENCHMARKING.md)
 
+## v0.5.5 wartime regression
+
+On 1.15.3 with DX11, Naval Treaty Expanded and Iron & Steam, one `--war 1` run per build completed normally. After a one-month warm-up, 120 days took 33.898 s on vanilla and 22.517 s on the release candidate. Observed peak private commit was 14,890.9 and 14,717.4 MiB respectively. These figures compare the full patch to vanilla.
+
+The July 1, 1902 saves differed in 110 naval tooltip tokens after header and clock normalization (`same_save_state=false`). Both matched the existing simulation reference after the scenario-specific token check (`same_simulation=true`). No errors were added or removed. This scenario did not use RA or multiplayer.
+
+## v0.5.5 pre-merge single-player comparison
+
+The author of [PR #28](https://github.com/NoFires/victoria3-performance-improvement/pull/28) ran the *Victorian Century* 1878 save on the same PC on the same day, **one 60-day run per configuration**. These pre-merge results cover the PR build only. The final release and multiplayer require separate verification.
+
+| Configuration | Time (s) | CPU cycles (billions) | Steady / peak private commit (MiB) | Page faults |
+|---|---:|---:|---:|---:|
+| Vanilla 1.15.3 | 140.966 | 1,552.29 | 18,962.2 / 21,436.8 | 330,753 |
+| Pre-merge baseline `71e116f` | 55.470 | 735.51 | 18,858.3 / 21,236.9 | 140,451 |
+| Serial buffer pool and employment changes | 55.230 | 746.25 | 18,856.5 / 21,207.4 | 152,046 |
+| Three result comparisons enabled | 55.171 | 751.67 | 18,861.5 / 21,280.2 | 157,975 |
+| PR build with serial and parallel buffer reuse, comparisons off | 54.409 | 736.38 | 18,814.8 / 21,201.2 | 163,532 |
+
+Relative to `71e116f`, elapsed time fell by 1.061 s (about 1.9%), peak private commit fell by 35.7 MiB, and faults **rose by 23,081** (about 16.4%). The roughly 50% drop in faults applies only to the vanilla comparison. The total includes soft and hard faults and cannot establish disk traffic. A single run cannot establish repeatable gains or isolate individual changes.
+
+The author also reported 3,167,740 comparisons across three modules with no recorded mismatches. Vanilla and PR autosaves differed in 28 bytes of header, local time and naval tooltip data. Their normalized hashes matched. The author also loaded the two example plugins together in one process.
+
 ## v0.5.4 verification and multiplayer control
 
 This section summarizes the `v0.5.4` direct-launch `mimalloc` fix on a physical 16 GB laptop, Stage B smoothness and military checks, and the dual-PC vanilla vs. patched multiplayer control tests. Keep metrics separate across machines and saves.

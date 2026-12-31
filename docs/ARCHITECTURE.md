@@ -2,7 +2,7 @@
 
 **简体中文** | [English](en/ARCHITECTURE.md)
 
-本文档面向外部贡献者与二次开发者，说明 **V3Performance（v0.5.4）** 的完整模块加载链、原有 27 个特性位和按角色启用的优化、`Play.exe` 自动更新与双语 Steam 一键启动、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
+本文档面向外部贡献者与二次开发者，说明 **V3Performance（v0.5.5）** 的完整模块加载链、内置统一原生 Mod 框架宿主 `V3ModFramework.dll`、原有 27 个特性位和按角色启用的优化、`Play.exe` 自动更新与双语 Steam 一键启动、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
 
 > 目标版本：《维多利亚 3》Steam Windows x64 `1.15.3`（映像校验与底层 RVA 细节见 [ENGINE_RE_NOTES.md](ENGINE_RE_NOTES.md)，后续开发蓝图见 [ROADMAP_SPECS.md](ROADMAP_SPECS.md)）。
 >
@@ -12,33 +12,34 @@
 
 ## 1. 模块组成与启动加载链
 
-标准发布包在 `<Victoria 3>\binaries\` 下增加 **9 个文件**，保留游戏原文件。从 Steam 库直接启动时，游戏未继承激活标记且没有有效启动凭证，代理才会默认停留在转发层。
+标准发布包在 `<Victoria 3>\binaries\` 下增加 **10 个文件**，保留游戏原文件。从 Steam 库直接启动时，游戏未继承激活标记且没有有效启动凭证，代理才会默认停留在转发层。
 
 ```text
 <Victoria 3>\binaries\
 ├── version.dll                       # 系统版本 API 转发与激活条件检查
 └── V3Performance\
     ├── Play.exe                      # 防呆启动器、--steam-wrap 包装与退出后静默自动更新
-    ├── V3Performance.dll             # 主控引擎（版本校验、VEH/UEF、1s 监控与日志落盘）
-    ├── V3TaskQueue.dll               # MinHook、原有 27 位、Stage B/联机优化与 M1 诊断
+    ├── V3Performance.dll             # 主控引擎（版本校验、VEH/UEF、统一 Mod 框架拉起与 1s 监控）
+    ├── V3TaskQueue.dll               # MinHook、原有 27 位、Project Alice 风格 SoA/SIMD 与 M1 诊断
     ├── V3Scheduler.dll               # Windows CPU-Set 软亲和提示（不改硬亲和）
     ├── V3Memory.dll                  # mimalloc 双层默认值修复、只读回读与实验对象池
+    ├── V3ModFramework.dll            # 内置统一原生 Mod 框架宿主（默认读取手动安装的插件，按配置扫描 Mod 的 native/ 目录）
     ├── 设置Steam一键启动.cmd         # 中文 Steam 启动项一键配置/卸载入口（-Lang zh）
     ├── Setup_Steam_Launch.cmd        # 英文 Steam 启动项一键配置/卸载入口（-Lang en）
     └── setup_steam_launch.ps1        # 双语 KeyValues VDF 精确修改脚本（-Lang auto|zh|en）
 ```
 
-> **自动更新与联网隔离边界**：**游戏内全部 DLL 绝不联网**；仅 `Play.exe`（`native/updater.{hpp,cpp}`）在游戏进程成功拉起后于后台线程静默检查 `https://api.github.com/repos/NoFires/victoria3-performance-improvement/releases/latest`（动态加载 `winhttp.dll`/`bcrypt.dll`/`ws2_32.dll`，总探测预算 `<= 4 s`，离线零阻塞）。代理按「环境变量 → IE/系统代理 → 直连 → 本机 `127.0.0.1:{7890,7897,10808,10809}` `200 ms` TCP 探测」回退。强制 `WINHTTP_OPTION_REDIRECT_POLICY_NEVER`、严限官方 GitHub 域名/仓库路径、`1.15.3` 版本匹配、语义化版本严格大于 `kPatchVersion` 与 `BCrypt` SHA-256 核对 `SHA256SUMS.txt`；内建纯标量 RFC 1951 Inflate（防 zip-slip/32-bit 溢出/ZIP64 伪造），待游戏退出与句柄释放后仅白名单原子替换上述 **9 文件**（`Play.exe -> Play.exe.old` 下次启动清理，失败全量回滚，绝不触碰 `version_orig.dll`/`chain_dll.txt`/`update_config.txt`）。可通过 `--no-update`（须在 `--` 前）、`V3PERF_NO_UPDATE=1` 或 `V3Performance\update_config.txt` 写入 `auto_update=off` 关闭；`V3PERF_TEST_TRACE` 基准环境自动跳过。
+> **自动更新与联网隔离边界**：**游戏内全部 DLL 绝不联网**；仅 `Play.exe`（`src/launcher/updater.{hpp,cpp}`）在游戏进程成功拉起后于后台线程静默检查 `https://api.github.com/repos/NoFires/victoria3-performance-improvement/releases/latest`（动态加载 `winhttp.dll`/`bcrypt.dll`/`ws2_32.dll`，总探测预算 `<= 4 s`，离线零阻塞）。代理按「环境变量 → IE/系统代理 → 直连 → 本机 `127.0.0.1:{7890,7897,10808,10809}` `200 ms` TCP 探测」回退。强制 `WINHTTP_OPTION_REDIRECT_POLICY_NEVER`、严限官方 GitHub 域名/仓库路径、`1.15.3` 版本匹配、语义化版本严格大于 `kPatchVersion` 与 `BCrypt` SHA-256 核对 `SHA256SUMS.txt`；内建纯标量 RFC 1951 Inflate（防 zip-slip/32-bit 溢出/ZIP64 伪造），待游戏退出与句柄释放后仅白名单原子替换上述 **10 文件**（向后兼容旧 9 文件包；`Play.exe -> Play.exe.old` 下次启动清理，失败全量回滚，绝不触碰 `version_orig.dll`/`chain_dll.txt`/`update_config.txt`）。可通过 `--no-update`（须在 `--` 前）、`V3PERF_NO_UPDATE=1` 或 `V3Performance\update_config.txt` 写入 `auto_update=off` 关闭；`V3PERF_TEST_TRACE` 基准环境自动跳过。
 >
-> **`--steam-wrap -- <target> [args...]`**：`tools/setup_steam_launch.ps1` 将 Steam `529340` 的 `LaunchOptions` 包装为 `"<Play.exe>" --steam-wrap -- %command%`（已有 `%command%` 包装则前置；修改前备份一次 `localconfig.vdf.v3perf.bak`）。`Play.exe` 先清理 `Play.exe.old`、读 `V3PERF_NO_UPDATE`（先于 `clear_experiment_env()`），校验游戏/DLL、设 `V3PERF_ACTIVE=1` 并写 `.launch_armed`，原样透传 `--` 后全部参数启动目标程序（裸 `PATH` 包装传 `lpApplicationName=nullptr`），退出时应用待装更新（启动器关闭未开游戏约 `10 s` 宽限退出）。
+> **`--steam-wrap -- <target> [args...]`**：`src/launcher/steam/setup_steam_launch.ps1` 将 Steam `529340` 的 `LaunchOptions` 包装为 `"<Play.exe>" --steam-wrap -- %command%`（已有 `%command%` 包装则前置；修改前备份一次 `localconfig.vdf.v3perf.bak`）。`Play.exe` 先清理 `Play.exe.old`、读 `V3PERF_NO_UPDATE`（先于 `clear_experiment_env()`），校验游戏/DLL、设 `V3PERF_ACTIVE=1` 并写 `.launch_armed`，原样透传 `--` 后全部参数启动目标程序（裸 `PATH` 包装传 `lpApplicationName=nullptr`），退出时应用待装更新（启动器关闭未开游戏约 `10 s` 宽限退出）。
 
-许可原文由 `native/licenses.rc` 直接读取仓库中的 `LICENSE` 和 `third_party/minhook/LICENSE.txt`，作为资源嵌入 `Play.exe`。在仓库根目录构建，确保 `windres.exe` 能定位两份原文。运行 `Play.exe --licenses` 可在游戏校验前查看。打包时检查两份原文是否完整，旧版七文件基准仍可在 `scripts/compare.py` 中读取。
+许可原文由 `src/launcher/licenses.rc` 直接读取仓库中的 `LICENSE` 和 `third_party/minhook/LICENSE.txt`，作为资源嵌入 `Play.exe`。在仓库根目录构建，确保 `windres.exe` 能定位两份原文。运行 `Play.exe --licenses` 可在游戏校验前查看。打包时检查两份原文是否完整，旧版七文件基准仍可在 `scripts/compare.py` 中读取。
 
-**可选插件入口**。源码构建的 `dist-plugin/` 也有 6 个文件。它用 `plugins\V3PerformanceLoader.dll` 替代本项目的 `version.dll`，共用 `V3Performance\` 中的 5 个文件。仅当已有可信的第三方 `version.dll` 和兼容宿主，能在游戏启动早期加载插件并保留至进程退出时，才按[贡献指南](CONTRIBUTING.md)部署插件。不要同时安装两个入口。插件不转发系统 API，沿用相同的激活条件。在本次 `session_active` 记录中核对 `bootstrap=plugin_entry`。
+**可选插件入口**。源码构建的 `dist-plugin/` 也有 10 个文件。它用 `plugins\V3PerformanceLoader.dll` 替代本项目的 `version.dll`，共用 `V3Performance\` 中的 9 个文件。仅当已有可信的第三方 `version.dll` 和兼容宿主，能在游戏启动早期加载插件并保留至进程退出时，才按[贡献指南](CONTRIBUTING.md)部署插件。不要同时安装两个入口。插件不转发系统 API，沿用相同的激活条件。在本次 `session_active` 记录中核对 `bootstrap=plugin_entry`。
 
 **内置链式转发（标准 `version.dll`）**。标准包与单 ZIP 内置反向委托，无需第二个发布包或 DPAPI 安装器。普通插件版需要第三方主动发起加载，两种方向需独立验证，且一次只装一种入口。
 
-- [入口](../native/bootstrap/version.cpp)与[分发表](../native/bootstrap/version_chain.hpp)通过 `INIT_ONCE` 在工作线程中调用 `GetSystemDirectoryW` + `\version.dll` 预解析系统原生全部 17 个导出至 `system_procs[17]`（先于加载第三方 DLL 执行，免硬编码 `.idata`、兼容 Wine/Proton 并避免在 Loader Lock 内触发 `LoadLibraryW`）。线程内重入和未提供的接口直接回退系统实现，第三方主动返回的失败和 `GetLastError()` 原样保留。
+- [入口](../src/bootstrap/version.cpp)与[分发表](../src/bootstrap/version_chain.hpp)通过 `INIT_ONCE` 在工作线程中调用 `GetSystemDirectoryW` + `\version.dll` 预解析系统原生全部 17 个导出至 `system_procs[17]`（先于加载第三方 DLL 执行，免硬编码 `.idata`、兼容 Wine/Proton 并避免在 Loader Lock 内触发 `LoadLibraryW`）。线程内重入和未提供的接口直接回退系统实现，第三方主动返回的失败和 `GetLastError()` 原样保留。
 - 目标文件名解析：优先读取 `V3Performance\chain_dll.txt`（普通文件、`<= 4096 B`、UTF-8、可选 BOM、跳过空行与 `#` 注释，校验首条单层安全 `.dll` 文件名，禁止路径分隔符、`..`、控制字符、本项目 DLL 及 `steam_api64.dll`）；缺省或全为空/注释时默认 `version_orig.dll`。配置非法记 `chain_config_invalid`，显式指定的目标缺失记 `partner_missing`，默认 `version_orig.dll` 不存在时静默返回且零日志；均不阻断 `StartPerformance`。
 - `DllMain` 仅在宿主 basename 为 `victoria3.exe`（忽略大小写）时检查激活标记/凭证与链式候选（`version_orig.dll` 或 `chain_dll.txt`）。两者皆无时直接 `return TRUE`（零工作线程、零日志）。存在链式候选时，即使原版直启、`V3PERF_ACTIVE=0` 或游戏更新导致哈希变化，代理仍会加载并转发第三方 DLL；`V3Performance.dll` 内部仍严格校验 `1.15.3` 大小与 SHA-256。
 - 第三方 `DllMain` 仍由 Windows 在加载时执行，须遵守[加载器限制](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain)。同一 PID 中确认 `stage=version_chain`（`reason=chain_ready` 或零导出组件的 `reason=chain_loaded_no_overrides`）及 `stage=runtime`/`reason=session_active` 即可验证两层均已启动。
@@ -85,12 +86,13 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 
 | 模块 | 核心源文件 | 职责与硬性约束 |
 |---|---|---|
-| `Play.exe` | `native/play.cpp`, `native/play_launch.hpp` | 无 `V3Memory.dll` 或独立 MinGW 运行时静态依赖。校验游戏版本，检查 `version.dll`、4 个核心 DLL 和存在时的 `plugins\V3PerformanceLoader.dll` 的非空大小（`<= 64 MiB`）及 x64 PE 头，用 `CryptHashCertificate2` 计算 SHA-256，并以 `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)` 检查加载策略。遇到 Win32 `4551` / `0xC0E90002` 或 `577` 时给出双语提示。 |
-| `version.dll` | `native/bootstrap/version.cpp` | 转发 17 个系统导出到 `%SystemRoot%\System32\version.dll`（内置链式转发）。`DllMain` 只用栈缓冲检查激活标记、凭证及链式候选，无激活且无链式候选时直接返回。激活且非 `V3_PLUGIN_ENTRY` 时，在 `DllMain` 仅以原子指针替换 `GetCommandLineW` IAT（`0x456f7b8`），主线程于 Loader Lock 外先检查 `V3PERF_TEST_TRACE`、`V3PERF_AUTO_TASKTHREADS=0` 与原命令行是否已含 `-taskthreads`，未指定时再按混合核拓扑零竞态追加 `-taskthreads=<rec>`（只读校验凭证，不抢先删除；同构 CPU 不介入）。`StartPerformance` 在加载器锁之外消费 `.launch_armed` 并加载 `V3Performance.dll`。 |
-| `V3Performance.dll` | `native/engine.cpp`, `native/build_id*.hpp`, `native/runtime_diag.hpp`, `native/diag_log.hpp` | 核验宿主 `victoria3.exe` 大小与 SHA-256；注册 VEH/UEF 崩溃捕获；调用 `V3StartTasks`；每秒轮询 CPU 拓扑与内存快照；玩家会话中（`!record && mode != memory_only`）每秒检查 `V3HasPendingDiagAlert()`（命中即落盘 `diag_alert`），每 60 秒比对活动计数指纹，变化时追加 `periodic_snapshot`；退出时在 `DLL_PROCESS_DETACH` 写入 `session_exit`。 |
-| `V3TaskQueue.dll` | `native/scheduling/tasks.cpp` 及各子系统 `.cpp` | 校验 `v3::feature::valid(mode)` 和每个入口的 24 字节签名。核心模块准备失败或 M3A 缺少必需观察槽时，整批执行 `MH_Uninitialize()`。其余 M1 诊断挂钩可逐项跳过。`v0.4.4` 起统一放开 15 项确定性与本地渲染优化至 `role <= 2`（仅 `migration_direct_lookup` 限单机），并在 `market_delta_fast` / `pop_qual_fast` 下挂载 `goods_price_fast`（`0x148b030`/`148b170`/`148a380`/`148a570`）与 `employment_commit_fast`（`0xa39bd0`/`e79b80`/`e709e0`/`95b640` 便携 SSE2），以及在 `smart_pace` 下挂载帧限器 `0x0682060` 高频自旋让核。`v0.5.0` 新增 `oos_checksum_fast`（`0x3e4b180`/`0x3de69f0`）、Wave 3 `invest_priority_fast`（`0x166b2d0`，随 `queue_eval_fast` 挂载、`wall_profile` 下跳过）、`state_trades_fast` P1（`0xda4650` 原地零拷贝栈快照）、安全的联机空闲 GUI/渲染墙钟节流（`pace`/`gui_update_fast`），以及 `infra_sync_fix`（联机将 `0xdde080` 强制切回确定性串行位 `2`）。导出 `V3StartTasks`、`V3TaskStats(19)`、`V3ExtraStats(43)`、`V3FormatDiagSummary`、`V3HasPendingDiagAlert`。 |
-| `V3Scheduler.dll` | `native/scheduling/worker.cpp`, `topology.hpp` | 动态关闭 Win11 EcoQoS（`PowerThrottling`），读取 `GetProcessDefaultCpuSets` / `GetSystemCpuSetInformation`（不再排除闲置停放核 `Parked`，仅排除他进程独占核），按最近 CPU 周期增量对活跃工作线程设置 `SetThreadIdealProcessorEx` 软提示；**永不修改硬亲和掩码或线程显式 CPU Set**。 |
-| `V3Memory.dll` | `native/memory/options.cpp`, `task_objects.cpp` | 提供 `V3PrepareMemory`、`V3MemorySnapshot`（通过 `VirtualQuery` + `ReadProcessMemory` 只读验证内置 mimalloc 选项表 `base+0x5436bb0`）、`V3CommitSnapshot`（只读 `base+0x5beb4c0`）以及未默认启用的实验任务对象池（`feature::pool`）。 |
+| `Play.exe` | `src/launcher/play.cpp`, `src/shared/play_launch.hpp` | 无 `V3Memory.dll` 或独立 MinGW 运行时静态依赖。校验游戏版本，检查 `version.dll`、4 个核心 DLL 和存在时的 `plugins\V3PerformanceLoader.dll` 的非空大小（`<= 64 MiB`）及 x64 PE 头，用 `CryptHashCertificate2` 计算 SHA-256，并以 `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)` 检查加载策略。遇到 Win32 `4551` / `0xC0E90002` 或 `577` 时给出双语提示。 |
+| `version.dll` | `src/bootstrap/version.cpp` | 转发 17 个系统导出到 `%SystemRoot%\System32\version.dll`（内置链式转发）。`DllMain` 只用栈缓冲检查激活标记、凭证及链式候选，无激活且无链式候选时直接返回。激活且非 `V3_PLUGIN_ENTRY` 时，在 `DllMain` 仅以原子指针替换 `GetCommandLineW` IAT（`0x456f7b8`），主线程于 Loader Lock 外先检查 `V3PERF_TEST_TRACE`、`V3PERF_AUTO_TASKTHREADS=0` 与原命令行是否已含 `-taskthreads`，未指定时再按混合核拓扑零竞态追加 `-taskthreads=<rec>`（只读校验凭证，不抢先删除；同构 CPU 不介入）。`StartPerformance` 在加载器锁之外消费 `.launch_armed` 并加载 `V3Performance.dll`。 |
+| `V3Performance.dll` | `src/performance/engine.cpp`, `src/shared/build_id*.hpp`, `src/performance/diag/runtime_diag.hpp`, `src/shared/diag_log.hpp` | 核验宿主 `victoria3.exe` 大小与 SHA-256；注册 VEH/UEF 崩溃捕获；调用 `V3StartTasks` 并在任务信号就绪后自动按需加载同级 `V3ModFramework.dll`（`LOAD_LIBRARY_SEARCH_SYSTEM32`，默认开启，`V3PERF_MOD_FRAMEWORK=0` 或 `record` 基准模式跳过，防与旧链式 `v3mod_framework.dll` 重复加载）；每秒轮询 CPU 拓扑与内存快照；玩家会话中（`!record && mode != memory_only`）每秒检查 `V3HasPendingDiagAlert()`（命中即落盘 `diag_alert`），每 60 秒比对活动计数指纹，变化时追加 `periodic_snapshot`；退出时在 `DLL_PROCESS_DETACH` 写入 `session_exit`。 |
+| `V3ModFramework.dll` | `src/framework/src/host_core.c`, `src/framework/include/v3mf.h` | 零 `version.dll` 导出的内置统一原生 Mod 框架宿主（Clang/MSVC `-fms-extensions` SEH 编译）。使用原子 `PeekMessageW` IAT 交换回主线程唤醒；先扫描旧目录 `binaries\V3ModFramework\plugins\`，再扫描 `binaries\V3Performance\plugins\`。同一 ID 以新目录中的插件为准。在 `binaries\V3ModFramework\framework.ini` 的 `[discovery]` 显式设置 `scan_enabled_mods=1` 后，内置版才按 `<userdir>\content_load.json` 加载已启用 Paradox Mod 下的 `<mod>\native\*.dll`（支持 Kahn DAG 依赖排序、`V3NL_PluginInit` 兼容、W^X 永久 Trampoline 池与帧级 `__try/__except` SEH 故障隔离回滚）。 |
+| `V3TaskQueue.dll` | `src/performance/scheduling/tasks.cpp` 及各子系统 `.cpp` | 校验 `v3::feature::valid(mode)` 和每个入口的 24 字节签名。核心模块准备失败或 M3A 缺少必需观察槽时，整批执行 `MH_Uninitialize()`。其余 M1 诊断挂钩可逐项跳过。`v0.4.4` 起统一放开 15 项确定性与本地渲染优化至 `role <= 2`（仅 `migration_direct_lookup` 限单机），并在 `market_delta_fast` / `pop_qual_fast` 下挂载 `goods_price_fast`（`0x148b030`/`148b170`/`148a380`/`148a570`）与 `employment_commit_fast`（`0xa39bd0`/`e79b80`/`e709e0`/`95b640` 便携 SSE2），以及在 `smart_pace` 下挂载帧限器 `0x0682060` 高频自旋让核。`v0.5.0` 新增 `oos_checksum_fast`（`0x3e4b180`/`0x3de69f0`）、Wave 3 `invest_priority_fast`（`0x166b2d0`，随 `queue_eval_fast` 挂载、`wall_profile` 下跳过）、`state_trades_fast` P1（`0xda4650` 原地零拷贝栈快照）、安全的联机空闲 GUI/渲染墙钟节流（`pace`/`gui_update_fast`），以及 `infra_sync_fix`（联机将 `0xdde080` 强制切回确定性串行位 `2`）。导出 `V3StartTasks`、`V3TaskStats(19)`、`V3ExtraStats(43)`、`V3FormatDiagSummary`、`V3HasPendingDiagAlert`。 |
+| `V3Scheduler.dll` | `src/performance/scheduling/worker.cpp`, `topology.hpp` | 动态关闭 Win11 EcoQoS（`PowerThrottling`），读取 `GetProcessDefaultCpuSets` / `GetSystemCpuSetInformation`（不再排除闲置停放核 `Parked`，仅排除他进程独占核），按最近 CPU 周期增量对活跃工作线程设置 `SetThreadIdealProcessorEx` 软提示；**永不修改硬亲和掩码或线程显式 CPU Set**。 |
+| `V3Memory.dll` | `src/performance/memory/options.cpp`, `task_objects.cpp` | 提供 `V3PrepareMemory`、`V3MemorySnapshot`（通过 `VirtualQuery` + `ReadProcessMemory` 只读验证内置 mimalloc 选项表 `base+0x5436bb0`）、`V3CommitSnapshot`（只读 `base+0x5beb4c0`）以及未默认启用的实验任务对象池（`feature::pool`）。 |
 
 ---
 
@@ -98,14 +100,14 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 
 线程发现优先用 `NtGetNextThread` 枚举当前进程，接口不可用或返回异常时回到系统线程快照。新增线程仍检查实际所属进程，持有原句柄以便恢复。发现间隔、周期采样和线程排名保持不变。
 
-[调度器](../native/scheduling/worker.cpp)和[人口评估线程池](../native/population/cnpm_fast.cpp)共用 [Windows CPU Sets 拓扑](../native/scheduling/topology.hpp)，各自决定如何使用。两者都限定在目标线程所在的处理器组内，排除被其他进程独占的逻辑处理器（保留 Win11 闲置停放核 `Parked`，游戏负载升高时 OS 会自动唤醒），将同一物理核心的 SMT 线程合并计数。
+[调度器](../src/performance/scheduling/worker.cpp)和[人口评估线程池](../src/performance/population/cnpm_fast.cpp)共用 [Windows CPU Sets 拓扑](../src/performance/scheduling/topology.hpp)，各自决定如何使用。两者都限定在目标线程所在的处理器组内，排除被其他进程独占的逻辑处理器（保留 Win11 闲置停放核 `Parked`，游戏负载升高时 OS 会自动唤醒），将同一物理核心的 SMT 线程合并计数。
 
 - **理想处理器提示**影响已有线程的调度偏好。普通启动默认启用，跳过显式选择 CPU Sets 的线程。Wave 1 按进程默认 CPU Sets 筛选，单处理器组再取进程亲和掩码交集。按 `EfficiencyClass` 降序优先分配性能核，线程按优先级分层（普通及以上优先），同层按负载降序分配。联机诊断脚本的 `--scheduler` 只开启这项提示。停止调度时按原线程句柄恢复初始提示。
 - **线程池预算**限制单机组合模式 3 每批可参与的人数，含调用者。按调用线程的组亲和掩码、进程默认集合和线程显式集合取交集，每个调用线程至多每秒刷新一次。查询失败、交集为空或只剩一核时串行。预算收窄只减少当批参与人数，已创建的助手保留。关闭理想处理器提示后仍可计算预算。
 
-[限核测试](../native/scheduling/integration.cpp)只调整测试进程的亲和掩码。先用一名工作线程选出未停驻的处理器，再让两名工作线程从同一提示起步。在 16 个逻辑处理器、8 个物理核心的离线样本中，收窄到一个逻辑处理器再恢复，提示数为 2 → 1 → 2，预算为 8 → 1 → 8，停止后初始提示恢复。若 3 秒内仍无法分配两个核心，应检查停驻状态和线程掩码。跨处理器组与混合核心只做了合成拓扑测试。提示数和预算都不能代替实际参与人数或游戏吞吐。
+[限核测试](../src/performance/scheduling/integration.cpp)只调整测试进程的亲和掩码。先用一名工作线程选出未停驻的处理器，再让两名工作线程从同一提示起步。在 16 个逻辑处理器、8 个物理核心的离线样本中，收窄到一个逻辑处理器再恢复，提示数为 2 → 1 → 2，预算为 8 → 1 → 8，停止后初始提示恢复。若 3 秒内仍无法分配两个核心，应检查停驻状态和线程掩码。跨处理器组与混合核心只做了合成拓扑测试。提示数和预算都不能代替实际参与人数或游戏吞吐。
 
-## 2. 特性位完整清单（`native/scheduling/features.hpp`）
+## 2. 特性位完整清单（`src/performance/scheduling/features.hpp`）
 
 `v3::feature::player = 3816307413915568132ULL` 仍选择原有 **27 项生产特性**。`v0.5.0` 正式包在 `mode == feature::player` 时自动安装下列五项优化，不占新位（并统一开放 18 个确定性/本地渲染位至 `role <= 2`；`smart_pace` 与 `gui_update_skip` 在联机改走纯墙钟空闲节流）。普通 `Play.exe` 启动和使用相同掩码的 Release 基准都适用。历史五档成绩只覆盖当时的组合。
 
@@ -146,7 +148,7 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 - **着色器反射精简（`shader_reflect_mini`）**。单机与联机默认开启（`V3PERF_SHADER_REFLECT_MINI=0`），挂钩 `0x3c9c5f0`（全 `.text` 唯一 `D3DReflect` 调用点位于 `0x3c9ca99`），保留 `[shader+0x30]` VS DXBC 不动，仅将 `[shader+0x28]` 替换为单块 `std::malloc` 分配的轻量原子引用计数 COM `MiniReflection`（实现描述、输入参数、按名二分且保持原序的绑定查表，上限 `256` 输入 / `1024` 绑定），随即 `real->Release()` 释放全部死 cbuffer / 变量。非预期槽位记 `unexpected` 计数并返回 `E_NOTIMPL`/`nullptr`/`E_NOINTERFACE`。
 - **字体只读文件映射（`font_map_ro`）**。低内存模式且未传 `-debug_mode` 时启用（`V3PERF_FONT_MAP_RO=0|1`），挂钩 `0x3ab0cd8`（裸 stub 完整保护 `eflags` 与 `edi=0xffffffff` 等全部 14 个 GPR），直接从 `[orig_rsp+0x40]` 读取已解析的 UTF-8 OS 路径（不调用 `0x3e43270`、不碰 `VFS_mtx`），经 `CreateFileW(..., FILE_SHARE_READ)` 内核级拒写与 `PAGE_READONLY` / `FILE_MAP_READ` 映射字体并交自定义 `unmap` 分配器（`256` 槽纯叶锁 `SRWLOCK` 表，锁外 `UnmapViewOfFile` + `CloseHandle`，未知指针透传原生 `0x5439dc0`）。共享冲突、归档、大小不符或表满均干净回退原生堆拷贝。
 - **读档期空指针守卫（`load_crash_guard`）与建筑估价去冗余原子锁（`building_eval_fast`）**。均在单机与联机默认开启：`load_crash_guard`（`V3PERF_LOAD_CRASH_GUARD=0`）拦截 `0x1925d40`，仅在 `app`/`logic`/`[logic+0x120]` 任一为空且 `[0x5ca72f8]` 非空时返回引擎自有无效哨兵；`building_eval_fast`（`V3PERF_BUILDING_EVAL_FAST=0`）拦截 `0x1868f70`，将同指针冗余 `shared_ptr` 原子增减由 `4` 减半为 `2`（Release 实测仅 2 条 `lock` 指令），完整保留归零释放 `0x798ad0` 与定点算术。
-- **逐州邻接表预留**。低内存单机路径在地图构造器进入下一州时，只将临时候选边数组的长度归零。保留内存复用和原生排序去重，预留量按当前州计算。后续实际写边、扩容、释放和寻路继续走原路径。实现见 `native/map/state_adjacency.hpp`。
+- **逐州邻接表预留**。低内存单机路径在地图构造器进入下一州时，只将临时候选边数组的长度归零。保留内存复用和原生排序去重，预留量按当前州计算。后续实际写边、扩容、释放和寻路继续走原路径。实现见 `src/performance/map/state_adjacency.hpp`。
 - **地图边界临时表**。低内存单机模式保留每个工作槽的两个原生空表，输入表沿用原生按需分配。输出表清空后，只在容量不足时按过滤后的实际行数预留。几何生成、合并与析构顺序不变。
 - **城市地图的整段回收**。仅在低内存单机 DX11 路径、页与段延迟为 10、0 ms 且有内存余量时，允许反复释放的城市表使用一个原生 mimalloc 空闲槽。该槽最多暂留 7 MiB，80 ms 后可由原生扫描回收。不会改写选项表或接管内存。条件和专项验证见[引擎笔记](ENGINE_RE_NOTES.md)。
 - **修正项对象池**。低内存模式下，在已校验的渲染后端创建入口尝试一次空池调整（与 `V3PERF_FORCE_TEX_STREAM=0` 解耦，仅在 `0x5c9d578 == 0` 单机门控内生效）。1.15.3 的每批修正项占七个 512 KiB 单元。按 800 字节的原生步长，可将每批 4,096 项增加至 4,587 项。仅修改首次分配前的批量，保留原有分配、访问与销毁路径。
@@ -156,41 +158,41 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 - **压缩存档的数据库分段**。低内存模式下仅对单机格式 3 生效。国家首块恰好占满目标时多留 64 KiB。州和利益集团首块写满后仍要追加结束标记，可预先合并一次翻倍。人口分段在已完成六分之一至四分之一、或三分之一至一半（均不含上界）时，根据已写均值和当前块估算余量，限制最大请求并跳过已按页对齐的容量。只调整目标容量，不等待、读取或提前释放后续任务。预留不足仍由原生代码追加，签名或上下文不符时保留原请求。 七类并行写入任务按分块预留 256 KiB、512 KiB 或 1 MiB。国家、州和利益集团的第一块可各消费一次同会话上次保存的大小提示，最多 32 MiB。只跨次记录容量和会话代次。
 - **寻路缓存**。补给路线保留 4096 个索引桶和 2048 条记录上限，按需分配，每个线程最多缓存 65,536 段。写入失败时保留原生计算结果。同一线程的两条 A* 路径共用一份搜索数组和通行表，嵌套搜索走原版。每 256 个路线段构成一页，按本线程最近两轮用量保留。会话换代后在本线程下次进入时清理，未再次进入的线程可能保留到线程退出。分配失败时整组释放并回退原版，搜索中途失败还要还原访问计数，避免重试时沿用半初始化状态。
 - **ZIP 挂钩归属**。Release 由 `stream_save` 挂钩。`-DV3_PROFILE` 下保留 `stream_hook_zip = (mode & feature::mp_join_fast) == 0`，仅启用 `mp_join_fast` 时才由 `join_deflate` 挂钩并把本地保存调用转发至 `stream_save::dispatch_zip`。普通单机 `-TaskTiming` 仍须挂钩 ZIP。
-- **寻路结果写入**。普通、补给和编队寻路在写入首段或更改查询头之前，按本次图的节点数检查前驱链、节点分区和搜索代次。补给路线还要核对两端的港口连接。断链、成环或邻接表长度异常时还原访问计数，保留原输出并回退原版。正常无港口仍返回不可达。预检只读取已有搜索数组，成功路线多一次线性回溯，要求搜索和写出期间图对象保持有效。离线用例见 `native/ai/*astar_fast_test.cpp`。
-- **海战模型刷新**。每帧核对战争迷雾对象，换代时清除海战模型的同步记录。帧内若对象被替换、可见性行无效或省份超出行范围，则交给原版刷新。原生回调后再次核对对象，避免把旧结果写回缓存。`native/map/diorama_opt_test.cpp` 分别覆盖可见、隐藏、数据无效和跨帧切换。
+- **寻路结果写入**。普通、补给和编队寻路在写入首段或更改查询头之前，按本次图的节点数检查前驱链、节点分区和搜索代次。补给路线还要核对两端的港口连接。断链、成环或邻接表长度异常时还原访问计数，保留原输出并回退原版。正常无港口仍返回不可达。预检只读取已有搜索数组，成功路线多一次线性回溯，要求搜索和写出期间图对象保持有效。离线用例见 `src/performance/ai/*astar_fast_test.cpp`。
+- **海战模型刷新**。每帧核对战争迷雾对象，换代时清除海战模型的同步记录。帧内若对象被替换、可见性行无效或省份超出行范围，则交给原版刷新。原生回调后再次核对对象，避免把旧结果写回缓存。`src/performance/map/diorama_opt_test.cpp` 分别覆盖可见、隐藏、数据无效和跨帧切换。
 - **TLS 与 `.rdata`**。A*、补给寻路、州贸易与队列评估的大缓存改为每线程首次使用时分配，避免把大块 TLS 初始化模板嵌入 `V3TaskQueue.dll`。队列评估的热钩子只访问可平凡析构的线程局部状态，析构注册留在独立的分配函数中。补给寻路的跨查询通行缓存分配失败时，`tls_epoch_pass_cache()` 返回空指针，跳过换代清表，改用本次搜索的缓存。若后者也分配失败，直接调用原生通行性查询。
 
 ### 2.1 原有 27 个生产特性位
 
 | 子系统 | Bit | 常量名 | 对应实现 | 门控（`0x5c9d578`） | 核心机制 |
 |---|---:|---|---|:-:|---|
-| **调度与等待** | 2 | `wait` | `native/scheduling/tasks.cpp`, `native/wait/` | 否 | 校准后短自旋等待（`0x237d440`），降低任务唤醒抖动。 |
-| **调度与等待** | 33 | `release_short_label` | `native/scheduling/pace.cpp` | 否 | 省略高频自愿让锁点的 19 字节固定标签构造（`0x147bb50`）。 |
-| **调度与等待** | 38 | `yield_fast_skip` | `native/scheduling/pace.cpp` | 否 | 快速跳过 `enabled=0, limited=1` 空让锁构造及无渲染请求时的 `0x147be00`。 |
-| **节流与 UI** | 32 | `smart_pace` | `native/scheduling/pace.cpp` | `<= 2`（分级） | 单机五速无输入时将渲染节流至 50 ms（20 Hz），配合会话唤醒事件与开局 96h 宽限期，输入/暂停 `<1 ms` 恢复。`v0.5.0` 起联机（`mp_role == 1 \|\| 2`）改用纯墙钟空闲节流（默认 `50 ms`，`V3PERF_MP_PACE_MS=0` 或 `[25, 100]`，绝不改写 `on_poll`/`on_sleep`），配合 `MsgWaitForMultipleObjects(..., QS_ALLINPUT)` 与 `150 ms` 前台输入唤醒（`<1 ms` 恢复）。 |
-| **节流与 UI** | 52 | `adaptive_pace` | `native/scheduling/pace.cpp` | **仅单机 (`==0`)** | 依赖 bit 32；在重 tick 在途时自适应将帧间隔平滑延展至 150 ms（`V3PERF_PACE_MAX_MS`）。 |
-| **节流与 UI** | 53 | `gui_update_skip` | `native/gui/gui_update_fast.cpp` | `<= 2`（分级） | 依赖 bit 32；单机五速无操作、无焦点变化、无脏标记时每 4 tick（1 游戏日）执行一次 `0x38d6550` 控件树遍历并维护 `0x4bc` 邮戳。`v0.5.0` 起联机对 `0x38cfe00` 采用纯墙钟空闲跳过（不套用 4 tick 规则，遇 `tt_cnt`/`cmd_epoch`/`dirty_150`/`focus_same` 变化立即唤醒）。 |
-| **节流与 UI** | 42 | `military_gui_cache` | `native/gui/military_cache.cpp` | `<= 2` | 为 4 处无原生缓存的军事面板绑定函数（`0x1a86640/720/810/aa0`）建立 2048 槽 TLS 缓存，在命令与选择变更时即时失效。 |
-| **内存与存档** | 21 | `compact_save` | `native/memory/save_capacity.cpp` | **仅单机 (`==0`)** | 优化本地保存时的缓冲预留与扩容行为，减少大档保存时的重复搬移。 |
-| **人口与迁移** | 11 | `copy_slots` | `native/population/migration.cpp` | `<= 2` | 复用迁移查找表缓冲，避免重复分配。 |
-| **人口与迁移** | 45 | `migration_direct_lookup` | `native/population/migration.cpp` | **仅单机 (`==0`)** | 依赖 bit 11；仅在单机只读迁移查询期间直接寻址原表，联机与 `-TaskTiming FULL` 一致走 `copy_slots` + `copy_or_forward`。 |
-| **人口与迁移** | 50 | `migration_commit_fast` | `native/population/migration_commit.cpp` | `<= 2` | 经济迁移提交快路径（`0x15997f0`/`0x14ecae0`/`0x14ef070`）。文化范围表兼作候选集合，按需分配。单机按文化跳过本批已耗尽或确定不能迁移的连续前缀，部分迁出和阈值中断保留当前行。接纳度表地址或表头变化时，清除国家子表和歧视判断缓存。候选收集或份额计算发生分配异常时，本轮停用缓存。写回前失败，按已登记的迁移量恢复两端预算和入口随机数计数，再交给原版。写回后不重放。 |
-| **人口与迁移** | 44 | `pop_qual_fast` | `native/population/pop_fast.cpp` | `<= 2` | 人口资质计算快路径（`0xE7A330`/`0xE83730`）。单机校验全部行和三张表的范围后原地写回，联机沿用整表暂存。`v0.4.4` 同位挂载 `employment_commit_fast`（`0xa39bd0`/`0xe79b80`/`0xe709e0`/`0x95b640`）。 |
-| **人口与迁移** | 54 | `cnpm_fast` | `native/population/cnpm_fast.cpp` | `<= 2` | 文化/政治运动生成评估（`0xe5edd0`）并行化与确定性归并（含 TLS 槽位 0 校验）。单机连续命中时借用原数组切片至所有助手汇合，离散命中及联机按原序复制。 |
-| **人口与迁移** | 60 | `pop_set_fast` | `native/population/pop_set_fast.cpp` | `<= 2` | 为利益集团与政治运动的人口集合（`0x0fb4c60/e10`、`0x0e65b10/cd0`）维护 `SRWLOCK` 影子索引，实现 `O(1)` 原位尾交换删改。单机仅缓存行号，联机保留完整键值。见[人口分配与回收](ENGINE_RE_NOTES.md#28-相对偏移快照的适用范围)。 |
-| **经济与市场** | 15 | `modifiers` | `native/population/parallel.cpp` | `<= 2` | 修正器并行任务粒度优化。 |
-| **经济与市场** | 28 | `pricing_grain` | `native/population/parallel.cpp` | `<= 2` | 价格更新并行块粒度调优。 |
-| **经济与市场** | 31 | `market_grain` | `native/population/parallel.cpp` | `<= 2` | 市场更新并行块粒度调优。 |
-| **经济与市场** | 34 | `construction_grain` | `native/population/parallel.cpp` | `<= 2` | 建造更新并行块粒度调优。 |
-| **经济与市场** | 49 | `state_trades_fast` | `native/economy/state_trades_fast.cpp` | `<= 2` | `UpdateStateTrades`（`0xde08e0`）作用域内对 `0x941960` 与 `0xdd6260` 建立按代失效的定长 TLS 缓存（跨角色切换毒化）。`v0.5.0` 新增可选 P1（`0xda4650`），改用 32 字节栈快照 + RAII 原地回滚替代拷贝 8 份堆上 `GoodsMap`（`V3PERF_STATE_TRADES_P1=0` 关闭）。 |
-| **经济与市场** | 55 | `market_delta_fast` | `native/economy/market_delta_fast.cpp` | `<= 2` | 市场商品增量评估（`0x10434d0`/`0xc89450`）零堆分配内联快路径，`v0.4.4` 同位挂载 `goods_price_fast`（`0x148b030`/`0x148b170`/`0x148a380`/`0x148a570`）。 |
-| **经济与市场** | 61 | `queue_eval_fast` | `native/economy/queue_eval_fast.cpp` | `<= 2` | `0x0918e00` 作用域内用 7 钩子 TLS `O(1)` 索引替代多国队列计数、单队列扫描（`0x08c60a0`）、跨国投资分桶（`0x09649b0`）与无提示校验（`0x08f72b0`/`0x0dda1c0`/`0x1867ba0`），由 `0x08f78f0` 精确维护翻转增量。`v0.5.0` 同位挂载 Wave 3 `invest_priority_fast`（`0x166b2d0`，当前源码仅在单机执行，`wall_profile` 下跳过）：持久化工作池克隆 `cand` 并行预计算 `64–512` 州国家（非阻塞 `g_wave3_busy` 门控），并在调用线程串行提交内联 `0x166d010` PRNG（开关 `V3PERF_WAVE3=0`、`V3PERF_WAVE3_MIN_STATES`、`V3PERF_WAVE3_SHADOW=1`）。 |
-| **AI 与寻路** | 35 | `diplomacy_fast` | `native/ai/fast_paths.cpp` | `<= 2` | AI 外交评分与常用关系查表快路径。 |
-| **AI 与寻路** | 36 | `fast_isqrt` | `native/ai/fast_paths.cpp` | 否 | 逐位精确的定点整数平方根快路径（纯无状态数学）。 |
-| **AI 与寻路** | 43 | `astar_fast` | `native/ai/astar_fast.cpp` | `<= 2` | 陆海战略 A* 寻路（挂钩 `0xCBEE30`，内调通行性辅助 `0x1528450`）复用线程内开放集与通行性缓存。 |
-| **AI 与寻路** | 58 | `supply_astar_fast` | `native/ai/supply_astar_fast.cpp` | `<= 2` | 补给网络双生 A* 加速及 `UpdateAI`（`0x165c4c0`/`0x16e1e40`）作用域持续通行/路线缓存。 |
-| **地图渲染** | 40 | `map_diorama_opt` | `native/map/diorama_opt.cpp` | `<= 2` | 跳过无海战时的海战侧同步与高空远景下的 `0x28b81a0` 重建，拉近视角 0 帧恢复原生重建。 |
-| **地图渲染** | 41 | `marker_diff_fast` | `native/map/marker_diff.cpp` | `<= 2` | 地图标记差量对比，跳过未变化标记的重复刷新。 |
+| **调度与等待** | 2 | `wait` | `src/performance/scheduling/tasks.cpp`, `src/performance/wait/` | 否 | 校准后短自旋等待（`0x237d440`），降低任务唤醒抖动。 |
+| **调度与等待** | 33 | `release_short_label` | `src/performance/scheduling/pace.cpp` | 否 | 省略高频自愿让锁点的 19 字节固定标签构造（`0x147bb50`）。 |
+| **调度与等待** | 38 | `yield_fast_skip` | `src/performance/scheduling/pace.cpp` | 否 | 快速跳过 `enabled=0, limited=1` 空让锁构造及无渲染请求时的 `0x147be00`。 |
+| **节流与 UI** | 32 | `smart_pace` | `src/performance/scheduling/pace.cpp` | `<= 2`（分级） | 单机五速无输入时将渲染节流至 50 ms（20 Hz），配合会话唤醒事件与开局 96h 宽限期，输入/暂停 `<1 ms` 恢复。`v0.5.0` 起联机（`mp_role == 1 \|\| 2`）改用纯墙钟空闲节流（默认 `50 ms`，`V3PERF_MP_PACE_MS=0` 或 `[25, 100]`，绝不改写 `on_poll`/`on_sleep`），配合 `MsgWaitForMultipleObjects(..., QS_ALLINPUT)` 与 `150 ms` 前台输入唤醒（`<1 ms` 恢复）。 |
+| **节流与 UI** | 52 | `adaptive_pace` | `src/performance/scheduling/pace.cpp` | **仅单机 (`==0`)** | 依赖 bit 32；在重 tick 在途时自适应将帧间隔平滑延展至 150 ms（`V3PERF_PACE_MAX_MS`）。 |
+| **节流与 UI** | 53 | `gui_update_skip` | `src/performance/gui/gui_update_fast.cpp` | `<= 2`（分级） | 依赖 bit 32；单机五速无操作、无焦点变化、无脏标记时每 4 tick（1 游戏日）执行一次 `0x38d6550` 控件树遍历并维护 `0x4bc` 邮戳。`v0.5.0` 起联机对 `0x38cfe00` 采用纯墙钟空闲跳过（不套用 4 tick 规则，遇 `tt_cnt`/`cmd_epoch`/`dirty_150`/`focus_same` 变化立即唤醒）。 |
+| **节流与 UI** | 42 | `military_gui_cache` | `src/performance/gui/military_cache.cpp` | `<= 2` | 为 4 处无原生缓存的军事面板绑定函数（`0x1a86640/720/810/aa0`）建立 2048 槽 TLS 缓存，在命令与选择变更时即时失效。 |
+| **内存与存档** | 21 | `compact_save` | `src/performance/memory/save_capacity.cpp` | **仅单机 (`==0`)** | 优化本地保存时的缓冲预留与扩容行为，减少大档保存时的重复搬移。 |
+| **人口与迁移** | 11 | `copy_slots` | `src/performance/population/migration.cpp` | `<= 2` | 复用迁移查找表缓冲，避免重复分配。 |
+| **人口与迁移** | 45 | `migration_direct_lookup` | `src/performance/population/migration.cpp` | **仅单机 (`==0`)** | 依赖 bit 11；仅在单机只读迁移查询期间直接寻址原表，联机与 `-TaskTiming FULL` 一致走 `copy_slots` + `copy_or_forward`。 |
+| **人口与迁移** | 50 | `migration_commit_fast` | `src/performance/population/migration_commit.cpp` | `<= 2` | 经济迁移提交快路径（`0x15997f0`/`0x14ecae0`/`0x14ef070`）。文化范围表兼作候选集合，按需分配。单机按文化跳过本批已耗尽或确定不能迁移的连续前缀，部分迁出和阈值中断保留当前行。接纳度表地址或表头变化时，清除国家子表和歧视判断缓存。候选收集或份额计算发生分配异常时，本轮停用缓存。写回前失败，按已登记的迁移量恢复两端预算和入口随机数计数，再交给原版。写回后不重放。 |
+| **人口与迁移** | 44 | `pop_qual_fast` | `src/performance/population/pop_fast.cpp` | `<= 2` | 人口资质计算快路径（`0xE7A330`/`0xE83730`）。单机校验全部行和三张表的范围后原地写回，联机沿用整表暂存。`v0.4.4` 同位挂载 `employment_commit_fast`（`0xa39bd0`/`0xe79b80`/`0xe709e0`/`0x95b640`）。 |
+| **人口与迁移** | 54 | `cnpm_fast` | `src/performance/population/cnpm_fast.cpp` | `<= 2` | 文化/政治运动生成评估（`0xe5edd0`）并行化与确定性归并（含 TLS 槽位 0 校验）。单机连续命中时借用原数组切片至所有助手汇合，离散命中及联机按原序复制。 |
+| **人口与迁移** | 60 | `pop_set_fast` | `src/performance/population/pop_set_fast.cpp` | `<= 2` | 为利益集团与政治运动的人口集合（`0x0fb4c60/e10`、`0x0e65b10/cd0`）维护 `SRWLOCK` 影子索引，实现 `O(1)` 原位尾交换删改。单机仅缓存行号，联机保留完整键值。见[人口分配与回收](ENGINE_RE_NOTES.md#28-相对偏移快照的适用范围)。 |
+| **经济与市场** | 15 | `modifiers` | `src/performance/population/parallel.cpp` | `<= 2` | 修正器并行任务粒度优化。 |
+| **经济与市场** | 28 | `pricing_grain` | `src/performance/population/parallel.cpp` | `<= 2` | 价格更新并行块粒度调优。 |
+| **经济与市场** | 31 | `market_grain` | `src/performance/population/parallel.cpp` | `<= 2` | 市场更新并行块粒度调优。 |
+| **经济与市场** | 34 | `construction_grain` | `src/performance/population/parallel.cpp` | `<= 2` | 建造更新并行块粒度调优。 |
+| **经济与市场** | 49 | `state_trades_fast` | `src/performance/economy/state_trades_fast.cpp` | `<= 2` | `UpdateStateTrades`（`0xde08e0`）作用域内对 `0x941960` 与 `0xdd6260` 建立按代失效的定长 TLS 缓存（跨角色切换毒化）。`v0.5.0` 新增可选 P1（`0xda4650`），改用 32 字节栈快照 + RAII 原地回滚替代拷贝 8 份堆上 `GoodsMap`（`V3PERF_STATE_TRADES_P1=0` 关闭）。 |
+| **经济与市场** | 55 | `market_delta_fast` | `src/performance/economy/market_delta_fast.cpp` | `<= 2` | 市场商品增量评估（`0x10434d0`/`0xc89450`）零堆分配内联快路径，`v0.4.4` 同位挂载 `goods_price_fast`（`0x148b030`/`0x148b170`/`0x148a380`/`0x148a570`）。 |
+| **经济与市场** | 61 | `queue_eval_fast` | `src/performance/economy/queue_eval_fast.cpp` | `<= 2` | `0x0918e00` 作用域内用 7 钩子 TLS `O(1)` 索引替代多国队列计数、单队列扫描（`0x08c60a0`）、跨国投资分桶（`0x09649b0`）与无提示校验（`0x08f72b0`/`0x0dda1c0`/`0x1867ba0`），由 `0x08f78f0` 精确维护翻转增量。`v0.5.0` 同位挂载 Wave 3 `invest_priority_fast`（`0x166b2d0`，当前源码仅在单机执行，`wall_profile` 下跳过）：持久化工作池克隆 `cand` 并行预计算 `64–512` 州国家（非阻塞 `g_wave3_busy` 门控），并在调用线程串行提交内联 `0x166d010` PRNG（开关 `V3PERF_WAVE3=0`、`V3PERF_WAVE3_MIN_STATES`、`V3PERF_WAVE3_SHADOW=1`）。 |
+| **AI 与寻路** | 35 | `diplomacy_fast` | `src/performance/ai/fast_paths.cpp` | `<= 2` | AI 外交评分与常用关系查表快路径。 |
+| **AI 与寻路** | 36 | `fast_isqrt` | `src/performance/ai/fast_paths.cpp` | 否 | 逐位精确的定点整数平方根快路径（纯无状态数学）。 |
+| **AI 与寻路** | 43 | `astar_fast` | `src/performance/ai/astar_fast.cpp` | `<= 2` | 陆海战略 A* 寻路（挂钩 `0xCBEE30`，内调通行性辅助 `0x1528450`）复用线程内开放集与通行性缓存。 |
+| **AI 与寻路** | 58 | `supply_astar_fast` | `src/performance/ai/supply_astar_fast.cpp` | `<= 2` | 补给网络双生 A* 加速及 `UpdateAI`（`0x165c4c0`/`0x16e1e40`）作用域持续通行/路线缓存。 |
+| **地图渲染** | 40 | `map_diorama_opt` | `src/performance/map/diorama_opt.cpp` | `<= 2` | 跳过无海战时的海战侧同步与高空远景下的 `0x28b81a0` 重建，拉近视角 0 帧恢复原生重建。 |
+| **地图渲染** | 41 | `marker_diff_fast` | `src/performance/map/marker_diff.cpp` | `<= 2` | 地图标记差量对比，跳过未变化标记的重复刷新。 |
 
 ### 2.2 诊断/实验专用位与 `valid()` 互斥规则
 
@@ -217,11 +219,11 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 
 | 作用域 | 可以并行或复用的工作 | 必须保留的顺序与失效条件 |
 |---|---|---|
-| [CNPM 单批评估](../native/population/cnpm_fast.cpp) | 按筛选后行数、其他运动和可用核心分配助手。调用者和助手可接手未开始的子块。慢分片反馈只调整后续同类批次的分块。 | 少于 32 行、池忙或没有可用助手时串行。单行内原生回调顺序不变。只能提前归并已发布的连续前缀，遇缺口须等待。仅可取消未入场名额，已入场助手全部完成后才能释放引用。换代、参与人数或基础分片数变化后重新积累反馈。 |
-| [原生任务组汇合](../native/scheduling/dependency_join.cpp) | 只在核验过的双组调用点，两组均已发布且第一组仍忙时，调用线程可通过原生领取函数接手第二组。 | 重入、换代或角色变化时停止接手。两组仍按原顺序汇合。通用汇合只有在句柄类型匹配、任务均为空或已到终态时才可省去逐项等待，仍由原生函数释放引用。不能据此重排州贸易、就业或 AI 阶段。 |
-| [市场需求](../native/economy/market_delta_fast.hpp) | 每线程只保存上一批最多 16 行的数值。逐行核对商品编号、基价及原值、州值、变化量，只重算变化的权重。 | 会话代、行数或除数变化时重新计算。复用归一化结果还须两组总权重和本行的上下限、倍率均未变。超过 16 行走本批稀疏计算。中断或失败不发布部分结果。 |
-| [迁移排序](../native/population/migration_commit.hpp) | 同一市场与文化内，候选总数相同且入选项为旧集合子集时，可按旧顺序筛出本次对象。 | 逐位置核对州编号和评分。新增入选项、键值变化或超过 64 项时放弃旧顺序。保留本次筛选、写回和随机数消耗顺序。 |
-| [州贸易](../native/economy/state_trades_fast.cpp)与[补给寻路](../native/ai/supply_astar_fast.hpp) | 州贸易在同轮按州和商品复查缓存。补给搜索内相邻同键查询只复用首个探测槽号。 | 州贸易跨轮重算。补给仍核对轮次、国家对、州和海陆标志，槽冲突时按原规则查找。相同地址不能证明输入未变。 |
+| [CNPM 单批评估](../src/performance/population/cnpm_fast.cpp) | 按筛选后行数、其他运动和可用核心分配助手。调用者和助手可接手未开始的子块。慢分片反馈只调整后续同类批次的分块。 | 少于 32 行、池忙或没有可用助手时串行。单行内原生回调顺序不变。只能提前归并已发布的连续前缀，遇缺口须等待。仅可取消未入场名额，已入场助手全部完成后才能释放引用。换代、参与人数或基础分片数变化后重新积累反馈。 |
+| [原生任务组汇合](../src/performance/scheduling/dependency_join.cpp) | 只在核验过的双组调用点，两组均已发布且第一组仍忙时，调用线程可通过原生领取函数接手第二组。 | 重入、换代或角色变化时停止接手。两组仍按原顺序汇合。通用汇合只有在句柄类型匹配、任务均为空或已到终态时才可省去逐项等待，仍由原生函数释放引用。不能据此重排州贸易、就业或 AI 阶段。 |
+| [市场需求](../src/performance/economy/market_delta_fast.hpp) | 每线程只保存上一批最多 16 行的数值。逐行核对商品编号、基价及原值、州值、变化量，只重算变化的权重。 | 会话代、行数或除数变化时重新计算。复用归一化结果还须两组总权重和本行的上下限、倍率均未变。超过 16 行走本批稀疏计算。中断或失败不发布部分结果。 |
+| [迁移排序](../src/performance/population/migration_commit.hpp) | 同一市场与文化内，候选总数相同且入选项为旧集合子集时，可按旧顺序筛出本次对象。 | 逐位置核对州编号和评分。新增入选项、键值变化或超过 64 项时放弃旧顺序。保留本次筛选、写回和随机数消耗顺序。 |
+| [州贸易](../src/performance/economy/state_trades_fast.cpp)与[补给寻路](../src/performance/ai/supply_astar_fast.hpp) | 州贸易在同轮按州和商品复查缓存。补给搜索内相邻同键查询只复用首个探测槽号。 | 州贸易跨轮重算。补给仍核对轮次、国家对、州和海陆标志，槽冲突时按原规则查找。相同地址不能证明输入未变。 |
 
 14 项组合离线测试覆盖了线程协作、依赖汇合与增量结果核对。确认实机收益仍需按[单项优化实验](BENCHMARKING.md#单项优化实验)核对命中、完整窗口耗时、模拟状态与错误差异。提前归并会把一部分工作移到等待计时之前，仅凭等待缩短无法判断整段耗时。
 
@@ -255,8 +257,8 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 
 ### 3.1 落盘通道与防膨胀机制
 
-- **日志文件与轮转**（`native/diag_log.hpp`）：默认写入 `<Victoria 3>\binaries\V3Performance\v3perf_error.log`（无写权限时自动回退至 `%TEMP%\v3perf_error.log`）；文件超过 **`2 MiB`（`2,097,152 B`）** 时原子轮转为 `.prev`。
-- **触发时机**（`native/engine.cpp`、`native/runtime_diag.hpp`、`native/play.cpp`、`native/bootstrap/version.cpp`）：
+- **日志文件与轮转**（`src/shared/diag_log.hpp`）：默认写入 `<Victoria 3>\binaries\V3Performance\v3perf_error.log`（无写权限时自动回退至 `%TEMP%\v3perf_error.log`）；文件超过 **`2 MiB`（`2,097,152 B`）** 时原子轮转为 `.prev`。
+- **触发时机**（`src/performance/engine.cpp`、`src/performance/diag/runtime_diag.hpp`、`src/launcher/play.cpp`、`src/bootstrap/version.cpp`）：
   1. **启动与激活**：`Play.exe` 记录 `launch_started` / `launch_attempt` / `launch_result` / `dll_corrupt_or_blocked` / `smart_app_control_blocked`；`version.dll` 记录失效令牌或设置 `activate_via=env|token`；`V3Run()` 记录 `session_active`。模块加载失败或版本不符时，`exe_name`、`dll_name` 只写文件名，旧版 `exe_path`、`dll_path` 可能含个人路径，分享前需检查。
   2. **玩家实时快照**仅在 `!record && mode != memory_only` 时启用。设置有效的 `V3PERF_TEST_TRACE` 后仍采集 M1 计数，但不写即时告警和周期快照。可在正常退出时从 `session_exit` 核对 `hooks_mask` 和 `active_mode`。
      - 每 **1 秒** 轮询 `V3HasPendingDiagAlert()`：出现首例 OOS、`"Out of sync! Invalid command"`、Nakama/Steam 断线或 `>= 1500 ms` 卡顿（带 15 秒冷却）时立即写入 `diag_alert`。
@@ -270,7 +272,7 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 
 **启动边界**。仅加载转发层 `version.dll` 或存在 `SteamAppId`、`SteamGameId` 均不足以激活核心。两个版本的隔离加载测试均确认，`V3PERF_ACTIVE=1` 和有效的 `.launch_armed` 各自足以触发核心加载。显式 `0` 会提前返回，未消费的凭证仍可能触发下一次启动。无环境标记时，凭证按生成时间计算，有效范围为 0 至 900 秒，未来、过期和格式错误的凭证均被拒绝。要排除转发层本身的影响，需另用没有本补丁 `version.dll` 的干净副本对照。
 
-### 3.2 `native/diag/mp_gui_diag` 只读遥测引擎
+### 3.2 `src/performance/diag/mp_gui_diag` 只读遥测引擎
 
 - **12 处只读 MinHook 挂钩**（11 处核心 + 第 12 处 `0x167fca0` 仅在未启用 `timing`/`wall_profile` 时启用，且与 `wall_profile.cpp` 双向互斥）。每个钩子独立校验 24B PE 签名并记录位掩码 `hooks_mask`，单个失败仅优雅降级，**永不影响 `V3StartTasks` 成功启动**。
 - **3 个共享原子观察者槽位**：`0x366bae0`（`xfer_start`）、`0x3695090`（`hotjoin_ser`）、`0x3b6cb60`（`steam_send`）通过 `set_*_observer()` 供 M3A 实验复用。显式请求 M3A 时三处必须全部成功，否则在启用前撤销整批。默认组合仍逐项降级。

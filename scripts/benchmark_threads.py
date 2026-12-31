@@ -17,7 +17,7 @@ THREAD_FIELDS = ('taskthreads_requested', 'taskthreads', 'cpus', 'worker_counts'
 
 
 def recommended_hybrid_taskthreads(phys_p, phys_e):
-    """Match native/scheduling/topology.hpp hybrid P+E core sizing (0 = keep default)."""
+    """Match src/performance/scheduling/topology.hpp hybrid P+E core sizing (0 = keep default)."""
     if phys_p < 4 or phys_e < 4:
         return 0
     return min(phys_p + phys_e - 1, ((phys_p + phys_e // 2) * 5 - 1) // 4)

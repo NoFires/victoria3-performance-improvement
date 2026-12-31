@@ -5,9 +5,10 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPT = ROOT / "tools" / "setup_steam_launch.ps1"
-CMD_FILE = ROOT / "tools" / "设置Steam一键启动.cmd"
-CMD_FILE_EN = ROOT / "tools" / "Setup_Steam_Launch.cmd"
+STEAM_DIR = ROOT / "src/launcher/steam"
+SCRIPT = STEAM_DIR / "setup_steam_launch.ps1"
+CMD_FILE = STEAM_DIR / "设置Steam一键启动.cmd"
+CMD_FILE_EN = STEAM_DIR / "Setup_Steam_Launch.cmd"
 STEAM_ID64_BASE = 76561197960265728
 
 

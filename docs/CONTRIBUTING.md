@@ -58,7 +58,7 @@ python -B -m unittest tests.bootstrap
 
 源码构建还会生成独立的 `dist-plugin/`。仅当你已有可信的插件宿主，能在 `victoria3.exe` 启动早期加载 `binaries\plugins\V3PerformanceLoader.dll` 并保持加载至进程退出时，才选用此入口。仅凭存在 `version.dll` 无法判断宿主能力。项目不安装或配置宿主，标准发布包仍使用 `dist/`。
 
-两个输出目录各有六个文件，入口不同，`V3Performance\` 内的五个文件相同。用 `V3Performance\Play.exe --licenses` 查看内嵌的项目和 MinHook 许可。增量构建会清理两个输出目录中的旧版 `MinHook-LICENSE.txt`。卸载旧版时，若旧构建与安装目录中都有该文件，脚本会在移动任何文件前一并校验它。若只有安装目录中有该文件，脚本会保留它。
+两个输出目录各有十个文件，入口不同，`V3Performance\` 内的九个文件相同。用 `V3Performance\Play.exe --licenses` 查看内嵌的项目和 MinHook 许可。增量构建会清理两个输出目录中的旧版 `MinHook-LICENSE.txt`。卸载旧版时，若旧构建与安装目录中都有该文件，脚本会在移动任何文件前一并校验它。若只有安装目录中有该文件，脚本会保留它。
 
 按上方步骤完成离线检查，跳过默认部署命令。保留同一次构建的两个输出目录，在游戏关闭时执行插件部署。
 
@@ -92,10 +92,10 @@ python -B -m unittest tests.bootstrap
 
 1. **只读 PE 逆向与合约取证**
    - 面向 Steam Windows x64 `1.15.3`（`victoria3.exe` `100,431,480` 字节，SHA-256 `e7fe351a1428a6fc402c3c3369e682671a3483c76cebc1969df50c84e8056a25`，基址 `0x140000000`）。
-   - 逐指令核实目标函数的完整 Win64 ABI（尤其第 5/6+ 个栈参数、XMM 参数/返回值、结构偏移与锁顺序），并确认不会与现有 27 项生产模块、`native/diag/mp_gui_diag.cpp` 或 `native/profiling/wall_profile.cpp` 产生 MinHook 双重挂钩冲突。
+   - 逐指令核实目标函数的完整 Win64 ABI（尤其第 5/6+ 个栈参数、XMM 参数/返回值、结构偏移与锁顺序），并确认不会与现有 27 项生产模块、`src/performance/diag/mp_gui_diag.cpp` 或 `src/performance/profiling/wall_profile.cpp` 产生 MinHook 双重挂钩冲突。
 2. **注册特性位与互斥校验**
-   - 在 [native/scheduling/features.hpp](../native/scheduling/features.hpp) 中分配独立特性位（切勿复用已退役位号 `47, 48, 51, 56, 57, 59`），并在 `v3::feature::valid(uint64_t mode)` 中显式声明依赖与互斥约束。
-   - 在 [native/scheduling/queue_test.cpp](../native/scheduling/queue_test.cpp) 补充 `static_assert`，确保 Release 与 `-DV3_PROFILE` 两种构建下均通过编译校验。
+   - 在 [src/performance/scheduling/features.hpp](../src/performance/scheduling/features.hpp) 中分配独立特性位（切勿复用已退役位号 `47, 48, 51, 56, 57, 59`），并在 `v3::feature::valid(uint64_t mode)` 中显式声明依赖与互斥约束。
+   - 在 [src/performance/scheduling/queue_test.cpp](../src/performance/scheduling/queue_test.cpp) 补充 `static_assert`，确保 Release 与 `-DV3_PROFILE` 两种构建下均通过编译校验。
 3. **零堆分配热路径实现与离线单测**
    - 将纯逻辑/索引/状态机抽离到无 Win32 依赖的头文件，热路径禁止堆分配且所有异常/越界/重入情况均回退原函数。
    - 编写独立的 `native/<subsystem>/<feature>_test.cpp`，覆盖边界条件、回退路径、联机标志旁路与多线程并发安全，并将其接入 [build.ps1](../build.ps1) 的自动编译与运行列表。
@@ -105,7 +105,7 @@ python -B -m unittest tests.bootstrap
    - 固定输入，跳过首月预热，连续测量 120 个游戏日。比较原版、当前默认组合及候选组合的耗时、CPU 周期、模拟结果哈希和错误差异。
    - 无明确净收益或引入确定性差异的实验方案一律不晋升至 `feature::player`。
 5. **晋升默认配置与同步更新**
-   - 确认性能提升稳定且通过模拟一致性和报错检查后，将新位加入 `feature::player`，同步更新 [scripts/v3.py](../scripts/v3.py)（`TASK_MODE`）、[native/scheduling/queue_test.cpp](../native/scheduling/queue_test.cpp)、[scripts/compare.py](../scripts/compare.py) / [tests/test_v3.py](../tests/test_v3.py)（保持历史 CSV 列数向后兼容），并补充 [README.md](../README.md)、[docs/RESULTS.md](RESULTS.md) 与 [docs/CHANGELOG.md](CHANGELOG.md)。
+   - 确认性能提升稳定且通过模拟一致性和报错检查后，将新位加入 `feature::player`，同步更新 [scripts/v3.py](../scripts/v3.py)（`TASK_MODE`）、[src/performance/scheduling/queue_test.cpp](../src/performance/scheduling/queue_test.cpp)、[scripts/compare.py](../scripts/compare.py) / [tests/test_v3.py](../tests/test_v3.py)（保持历史 CSV 列数向后兼容），并补充 [README.md](../README.md)、[docs/RESULTS.md](RESULTS.md) 与 [docs/CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -114,7 +114,9 @@ python -B -m unittest tests.bootstrap
 ### 目录职责
 
 - **根目录**保留 [中文首页](../README.md)、[英文首页](../README.en.md)、[构建脚本](../build.ps1) 和 [部署脚本](../deploy.ps1)。
-- **[native/](../native/)** 存放原生模块和同目录的 C++ 单测。
+- **[src/](../src/)** 按组件组织。引擎优化和 C++ 单测在 [performance/](../src/performance/)，原生 Mod 宿主、SDK、示例与框架测试在 [framework/](../src/framework/README.md)。
+- [bootstrap/](../src/bootstrap/) 负责游戏入口与链式转发。[launcher/](../src/launcher/) 包含启动器、更新器和 [Steam 启动脚本](../src/launcher/steam/)。跨组件使用的头文件放在 [shared/](../src/shared/)。
+- [third_party/](../third_party/) 与 [框架内的 third_party/](../src/framework/third_party/) 各自保留所依赖的 MinHook 版本。[workshop/](../workshop/) 仅存放创意工坊发布材料。
 - **[scripts/](../scripts/)** 存放 Python 入口和辅助模块，包括[基准测试](../scripts/benchmark.py)、[对比](../scripts/compare.py)与[人口提取](../scripts/extract_pops.py)。
 - **[tests/](../tests/)** 存放 Python 单测、构建后的入口测试和 [PowerShell 部署测试](../tests/test_deploy.ps1)。
 - **[docs/](./)** 存放中文指南、[更新日志](CHANGELOG.md)、[实测记录](RESULTS.md)及技术说明。[docs/en/](en/) 使用相同文件名。公开内容必须脱敏。

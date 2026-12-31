@@ -2,7 +2,7 @@
 
 **简体中文** | [English](en/TROUBLESHOOTING.md) · [首页](../README.md)
 
-适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。标准包共 **9 个文件**（新增中英文 Steam 一键启动脚本 `设置Steam一键启动.cmd`、`Setup_Steam_Launch.cmd` 及 `setup_steam_launch.ps1`）。`Play.exe` 启动游戏后默认在后台静默检查更新并在退出后替换；无参数双击 `Play.exe` 默认请求 Steam 启动游戏，用 `--launcher` 或 `--dowser` 可直接打开 Paradox 启动器。
+适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。标准包共 **10 个文件**（内置统一原生 Mod 框架宿主 `V3ModFramework.dll` 及中英文 Steam 一键启动脚本 `设置Steam一键启动.cmd`、`Setup_Steam_Launch.cmd`、`setup_steam_launch.ps1`）。`Play.exe` 启动游戏后默认在后台静默检查更新并在退出后替换；无参数双击 `Play.exe` 默认请求 Steam 启动游戏，用 `--launcher` 或 `--dowser` 可直接打开 Paradox 启动器。
 
 ## 如何确认补丁已生效
 
@@ -28,11 +28,11 @@
 - 关闭游戏。在[发布页](https://github.com/NoFires/victoria3-performance-improvement/releases)下载同一版本的 Windows ZIP 和 `SHA256SUMS.txt`。在下载目录打开 PowerShell，将下面的文件名替换为实际名称。
 
   ```powershell
-  Get-FileHash -Algorithm SHA256 -LiteralPath '.\V3Performance-v0.4.3-win64-v3-1.15.3.zip'
+  Get-FileHash -Algorithm SHA256 -LiteralPath '.\V3Performance-v0.5.5-win64-v3-1.15.3.zip'
   ```
 
 - 将输出的 `Hash` 与校验文件中 **ZIP 文件名对应的一行** 比较，忽略大小写。若不一致，停止安装并重新下载。校验文件也列出了各个 DLL 的哈希值，切勿用 ZIP 的哈希值核对 DLL。
-- 标准包共 **9 个文件**。`binaries\` 下应并列放置 `victoria3.exe`、`version.dll` 和 `V3Performance\`（含 `Play.exe`、4 个核心 DLL、`设置Steam一键启动.cmd`、`Setup_Steam_Launch.cmd`、`setup_steam_launch.ps1`）。如果其他插件已占用 `version.dll`，请勿覆盖。目录结构见[安装与使用](../README.md#安装与使用)。
+- 标准包共 **10 个文件**。`binaries\` 下应并列放置 `victoria3.exe`、`version.dll` 和 `V3Performance\`（含 `Play.exe`、4 个核心优化 DLL、统一原生 Mod 框架宿主 `V3ModFramework.dll`、`设置Steam一键启动.cmd`、`Setup_Steam_Launch.cmd`、`setup_steam_launch.ps1`）。如果其他插件已占用 `version.dll`，请勿覆盖。目录结构见[安装与使用](../README.md#安装与使用)。
 
 ## 自动更新、Steam 一键启动与画面防撕裂
 

@@ -1,13 +1,7 @@
-v0.5.4
+v0.5.5
 支持单机与多人联机。工坊订阅仅提供说明，补丁需手动安装。
 下载最新补丁 https://github.com/NoFires/victoria3-performance-improvement/releases/latest
-【维护说明】v0.5.4 后作者近期优化灵感已基本掏空，接下来更新不会再这么频繁，后续以维护、游戏大版本适配与社区 Bug 修复为主。
-【重要提醒】Play.exe 默认开启后台静默自动更新（游戏 DLL 零联网，退出后原子替换；Steam 启动项 -- 前加 --no-update 或 update_config.txt 写 auto_update=off 可关闭；联机请全员保持同版）。请在游戏内开启垂直同步（VSync）防止画面撕裂。
 
-- 标准包扩充为 9 文件（仍内置链式转发），新增双语 Steam 一键启动脚本：设置Steam一键启动.cmd / Setup_Steam_Launch.cmd / setup_steam_launch.ps1（先关 Steam，自动备份 localconfig.vdf.v3perf.bak，支持一键还原）。
-- 流畅度与战争响应：纹理上传令牌桶压降放大突发耗时 -51.6%（次数 -65.9%），marker_diff 命中提升 722×，军事 GUI 缓存扩至 7 处，新增编队寻路与海军 AI 准备加速（影子校验 0 失配），并补齐补给寻路漏钩。
-- 16 GB 笔记本实测与直启修复：修复直启 mimalloc 选项未应用问题（缺页率 -22.8%）；VC 1878 60 天纯默认稳态 Private 14.0 GiB、自动存档峰值 14.95 GiB（较 v0.5.1 -1.92 GiB，压入 16 GB 内存线内）。
-- 联机同步、公网传输与日志补强：纯原版 1.15.3 实测第 7 游戏日（25 秒）即爆 MilitaryFormations 失步；v0.5.4 默认关闭 pool_rebalance（可用 V3PERF_POOL_REBALANCE=1 显式单机启用）并将 trade_grain/ai_lpt 限于单机，恢复 3,323 刻（~831 游戏日）连续同步；正式版启用公网入房传输优化并大幅补强 v3perf_error.log（硬件/环境覆写、同步状态、32 项失步对比、8 条断开记录）。反馈联机问题请附双端日志与 oos/。
-
-Victorian Century (VC)
-https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272
+- 改进编队和补给寻路检查，修正海战地图模型在切换视角时的刷新判断。
+- 减少州贸易的临时分配和就业计算中的重复扫描，修复嵌套计算时的数据复用问题。
+- 标准包新增原生 Mod 框架。若从 v0.5.4 自动升级后缺少框架，请手动安装完整包。联机请全员使用同一版本。

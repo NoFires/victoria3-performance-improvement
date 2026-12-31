@@ -48,7 +48,7 @@ try {
     Write-Fixture $deployFail ($patched.Replace($sentinel, "throw 'injected commit failure'"))
 
     $steamCmd = (-join [char[]]@(0x8BBE,0x7F6E)) + 'Steam' + (-join [char[]]@(0x4E00,0x952E,0x542F,0x52A8)) + '.cmd'
-    $modules = @('Play.exe','V3Performance.dll','V3Memory.dll','V3TaskQueue.dll','V3Scheduler.dll',$steamCmd,'Setup_Steam_Launch.cmd','setup_steam_launch.ps1')
+    $modules = @('Play.exe','V3Performance.dll','V3Memory.dll','V3TaskQueue.dll','V3ModFramework.dll','V3Scheduler.dll',$steamCmd,'Setup_Steam_Launch.cmd','setup_steam_launch.ps1')
     $notice = Join-Path $core 'MinHook-LICENSE.txt'
     foreach ($dist in 'dist','dist-plugin') {
         foreach ($file in $modules) { Write-Fixture (Join-Path $root "$dist\V3Performance\$file") "$dist/$file" }
@@ -67,8 +67,8 @@ try {
     # -ChainName validation and mutual exclusion with -Plugin.
     Assert-Rejected { & $deploy -GameDir $game -Plugin -ChainName 'version_orig.dll' } 'Cannot combine'
     foreach ($bad in '../a.dll', 'sub\a.dll', 'sub/a.dll', 'version.dll', 'V3Performance.dll',
-                     'V3Scheduler.dll', 'V3TaskQueue.dll', 'V3Memory.dll', 'V3PerformanceLoader.dll',
-                     'steam_api64.dll', 'foo.txt', '.dll', 'a..b.dll', ' version_orig.dll') {
+                     'V3Scheduler.dll', 'V3TaskQueue.dll', 'V3Memory.dll', 'V3ModFramework.dll',
+                     'V3PerformanceLoader.dll', 'steam_api64.dll', 'foo.txt', '.dll', 'a..b.dll', ' version_orig.dll') {
         Assert-Rejected { & $deploy -GameDir $game -ChainName $bad } 'Invalid -ChainName'
     }
 
@@ -142,6 +142,16 @@ try {
     & $deploy -GameDir $bin -Uninstall
     Assert-Fixture (!(Test-Path -LiteralPath $version) -and !(Test-Path -LiteralPath $core)) 'Standard files left behind'
     Assert-Fixture ([IO.File]::ReadAllText($other) -eq 'unrelated') 'Unrelated plugin removed'
+
+    # The v0.5.4 updater ignores the new framework. Verify it if present, allow its absence.
+    & $deploy -GameDir $game
+    $framework = Join-Path $core 'V3ModFramework.dll'
+    Write-Fixture $framework 'changed'
+    Assert-Rejected { & $deploy -GameDir $game -Uninstall } 'Different installed build'
+    Assert-Fixture (Test-Path -LiteralPath $version) 'Entry moved before framework verification'
+    Remove-Item -LiteralPath $framework
+    & $deploy -GameDir $game -Uninstall
+    Assert-Fixture (!(Test-Path -LiteralPath $version) -and !(Test-Path -LiteralPath $core)) 'Nine-file uninstall failed'
 
     # Unified chain mode: missing / self-matching / existing target rejections.
     Assert-Rejected { & $deploy -GameDir $game -ChainName 'version_orig.dll' } 'third-party version.dll'

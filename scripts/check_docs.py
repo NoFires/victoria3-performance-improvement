@@ -18,7 +18,8 @@ def read(name):
 def check_links():
     parser = MarkdownIt().enable("table")
     pages = [*ROOT.glob("*.md"), *(ROOT / "docs").rglob("*.md"),
-             *(ROOT / ".github").rglob("*.md")]
+             *(ROOT / ".github").rglob("*.md"),
+             *(ROOT / "src/framework").glob("*.md"), *(ROOT / "src/framework/docs").glob("*.md")]
     anchors, links = {}, {}
     for page in pages:
         slugger = GithubSlugger()
@@ -101,11 +102,11 @@ def main():
     parser.add_argument("--sync", action="store_true", help="Refresh README benchmark summaries")
     parser.add_argument("--tag", help="Check release tag against the native version")
     args = parser.parse_args()
-    version = re.search(r'kPatchVersion = "([^"]+)"', read("native/build_id_parse.hpp"))[1]
+    version = re.search(r'kPatchVersion = "([^"]+)"', read("src/shared/build_id_parse.hpp"))[1]
     if args.tag and args.tag != version:
         raise ValueError(f"Tag {args.tag} differs from runtime version {version}")
     render(version, "preview.zip", "owner/repo")
-    bits = re.search(r"uint64_t player = ([^;]+);", read("native/scheduling/features.hpp"))[1]
+    bits = re.search(r"uint64_t player = ([^;]+);", read("src/performance/scheduling/features.hpp"))[1]
     count = len(bits.split("|"))
     rows = metrics()
     for name, label in (("README.md", "项生产特性"), ("README.en.md", "features")):

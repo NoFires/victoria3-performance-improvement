@@ -111,6 +111,12 @@ Long weekly updates, main-thread UI traversals at `0x38cfe00`, and host-side hot
 
 10. **Entry points starting with AVX VEX instructions, such as `0x28A4E40`.** MinHook's HDE64 decoder may mishandle relocation of a leading VEX-encoded `vmovss`. Verify trampoline relocation before installing a hook at such an entry point.
 
+11. **`v0.5.5` Project Alice-style SoA/SIMD modules and ruled-out candidates.**
+    - **`state_trades_soa` (`role <= 2`):** Phase 1 hooks serial `0xdd7670` (`ret = 0xda6010`), reusing `[state+0x1dd0]` from `batch1` (`0xdd70d1`) to skip 64 redundant `0xdd5320` calls and computing `0xdd5b80(state, 0)` inline via signed `64×64→128` fixed-point multiplication (`0x29f16b11c6d1e109`). Phase 2 hooks `0xda5940` and `0x8a2ce0` at both call sites in `.text`—serial `0xda5b4b` (`ret = 0xda5b50` / destroy `0xda6033`) and parallel `0xde1acb` (`ret = 0xde1ad0` / destroy `0xde1b8a`)—recycling an FLS 4-frame `8 × 0x50 B` `GoodsMap` pool (`PackFramePool`) with stack-watermark exception reaping and chained `0x148b170` calls.
+    - **`employment_soa_fast` (`role <= 2`):** Phase 1 hooks `0xbbd2d0` with an FLS flat CSR SoA (`FlatPopCsr`). Phase 2 adds two x64 naked trampolines inside `0xbbe860`: Point A (`0xbbf269 → 0xbbf300`, `FlatJobIndex` + `alt_job_idx` minimum index) and Point B (`0xbbf5fd → 0xbbf754`, checking `[rbp+0x1108] == pops_raw` because `0xbbf3a5` overwrites `[rbp+0x1100]`, preserving the 8-slot `[rbp-0x60]` SBO and `*(float*)(base + 0x4b32090)` growth factor).
+    - **`goods_price_fast` AVX2/SSE2, `action_runtime_fast` (`0x1638b90` via `navy_ai_prep_fast` `0x167e0f0` single-hook proxy), and `invest_eval_fast` `PrologueGuard` (`0xc8d450`/`0xc8d1d0`/`0xc8d8a0`).**
+    - **Deferred after measurement/RE:** PR `#20` (`0x164d390` `eval-goods`) measured within noise (`+0.44%` / `-0.66%`). In `UpdatePopGrowth` (`0xe6c1e0`), `0xe6f730(pop, nullptr)` (`ret = 0xe6c21e`) spans `2,511 B` with 20+ subcalls (unsuitable for full C++ reimplementation), while its multicore contention points are three pairs of atomic refcount ops (`0xe6f781`/`0xe700b3`, `0xe6fad8`/`0xe6fbb5`, `0xe6fc20`/`0xe6fc76`) plus country `lock add` at `0xe6c478`/`0xe6c47d`.
+
 ## 4. Benchmarks and long-term stability
 
 ### 4.1 Five 120-day scenarios

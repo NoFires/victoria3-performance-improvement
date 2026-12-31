@@ -11,6 +11,7 @@ MODULES = tuple(map(Path, (
     'V3Performance/V3TaskQueue.dll', 'V3Performance/V3Memory.dll',
     'V3Performance/V3Scheduler.dll',
 )))
+OPTIONAL_FRAMEWORK = Path('V3Performance/V3ModFramework.dll')
 LEGACY_NOTICE = Path('V3Performance/MinHook-LICENSE.txt')
 
 
@@ -82,15 +83,17 @@ def verify_install(exe: Path, *, tuned: bool) -> dict:
     _check_launch_token(folder)
     host = folder / 'version.dll'
     if not _present(host):
-        if tuned or any(_present(folder / path) for path in (*MODULES[1:], LEGACY_NOTICE)):
+        if tuned or any(_present(folder / path) for path in (*MODULES[1:], OPTIONAL_FRAMEWORK, LEGACY_NOTICE)):
             raise ValueError('标准版安装不完整，缺少 version.dll')
         return {}
 
     dist = v3.ROOT / 'dist'
-    # New launchers embed the notice. If either side has a separate copy, verify both.
+    # Verify optional framework and legacy notice on both sides whenever either side has them.
     modules = MODULES
+    if _present(dist / OPTIONAL_FRAMEWORK) or _present(folder / OPTIONAL_FRAMEWORK):
+        modules = (*modules, OPTIONAL_FRAMEWORK)
     if _present(dist / LEGACY_NOTICE) or _present(folder / LEGACY_NOTICE):
-        modules = (*MODULES, LEGACY_NOTICE)
+        modules = (*modules, LEGACY_NOTICE)
     verified = {}
     for path in modules:
         installed = _file_hash(folder / path)

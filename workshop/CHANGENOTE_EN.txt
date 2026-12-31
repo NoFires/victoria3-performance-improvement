@@ -1,13 +1,7 @@
-v0.5.4
+v0.5.5
 Supports single-player and multiplayer. The Workshop item contains instructions only. Install the patch manually.
 Download the latest patch at https://github.com/NoFires/victoria3-performance-improvement/releases/latest
-[Maintenance note] With v0.5.4 done, recent optimization ideas are mostly exhausted. Future updates will be less frequent, focusing mainly on maintenance, major game-version adaptation and community bug fixes.
-[Important] Play.exe enables silent background auto-update by default (zero DLL networking; atomic swap on exit; opt out via --no-update before -- or auto_update=off in update_config.txt; keep all MP players on the same version). Enable VSync in game settings to prevent screen tearing.
 
-- Standard ZIP expanded to 9 files (chain forwarding still built in), adding bilingual one-click Steam launch scripts: Setup_Steam_Launch.cmd / 设置Steam一键启动.cmd / setup_steam_launch.ps1 (close Steam first; backs up localconfig.vdf.v3perf.bak; one-click restore).
-- Smoothness & war response: texture upload token bucket cuts zoom-burst upload time by -51.6% (-65.9% uploads); marker_diff hits jump 722×; military GUI cache grows to 7 bindings; adds formation pathfinding and naval AI prep speedups (0 shadow mismatches) plus missing supply pathfinding callers.
-- 16 GB laptop verification & direct-launch fix: fixes mimalloc defaults on direct launch (-22.8% page faults). VC 1878 60d auto Clean Release hit 14.0 GiB steady Private Bytes and 14.95 GiB autosave peak (-1.92 GiB vs v0.5.1, inside 16 GB RAM).
-- Multiplayer sync, public-net & Release Debug logs: pure vanilla 1.15.3 desynced on day 7 (~25 s, MilitaryFormations). v0.5.4 defaults pool_rebalance OFF (V3PERF_POOL_REBALANCE=1 SP opt-in) and limits trade_grain/ai_lpt to SP, restoring 3,323 ticks (~831 game days) in sync. Enables public-network join transfer tuning and expands v3perf_error.log (env/RAM, sync status, 32-entry desync diffs, 8 disconnect entries). Attach both host+client logs and oos/ when reporting MP issues.
-
-Victorian Century (VC)
-https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272
+- Added formation and supply path checks and fixed naval battle model refresh checks.
+- Reduced temporary allocations in state trades and repeated employment scans. Fixed buffer reuse during nested calls.
+- The standard package now includes the native mod framework. If it is missing after an automatic update from v0.5.4, install the full package manually. All multiplayer participants should use the same version.

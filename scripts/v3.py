@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / '.local'
 EXE = Path(r'C:\Program Files (x86)\Steam\steamapps\common\Victoria 3\binaries\victoria3.exe')
 EXE_HASH = 'e7fe351a1428a6fc402c3c3369e682671a3483c76cebc1969df50c84e8056a25'
-STEAM_APP_ID = '529340'  # native/play_launch.hpp::kSteamAppId
+STEAM_APP_ID = '529340'  # src/shared/play_launch.hpp::kSteamAppId
 TASK_MODE = (4 | 2048 | 32768 | 2097152 | 268435456 | 2147483648 |
              (1 << 32) | (1 << 33) | (1 << 34) | (1 << 35) | (1 << 36) |
              (1 << 38) | (1 << 40) | (1 << 41) | (1 << 42) |

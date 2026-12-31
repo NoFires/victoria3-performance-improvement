@@ -2,7 +2,19 @@
 
 [简体中文](../CHANGELOG.md) | **English** · [Home](../../README.en.md)
 
-The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.5.4.
+The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.5.5.
+
+## v0.5.5 · 2027-01-01
+
+For Steam Victoria 3 1.15.3 on Windows x64.
+
+**Upgrading from `v0.5.4`**. The standard ZIP now includes `V3Performance/V3ModFramework.dll` for a total of ten files. The old updater skips the framework. The game will still launch, but please [install the complete ZIP manually](../../README.en.md#upgrading-and-uninstalling) once. Source-built plugin installations skip standard ZIP updates.
+
+- **Wartime crashes.** Regular, formation and supply pathfinding check routes before writing results. Supply routes also check port connections. Naval battle models clear cached updates when the fog-of-war object changes and use native refreshes on invalid data. The cause of the [RA crash in #27](https://github.com/NoFires/victoria3-performance-improvement/issues/27) remains unconfirmed. If it recurs, follow the [troubleshooting guide](TROUBLESHOOTING.md) and share your actions, the exception code and the call stack.
+- **Plugin compatibility.** By default, the framework loads compatible plugins installed manually in `plugins`. To scan enabled mods’ `native` folders, set `scan_enabled_mods=1` under `[discovery]` in `binaries\V3ModFramework\framework.ini`. Set `V3PERF_MOD_FRAMEWORK=0` to disable the framework.
+- **Investment evaluation.** Following [the Freight report in #26](https://github.com/NoFires/victoria3-performance-improvement/issues/26), investment evaluation falls back to the game if a relevant price function entry point changes after initialization. [Benchmark tools](BENCHMARKING.md) can compare runs across game speeds.
+- **Simulation.** State trade reuses goods buffers in both serial and parallel stages. Employment updates narrow the search by building and profession. Dense goods tables use AVX2 or SSE2 depending on CPU support. AI actions are selected in batches, and investment priority calculations wake workers on demand.
+- **Multiplayer and testing.** The new state trade, employment and AI optimizations default to on for single-player, hosts and clients. Two-PC verification is pending. The [120-day war save comparison](RESULTS.md#v055-wartime-regression) matched the simulation reference with no changes in errors. A fresh RA 10.9 game reached July 1836. The original crash save was unavailable. The [pre-merge PR #28 measurements](RESULTS.md#v055-pre-merge-single-player-comparison) cover single-player only.
 
 ## v0.5.4 · 2026-12-30
 

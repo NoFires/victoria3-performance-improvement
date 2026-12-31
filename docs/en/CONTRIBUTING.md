@@ -20,7 +20,8 @@
 ## Project layout
 
 - The root holds the [English](../../README.en.md) and [Chinese](../../README.md) home pages, [build.ps1](../../build.ps1) and [deploy.ps1](../../deploy.ps1).
-- [native/](../../native/) contains C++ modules and their tests. [scripts/](../../scripts/) contains Python tools and helpers, including [benchmarking](../../scripts/benchmark.py) and [population extraction](../../scripts/extract_pops.py).
+- [src/](../../src/) separates [engine optimizations](../../src/performance/), the [native mod framework and SDK](../../src/framework/README.md), the [DLL entry point](../../src/bootstrap/), the [launcher and Steam scripts](../../src/launcher/) and [shared headers](../../src/shared/).
+- [scripts/](../../scripts/) contains Python tools and helpers, including [benchmarking](../../scripts/benchmark.py) and [population extraction](../../scripts/extract_pops.py).
 - [tests/](../../tests/) holds Python tests and the [deployment test](../../tests/test_deploy.ps1).
 - [docs/](../) holds Chinese guides, results and release notes. English guides use the same filenames in [docs/en/](./).
 
@@ -53,7 +54,7 @@ python -B -m unittest tests.bootstrap
 
 Source builds also produce `dist-plugin/`. Use it only with a trusted host that loads `binaries\plugins\V3PerformanceLoader.dll` early in `victoria3.exe` and keeps it loaded until the process exits. The presence of `version.dll` alone does not establish plugin support. This project neither installs nor configures a host. The standard release still uses `dist/`.
 
-Each output contains six files. The entry differs, and the five files under `V3Performance\` are identical. Run `V3Performance\Play.exe --licenses` to read the embedded project and MinHook licenses. Incremental builds remove the old `MinHook-LICENSE.txt` from both output directories. If both the old build and the installation contain this file, uninstall verifies it along with the other files before moving anything. If only the installation has a copy, uninstall leaves it in place.
+Each output contains ten files. The entry differs, and the nine files under `V3Performance\` are identical. Run `V3Performance\Play.exe --licenses` to read the embedded project and MinHook licenses. Incremental builds remove the old `MinHook-LICENSE.txt` from both output directories. If both the old build and the installation contain this file, uninstall verifies it along with the other files before moving anything. If only the installation has a copy, uninstall leaves it in place.
 
 Complete the offline checks above, skip the standard deployment command and keep both output directories from the same build. Close the game before deploying.
 
@@ -65,7 +66,7 @@ Start through `V3Performance\Play.exe` as usual and check this session's log in 
 
 ### Built-in chain forwarding
 
-The standard `dist/version.dll` includes chain forwarding directly, so there is only one release ZIP. When deploying alongside a trusted third-party `version.dll`, rename it to `version_orig.dll` (or write a custom single-line `.dll` filename in `V3Performance\chain_dll.txt`) before copying the six standard files, or use `deploy.ps1 -ChainName`:
+The standard `dist/version.dll` includes chain forwarding directly, so there is only one release ZIP. When deploying alongside a trusted third-party `version.dll`, rename it to `version_orig.dll` (or write a custom single-line `.dll` filename in `V3Performance\chain_dll.txt`) before copying the ten standard files, or use `deploy.ps1 -ChainName`:
 
 ```powershell
 # Atomically rename the existing third-party version.dll and restore it on uninstall
@@ -84,7 +85,7 @@ The standard `dist/version.dll` includes chain forwarding directly, so there is 
 ## Adding an optimization
 
 1. Confirm the exact [game build, ABI, layout and locks](ENGINE_RE_NOTES.md). Check for conflicts with other hooks, including diagnostics and profiling.
-2. Add a bit in [features.hpp](../../native/scheduling/features.hpp). Keep retired bits 47, 48, 51, 56, 57 and 59 reserved. Declare dependencies and exclusions in `valid()` and add compile-time checks in [queue_test.cpp](../../native/scheduling/queue_test.cpp).
+2. Add a bit in [features.hpp](../../src/performance/scheduling/features.hpp). Keep retired bits 47, 48, 51, 56, 57 and 59 reserved. Declare dependencies and exclusions in `valid()` and add compile-time checks in [queue_test.cpp](../../src/performance/scheduling/queue_test.cpp).
 3. Keep hot paths free of heap allocations. Fall back on invalid inputs, errors or reentry. Isolate portable logic, test boundaries, concurrency and multiplayer fallback, and register tests in [build.ps1](../../build.ps1). Resolve warnings even though `-Werror` is off.
 4. Follow the [benchmark guide](BENCHMARKING.md). Verify the actual mode in `engine.csv` before attributing gains. Standard commands clear experiment variables. Compare base, default and candidate under the same conditions.
 5. Promote only repeatable improvements with matching simulation and error checks. Update `feature::player`, `TASK_MODE` in [scripts/v3.py](../../scripts/v3.py), tests and comparison tools. Preserve historical CSV compatibility.
