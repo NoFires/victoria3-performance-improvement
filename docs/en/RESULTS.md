@@ -2,6 +2,21 @@
 
 [简体中文](../RESULTS.md) | **English** · [Home](../../README.en.md) · [Reproduction guide](BENCHMARKING.md)
 
+## v0.6.0 benchmarks and unified framework verification
+
+Same-machine, same-day single-player *Victorian Century* 1878 60-day runs for the 10-file `v0.6.0` bundle (`V3ModFramework.dll` + `state_trades_soa` Phase 1+2, `employment_soa_fast` Phase 1+2, `goods_price_fast` AVX2/SSE2, `action_runtime_fast`, `Wave3Pool`, and `invest_eval_fast` `PrologueGuard`):
+
+| Build / configuration | 60d time (`d/s`) | Speedup / CPU cycles | Steady / peak `Private` (MiB) | `page_faults` | Normalized `265,129,405 B` save SHA-256 |
+|---|---:|---|---:|---:|---|
+| `Stock vanilla 1.15.3` | **140.966 s** (`0.426`) | `1.00×` / `1,552.29 Gcyc` | `18,962.2` / `21,436.8` | `330,753` | `a95289d21aba...82a4a` |
+| `71e116f` (Phase 1 baseline) | **55.470 s** (`1.082`) | **2.54×** / `-52.6%` | `18,858.3` / `21,236.9` | `140,451` | `a95289d21aba...82a4a` (byte-exact) |
+| `Phase 2 Round 1` (serial pack pool + employment P2) | **55.230 s** (`1.086`) | **2.55×** / `-51.9%` | `18,856.5` / `21,207.4` | `152,046` | `a95289d21aba...82a4a` (byte-exact) |
+| `v0.6.0 Triple Shadow ON` (all 3 `*_SHADOW=1`) | **55.171 s** (`1.088`) | **2.56×** / `-51.6%` | `18,861.5` / `21,280.2` | `157,975` | `a95289d21aba...82a4a` (byte-exact) |
+| `v0.6.0 Clean Release` (serial + parallel pools active) | **54.409 s** (`1.103`) | **2.59×** / **−52.6%** | **18,814.8** / **21,201.2** | **163,532** (**−50.6%**) | `a95289d21aba...82a4a` (byte-exact) |
+
+- **3,167,740 online shadow checks (`0` mismatches, `0` trips, `0` fallbacks):** `invest_eval_fast` `1,807,827`, `state_trades_soa` `1,037,387` (`calls=344,067`, `pack_hits=693,320`, `pack_fb=0`), and `employment_soa_fast` `322,526` (`fast_hits=17,682`, `p2a_hits=290,498`, `p2b_hits=14,346`). Raw byte comparison between stock and `v0.6.0 Clean Release` across the `265,129,405 B` `1879.1.1` `autosave.v3` differed in only 28 bytes of header/clock/tooltip metadata (`265,129,377 B` simulation state identical).
+- **Live `V3ModFramework.dll` verification:** `V3Performance.dll` automatically loaded `V3ModFramework.dll` (`stage=mod_framework`, `reason=framework_loaded`), running `binaries\V3Performance\plugins\01_hello_tick_c\hello_tick.dll` and `content_load.json` Paradox mod `02_mod_with_dll_cpp\native\mod_companion.dll` (`status=200 script_linked=1`) together without conflict.
+
 ## v0.5.4 verification and multiplayer control
 
 This section summarizes the `v0.5.4` direct-launch `mimalloc` fix on a physical 16 GB laptop, Stage B smoothness and military checks, and the dual-PC vanilla vs. patched multiplayer control tests. Keep metrics separate across machines and saves.

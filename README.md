@@ -21,11 +21,11 @@
 V3 Performance 加快建造、投资、贸易、人口与战争动员计算，缩短后期大存档每周结算等待并压低 16 GB 机器内存峰值。补丁通过 MinHook 在运行时优化线程调度、五速渲染、资源流送和联机校验，**单机和多人联机都能用**。
 
 > [!IMPORTANT]
-> **v0.5.4 重要说明与维护节奏提示**
-> - **更新节奏放缓**：随着 `v0.5.4` 完成，作者近期的优化灵感已基本掏空，**接下来更新不会再这么频繁**，后续将转向维护、游戏大版本适配与社区反馈 Bug 修复。
-> - **默认开启自动更新**：`Play.exe` 启动后默认在后台静默检查 GitHub 更新（游戏 DLL **绝不联网**，探测总超时 ≤ 4 秒，离线零阻塞），并在游戏完全退出后原子替换 9 个白名单文件。关闭方式：在 Steam 启动项 `--` 前加 `--no-update`、设置环境变量 `V3PERF_NO_UPDATE=1`，或在 `V3Performance\update_config.txt` 写入 `auto_update=off`。**多人联机务必保持房主与全部客机版本一致**。
+> **v0.6.0 重要说明与统一原生 Mod 框架提示**
+> - **内置统一原生 Mod 框架（标准包扩为 10 个文件）**：`v0.6.0` 内置 `V3Performance\V3ModFramework.dll`，无需 `chain_dll.txt` 二次配置即可自动加载 `binaries\V3Performance\plugins\` 下的原生插件及已启用 Paradox Mod 自带的 `<mod>\native\*.dll`（`V3PERF_MOD_FRAMEWORK=0` 可关闭；兼容旧 `binaries\V3ModFramework\plugins\`）。
+> - **默认开启自动更新**：`Play.exe` 启动后默认在后台静默检查 GitHub 更新（游戏 DLL **绝不联网**，探测总超时 ≤ 4 秒，离线零阻塞），并在游戏完全退出后原子替换 10 个白名单文件（向后兼容旧 9 文件包）。关闭方式：在 Steam 启动项 `--` 前加 `--no-update`、设置环境变量 `V3PERF_NO_UPDATE=1`，或在 `V3Performance\update_config.txt` 写入 `auto_update=off`。**多人联机务必保持房主与全部客机版本一致**。
 > - **画面防撕裂**：建议在游戏图形设置中开启 **垂直同步（VSync）**，避免五速与操作切换高帧率时出现画面撕裂。
-> - **双语 Steam 一键启动**：标准包已扩充为 **9 个文件**，新增 `设置Steam一键启动.cmd` 与 `Setup_Steam_Launch.cmd`，可自动备份并配置或还原 Steam 启动项。
+> - **双语 Steam 一键启动**：包内附带 `设置Steam一键启动.cmd` 与 `Setup_Steam_Launch.cmd`，可自动备份并配置或还原 Steam 启动项。
 
 **首次安装请先看[安装指南](#安装与使用)**。如果 `binaries` 里已有 `version.dll`，请保留原件。安装后用 `V3Performance\Play.exe`（或运行一键启动脚本配置 Steam 直接启动）进入游戏。
 
@@ -103,7 +103,7 @@ V3 Performance 加快建造、投资、贸易、人口与战争动员计算，�
 
 1. 打开[最新发布页](https://github.com/NoFires/victoria3-performance-improvement/releases/latest)，在 **Assets** 下下载以 `V3Performance-` 开头的 ZIP 和同一版本的 `SHA256SUMS.txt`。跳过两个 `Source code` 源码包，按[校验说明](docs/TROUBLESHOOTING.md#核对下载与安装)核对 ZIP。
 2. 先解压到游戏目录外。把包里的 `version.dll` 和整个 `V3Performance` 文件夹复制到 `binaries`。如果提示替换或合并，取消操作并检查已有文件。
-3. 对照下面的目录。标准包共 **9 个文件**，`victoria3.exe` 是游戏原有文件。确认无误后直接看[启动与验证](#启动与验证)。
+3. 对照下面的目录。标准包共 **10 个文件**，`victoria3.exe` 是游戏原有文件。确认无误后直接看[启动与验证](#启动与验证)。
 
 ```text
 Victoria 3\binaries\
@@ -115,6 +115,7 @@ Victoria 3\binaries\
     ├── V3Scheduler.dll
     ├── V3TaskQueue.dll
     ├── V3Memory.dll
+    ├── V3ModFramework.dll
     ├── 设置Steam一键启动.cmd
     ├── Setup_Steam_Launch.cmd
     └── setup_steam_launch.ps1
@@ -137,7 +138,7 @@ Victoria 3\binaries\
 保持 Steam 运行，双击 **`binaries\V3Performance\Play.exe`**。若出现 Paradox 启动器，选择播放集并在 15 分钟内进入游戏。
 
 - **Steam 一键启动脚本（推荐）**　**先完全关闭 Steam**（脚本在检测到 `steam.exe` 运行时会拒绝写入），再双击 `V3Performance\设置Steam一键启动.cmd`（英文版为 `Setup_Steam_Launch.cmd`）。脚本会自动备份 `localconfig.vdf.v3perf.bak`、保留已有启动参数，并支持菜单一键安装、查看状态或卸载还原。也可手工在 Steam 启动项填入 `"<游戏路径>\binaries\V3Performance\Play.exe" --steam-wrap -- %command%`。
-- **自动更新（默认开启）**　`Play.exe` 在后台通过原生 WinHTTP 静默检查 GitHub 官方 `1.15.3` 发布（游戏 DLL 绝不联网，总探测超时 ≤ 4 秒，失败静默跳过），代理探测顺序为环境变量（`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`）→ Windows 系统代理 → 直连 → 本机常见端口 `127.0.0.1:{7890,7897,10808,10809}`（200 ms）；严格限制官方 GitHub 域名白名单，使用 `BCrypt` 对压缩包与包内成员逐一核对 `SHA256SUMS.txt` 并拦截 zip-slip / ZIP64。发现新版后等待 `victoria3.exe` 完全退出，备份到 `.update_backup\`，仅原子替换 9 个白名单文件（**绝不碰** `version_orig.dll`、`chain_dll.txt`、`update_config.txt`），失败自动全量回滚，结果写入 `V3Performance\updater.log`。
+- **自动更新（默认开启）**　`Play.exe` 在后台通过原生 WinHTTP 静默检查 GitHub 官方 `1.15.3` 发布（游戏 DLL 绝不联网，总探测超时 ≤ 4 秒，失败静默跳过），代理探测顺序为环境变量（`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`）→ Windows 系统代理 → 直连 → 本机常见端口 `127.0.0.1:{7890,7897,10808,10809}`（200 ms）；严格限制官方 GitHub 域名白名单，使用 `BCrypt` 对压缩包与包内成员逐一核对 `SHA256SUMS.txt` 并拦截 zip-slip / ZIP64。发现新版后等待 `victoria3.exe` 完全退出，备份到 `.update_backup\`，仅原子替换 10 个白名单文件（**绝不碰** `version_orig.dll`、`chain_dll.txt`、`update_config.txt` 及 `plugins\`），失败自动全量回滚，结果写入 `V3Performance\updater.log`。
   - **关闭自动更新**：在 Steam 启动项 `--` 前加 `--no-update`（如 `"...Play.exe" --no-update --steam-wrap -- %command%`，也识别 `-no-update`），或设 `V3PERF_NO_UPDATE=1`，或在 `V3Performance\update_config.txt` 中写入 `auto_update=off`。**多人联机请务必保持房主与全部客机版本一致。**
 - **画面防撕裂**　建议在游戏图形设置中开启 **垂直同步（VSync）**，减少五速推进与鼠标操作切回高帧率时的画面撕裂。
 
@@ -153,7 +154,7 @@ Victoria 3\binaries\
 
 | 目前安装的版本 | 如何移除 |
 |---|---|
-| 标准版 | 对照原包，只移走上图中本项目的 9 个文件（若曾通过一键启动脚本修改 Steam 启动项，先关闭 Steam 并运行卸载选项还原，或手工清掉 `--steam-wrap -- %command%`；如存在 `updater.log` / `update_config.txt` / `.update_backup\` 可一并移走）。若使用链式转发，同时移走自己创建的 `chain_dll.txt`（如有），再把 `version_orig.dll`（或自定义文件名）改回 `version.dll`。用源码脚本部署的，按[贡献指南](docs/CONTRIBUTING.md#常用命令)用匹配构建卸载（脚本会自动还原原组件）。 |
+| 标准版 | 对照原包，只移走上图中本项目的 10 个文件（若曾通过一键启动脚本修改 Steam 启动项，先关闭 Steam 并运行卸载选项还原，或手工清掉 `--steam-wrap -- %command%`；如存在 `updater.log` / `update_config.txt` / `.update_backup\` 可一并移走）。若使用链式转发，同时移走自己创建的 `chain_dll.txt`（如有），再把 `version_orig.dll`（或自定义文件名）改回 `version.dll`。用源码脚本部署的，按[贡献指南](docs/CONTRIBUTING.md#常用命令)用匹配构建卸载（脚本会自动还原原组件）。 |
 | 普通插件版 | 在原构建目录按[插件版说明](docs/CONTRIBUTING.md#已有第三方-versiondll-时使用插件入口)用 `-Plugin -Uninstall` 卸载。保留第三方 `version.dll` 和其他插件。 |
 
 卸载后若 `V3Performance` 里只剩日志，请将日志移到别处保存，再移走空目录，再部署标准版或普通插件版。还有不认识的文件时，请先查明来源。
@@ -223,6 +224,16 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 
 ## 核心优化一览
 
+**`v0.6.0` 的主要变化**（[更新日志](docs/CHANGELOG.md#v060---2026-12-31) · [实测与统一框架验证](docs/RESULTS.md#v060-实测与统一框架验证)）
+
+- **内置统一原生 Mod 框架底座（标准包扩为 10 文件）**：`V3Performance.dll` 启动后自动按需加载同级 `V3ModFramework.dll`（`V3PERF_MOD_FRAMEWORK=0` 可关闭），免链式配置支持 `binaries\V3Performance\plugins\`（兼容 `binaries\V3ModFramework\plugins\`）及 `<userdir>\content_load.json` 中已启用 Paradox Mod 自带的 `<mod>\native\*.dll`（原子 `PeekMessageW` 主线程唤醒、Kahn DAG 排序、W^X 永久 Trampoline 池与帧级 SEH 故障回滚；完整 C/C++ SDK 位于 [V3ModFramework/](V3ModFramework/README.md)）。
+- **Project Alice 风格 SoA / SIMD 硬骨头优化（SP+MP 100% 确定性）**：
+  - `state_trades_soa`（Phase 1 + Phase 2）：串行 `0xdd7670` 定点内联 + `0xda5940` 串行/并行双调用点（`0xda5b4b` / `0xde1acb`）`FlsAlloc` 零堆分配 8-`GoodsMap` 缓冲池（VC 1878 60 天 **`693,320/693,320` 100% 命中，`pack_fb=0`**，消除约 1,109 万次堆分配/释放）；
+  - `employment_soa_fast`（Phase 1 + Phase 2）：`0xbbd2d0` 扁平 CSR SoA + `0xbbe860` 内两处 `O(N²)` 扫描消除（`0xbbf269` `FlatJobIndex` 与 `0xbbf5fd` SBO 保真组扫描）；
+  - `goods_price_fast`：CPUID/XGETBV 运行时分发隔离 AVX2/SSE2 稠密向量加减与双指针有序归并（零新增钩子）；
+  - 新增全 Mod 通用 `action_runtime_fast`（`0x1638b90`）、`Wave3Pool` 精准唤醒（`-53.6%` 助手等待）及 `invest_eval_fast` `PrologueGuard` 第三方延迟钩子兼容保护。
+- **316.8 万次在线影子零失配与提速实证**：VC 1878 60 天三项 `_SHADOW=1` 累计 **`3,167,740` 次**逐位比对 **`0` 失配、`0` 熔断**；同机同日 Clean Release 由原版 `140.966 s`（`0.426 d/s`）与 Phase 1 基线 `55.470 s` 进一步降至 **`54.409 s`（`1.103 d/s`，`2.59×`，CPU 周期 `-52.6%`，缺页 `-50.6%`，较 `v0.5.4` 交接基线 `55.925 s` 再快 `-1.516 s`）**，265 MB 存档逐字节一致。
+
 **`v0.5.4` 的主要变化**（[更新日志](docs/CHANGELOG.md#v054---2026-12-30) · [实测与适用条件](docs/RESULTS.md)）
 
 - **自动更新与双语 Steam 一键启动（标准包扩为 9 文件）**：`Play.exe` 默认后台静默检查更新（原生 WinHTTP、域名白名单、`BCrypt` SHA-256、退出后原子替换 9 文件并支持回滚，游戏 DLL 零联网，可用 `--no-update` / `V3PERF_NO_UPDATE=1` / `update_config.txt` 关闭）；新增 `设置Steam一键启动.cmd`、`Setup_Steam_Launch.cmd` 与 `setup_steam_launch.ps1`。
@@ -240,7 +251,7 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 - 低内存模式下，单机压缩存档按任务预留缓冲，地图边界按需分配临时表。内存余量充足时，城市地图可短暂复用一个空闲内存段。物理内存不超过 17 GiB 时自动启用。详见[内存排查](docs/TROUBLESHOOTING.md#16-gb-机器内存不足存档峰值或-cpu-占用偏高)。
 - 减少寻路、建造估价、人口计算和迁移排序的临时内存。联机继续使用 v0.5.1 的基础设施同步修复。
 
-`v0.5.4` 只发布一份正式包（已内置链式转发，共 9 个文件）。照常运行 `Play.exe` 即可。除[原有掩码](native/scheduling/features.hpp)中的 **27 项生产特性** 外，还会按当前角色自动启用下列优化，无需设置环境变量：
+`v0.6.0` 只发布一份正式包（已内置统一原生 Mod 框架与链式转发，共 10 个文件）。照常运行 `Play.exe` 即可。除[原有掩码](native/scheduling/features.hpp)中的 **27 项生产特性** 外，还会按当前角色自动启用下列优化，无需设置环境变量：
 
 - **OOS 校验无锁加速（`oos_checksum_fast`）**：`0x3e4b180` 跳过全局读写锁并内联 2B Fletcher-16，`0x3de69f0` 小包展开加 `4096 B` 分块折叠（保留 `0xffff`），双钩均为零栈帧叶函数，与 `v0.4.4` 相比，客机 `check6_ms` 由 `589.4 ms` 降至 **`136.4 ms`**（`4.32×`），房主 `223.6 → 67.8 ms`（`3.30×`），顺带加速二进制存档序列化。
 - **Wave 3 自治投资并行（`invest_priority_fast`）**：拦截 `0x166b2d0`（随 `queue_eval_fast` 挂载，避让 `wall_profile`，当前源码仅单机执行），`64–512` 州大国并行预计算、按原序严格串行消费 PRNG 并提交；单机 VC 1878 60 天由 `v0.4.2` 的 `55.26 s` 降至 **`51.17 s`**（较原版 **`3.06×`**）。
@@ -292,6 +303,7 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 | `V3Performance/V3Scheduler.dll` | 动态匹配活跃线程与物理核心（Windows 首选处理器提示） |
 | `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验、原有特性位与按角色启用的优化 |
 | `V3Performance/V3Memory.dll` | 配置 mimalloc 按需提交及回收延迟 |
+| `V3Performance/V3ModFramework.dll` | 内置统一原生 Mod 框架宿主：自动扫描 `V3Performance\plugins\` 与已启用 Mod 的 `native\*.dll`，提供跨插件服务与帧级 SEH 回滚（`V3PERF_MOD_FRAMEWORK=0` 可关闭） |
 | `V3Performance/设置Steam一键启动.cmd` | 中文入口：一键配置、查询或还原 Steam 启动项（需先关闭 Steam） |
 | `V3Performance/Setup_Steam_Launch.cmd` | 英文入口：一键配置、查询或还原 Steam 启动项（需先关闭 Steam） |
 | `V3Performance/setup_steam_launch.ps1` | Steam `localconfig.vdf` 安全解析、自动备份与原子写入脚本 |
@@ -314,7 +326,7 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 
 ### 项目目录
 
-- [native/](native/) 存放引擎优化源码和 C++ 单测。构建与部署使用根目录的 [build.ps1](build.ps1) 和 [deploy.ps1](deploy.ps1)。
+- [native/](native/) 存放引擎优化源码和 C++ 单测，[V3ModFramework/](V3ModFramework/README.md) 存放内置统一原生 Mod 框架源码、SDK（`v3mf.h` / `v3mf.hpp`）与示例插件。构建与部署使用根目录的 [build.ps1](build.ps1) 和 [deploy.ps1](deploy.ps1)。
 - [scripts/](scripts/) 存放基准、对比和诊断工具，[tests/](tests/) 存放 Python 单测和 PowerShell 部署测试。
 - [docs/](docs/) 存放中文指南与实验记录，[docs/en/](docs/en/) 提供英文版。私人存档、原始日志和本机配置只放在 Git 忽略的 `.local/`。
 

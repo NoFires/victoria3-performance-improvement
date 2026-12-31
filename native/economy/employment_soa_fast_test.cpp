@@ -370,12 +370,316 @@ void test_flat_job_index_and_fallbacks() {
     assert(es::parse_shadow_env("1"));
 
     char buf[256]{};
-    assert(es::format_summary(buf, sizeof(buf), 1, 1, 0, 10, 2, 10, 0) > 0);
+    assert(es::format_summary(buf, sizeof(buf), 1, 1, 0, 10, 2, 10, 0, 33, 44) > 0);
     assert(std::string(buf) ==
            "[employment_soa_fast] enabled=1 shadow=1 tripped=0 fast_hits=10 "
-           "fallbacks=2 shadow_checked=10 shadow_mismatches=0\n");
+           "fallbacks=2 shadow_checked=10 shadow_mismatches=0 p2a_hits=33 p2b_hits=44\n");
     char tiny[8]{};
     assert(es::format_summary(tiny, sizeof(tiny), 1, 0, 0, 0, 0, 0, 0) == 0 && tiny[0] == '\0');
+}
+
+struct MockAllocator {
+    int alloc_calls = 0;
+    int free_calls = 0;
+    bool fail_alloc = false;
+    std::size_t last_alloc_bytes = 0;
+    std::size_t last_alloc_align = 0;
+    void* last_freed = nullptr;
+    int len_at_free = -1;
+    std::int32_t* observed_len_slot = nullptr;
+
+    static void* alloc_impl(void* self, std::size_t size, std::size_t align) {
+        auto* a = static_cast<MockAllocator*>(self);
+        ++a->alloc_calls;
+        a->last_alloc_bytes = size;
+        a->last_alloc_align = align;
+        if (a->fail_alloc) return nullptr;
+        return std::malloc(size);
+    }
+
+    static void free_impl(void* self, void* ptr) {
+        auto* a = static_cast<MockAllocator*>(self);
+        ++a->free_calls;
+        a->last_freed = ptr;
+        if (a->observed_len_slot) a->len_at_free = *a->observed_len_slot;
+        // Do not free stack SBO buffer in tests; track heap buffers separately.
+        if (ptr && !a->is_sbo(ptr)) std::free(ptr);
+    }
+
+    void* sbo_ptr = nullptr;
+    bool is_sbo(const void* p) const noexcept { return p == sbo_ptr; }
+};
+
+void test_phase2_point_a() {
+    const int profs[4]{10, 20, 30, 40};
+    const void* const def_prof = &profs[3];
+
+    MockSub sub_default{};
+    MockSub sub_alt{};
+    sub_alt.flags = 1u << 10;
+
+    MockBuildingType bt_default{};
+    bt_default.sub = &sub_default;
+    bt_default.alt_prof = &profs[2];
+
+    MockBuildingType bt_alt{};
+    bt_alt.sub = &sub_alt;
+    bt_alt.alt_prof = &profs[2];
+
+    MockBuildingType bt_no_sub{};
+    bt_no_sub.sub = nullptr;
+    bt_no_sub.alt_prof = &profs[2];
+
+    MockBuilding b_alt{ {}, 100u, {}, &bt_alt };
+    MockBuilding b_def{ {}, 200u, {}, &bt_default };
+    MockBuilding b_null_bt{ {}, 300u, {}, nullptr };
+    MockBuilding b_null_sub{ {}, 400u, {}, &bt_no_sub };
+
+    // Exact vs alt dual-hit: alt job (idx 0) appears BEFORE exact job (idx 2).
+    // Duplicate (b_id, prof) at idx 3 must preserve first (idx 2).
+    std::vector<MockJob> jobs(7);
+    jobs[0].building = &b_alt;      jobs[0].prof = &profs[2]; // alt hit for b=100
+    jobs[1].building = &b_alt;      jobs[1].prof = &profs[1]; // unrelated
+    jobs[2].building = &b_alt;      jobs[2].prof = &profs[0]; // exact hit for b=100, prof[0]
+    jobs[3].building = &b_alt;      jobs[3].prof = &profs[0]; // dup exact for b=100, prof[0]
+    jobs[4].building = &b_def;      jobs[4].prof = def_prof;  // default hit for b=200
+    jobs[5].building = &b_null_bt;  jobs[5].prof = &profs[2]; // null bt safe skip alt
+    jobs[6].building = &b_null_sub; jobs[6].prof = &profs[2]; // null sub safe skip alt
+
+    std::vector<unsigned char*> job_ptrs;
+    for (auto& j : jobs) job_ptrs.push_back(reinterpret_cast<unsigned char*>(&j));
+    const es::ArrayView<unsigned char> jv{
+        job_ptrs.data(),
+        static_cast<std::int32_t>(job_ptrs.size()),
+        static_cast<std::int32_t>(job_ptrs.size())
+    };
+
+    es::FlatJobIndex job_idx, alt_idx;
+    assert(es::build_job_indices(jv, job_idx, alt_idx, def_prof));
+
+    MockWorkplace wp100{ {}, 100u };
+    MockWorkplace wp200{ {}, 200u };
+    MockWorkplace wp300{ {}, 300u };
+    MockWorkplace wp400{ {}, 400u };
+    MockWorkplace wp999{ {}, 999u };
+
+    auto check_pop = [&](const MockPop& p, std::uint32_t expected) {
+        std::uint32_t got = 12345u, lin = 54321u;
+        const auto* raw = reinterpret_cast<const unsigned char*>(&p);
+        assert(es::find_first_job_for_pop(raw, job_idx, alt_idx, got));
+        assert(es::find_first_job_for_pop_linear(raw, jv, def_prof, lin));
+        assert(got == expected);
+        assert(lin == expected);
+    };
+
+    // Dual-hit with flags&1 takes min(exact=2, alt=0) == 0.
+    MockPop p_dual{}; p_dual.flags = 1u; p_dual.workplace = &wp100; p_dual.prof = &profs[0];
+    check_pop(p_dual, 0u);
+    // Without flags&1, takes exact=2 (ignoring dup idx 3).
+    MockPop p_exact{}; p_exact.flags = 0u; p_exact.workplace = &wp100; p_exact.prof = &profs[0];
+    check_pop(p_exact, 2u);
+    // Default prof fallback when sub_flags bit 10 is 0.
+    MockPop p_def{}; p_def.flags = 1u; p_def.workplace = &wp200; p_def.prof = &profs[0];
+    check_pop(p_def, 4u);
+    // Null bt & null sub safely skip alt matching.
+    MockPop p_null_bt{}; p_null_bt.flags = 1u; p_null_bt.workplace = &wp300; p_null_bt.prof = &profs[0];
+    check_pop(p_null_bt, es::kInvalidIndex);
+    MockPop p_null_sub{}; p_null_sub.flags = 1u; p_null_sub.workplace = &wp400; p_null_sub.prof = &profs[0];
+    check_pop(p_null_sub, es::kInvalidIndex);
+    // Null bt still matches exact profession!
+    MockPop p_null_bt_exact{}; p_null_bt_exact.flags = 1u; p_null_bt_exact.workplace = &wp300; p_null_bt_exact.prof = &profs[2];
+    check_pop(p_null_bt_exact, 5u);
+    // Unknown building returns invalid index.
+    MockPop p_miss{}; p_miss.flags = 1u; p_miss.workplace = &wp999; p_miss.prof = &profs[0];
+    check_pop(p_miss, es::kInvalidIndex);
+    // Duplicate (b_id, alt) keeps first alt job; exact earlier than alt wins.
+    jobs[0].building = &b_alt; jobs[0].prof = &profs[0];
+    jobs[2].building = &b_alt; jobs[2].prof = &profs[2];
+    assert(es::build_job_indices(jv, job_idx, alt_idx, def_prof));
+    check_pop(p_dual, 0u);
+    // Empty jobs view succeeds cleanly.
+    const es::ArrayView<unsigned char> empty_jv{nullptr, 0, 0};
+    assert(es::build_job_indices(empty_jv, job_idx, alt_idx, def_prof));
+    std::uint32_t out_empty = 7u;
+    assert(es::find_first_job_for_pop(reinterpret_cast<const unsigned char*>(&p_dual), job_idx, alt_idx, out_empty));
+    assert(out_empty == es::kInvalidIndex);
+}
+
+void test_phase2_point_b_sbo_and_oom() {
+    // Growth multiplier exact check (e.g. 1.5f).
+    std::int32_t grown = 0;
+    assert(es::calc_grown_cap(8, 9, 1.5f, grown) && grown == 12);
+    assert(es::calc_grown_cap(8, 19, 1.5f, grown) && grown == 27); // 8->12->18->27
+    assert(es::calc_grown_cap(0, 1, 1.5f, grown) && grown == 1);
+    assert(es::calc_grown_cap(8, 8, 1.5f, grown) && grown == 8);
+    assert(!es::calc_grown_cap(-1, 5, 1.5f, grown));
+    assert(!es::calc_grown_cap(8, 9, 0.5f, grown));
+
+    std::vector<unsigned char> dummy(40);
+    std::vector<unsigned char*> src;
+    for (std::size_t i = 0; i < dummy.size(); ++i) src.push_back(&dummy[i]);
+
+    // Case 1: 0 matches -> SBO untouched, allocator never called.
+    {
+        unsigned char* sbo[8]{};
+        void* cur_data = sbo;
+        std::int32_t cur_cap = 8;
+        std::int32_t cur_len = 5;
+        MockAllocator ma{};
+        ma.sbo_ptr = sbo;
+        bool cleared = false;
+        assert(es::commit_pop_matches(cur_data, cur_cap, cur_len, &ma, src.data(), 0u, 1.5f,
+                                      &MockAllocator::alloc_impl, &MockAllocator::free_impl,
+                                      [&]() noexcept { cleared = true; }));
+        assert(cur_data == sbo && cur_cap == 8 && cur_len == 0);
+        assert(ma.alloc_calls == 0 && ma.free_calls == 0 && !cleared);
+    }
+
+    // Case 2: <= 8 matches -> copied directly into SBO, allocator never called.
+    {
+        unsigned char* sbo[8]{};
+        void* cur_data = sbo;
+        std::int32_t cur_cap = 8;
+        std::int32_t cur_len = 0;
+        MockAllocator ma{};
+        ma.sbo_ptr = sbo;
+        assert(es::commit_pop_matches(cur_data, cur_cap, cur_len, &ma, src.data(), 8u, 1.5f,
+                                      &MockAllocator::alloc_impl, &MockAllocator::free_impl,
+                                      []() noexcept {}));
+        assert(cur_data == sbo && cur_cap == 8 && cur_len == 8);
+        assert(ma.alloc_calls == 0 && ma.free_calls == 0);
+        assert(std::memcmp(sbo, src.data(), 8u * sizeof(unsigned char*)) == 0);
+    }
+
+    // Case 3: > 8 matches (19 > 8) -> float multiplier growth (8->12->18->27), clears len before free.
+    {
+        unsigned char* sbo[8]{};
+        void* cur_data = sbo;
+        std::int32_t cur_cap = 8;
+        std::int32_t cur_len = 0;
+        std::int32_t live_len_slot = 99;
+        MockAllocator ma{};
+        ma.sbo_ptr = sbo;
+        ma.observed_len_slot = &live_len_slot;
+        assert(es::commit_pop_matches(cur_data, cur_cap, cur_len, &ma, src.data(), 19u, 1.5f,
+                                      &MockAllocator::alloc_impl, &MockAllocator::free_impl,
+                                      [&]() noexcept { live_len_slot = 0; }));
+        assert(cur_data != sbo && cur_cap == 27 && cur_len == 19);
+        assert(ma.alloc_calls == 1 && ma.free_calls == 1);
+        assert(ma.last_alloc_bytes == 27u * 8u && ma.last_alloc_align == 8u);
+        assert(ma.last_freed == sbo && ma.len_at_free == 0);
+        assert(std::memcmp(cur_data, src.data(), 19u * sizeof(unsigned char*)) == 0);
+        std::free(cur_data);
+    }
+
+    // Case 4: OOM during growth -> zero dirty writes, returns false.
+    {
+        unsigned char* sbo[8]{};
+        sbo[0] = &dummy[3];
+        void* cur_data = sbo;
+        std::int32_t cur_cap = 8;
+        std::int32_t cur_len = 1;
+        bool cleared = false;
+        MockAllocator ma{};
+        ma.sbo_ptr = sbo;
+        ma.fail_alloc = true;
+        assert(!es::commit_pop_matches(cur_data, cur_cap, cur_len, &ma, src.data(), 15u, 1.5f,
+                                       &MockAllocator::alloc_impl, &MockAllocator::free_impl,
+                                       [&]() noexcept { cleared = true; }));
+        assert(cur_data == sbo && cur_cap == 8 && cur_len == 1 && sbo[0] == &dummy[3]);
+        assert(ma.alloc_calls == 1 && ma.free_calls == 0 && !cleared);
+    }
+}
+
+void test_phase2_fuzz_1000() {
+    const int profs[5]{1, 2, 3, 4, 5};
+    const void* const def_prof = &profs[4];
+
+    MockSub sub_def{};
+    MockSub sub_alt{};
+    sub_alt.flags = 1u << 10;
+
+    MockBuildingType bt_def{ {}, &sub_def, {}, &profs[3] };
+    MockBuildingType bt_alt{ {}, &sub_alt, {}, &profs[3] };
+    MockBuildingType bt_null_sub{ {}, nullptr, {}, &profs[3] };
+    MockBuildingType bt_null_alt{ {}, &sub_alt, {}, nullptr };
+
+    std::mt19937 rng(0x20261231u);
+    es::FlatJobIndex job_idx, alt_idx;
+    es::FlatPopCsr csr;
+    std::vector<unsigned char*> out_csr, out_lin;
+
+    for (int trial = 0; trial < 1000; ++trial) {
+        const std::size_t n_b = 1 + (rng() % 12);
+        const std::size_t n_j = 1 + (rng() % 24);
+        const std::size_t n_p = 1 + (rng() % 48);
+
+        std::vector<MockBuilding> buildings(n_b);
+        std::vector<MockWorkplace> workplaces(n_b);
+        for (std::size_t b = 0; b < n_b; ++b) {
+            const std::uint32_t id = (b == 0 && (trial & 7) == 0)
+                ? UINT32_MAX
+                : static_cast<std::uint32_t>(rng() % 20 + 1);
+            buildings[b].id = id;
+            const std::uint32_t kind = rng() % 5;
+            buildings[b].bt = (kind == 0) ? nullptr
+                            : (kind == 1) ? &bt_null_sub
+                            : (kind == 2) ? &bt_null_alt
+                            : (kind == 3) ? &bt_def
+                                          : &bt_alt;
+            workplaces[b].building_id = id;
+        }
+
+        std::vector<MockJob> jobs(n_j);
+        std::vector<unsigned char*> job_ptrs(n_j);
+        for (std::size_t j = 0; j < n_j; ++j) {
+            jobs[j].building = &buildings[rng() % n_b];
+            jobs[j].prof = &profs[rng() % 5];
+            job_ptrs[j] = reinterpret_cast<unsigned char*>(&jobs[j]);
+        }
+
+        std::vector<MockPop> pops(n_p);
+        std::vector<unsigned char*> pop_ptrs(n_p);
+        for (std::size_t i = 0; i < n_p; ++i) {
+            pops[i].flags = static_cast<std::uint8_t>((rng() & 1u) ? 1u : 0u);
+            pops[i].size = static_cast<std::int64_t>(static_cast<int>(rng() % 200) - 20);
+            pops[i].workplace = &workplaces[rng() % n_b];
+            pops[i].prof = &profs[rng() % 5];
+            pop_ptrs[i] = reinterpret_cast<unsigned char*>(&pops[i]);
+        }
+
+        const es::ArrayView<unsigned char> jv{
+            job_ptrs.data(), static_cast<std::int32_t>(n_j), static_cast<std::int32_t>(n_j)
+        };
+        const es::ArrayView<unsigned char> pv{
+            pop_ptrs.data(), static_cast<std::int32_t>(n_p), static_cast<std::int32_t>(n_p)
+        };
+
+        assert(es::build_job_indices(jv, job_idx, alt_idx, def_prof));
+        for (std::size_t i = 0; i < n_p; ++i) {
+            std::uint32_t got = 0u, ref = 0u;
+            assert(es::find_first_job_for_pop(pop_ptrs[i], job_idx, alt_idx, got));
+            assert(es::find_first_job_for_pop_linear(pop_ptrs[i], jv, def_prof, ref));
+            assert(got == ref);
+        }
+
+        assert(csr.build(pop_ptrs.data(), static_cast<std::uint32_t>(n_p)));
+        out_csr.resize(n_p);
+        out_lin.resize(n_p);
+        for (std::size_t j = 0; j < n_j; ++j) {
+            std::uint32_t mc = 0u, rc = 0u;
+            std::int64_t ms = 0LL, rs = 0LL;
+            assert(es::collect_matching_pops_csr(job_ptrs[j], csr, def_prof, out_csr.data(),
+                                                 static_cast<std::uint32_t>(n_p), mc, ms));
+            assert(es::collect_matching_pops_linear(job_ptrs[j], pv, def_prof, out_lin.data(),
+                                                    static_cast<std::uint32_t>(n_p), rc, rs));
+            assert(mc == rc && ms == rs);
+            if (mc > 0u) {
+                assert(std::memcmp(out_csr.data(), out_lin.data(),
+                                   static_cast<std::size_t>(mc) * sizeof(unsigned char*)) == 0);
+            }
+        }
+    }
 }
 
 } // namespace
@@ -384,6 +688,9 @@ int main() {
     test_fixed_point_math();
     test_csr_order_and_soa_equivalence();
     test_flat_job_index_and_fallbacks();
-    std::puts("PASS employment_soa_fast fixed-point, unlimited CSR order, alt_prof, duplicates, FlatJobIndex, fallbacks");
+    test_phase2_point_a();
+    test_phase2_point_b_sbo_and_oom();
+    test_phase2_fuzz_1000();
+    std::puts("PASS employment_soa_fast Phase 1 + Phase 2 (0xbbe860 Point A/B, SBO, OOM, 1000 fuzz trials)");
     return 0;
 }

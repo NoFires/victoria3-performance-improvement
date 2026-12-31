@@ -17,11 +17,11 @@
 V3 Performance uses MinHook to optimize thread scheduling, Speed-5 rendering, texture streaming, multiplayer checksums and simulation work at runtime for **both single-player and multiplayer**. It targets late-game stalls, war-mobilization spikes and 16 GB memory peaks.
 
 > [!IMPORTANT]
-> **v0.5.4 notices and maintenance cadence**
-> - **Slower update cadence:** With `v0.5.4` complete, the author's recent optimization ideas are mostly tapped out. **Future releases will be less frequent**, focusing mainly on maintenance, major game-version adaptation and community-reported bug fixes.
-> - **Auto-update enabled by default:** `Play.exe` silently checks GitHub Releases in the background after launching (game DLLs perform **zero** networking; total probe timeout ≤ 4 s; offline launches proceed without blocking). After the game exits, it atomically replaces only the 9 allowlisted files. Opt out by adding `--no-update` before `--` in Steam launch options, setting `V3PERF_NO_UPDATE=1`, or writing `auto_update=off` in `V3Performance\update_config.txt`. **All multiplayer players must stay on the same version.**
+> **v0.6.0 notices and unified native mod framework**
+> - **Built-in unified native mod framework (10-file standard ZIP):** `v0.6.0` ships `V3Performance\V3ModFramework.dll`, automatically loading native plugins from `binaries\V3Performance\plugins\` (plus legacy `binaries\V3ModFramework\plugins\`) and `<mod>\native\*.dll` inside enabled Paradox mods in `content_load.json` with zero `chain_dll.txt` setup (`V3PERF_MOD_FRAMEWORK=0` disables).
+> - **Auto-update enabled by default:** `Play.exe` silently checks GitHub Releases in the background after launching (game DLLs perform **zero** networking; total probe timeout ≤ 4 s; offline launches proceed without blocking). After the game exits, it atomically replaces only the 10 allowlisted files (backward-compatible with 9-file archives). Opt out by adding `--no-update` before `--` in Steam launch options, setting `V3PERF_NO_UPDATE=1`, or writing `auto_update=off` in `V3Performance\update_config.txt`. **All multiplayer players must stay on the same version.**
 > - **Anti-tearing reminder:** Enable **VSync** in Victoria 3 graphics settings to avoid screen tearing when frame rates ramp back up during Speed-5 interactions.
-> - **Bilingual Steam one-click setup:** The standard ZIP now ships **9 files**, adding `Setup_Steam_Launch.cmd` and `设置Steam一键启动.cmd` to configure or restore Steam launch options with automatic backup.
+> - **Bilingual Steam one-click setup:** Includes `Setup_Steam_Launch.cmd` and `设置Steam一键启动.cmd` to configure or restore Steam launch options with automatic backup.
 
 **Read the [installation guide](#installation) before copying files.** Keep any existing `version.dll` in `binaries` until you identify it. Launch the game with `V3Performance\Play.exe` (or configure Steam directly via the setup script).
 
@@ -99,7 +99,7 @@ The filename alone tells you nothing about plugin support. Check the component's
 
 1. Open the [latest release](https://github.com/NoFires/victoria3-performance-improvement/releases/latest). Under **Assets**, download the ZIP starting with `V3Performance-` and the matching `SHA256SUMS.txt`. Skip both `Source code` archives. [Verify the ZIP](docs/en/TROUBLESHOOTING.md#verify-the-download-and-installation).
 2. Extract the ZIP outside the game folder. Copy `version.dll` and the entire `V3Performance` folder into `binaries`. Cancel if prompted to merge folders or replace files.
-3. Check the layout below and skip to [launch and verification](#launch-and-verification). The archive contains **nine files**. The game already supplies `victoria3.exe`.
+3. Check the layout below and skip to [launch and verification](#launch-and-verification). The archive contains **ten files**. The game already supplies `victoria3.exe`.
 
 ```text
 Victoria 3\binaries\
@@ -111,6 +111,7 @@ Victoria 3\binaries\
     ├── V3Scheduler.dll
     ├── V3TaskQueue.dll
     ├── V3Memory.dll
+    ├── V3ModFramework.dll
     ├── 设置Steam一键启动.cmd
     ├── Setup_Steam_Launch.cmd
     └── setup_steam_launch.ps1
@@ -133,7 +134,7 @@ Check that your host can load `plugins\V3PerformanceLoader.dll` early in `victor
 Keep Steam open and run **`binaries\V3Performance\Play.exe`**. If the Paradox launcher appears, choose your playset and start the game within 15 minutes.
 
 - **One-click Steam launch setup (recommended).** **Close Steam completely first** (the script refuses to write while `steam.exe` is running), then run `V3Performance\Setup_Steam_Launch.cmd` (or `设置Steam一键启动.cmd` for Chinese). It backs up `localconfig.vdf.v3perf.bak`, preserves existing launch options and `%command%` wrappers, and supports one-click uninstall/restore. You can also set Steam launch options manually to `"<game-path>\binaries\V3Performance\Play.exe" --steam-wrap -- %command%`.
-- **Silent background auto-updater (default ON).** `Play.exe` uses native WinHTTP (loaded from `System32` with redirects disabled) to check GitHub for `1.15.3` releases in the background with **zero** networking from game DLLs (total probe budget ≤ 4 s; offline failures are silent and non-blocking). Proxy detection order: env vars (`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`) → Windows system proxy → direct → local proxy ports `127.0.0.1:{7890,7897,10808,10809}` (`200 ms`). Only official GitHub domains are allowed; downloads and members are verified with `BCrypt` SHA-256 against `SHA256SUMS.txt` (zip-slip and ZIP64 rejected). Updates wait until `victoria3.exe` exits, back up to `.update_backup\`, atomically swap only the 9 allowlisted files (never touching `version_orig.dll`, `chain_dll.txt`, or `update_config.txt`), roll back on failure, and write sanitized outcomes to `V3Performance\updater.log`.
+- **Silent background auto-updater (default ON).** `Play.exe` uses native WinHTTP (loaded from `System32` with redirects disabled) to check GitHub for `1.15.3` releases in the background with **zero** networking from game DLLs (total probe budget ≤ 4 s; offline failures are silent and non-blocking). Proxy detection order: env vars (`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`) → Windows system proxy → direct → local proxy ports `127.0.0.1:{7890,7897,10808,10809}` (`200 ms`). Only official GitHub domains are allowed; downloads and members are verified with `BCrypt` SHA-256 against `SHA256SUMS.txt` (zip-slip and ZIP64 rejected). Updates wait until `victoria3.exe` exits, back up to `.update_backup\`, atomically swap only the 10 allowlisted files (never touching `version_orig.dll`, `chain_dll.txt`, `update_config.txt`, or `plugins\`), roll back on failure, and write sanitized outcomes to `V3Performance\updater.log`.
   - **Opt out:** Add `--no-update` (or `-no-update`) **before `--`** in Steam launch options (e.g. `"...Play.exe" --no-update --steam-wrap -- %command%`), set `V3PERF_NO_UPDATE=1`, or put `auto_update=off` in `V3Performance\update_config.txt`. **Keep all multiplayer players on the same version.**
 - **Anti-tearing.** Enable **VSync** in Victoria 3 graphics settings to prevent screen tearing during Speed-5 transitions.
 
@@ -149,7 +150,7 @@ Close the game and launcher and back up any logs you need. **Remove the old inst
 
 | Installed version | Removal |
 |---|---|
-| Standard | Match the original archive and remove only the nine project files shown above. If you used the Steam launch script, close Steam and run its uninstall option first (or remove `--steam-wrap -- %command%` manually); remove `updater.log`, `update_config.txt`, or `.update_backup\` if present. If chaining, remove `chain_dll.txt` (if created) and rename `version_orig.dll` (or your custom filename) back to `version.dll`. For scripted deployments use the [matching build](docs/en/CONTRIBUTING.md), which restores the partner DLL automatically. |
+| Standard | Match the original archive and remove only the ten project files shown above. If you used the Steam launch script, close Steam and run its uninstall option first (or remove `--steam-wrap -- %command%` manually); remove `updater.log`, `update_config.txt`, or `.update_backup\` if present. If chaining, remove `chain_dll.txt` (if created) and rename `version_orig.dll` (or your custom filename) back to `version.dll`. For scripted deployments use the [matching build](docs/en/CONTRIBUTING.md), which restores the partner DLL automatically. |
 | Plugin | Follow the [plugin instructions](docs/en/CONTRIBUTING.md#optional-plugin-entry-for-an-existing-third-party-versiondll) with `-Plugin -Uninstall` from the original build. Keep the third-party `version.dll` and other plugins. |
 
 If only logs remain in `V3Performance`, move them elsewhere and move the empty folder out before installing the standard package or plugin. Investigate any unfamiliar files first.
@@ -192,6 +193,16 @@ DX11 driver allocations, terrain and loading buffers still account for much of t
 
 ## Optimizations
 
+**Changes in `v0.6.0`** ([changelog](docs/en/CHANGELOG.md#v060--2026-12-31) · [benchmarks and verification](docs/en/RESULTS.md#v060-benchmarks-and-unified-framework-verification))
+
+- **Built-in unified native mod framework (10-file standard ZIP).** `V3Performance.dll` automatically loads sibling `V3ModFramework.dll` (`V3PERF_MOD_FRAMEWORK=0` disables), discovering plugins in `binaries\V3Performance\plugins\` (plus legacy `binaries\V3ModFramework\plugins\`) and `<mod>\native\*.dll` from enabled mods in `content_load.json` with atomic `PeekMessageW` wake-up, Kahn DAG ordering, W^X permanent trampolines, and Clang `-fms-extensions` SEH rollback (SDK & examples in [V3ModFramework/](V3ModFramework/README.md)).
+- **Project Alice-style SoA & SIMD optimizations (100% SP+MP deterministic, `role <= 2`).**
+  - `state_trades_soa` (Phase 1+2): serial `0xdd7670` inline fixed-point math plus an FLS 4-slot `8 × 0x50 B` zero-heap-alloc `GoodsMap` pool covering both serial (`0xda5b4b`) and parallel (`0xde1acb`) `0xda5940` call sites (`693,320/693,320` hits, **`pack_fb=0`**, eliminating ~11.09M heap alloc/free pairs over 60 days);
+  - `employment_soa_fast` (Phase 1+2): `0xbbd2d0` flat CSR SoA plus two x64 naked trampolines eliminating both `O(N²)` scans inside `0xbbe860` (`0xbbf269` `FlatJobIndex` and `0xbbf5fd` SBO-preserving group scan);
+  - `goods_price_fast`: runtime CPUID/XGETBV isolated AVX2/SSE2 dense vector add/sub and two-pointer sorted merge (`0` extra hooks);
+  - Adds mod-agnostic `action_runtime_fast` (`0x1638b90`), targeted `Wave3Pool` wake (`-53.6%` helper wait), and `invest_eval_fast` `PrologueGuard` for third-party late hooks.
+- **3.17M online shadow checks (`0` mismatches) & speedup.** Across VC 1878 60d with all three `_SHADOW=1` flags enabled, **`3,167,740`** online comparisons recorded **`0` mismatches and `0` trips**. Same-day Clean Release cut VC 1878 60d runtime from `140.966 s` stock (`0.426 d/s`) and `55.470 s` Phase 1 to **`54.409 s` (`1.103 d/s`, `2.59×`, `-52.6%` CPU cycles, `-50.6%` page faults, `-1.516 s` faster than `v0.5.4`)** with byte-exact 265 MB saves.
+
 **Changes in `v0.5.4`** ([changelog](docs/en/CHANGELOG.md#v054--2026-12-30) · [test results and conditions](docs/en/RESULTS.md))
 
 - **Auto-updater and bilingual Steam launch scripts (9 files).** `Play.exe` checks GitHub Releases silently in the background (native WinHTTP, allowlisted hosts, `BCrypt` SHA-256, 9-file atomic swap on exit with rollback, zero DLL networking; opt out via `--no-update` / `V3PERF_NO_UPDATE=1` / `update_config.txt`). Adds `Setup_Steam_Launch.cmd`, `设置Steam一键启动.cmd` and `setup_steam_launch.ps1`.
@@ -209,7 +220,7 @@ DX11 driver allocations, terrain and loading buffers still account for much of t
 - Low-memory mode reduces temporary storage for single-player saves and map borders. When memory allows, city rendering can briefly reuse one idle segment. This mode is automatic on systems with up to 17 GiB of RAM.
 - Pathfinding, construction scoring, population updates and migration sorting use less temporary memory. Multiplayer keeps the v0.5.1 infrastructure fix.
 
-There is one `v0.5.4` release package with built-in chain forwarding (9 files). Run `Play.exe` as usual. The [original mask](native/scheduling/features.hpp) still selects **27 features**, alongside automatic role-based optimizations:
+There is one `v0.6.0` release package with the built-in unified native mod framework and chain forwarding (10 files). Run `Play.exe` as usual. The [original mask](native/scheduling/features.hpp) still selects **27 features**, alongside automatic role-based optimizations:
 
 - **Lock-free OOS checksum acceleration (`oos_checksum_fast`).** Hooks `0x3e4b180` (skips the global RWLock with inline 2B Fletcher-16) and `0x3de69f0` (`<= 8 B` unrolled path plus `4096 B` chunked folding preserving `0xffff`) as zero-frame leaf functions, cutting client `check6_ms` compared with `v0.4.4` from `589.4 ms` to **`136.4 ms`** (`4.32×`) and host from `223.6 ms` to **`67.8 ms`** (`3.30×`) while also speeding up binary saves.
 - **Wave 3 autonomous investment parallelism (`invest_priority_fast`).** Hooks `0x166b2d0` (with `queue_eval_fast`, deferred under `wall_profile`, now single-player only in source) to precompute `64–512`-state countries in parallel and commit PRNG-bearing state serially in original order, cutting single-player VC 1878 60-day runtime from `55.26 s` in `v0.4.2` to **`51.17 s`** (**`3.06×`** vs vanilla).
@@ -243,7 +254,7 @@ English guides cover the main workflows. The Chinese references hold the full ex
 
 ### Project layout
 
-- [native/](native/) contains engine optimizations and C++ tests. Run [build.ps1](build.ps1) and [deploy.ps1](deploy.ps1) from the repository root.
+- [native/](native/) contains engine optimizations and C++ tests, while [V3ModFramework/](V3ModFramework/README.md) holds the built-in unified native mod framework host, C/C++ SDK (`v3mf.h` / `v3mf.hpp`), and example plugins. Run [build.ps1](build.ps1) and [deploy.ps1](deploy.ps1) from the repository root.
 - [scripts/](scripts/) contains benchmark, comparison and diagnostic tools. [tests/](tests/) holds Python tests and the PowerShell deployment test.
 - [docs/](docs/) contains Chinese guides and experiment reports, with English guides in [docs/en/](docs/en/). Keep private saves, raw logs and local settings in the Git-ignored `.local/` directory.
 

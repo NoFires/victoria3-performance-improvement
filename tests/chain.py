@@ -117,6 +117,7 @@ class ChainTest(unittest.TestCase):
             b'sub\\a.dll\n',
             b'version.dll\n',
             b'V3Performance.dll\n',
+            b'V3ModFramework.dll\n',
             b'steam_api64.dll\n',
             b'foo.txt\n',
             b'\xff\xfeinvalid.dll\n',

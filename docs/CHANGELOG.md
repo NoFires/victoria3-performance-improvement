@@ -6,6 +6,36 @@
 
 ## [Unreleased]
 
+## [v0.6.0] - 2026-12-31
+
+适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。本版是**“统一原生 Mod 框架底座 + Project Alice 风格数据结构与 SIMD 深化”**里程碑，标准发布包由 9 个文件扩充为 **10 个文件**（内置 `V3Performance/V3ModFramework.dll` 统一原生 Mod 框架宿主，免链式配置即可同时承载其他原生 `.dll` 插件与 Paradox Mod 自带的 `native/*.dll`，100% 向后兼容旧版安装与自动更新）。
+
+### 统一原生 Mod 框架底座（`V3ModFramework.dll`）
+
+- **内置免配置宿主（10 文件一体化标准包）**：`V3Performance.dll` 在 `V3StartTasks()` 与任务就绪事件触发后，自动以 `LOAD_LIBRARY_SEARCH_SYSTEM32` 加载同目录 `V3ModFramework.dll`（默认开启，`V3PERF_MOD_FRAMEWORK=0` 可关闭；`record` 基准模式默认静默跳过；带重复加载守卫兼容旧链式 `v3mod_framework.dll`）。`Play.exe` 静默自动更新白名单、`deploy.ps1` 与 GitHub Actions Win64 发布流水线同步扩充至 10 文件（Clang `-fms-extensions` 帧级 SEH 编译）。
+- **多源插件发现、主线程唤醒与 SEH 故障隔离**：采用先写回原指针再单指令原子交换的 `PeekMessageW` IAT 主线程唤醒（消除 2 指令竞态）；优先扫描 `binaries/V3Performance/plugins/`（向后兼容 `binaries/V3ModFramework/plugins/`），并解析 `<userdir>/content_load.json` 自动加载已启用 Paradox Mod 下的 `<mod>/native/*.dll`（支持中文 UTF-8 路径、Kahn DAG 依赖排序、`V3NL_PluginInit` 兼容、W^X 永久 Trampoline 池、跨插件事件/服务注册表及 `__try/__except` 帧级 SEH 自动回滚）。完整 C/C++ SDK 与示例见 `V3ModFramework/`。
+
+### Project Alice 风格 SoA / SIMD 硬骨头优化（SP+MP 确定性）
+
+- **州贸易二期零堆分配池与定点内联（`state_trades_soa`，`V3PERF_STATE_TRADES_SOA=0`）**：
+  - **Phase 1**：拦截串行 `0xdd7670`（`ret=0xda6010`），复用 `batch1`（`0xdd70d1`）已计算的 `[state+0x1dd0]` 跳过 64 次重复 `0xdd5320` 调用，并以 128-bit 有符号定点乘法精确内联 `0xdd5b80(state, 0)`；补齐 `state_trades_fast` `0xdd6260` 的 3 处遗漏返回点（`0xd1c6ff`/`0xdd7300`/`0xdd5d57`）；预置零静态 BSS 的三维脏标缓存 `StateTradesSoaCache`。
+  - **Phase 2**：挂钩 `0xda5940`（完整覆盖串行 `0xda5b4b` 与多线程并行 `0xde1acb` 两处调用点）及 `0x8a2ce0`（`0xda6033` / `0xde1b8a`），通过 `FlsAlloc` 线程本地 4 槽 `8 × 0x50 B` `GoodsMap` 缓冲池（带栈水位异常回卷清理与 `0x148b170` 链式调用），在 VC 1878 60 天内实现 **`693,320/693,320` 次 100% 池命中（`pack_fb=0`）**，消除约 1,109 万次（含并行阶段 554 万次跨核 mimalloc 争用）堆分配与释放。
+- **就业更新二期扁平 CSR SoA 与双平方扫描消除（`employment_soa_fast`，`V3PERF_EMPLOYMENT_SOA=0`）**：
+  - **Phase 1**：挂钩 `0xbbd2d0`，基于 `FlsAlloc` 每线程扁平 CSR SoA（`FlatPopCsr`）外提 `alt_prof`（`0x5caac90`）与 128-bit 定点阈值，消除首处 `O(J×P)` 线性扫描。
+  - **Phase 2**：在 `0xbbe860` 内安装点 A（`0xbbf269 → 0xbbf300`，`FlatJobIndex` + 平行 `alt_job_idx` O(1) 取最小匹配岗位索引）与点 B（`0xbbf5fd → 0xbbf754`，`FlatPopCsr` 建筑组扫描 + 8 槽 SBO 零污染扩容）两处 x64 `naked` 跳桩，消除剩余两处 `O(N²)` 扫描。
+- **全引擎 `GoodsMap` AVX2/SSE2 运行时分发与有序归并（`goods_price_fast`，零新增钩子）**：在 `0x148b030`/`0x148b170` 基于 CPUID/XGETBV 运行时分发 `__attribute__((target("avx2")))` 隔离的稠密 `int64_t` 向量加减（无全局 `-mavx2`），并用双指针有序归并消除 `bd_len > 0` 回退。
+- **AI 动作运行期加速、`Wave3Pool` 精准唤醒与第三方钩子兼容**：
+  - 新增全 Mod 与 `role <= 2` 通用的 `action_runtime_fast`（`0x1638b90`，复用 `navy_ai_prep_fast` `0x167e0f0` 单钩代理零冲突）；
+  - `invest_priority_fast` `Wave3Pool` 改为按需精准唤醒 + 短自旋（助手等待 `-53.6%`，`+0 B` BSS）；
+  - `invest_eval_fast` 对 3 个内联价格函数（`0xc8d450`/`0xc8d1d0`/`0xc8d8a0`）首 8 字节加入 ~2 ns `PrologueGuard`（检测到 Freight 等第三方延迟挂钩即刻熔断回退），正式版开放 `V3PERF_INVEST_EVAL_SHADOW=1` 与 RNG 游标零推进核验；
+  - `scripts/benchmark.py` 与 `scripts/compare.py` 新增 `tick_times_any_speed()`、`--multi-speed` 跨倍速/暂停对齐分析及 macOS `tick_timer.py`。
+
+### 实测验证与一致性证据
+
+- **316.8 万次三重在线影子校验零失配**：VC 1878 60 天同时开启 `V3PERF_INVEST_EVAL_SHADOW=1`、`V3PERF_STATE_TRADES_SOA_SHADOW=1`、`V3PERF_EMPLOYMENT_SOA_SHADOW=1`，实测累计 **`3,167,740` 次**在线逐位核对（`invest_eval` `1,807,827`、`state_trades_soa` `1,037,387`［`344,067` + `693,320`，`pack_fb=0`］、`employment_soa_fast` `322,526`［`17,682` + `290,498` + `14,346`］），**全部 `shadow_mismatches=0`、`tripped=0`、`fallbacks=0`**。
+- **Clean Release 提速与 265 MB 存档逐字节等价**：同机同日 VC 1878 60 天基准由纯原版 **`140.966 s`**（`0.426 d/s`，`pf=330,753`）→ Phase 1 基线 `55.470 s`（`1.082 d/s`）→ Phase 2 串行池 `55.230 s`（`1.086 d/s`）进一步降至 **`54.409 s`（`1.103 d/s`，相对原版 `2.59×`，CPU 周期 `-52.6%`，缺页 `-50.6%`，较 `v0.5.4` 交接基线 `55.925 s` 再快 `-1.516 s`）**；五组 `265,129,405 B` `1879.1.1` `autosave.v3` 归一化 SHA-256 100% 逐字节一致（`a95289d21abaacebd2ad86bf26ac4792d4697f9108547bc30db36f9679682a4a`）。详见 [RESULTS.md](RESULTS.md#v060-实测与统一框架验证)。
+- **真机双示例插件端到端验证**：实机验证 `binaries/V3Performance/plugins/01_hello_tick_c/hello_tick.dll` 与 `content_load.json` Paradox Mod `02_mod_with_dll_cpp/native/mod_companion.dll` 随 `V3Performance.dll` 一键加载、主线程回调与跨插件服务自检（`status=200 script_linked=1`）通过。
+
 ## [v0.5.4] - 2026-12-30
 
 适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。标准发布包由 6 个文件扩充为 **9 个文件**（内置链式转发与双语 Steam 一键启动脚本）。

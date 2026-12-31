@@ -53,7 +53,7 @@ python -B -m unittest tests.bootstrap
 
 Source builds also produce `dist-plugin/`. Use it only with a trusted host that loads `binaries\plugins\V3PerformanceLoader.dll` early in `victoria3.exe` and keeps it loaded until the process exits. The presence of `version.dll` alone does not establish plugin support. This project neither installs nor configures a host. The standard release still uses `dist/`.
 
-Each output contains six files. The entry differs, and the five files under `V3Performance\` are identical. Run `V3Performance\Play.exe --licenses` to read the embedded project and MinHook licenses. Incremental builds remove the old `MinHook-LICENSE.txt` from both output directories. If both the old build and the installation contain this file, uninstall verifies it along with the other files before moving anything. If only the installation has a copy, uninstall leaves it in place.
+Each output contains ten files. The entry differs, and the nine files under `V3Performance\` are identical. Run `V3Performance\Play.exe --licenses` to read the embedded project and MinHook licenses. Incremental builds remove the old `MinHook-LICENSE.txt` from both output directories. If both the old build and the installation contain this file, uninstall verifies it along with the other files before moving anything. If only the installation has a copy, uninstall leaves it in place.
 
 Complete the offline checks above, skip the standard deployment command and keep both output directories from the same build. Close the game before deploying.
 
@@ -65,7 +65,7 @@ Start through `V3Performance\Play.exe` as usual and check this session's log in 
 
 ### Built-in chain forwarding
 
-The standard `dist/version.dll` includes chain forwarding directly, so there is only one release ZIP. When deploying alongside a trusted third-party `version.dll`, rename it to `version_orig.dll` (or write a custom single-line `.dll` filename in `V3Performance\chain_dll.txt`) before copying the six standard files, or use `deploy.ps1 -ChainName`:
+The standard `dist/version.dll` includes chain forwarding directly, so there is only one release ZIP. When deploying alongside a trusted third-party `version.dll`, rename it to `version_orig.dll` (or write a custom single-line `.dll` filename in `V3Performance\chain_dll.txt`) before copying the ten standard files, or use `deploy.ps1 -ChainName`:
 
 ```powershell
 # Atomically rename the existing third-party version.dll and restore it on uninstall

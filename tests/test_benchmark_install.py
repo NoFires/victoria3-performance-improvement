@@ -14,6 +14,7 @@ HOST = Path('version.dll')
 SHARED = tuple(Path('V3Performance') / name for name in (
     'Play.exe', 'V3Performance.dll', 'V3TaskQueue.dll', 'V3Scheduler.dll',
     'V3Memory.dll'))
+FRAMEWORK = Path('V3Performance/V3ModFramework.dll')
 NOTICE = Path('V3Performance/MinHook-LICENSE.txt')
 
 
@@ -93,6 +94,32 @@ class BenchmarkInstallTest(unittest.TestCase):
                 with self.subTest(missing=path, tuned=tuned), self.assertRaisesRegex(ValueError, 'MinHook'):
                     verify_install(self.exe, tuned=tuned)
                 path.write_bytes(b'legacy notice')
+
+    def test_optional_framework_must_match_and_reject_leftover(self):
+        leftover = self.folder / FRAMEWORK
+        leftover.parent.mkdir(parents=True, exist_ok=True)
+        leftover.write_bytes(b'leftover')
+        for tuned in (False, True):
+            with self.subTest(leftover=True, tuned=tuned), self.assertRaisesRegex(ValueError, 'version.dll'):
+                verify_install(self.exe, tuned=tuned)
+        leftover.unlink()
+        leftover.parent.rmdir()
+
+        framework = self.root / 'dist' / FRAMEWORK
+        framework.write_bytes(b'framework')
+        self.install()
+        installed = self.folder / FRAMEWORK
+        expected = {str(p): v3.digest(self.folder / p) for p in (HOST, *SHARED, FRAMEWORK)}
+        for tuned in (False, True):
+            self.assertEqual(verify_install(self.exe, tuned=tuned), expected)
+            for path in (framework, installed):
+                path.write_bytes(b'tampered')
+                with self.subTest(changed=path, tuned=tuned), self.assertRaisesRegex(ValueError, 'V3ModFramework'):
+                    verify_install(self.exe, tuned=tuned)
+                path.unlink()
+                with self.subTest(missing=path, tuned=tuned), self.assertRaisesRegex(ValueError, 'V3ModFramework'):
+                    verify_install(self.exe, tuned=tuned)
+                path.write_bytes(b'framework')
 
     def test_refuse_pending_token_without_consuming_it(self):
         self.install()

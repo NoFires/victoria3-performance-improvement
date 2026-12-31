@@ -5,7 +5,33 @@
 > [!NOTE]
 > 本文档记录《维多利亚 3》`1.15.3`（Windows x64，DX11）各版本实机 ABBA 基准测试、单点隔离筛选与模拟一致性校验结果。文中行内代码标注的 `.local/...` 路径为本机未入库的原始运行归档目录名。
 
-[复现条件与测试方法](BENCHMARKING.md) · [v0.5.4 实测与双机验证](#v054-实测与双机验证) · [v0.5.1 双机五速实测](#v051-双机五速实测) · [v0.5.0 联机与单机实测](#v050-联机与单机实测) · [v0.4.3 五速实测](#v043-五速实测) · [五组实测](#五组-120-天实测) · [百年测试](#百年稳定性测试与已知差异) · [历史记录](#历史测试索引) · [跨 CPU 验证](#跨-cpu-验证)
+[复现条件与测试方法](BENCHMARKING.md) · [v0.6.0 实测与统一框架验证](#v060-实测与统一框架验证) · [v0.5.4 实测与双机验证](#v054-实测与双机验证) · [v0.5.1 双机五速实测](#v051-双机五速实测) · [v0.5.0 联机与单机实测](#v050-联机与单机实测) · [v0.4.3 五速实测](#v043-五速实测) · [五组实测](#五组-120-天实测) · [百年测试](#百年稳定性测试与已知差异) · [历史记录](#历史测试索引) · [跨 CPU 验证](#跨-cpu-验证)
+
+## v0.6.0 实测与统一框架验证
+
+本节记录 `v0.6.0`（10 文件标准包：内置 `V3ModFramework.dll` + Project Alice 风格 `state_trades_soa` Phase 1+2、`employment_soa_fast` Phase 1+2、`goods_price_fast` AVX2/SSE2、`action_runtime_fast`、`Wave3Pool` 与 `invest_eval_fast` `PrologueGuard`）在同一台机器同日连续执行的 *Victorian Century* 1878 60 天单机对照、316.8 万次三重在线影子核验及统一原生 Mod 框架双示例真机验收。
+
+### 同机同日 VC 1878 60 天阶梯提速与逐字节存档校验
+
+| 构建与配置 | 60 天总耗时（`d/s`） | 相对原版 / CPU 周期 | 稳态 / 峰值 `Private`（MiB） | 60 天缺页 `page_faults` | `265,129,405 B` 存档归一化 SHA-256 |
+|---|---:|---|---:|---:|---|
+| `Stock 原版 1.15.3`（`.local/base_20261231_221734_396959`） | **140.966 s** (`0.426`) | `1.00×` / `1,552.29 Gcyc` | `18,962.2` / `21,436.8` | `330,753` | `a95289d21aba...82a4a` |
+| `71e116f`（Phase 1 基线，`.local/tuned_20261231_221523_725469`） | **55.470 s** (`1.082`) | **2.54×** / `-52.6%` (`735.51 Gcyc`) | `18,858.3` / `21,236.9` | `140,451` | `a95289d21aba...82a4a`（逐字节一致） |
+| `Phase 2 Round 1`（串行池 + 就业二期，`.local/tuned_20261231_224007_943394`） | **55.230 s** (`1.086`) | **2.55×** / `-51.9%` (`746.25 Gcyc`) | `18,856.5` / `21,207.4` | `152,046` | `a95289d21aba...82a4a`（逐字节一致） |
+| `v0.6.0 三重影子开启`（3 项 `*_SHADOW=1`，`.local/tuned_20261231_225418_407086`） | **55.171 s** (`1.088`) | **2.56×** / `-51.6%` (`751.67 Gcyc`) | `18,861.5` / `21,280.2` | `157,975` | `a95289d21aba...82a4a`（逐字节一致） |
+| `v0.6.0 Clean Release`（串行+并行双池全开，`.local/tuned_20261231_225625_634952`） | **54.409 s** (`1.103`) | **2.59×** / **−52.6%** (`736.38 Gcyc`) | **18,814.8** / **21,201.2** | **163,532** (**−50.6%**) | `a95289d21aba...82a4a`（逐字节一致） |
+
+- **提速归因**：补齐 `state_trades_soa` 并行阶段第 2 调用点 `0xde1acb`（`ret=0xde1ad0`）与 `0xde1b8a` 后，`pack_fb` 由 `346,663` 降至 **`0`**（`pack_hits=693,320`），消除并行阶段约 554 万次跨核并发 `mimalloc` 堆分配/释放，60 天耗时由 `55.230 s` 直接降至 **`54.409 s`**（单点再省 **`-0.821 s`**，较 `71e116f` 快 **`-1.061 s`**，较 `v0.5.4` 交接基线 `55.925 s` 快 **`-1.516 s`**）。
+- **逐字节确定性**：对比原版与 `v0.6.0 Clean Release` 的 `265,129,405 B` `1879.1.1` `autosave.v3`，全文件仅 4 段共 28 字节元数据差异（`SAV0100` 头部随机字、`local_date_time` 本地落盘时钟及 2 处海战提示框令牌），其余 **`265,129,377 B` 模拟状态 100% 逐字节相同**。
+
+### 三重在线影子校验与统一 Mod 框架真机验收
+
+| 验收模块 | 实机核验指标与结果 |
+|---|---|
+| `invest_eval_fast`（`V3PERF_INVEST_EVAL_SHADOW=1`） | `ext_hook=0 tripped=0 shadow_checked=1,807,827 shadow_mismatches=0 diff_mask=0x0` |
+| `state_trades_soa` Phase 1+2（`V3PERF_STATE_TRADES_SOA_SHADOW=1`） | `tripped=0 calls=344,067 fallbacks=0 shadow_checked=1,037,387 shadow_mismatches=0 diff_mask=0x0 pack_hits=693,320 pack_fb=0` |
+| `employment_soa_fast` Phase 1+2（`V3PERF_EMPLOYMENT_SOA_SHADOW=1`） | `tripped=0 fast_hits=17,682 fallbacks=0 shadow_checked=322,526 shadow_mismatches=0 p2a_hits=290,498 p2b_hits=14,346`（生产模式小州直通后 `fast_hits=7,273 p2a_hits=283,131 p2b_hits=11,984`） |
+| `V3ModFramework.dll` 双示例插件端到端测试 | `V3Performance.dll` 自动记录 `stage=mod_framework reason=framework_loaded`；`binaries\V3Performance\plugins\01_hello_tick_c\hello_tick.dll`（锚点 `exe+0x882580 OK` + 首帧主线程回调）与 `content_load.json` Mod `02_mod_with_dll_cpp\native\mod_companion.dll`（服务自检 `status=200 script_linked=1`）同进程零冲突通过 |
 
 ## v0.5.4 实测与双机验证
 

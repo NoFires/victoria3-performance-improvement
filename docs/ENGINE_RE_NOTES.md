@@ -467,6 +467,20 @@ foreach ($year in 1894, 1902) {
     - `CCountryManager`（`0x9c6fc0`）下 `526 × 80 KiB` 数组共 `41.1 MiB`、`99.91%` 空置，但占比 `< 1%` 且需新探针与新挂钩，已果断跳过。
     - `CTerrainData+0x368`（`aux1`，`113 MiB`，2/6 月仅驻留 `3.40 / 13.38 MiB`）理论上可做 `MEM_RESERVE` + 脏矩形按需提交（`0x32274d0 → 0x18fe800 → 0x32271c0`），需先完整证实 `0x3226a50` 等全分支写入边界后才可实施。
     - `CObjectModifier+0x18`（`block-3670016`，`301.1 MiB` 子缓冲含 `100.9 MiB` 重复/全零驻留页）静态反汇编尚无法区分是跨对象只读共享表还是稀疏哈希桶，须先抓样本再决定优化方向。
+18. **`v0.6.0` 新增 Project Alice 风格 SoA/SIMD 模块与已排除候选（`1.15.3`）**：
+    - **`state_trades_soa`（Phase 1 + Phase 2，`role <= 2`）**：
+      - Phase 1 挂钩串行 `0xdd7670`（调用点 `0xda600b`、`ret = 0xda6010`），复用 `batch1`（`0xdd70d1`）已算好的 `[state+0x1dd0]` 跳过 64 次重复 `0xdd5320` 调用，并用有符号 `64×64→128` 定点乘法 `0x29f16b11c6d1e109` 精确内联 `0xdd5b80(state, 0)` 写入 `[state+0x1dd4]`；同步补齐 `state_trades_fast` `0xdd6260` 的 3 处遗漏返回点（`0xd1c6ff`、`0xdd7300`、`0xdd5d57`）。
+      - Phase 2 核实 `GoodsMap`（`0x50 B`：`+0x00 vptr`、`+0x08..+0x1f sub1(8B)`、`+0x20 bitmap(16B)`、`+0x30..+0x47 arr(32B)`、`+0x48 u32`；`0x67c340` 证实无自引用 SBO 指针且 `src.len <= dst.cap` 零分配覆盖）。全 `.text` 扫描确认 `0xda5940` 共有且仅有两处调用点：串行 `0xda5b4b`（`ret = 0xda5b50`，对应 `0xda6033` 调 `0x8a2ce0`）与并行 `0xde1acb`（`ret = 0xde1ad0`，对应 `0xde1b8a` 调 `0x8a2ce0`）。通过 `FlsAlloc` 每线程 4 槽 `8 × 0x50 B` `PackFramePool`（带栈水位异常回卷清理与 `g_image + 0x148b170` 链式调用 `goods_price_fast`），彻底消除 60 天内约 `693,320 × 16 ≈ 1,109 万` 次堆分配/释放（含并行阶段 554 万次跨核 mimalloc 争用）。
+    - **`employment_soa_fast`（Phase 1 + Phase 2，`role <= 2`）**：
+      - Phase 1 挂钩 `0xbbd2d0`，使用 `FlsAlloc` 每线程扁平 CSR SoA（`FlatPopCsr`）外提 `alt_prof`（`0x5caac90`）与 128-bit 定点阈值，消除首处 `O(J×P)` 线性扫。
+      - Phase 2 在 `0xbbe860` 作用域内安装两处 x64 `naked` 跳桩：点 A（`0xbbf269 → 0xbbf300`）用 `FlatJobIndex` + 平行 `alt_job_idx` O(1) 取得最小匹配岗位索引；点 B（`0xbbf5fd → 0xbbf754`）注意 `[rbp+0x1100]` 已被 `0xbbf3a5` 覆写为 `jobs` 游标，仅核验 `[rbp+0x1108] == pops_raw`，并严格遵循栈上 `[rbp-0x60]` 8 槽 SBO 约定（`<= 8` 项零分配，超出按 `*(float*)(base + 0x4b32090)` 倍率走 `[rbp-0x70]` 分配器）。
+    - **`goods_price_fast` AVX2/SSE2 与有序归并、`action_runtime_fast`、`Wave3Pool` 及 `PrologueGuard`**：
+      - `goods_price_fast`（`0x148b030` / `0x148b170`，0 新增钩子）：CPUID/XGETBV 运行时分发 `__attribute__((target("avx2")))` 隔离的稠密 `int64_t` 向量加减（`popcnt >= 24 && src_len >= goods_count`），并用双指针有序归并消除 `bd_len > 0` 回退。
+      - `action_runtime_fast`（`0x1638b90`，`role <= 2`，全 Mod 通用）：复用 `navy_ai_prep_fast` 对 `0x167e0f0` 的单一钩子实现零冲突分流；拒绝写死原版脚本 ID 的硬编码分派方案。
+      - `invest_eval_fast`（`0xc86710`）：对内联价格函数 `0xc8d450`/`0xc8d1d0`/`0xc8d8a0` 首 8 字节加入 `PrologueGuard`，检测到第三方延迟挂钩即刻熔断回退（兼容 Freight 等外部原生插件）；正式版开放 `V3PERF_INVEST_EVAL_SHADOW=1` 核验输出与 RNG 游标 `[0x5c70d8c]` 零推进。
+    - **已调研暂缓项（PR `#20` `eval-goods` 与 `#4 UpdatePopGrowth` `0xe6f730`）**：
+      - PR `#20`（`0x164d390` `eval-goods`）在多轮 ABBA 对照中整段耗时变化为 `+0.44%` / `-0.66%`（处于噪声带内），未纳入默认配置。
+      - `UpdatePopGrowth` 并行 worker `0xe6c1e0`（由 `0xe6bef0` 在 `0xe6c174` 调 `0xeb4260` 分派）对每名人口调用 `0xe6f730(pop, nullptr)`（`ret = 0xe6c21e`，24B 签名 `4c8944241848894c2408555356574154415541564157488d`）。静态反汇编确认 `0xe6f730` 长达 `2,511 B`、内部含 20+ 处子调用与虚调用，不宜在 C++ 中整函数手写复刻；但其核心多核争用点已定位为只读并行阶段存活修正节点上的 3 对跨核原子引用计数（`0xe6f781`/`0xe700b3` `[state+0x1928]`、`0xe6fad8`/`0xe6fbb5` 建筑修正节点、`0xe6fc20`/`0xe6fc76`）及 `0xe6c478`/`0xe6c47d` 国家统计 `lock add`，留作后续局部裸跳桩专项评估。
 
 ---
 

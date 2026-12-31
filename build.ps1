@@ -103,10 +103,16 @@ foreach ($folder in $out, 'dist-plugin\V3Performance') {
 Build-Target -shared native/engine.cpp @traceFlags .local/scheduler.a .local/memory.a .local/tasks.a -lcrypt32 -o "$out\V3Performance.dll"
 Build-Target -mwindows -municode native/play.cpp native/updater.cpp .local/licenses.o -lcrypt32 -o "$out\Play.exe"
 Build-Target -shared native/bootstrap/version.cpp -Wno-cast-function-type -o dist/version.dll
+$pyCmd = Get-Command python -ErrorAction SilentlyContinue
+if (-not $pyCmd) { $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue }
+if (-not $pyCmd) { throw "Python 3.11+ is required to build V3ModFramework.dll." }
+& $pyCmd.Source -B V3ModFramework/tools/v3mf_build.py --bootstrap-zig --host --no-update-manifest --werror
+if ($LASTEXITCODE -ne 0) { throw "V3ModFramework host build failed" }
+Copy-Item -LiteralPath 'V3ModFramework\dist\v3mod_framework.dll' -Destination "$out\V3ModFramework.dll" -Force
 # Keep the optional adapter out of dist, including for scripts/benchmark.py's file checks.
 New-Item -ItemType Directory -Force -Path 'dist-plugin/plugins', 'dist-plugin/V3Performance' | Out-Null
 Build-Target -shared native/bootstrap/version.cpp -DV3_PLUGIN_ENTRY -Wno-cast-function-type '-Wl,--exclude-all-symbols' -o dist-plugin/plugins/V3PerformanceLoader.dll
-foreach ($name in 'Play.exe', 'V3Performance.dll', 'V3Scheduler.dll', 'V3Memory.dll', 'V3TaskQueue.dll') {
+foreach ($name in 'Play.exe', 'V3Performance.dll', 'V3Scheduler.dll', 'V3Memory.dll', 'V3TaskQueue.dll', 'V3ModFramework.dll') {
     Copy-Item -LiteralPath (Join-Path $out $name) -Destination 'dist-plugin/V3Performance' -Force
 }
 $steamCmd = (-join [char[]]@(0x8BBE,0x7F6E)) + 'Steam' + (-join [char[]]@(0x4E00,0x952E,0x542F,0x52A8)) + '.cmd'

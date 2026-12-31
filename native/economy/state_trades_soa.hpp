@@ -17,6 +17,40 @@ constexpr std::uintptr_t kRvaSerialCapCall = 0xda600bu;
 constexpr std::uintptr_t kRetSerialCapSite = 0xda6010u;
 constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
 
+// Phase 2: 0xda5940 (pack 8 GoodsMaps) + 0x8a2ce0 (destroy 8 GoodsMaps) FLS pool.
+constexpr std::uintptr_t kRvaPackMaps = 0xda5940u;
+constexpr std::uintptr_t kRvaPackCallSite = 0xda5b4bu;
+constexpr std::uintptr_t kRetPackMapsSite = 0xda5b50u;
+constexpr std::uintptr_t kRvaParallelPackCallSite = 0xde1acbu;
+constexpr std::uintptr_t kRetParallelPackMapsSite = 0xde1ad0u;
+constexpr std::uintptr_t kRvaInit8Maps = 0x8a2b40u;
+constexpr std::uintptr_t kRvaDestroy8Maps = 0x8a2ce0u;
+constexpr std::uintptr_t kRvaDestroyCallSite = 0xda6033u;
+constexpr std::uintptr_t kRetDestroyMapsSite = 0xda6038u;
+constexpr std::uintptr_t kRvaParallelDestroyCallSite = 0xde1b8au;
+constexpr std::uintptr_t kRetParallelDestroyMapsSite = 0xde1b8fu;
+constexpr std::uintptr_t kRvaCopyMap = 0x91b6e0u;
+constexpr std::uintptr_t kRvaSubAssignMap = 0x148b170u;
+
+constexpr std::size_t kGoodsMapSize = 0x50u;
+constexpr std::size_t kPackedMapCount = 8u;
+constexpr std::size_t kPackedMapsSize = kGoodsMapSize * kPackedMapCount; // 0x280
+constexpr std::size_t kMaxPackFrames = 4u;
+
+constexpr std::size_t kSub1DataOff = 0x08u;
+constexpr std::size_t kSub1CapOff = 0x10u;
+constexpr std::size_t kSub1LenOff = 0x14u;
+constexpr std::size_t kSub1AllocOff = 0x18u;
+constexpr std::size_t kSub1ElemSize = 8u;
+constexpr std::size_t kBitmapOff = 0x20u;
+constexpr std::size_t kBitmapSize = 16u;
+constexpr std::size_t kArrDataOff = 0x30u;
+constexpr std::size_t kArrCapOff = 0x38u;
+constexpr std::size_t kArrLenOff = 0x3cu;
+constexpr std::size_t kArrAllocOff = 0x40u;
+constexpr std::size_t kArrElemSize = 32u;
+constexpr std::size_t kScalarU32Off = 0x48u;
+
 constexpr std::size_t kStateTradeCapOff = 0x1dd0u;
 constexpr std::size_t kStateTradeUsedOff = 0x1dd4u;
 constexpr std::size_t kStateTradeValsOff = 0x1e08u;
@@ -31,6 +65,22 @@ inline constexpr char kSigBatch1CapCall[] =
     "\xe8\x4a\xe2\xff\xff\x89\x86\xd0\x1d\x00\x00";
 inline constexpr char kSigSerialCapCall[] =
     "\xe8\x60\x16\x03\x00";
+inline constexpr char kSigDa5940[] =
+    "\x48\x89\x5c\x24\x08\x48\x89\x6c\x24\x18\x48\x89\x74\x24\x20\x48\x89\x54\x24\x10\x57\x41\x56\x41";
+inline constexpr char kSigPackCallSite[] =
+    "\xe8\xf0\xfd\xff\xff";
+inline constexpr char kSigParallelPackCallSite[] =
+    "\xe8\x70\x3e\xfc\xff";
+inline constexpr char kSig8a2b40[] =
+    "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x57\x48\x83\xec\x20\x48\x8b\xd9\x48\x8d\x35\x5f\xb0\xe0";
+inline constexpr char kSig8a2ce0[] =
+    "\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x20\x48\x8b\x91\x60\x02\x00\x00\x33\xff\x48\x8b\xd9\x48\x85";
+inline constexpr char kSigDestroyCallSite[] =
+    "\xe8\xa8\xcc\xaf\xff";
+inline constexpr char kSigParallelDestroyCallSite[] =
+    "\xe8\x51\x11\xac\xff";
+inline constexpr char kSig91b6e0[] =
+    "\x40\x53\x55\x56\x48\x83\xec\x20\x48\x8b\xea\x48\x8b\xf1\x48\x83\xc2\x08\x48\x83\xc1\x08\xe8\xd5";
 
 inline bool parse_enabled_env(const char* value) noexcept {
     return !(value != nullptr && value[0] == '0' && value[1] == '\0');
@@ -47,6 +97,30 @@ inline bool gate_dd7670(bool enabled,
                         const unsigned char* state) noexcept {
     return enabled && !tripped && mp_flag <= 2u &&
            ret_rva == kRetSerialCapSite && state != nullptr;
+}
+
+inline bool is_pack_ret_site(std::uintptr_t ret_rva) noexcept {
+    return ret_rva == kRetPackMapsSite || ret_rva == kRetParallelPackMapsSite;
+}
+
+inline bool gate_da5940(bool pack_enabled,
+                        bool tripped,
+                        std::uint8_t mp_flag,
+                        std::uintptr_t ret_rva,
+                        const unsigned char* self,
+                        const unsigned char* out,
+                        const void* arg3_r8,
+                        const void* arg4_r9,
+                        const void* arg5,
+                        const void* arg6,
+                        const void* arg7,
+                        const void* arg8) noexcept {
+    return pack_enabled && !tripped && mp_flag <= 2u &&
+           is_pack_ret_site(ret_rva) &&
+           self != nullptr && out != nullptr &&
+           arg3_r8 != nullptr && arg4_r9 != nullptr &&
+           arg5 != nullptr && arg6 != nullptr &&
+           arg7 != nullptr && arg8 != nullptr;
 }
 
 // Exact replica of 0xdd5b80(state, 0) return value (0xdd5bc0..0xdd5c95, 0xdd617b).
@@ -90,6 +164,7 @@ inline bool compute_dd5b80_zero_rdx(const unsigned char* state, std::int32_t& ou
 
 inline constexpr std::uint32_t kDiffCap = 1u << 0;
 inline constexpr std::uint32_t kDiffUsed = 1u << 1;
+inline constexpr std::uint32_t kDiffPackMaps = 1u << 2;
 
 inline std::uint32_t compare_cap_used(std::int32_t fast_cap, std::int32_t fast_used,
                                       std::int32_t ref_cap, std::int32_t ref_used) noexcept {
@@ -98,6 +173,125 @@ inline std::uint32_t compare_cap_used(std::int32_t fast_cap, std::int32_t fast_u
     if (fast_used != ref_used) mask |= kDiffUsed;
     return mask;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2: FLS zero-heap-alloc 8-GoodsMap pool helpers (0xda5940 / 0x8a2ce0)
+// ---------------------------------------------------------------------------
+
+inline void clear_packed_dynamic_segments(unsigned char* maps) noexcept {
+    if (!maps) return;
+    for (std::size_t i = 0; i < kPackedMapCount; ++i) {
+        unsigned char* s = maps + i * kGoodsMapSize;
+        // Preserve +0x00 vptr, +0x18 sub1_alloc*, +0x40 arr_alloc* to match native 0x8a2ce0.
+        std::memset(s + kSub1DataOff, 0, 16u);
+        std::memset(s + kArrDataOff, 0, 16u);
+    }
+}
+
+inline bool compare_array_segment(const unsigned char* sa,
+                                  const unsigned char* sb,
+                                  std::size_t data_off,
+                                  std::size_t len_off,
+                                  std::size_t elem_size) noexcept {
+    std::int32_t len_a = 0;
+    std::int32_t len_b = 0;
+    std::memcpy(&len_a, sa + len_off, sizeof(len_a));
+    std::memcpy(&len_b, sb + len_off, sizeof(len_b));
+    if (len_a < 0 || len_b < 0 || len_a != len_b) return false;
+    if (len_a == 0) return true;
+    const void* ptr_a = nullptr;
+    const void* ptr_b = nullptr;
+    std::memcpy(&ptr_a, sa + data_off, sizeof(ptr_a));
+    std::memcpy(&ptr_b, sb + data_off, sizeof(ptr_b));
+    if (!ptr_a || !ptr_b) return false;
+    return std::memcmp(ptr_a, ptr_b, static_cast<std::size_t>(len_a) * elem_size) == 0;
+}
+
+inline bool compare_packed_8maps(const unsigned char* a, const unsigned char* b) noexcept {
+    if (!a || !b) return false;
+    for (std::size_t i = 0; i < kPackedMapCount; ++i) {
+        const unsigned char* sa = a + i * kGoodsMapSize;
+        const unsigned char* sb = b + i * kGoodsMapSize;
+        if (std::memcmp(sa + kBitmapOff, sb + kBitmapOff, kBitmapSize) != 0) return false;
+        if (std::memcmp(sa + kScalarU32Off, sb + kScalarU32Off, sizeof(std::uint32_t)) != 0) return false;
+        if (!compare_array_segment(sa, sb, kSub1DataOff, kSub1LenOff, kSub1ElemSize)) return false;
+        if (!compare_array_segment(sa, sb, kArrDataOff, kArrLenOff, kArrElemSize)) return false;
+    }
+    return true;
+}
+
+struct PackFrame {
+    alignas(16) unsigned char buf[kPackedMapsSize]{};
+    unsigned char* active_out = nullptr;
+    bool inited = false;
+};
+
+struct PackFramePool {
+    PackFrame frames[kMaxPackFrames]{};
+
+    // Discard frames whose stack out buffer sits below current SP (unwound without on_8a2ce0).
+    // Never call native 0x8a2ce0 on stale slots to avoid double-free on corrupted/reused pointers.
+    void reap_stale(std::uintptr_t cur_sp) noexcept {
+        for (auto& f : frames) {
+            if (f.active_out != nullptr &&
+                reinterpret_cast<std::uintptr_t>(f.active_out) < cur_sp) {
+                f.active_out = nullptr;
+                f.inited = false;
+                std::memset(f.buf, 0, sizeof(f.buf));
+            }
+        }
+    }
+
+    PackFrame* acquire_free(std::uintptr_t cur_sp) noexcept {
+        reap_stale(cur_sp);
+        for (auto& f : frames) {
+            if (f.active_out == nullptr) return &f;
+        }
+        return nullptr;
+    }
+
+    bool try_release(unsigned char* maps) noexcept {
+        if (!maps) return false;
+        for (auto& f : frames) {
+            if (f.active_out == maps) {
+                std::memcpy(f.buf, maps, kPackedMapsSize);
+                clear_packed_dynamic_segments(maps);
+                f.active_out = nullptr;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    template <typename InitFn, typename CopyFn, typename SubAssignFn>
+    void fill_frame(PackFrame& f,
+                    const unsigned char* self,
+                    const void* arg3_r8,
+                    const void* arg4_r9,
+                    const void* arg5,
+                    const void* arg6,
+                    const void* arg7,
+                    const void* arg8,
+                    InitFn&& init_fn,
+                    CopyFn&& copy_fn,
+                    SubAssignFn&& sub_assign_fn) {
+        if (!f.inited) {
+            init_fn(f.buf);
+            f.inited = true;
+        }
+        // Exact 0xda5940 slot mapping verified from 0xda5981..0xda5a1d.
+        copy_fn(f.buf + 0x000u, self + 0x60u);
+        copy_fn(f.buf + 0x050u, self + 0x10u);
+        copy_fn(f.buf + 0x0a0u, arg4_r9);
+        copy_fn(f.buf + 0x0f0u, arg3_r8);
+        copy_fn(f.buf + 0x140u, arg5);
+        copy_fn(f.buf + 0x190u, arg6);
+        copy_fn(f.buf + 0x1e0u, arg8);
+        copy_fn(f.buf + 0x230u, arg7);
+        sub_assign_fn(f.buf + 0x0a0u, self + 0x10u);
+        sub_assign_fn(f.buf + 0x0f0u, self + 0x60u);
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Submodule B: Project Alice-style task-local Shadow SoA + 3D dirty cache
@@ -321,14 +515,18 @@ inline std::size_t format_summary(char* buf, std::size_t cap,
                                   unsigned long long fallbacks,
                                   unsigned long long shadow_checked,
                                   unsigned long long shadow_mismatches,
-                                  std::uint32_t first_diff_mask) noexcept {
+                                  std::uint32_t first_diff_mask,
+                                  unsigned long long pack_hits = 0ULL,
+                                  unsigned long long pack_fallbacks = 0ULL) noexcept {
     if (!buf || !cap) return 0;
     const int n = std::snprintf(
         buf, cap,
         "[state_trades_soa] enabled=%u shadow=%u tripped=%u calls=%llu fallbacks=%llu "
-        "shadow_checked=%llu shadow_mismatches=%llu diff_mask=0x%x\n",
+        "shadow_checked=%llu shadow_mismatches=%llu diff_mask=0x%x "
+        "pack_hits=%llu pack_fb=%llu\n",
         enabled, shadow, tripped, calls, fallbacks,
-        shadow_checked, shadow_mismatches, first_diff_mask);
+        shadow_checked, shadow_mismatches, first_diff_mask,
+        pack_hits, pack_fallbacks);
     if (n < 0 || static_cast<std::size_t>(n) >= cap) {
         buf[0] = '\0';
         return 0;

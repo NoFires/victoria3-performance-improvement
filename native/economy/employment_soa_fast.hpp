@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace v3::employment_soa_fast {
 
@@ -17,6 +18,14 @@ constexpr std::uintptr_t kRvaDefProfSig = 0x0bbd47eu;
 constexpr std::uintptr_t kRvaCapSig = 0x0bbd538u;
 constexpr std::uintptr_t kRvaDefaultProf = 0x5caac90u;
 constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
+
+// Phase 2 (0xbbe860) RVAs for Victoria 3 1.15.3.
+constexpr std::uintptr_t kRvaHireFireMain = 0x0bbe860u;
+constexpr std::uintptr_t kRvaGrowthFactorF32 = 0x4b32090u;
+constexpr std::uintptr_t kRvaLoop269Entry = 0x0bbf269u;
+constexpr std::uintptr_t kRvaLoop269Exit = 0x0bbf300u;
+constexpr std::uintptr_t kRvaLoop5fdEntry = 0x0bbf5fdu;
+constexpr std::uintptr_t kRvaLoop5fdExit = 0x0bbf754u;
 
 // Verified 1.15.3 struct offsets for 0xbbd2d0.
 constexpr std::size_t kPopFlagsOff = 0x00u;
@@ -51,6 +60,25 @@ constexpr std::uint32_t kMaxJobCap = 16384u;
 constexpr std::uint32_t kMaxHashCap = 131072u;
 constexpr std::int32_t kMinPeopleFast = 32;
 constexpr std::uint32_t kMinActiveJobsFast = 2u;
+constexpr std::int32_t kMinJobsBbf269Fast = 8;
+constexpr std::int32_t kMinPopsBbf5fdFast = 32;
+
+// Output packet written by v3_emp_bbf5fd_entry and restored in hook_bbf5fd.
+struct Bbf5fdOut {
+    std::int64_t rdi_sum = 0;
+    void* r12_data = nullptr;
+    std::uint32_t r13_cap = 0u;
+    std::uint32_t r14_len = 0u;
+};
+static_assert(sizeof(Bbf5fdOut) == 24);
+static_assert(offsetof(Bbf5fdOut, rdi_sum) == 0);
+static_assert(offsetof(Bbf5fdOut, r12_data) == 8);
+static_assert(offsetof(Bbf5fdOut, r13_cap) == 16);
+static_assert(offsetof(Bbf5fdOut, r14_len) == 20);
+
+// On Win64 x86-64 ABI, all calling conventions collapse to the same register convention.
+using EmpAllocFn = void* (*)(void* alloc, std::size_t size, std::size_t align);
+using EmpFreeFn = void (*)(void* alloc, void* ptr);
 
 // Native PdxArray view header (16 bytes).
 template <typename T>
@@ -435,6 +463,250 @@ private:
     std::uint32_t count_ = 0u;
 };
 
+// Safe alternate profession resolver shared by Phase 1 & Phase 2 (Major C3).
+inline const void* resolve_alt_prof(const unsigned char* building,
+                                    const void* default_prof) noexcept {
+    if (!building) return nullptr;
+    const auto* const bt = load_u<const unsigned char*>(building + kBuildingTypeOff);
+    if (!bt) return nullptr;
+    const auto* const sub = load_u<const unsigned char*>(bt + kBtSubOff);
+    if (!sub) return nullptr;
+    const std::uint32_t sub_flags = load_u<std::uint32_t>(sub + kBtSubFlagsOff);
+    return ((sub_flags >> 10) & 1u) != 0u
+        ? load_u<const void*>(bt + kBtAltProfOff)
+        : default_prof;
+}
+
+// Phase 2 Point A (0xbbf269 -> 0xbbf300): build primary and alternate-profession job indices.
+// Exact first-match semantics; skips alt_job_idx insertion when bt/sub is null or alt_prof is null.
+inline bool build_job_indices(const ArrayView<unsigned char>& jobs,
+                              FlatJobIndex& job_idx,
+                              FlatJobIndex& alt_job_idx,
+                              const void* default_prof) noexcept {
+    if (jobs.count < 0 || jobs.count > jobs.capacity ||
+        static_cast<std::uint32_t>(jobs.count) > kMaxJobCap) {
+        return false;
+    }
+    const auto count = static_cast<std::uint32_t>(jobs.count);
+    if (!job_idx.reset(count) || !alt_job_idx.reset(count)) return false;
+    if (count == 0u) return true;
+    if (!jobs.data) return false;
+    for (std::uint32_t j = 0u; j < count; ++j) {
+        const unsigned char* const job = jobs.data[j];
+        if (!job) return false;
+        const auto* const building = load_u<const unsigned char*>(job + kJobBuildingOff);
+        if (!building) return false;
+        const std::uint32_t b_id = load_u<std::uint32_t>(building + kBuildingIdOff);
+        const void* const j_prof = load_u<const void*>(job + kJobProfOff);
+        if (!job_idx.insert_first(b_id, j_prof, j)) return false;
+        const void* const alt_prof = resolve_alt_prof(building, default_prof);
+        if (alt_prof != nullptr && j_prof == alt_prof) {
+            if (!alt_job_idx.insert_first(b_id, nullptr, j)) return false;
+        }
+    }
+    return true;
+}
+
+// Phase 2 Point A lookup: returns earliest matching job index across exact and alt/default matches.
+inline bool find_first_job_for_pop(const unsigned char* pop,
+                                   const FlatJobIndex& job_idx,
+                                   const FlatJobIndex& alt_job_idx,
+                                   std::uint32_t& out_idx) noexcept {
+    if (!pop) return false;
+    const auto* const workplace = load_u<const unsigned char*>(pop + kPopWorkplaceOff);
+    if (!workplace) return false;
+    const std::uint32_t b_id = load_u<std::uint32_t>(workplace + kWorkplaceBuildingIdOff);
+    const void* const p_prof = load_u<const void*>(pop + kPopProfOff);
+    const std::uint8_t p_flags = pop[kPopFlagsOff];
+    const std::uint32_t idx1 = job_idx.find(b_id, p_prof);
+    const std::uint32_t idx2 = ((p_flags & 1u) != 0u) ? alt_job_idx.find(b_id, nullptr) : kInvalidIndex;
+    out_idx = (idx1 < idx2) ? idx1 : idx2;
+    return true;
+}
+
+// Linear reference model of 0xbbf2a0..0xbbf2fe for shadow verification and unit tests.
+inline bool find_first_job_for_pop_linear(const unsigned char* pop,
+                                          const ArrayView<unsigned char>& jobs,
+                                          const void* default_prof,
+                                          std::uint32_t& out_idx) noexcept {
+    if (!pop) return false;
+    const auto* const workplace = load_u<const unsigned char*>(pop + kPopWorkplaceOff);
+    if (!workplace) return false;
+    if (jobs.count < 0 || jobs.count > jobs.capacity || (jobs.count > 0 && !jobs.data)) return false;
+    const std::uint32_t b_id = load_u<std::uint32_t>(workplace + kWorkplaceBuildingIdOff);
+    const void* const p_prof = load_u<const void*>(pop + kPopProfOff);
+    const bool allow_alt = (pop[kPopFlagsOff] & 1u) != 0u;
+    const auto count = static_cast<std::uint32_t>(jobs.count);
+    for (std::uint32_t j = 0u; j < count; ++j) {
+        const unsigned char* const job = jobs.data[j];
+        if (!job) return false;
+        const auto* const building = load_u<const unsigned char*>(job + kJobBuildingOff);
+        if (!building) return false;
+        if (load_u<std::uint32_t>(building + kBuildingIdOff) != b_id) continue;
+        const void* const j_prof = load_u<const void*>(job + kJobProfOff);
+        if (j_prof == p_prof) {
+            out_idx = j;
+            return true;
+        }
+        if (!allow_alt) continue;
+        const void* const alt_prof = resolve_alt_prof(building, default_prof);
+        if (alt_prof != nullptr && j_prof == alt_prof) {
+            out_idx = j;
+            return true;
+        }
+    }
+    out_idx = kInvalidIndex;
+    return true;
+}
+
+// Phase 2 Point B (0xbbf5fd -> 0xbbf754): gather matching pops via FlatPopCsr in forward order.
+inline bool collect_matching_pops_csr(const unsigned char* job,
+                                      const FlatPopCsr& csr,
+                                      const void* default_prof,
+                                      unsigned char** out_pops,
+                                      std::uint32_t out_cap,
+                                      std::uint32_t& out_count,
+                                      std::int64_t& out_sum) noexcept {
+    if (!job) return false;
+    const auto* const building = load_u<const unsigned char*>(job + kJobBuildingOff);
+    if (!building) return false;
+    const std::uint32_t b_id = load_u<std::uint32_t>(building + kBuildingIdOff);
+    const void* const job_prof = load_u<const void*>(job + kJobProfOff);
+    const auto grp = csr.find(b_id);
+
+    std::uint32_t m_count = 0u;
+    std::int64_t sum_size = 0LL;
+    bool alt_ready = false;
+    const void* alt_prof = nullptr;
+
+    for (std::uint32_t i = 0u; i < grp.count; ++i) {
+        unsigned char* const pop = grp.pops[i];
+        const std::int64_t pop_size = load_u<std::int64_t>(pop + kPopSizeOff);
+        if (pop_size <= 0) continue;
+        if (grp.profs[i] != job_prof) {
+            if ((grp.flags[i] & 1u) == 0u) continue;
+            if (!alt_ready) {
+                alt_ready = true;
+                alt_prof = resolve_alt_prof(building, default_prof);
+            }
+            if (!alt_prof || job_prof != alt_prof) continue;
+        }
+        if (!out_pops || m_count >= out_cap) return false;
+        out_pops[m_count++] = pop;
+        sum_size = add_wrap_i64(sum_size, pop_size);
+    }
+
+    out_count = m_count;
+    out_sum = sum_size;
+    return true;
+}
+
+// Linear reference model of 0xbbf630..0xbbf74e for shadow verification and unit tests.
+inline bool collect_matching_pops_linear(const unsigned char* job,
+                                         const ArrayView<unsigned char>& pops,
+                                         const void* default_prof,
+                                         unsigned char** out_pops,
+                                         std::uint32_t out_cap,
+                                         std::uint32_t& out_count,
+                                         std::int64_t& out_sum) noexcept {
+    if (!job || pops.count < 0 || pops.count > pops.capacity || (pops.count > 0 && !pops.data)) {
+        return false;
+    }
+    const auto* const building = load_u<const unsigned char*>(job + kJobBuildingOff);
+    if (!building) return false;
+    const std::uint32_t b_id = load_u<std::uint32_t>(building + kBuildingIdOff);
+    const void* const job_prof = load_u<const void*>(job + kJobProfOff);
+
+    std::uint32_t m_count = 0u;
+    std::int64_t sum_size = 0LL;
+    bool alt_ready = false;
+    const void* alt_prof = nullptr;
+
+    const auto count = static_cast<std::uint32_t>(pops.count);
+    for (std::uint32_t i = 0u; i < count; ++i) {
+        unsigned char* const pop = pops.data[i];
+        if (!pop) return false;
+        const std::int64_t pop_size = load_u<std::int64_t>(pop + kPopSizeOff);
+        if (pop_size <= 0) continue;
+        const auto* const workplace = load_u<const unsigned char*>(pop + kPopWorkplaceOff);
+        if (!workplace) return false;
+        if (load_u<std::uint32_t>(workplace + kWorkplaceBuildingIdOff) != b_id) continue;
+        if (load_u<const void*>(pop + kPopProfOff) != job_prof) {
+            if ((pop[kPopFlagsOff] & 1u) == 0u) continue;
+            if (!alt_ready) {
+                alt_ready = true;
+                alt_prof = resolve_alt_prof(building, default_prof);
+            }
+            if (!alt_prof || job_prof != alt_prof) continue;
+        }
+        if (!out_pops || m_count >= out_cap) return false;
+        out_pops[m_count++] = pop;
+        sum_size = add_wrap_i64(sum_size, pop_size);
+    }
+
+    out_count = m_count;
+    out_sum = sum_size;
+    return true;
+}
+
+// Exact replica of vanilla 0xbbf6a2..0xbbf6bc single-precision capacity growth loop.
+inline bool calc_grown_cap(std::int32_t cur_cap,
+                           std::uint32_t need_count,
+                           float growth,
+                           std::int32_t& out_cap) noexcept {
+    constexpr std::int32_t kI32Max = std::numeric_limits<std::int32_t>::max();
+    if (cur_cap < 0 || !(growth >= 1.0f && growth <= 8.0f)) return false;
+    if (need_count > static_cast<std::uint32_t>(kI32Max)) return false;
+    const auto need = static_cast<std::int32_t>(need_count);
+    std::int32_t cap = cur_cap;
+    while (cap < need) {
+        const float grown_f = static_cast<float>(cap) * growth;
+        if (!(static_cast<double>(grown_f) <= static_cast<double>(kI32Max))) return false;
+        const auto grown = static_cast<std::int32_t>(grown_f);
+        if (cap == kI32Max) return false;
+        const std::int32_t plus1 = cap + 1;
+        cap = (plus1 < grown) ? grown : plus1;
+    }
+    out_cap = cap;
+    return true;
+}
+
+// SBO-preserving commit helper (Blocker C2).
+// - When m_count <= cur_cap: copies directly without touching the allocator (preserves SBO).
+// - When m_count > cur_cap: grows capacity using vanilla float multiplier; on OOM returns false
+//   with zero mutations to cur_data, cur_cap, cur_len, or caller slots.
+template <typename ClearLenFn>
+inline bool commit_pop_matches(void*& cur_data,
+                               std::int32_t& cur_cap,
+                               std::int32_t& cur_len,
+                               void* alloc,
+                               unsigned char* const* src,
+                               std::uint32_t m_count,
+                               float growth,
+                               EmpAllocFn alloc_fn,
+                               EmpFreeFn free_fn,
+                               ClearLenFn&& clear_len) noexcept {
+    if (cur_cap < 0 || m_count > kMaxPopCap) return false;
+    if (static_cast<std::int64_t>(m_count) > static_cast<std::int64_t>(cur_cap)) {
+        if (!alloc || !alloc_fn || !free_fn || !src) return false;
+        std::int32_t new_cap = 0;
+        if (!calc_grown_cap(cur_cap, m_count, growth, new_cap)) return false;
+        void* const new_ptr = alloc_fn(alloc, static_cast<std::size_t>(new_cap) * 8u, 8u);
+        if (!new_ptr) return false;
+        std::memcpy(new_ptr, src, static_cast<std::size_t>(m_count) * 8u);
+        cur_len = 0;
+        clear_len();
+        free_fn(alloc, cur_data);
+        cur_data = new_ptr;
+        cur_cap = new_cap;
+    } else if (m_count > 0u) {
+        if (!cur_data || !src) return false;
+        std::memcpy(cur_data, src, static_cast<std::size_t>(m_count) * 8u);
+    }
+    cur_len = static_cast<std::int32_t>(m_count);
+    return true;
+}
+
 // Pure core replica of 0xbbd2d0 using hoisted per-job invariants and FlatPopCsr.
 // Validates inputs and overflow conditions before the first write to any pop.
 inline bool adjust_employment_soa(const ArrayView<unsigned char>& people,
@@ -507,16 +779,7 @@ inline bool adjust_employment_soa(const ArrayView<unsigned char>& people,
                 if ((group.flags[i] & 1u) == 0u) continue;
                 if (!alt_ready) {
                     alt_ready = true;
-                    const auto* const bt = load_u<const unsigned char*>(building + kBuildingTypeOff);
-                    const auto* const sub = bt ? load_u<const unsigned char*>(bt + kBtSubOff) : nullptr;
-                    if (sub) {
-                        const std::uint32_t sub_flags = load_u<std::uint32_t>(sub + kBtSubFlagsOff);
-                        alt_prof = ((sub_flags >> 10) & 1u) != 0u
-                            ? load_u<const void*>(bt + kBtAltProfOff)
-                            : default_prof;
-                    } else {
-                        alt_prof = nullptr;
-                    }
+                    alt_prof = resolve_alt_prof(building, default_prof);
                 }
                 if (!alt_prof || job_prof != alt_prof) continue;
             }
@@ -546,13 +809,17 @@ inline std::size_t format_summary(char* buf, std::size_t cap,
                                   unsigned long long fast_hits,
                                   unsigned long long fallbacks,
                                   unsigned long long shadow_checked,
-                                  unsigned long long shadow_mismatches) noexcept {
+                                  unsigned long long shadow_mismatches,
+                                  unsigned long long p2a_hits = 0ull,
+                                  unsigned long long p2b_hits = 0ull) noexcept {
     if (!buf || !cap) return 0;
     const int n = std::snprintf(
         buf, cap,
         "[employment_soa_fast] enabled=%u shadow=%u tripped=%u fast_hits=%llu "
-        "fallbacks=%llu shadow_checked=%llu shadow_mismatches=%llu\n",
-        enabled, shadow, tripped, fast_hits, fallbacks, shadow_checked, shadow_mismatches);
+        "fallbacks=%llu shadow_checked=%llu shadow_mismatches=%llu "
+        "p2a_hits=%llu p2b_hits=%llu\n",
+        enabled, shadow, tripped, fast_hits, fallbacks, shadow_checked, shadow_mismatches,
+        p2a_hits, p2b_hits);
     if (n < 0 || static_cast<std::size_t>(n) >= cap) {
         buf[0] = '\0';
         return 0;

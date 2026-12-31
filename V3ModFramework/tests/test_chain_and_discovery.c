@@ -123,18 +123,117 @@ static const char *find_host_dll(void) {
     return NULL;
 }
 
+static int dir_has_v3mf_header(const wchar_t *dir) {
+    if (!dir || dir[0] == L'\0') return 0;
+    wchar_t probe[MAX_PATH];
+    int n = swprintf(probe, MAX_PATH, L"%s\\include\\v3mf.h", dir);
+    if (n <= 0 || n >= MAX_PATH) return 0;
+    DWORD attr = GetFileAttributesW(probe);
+    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0);
+}
+
+static int find_v3mf_root_from(const wchar_t *start, wchar_t *out_root, DWORD cap) {
+    if (!start || start[0] == L'\0' || !out_root || cap == 0) return 0;
+    wchar_t cur[MAX_PATH];
+    DWORD len = GetFullPathNameW(start, MAX_PATH, cur, NULL);
+    if (len == 0 || len >= MAX_PATH) return 0;
+    while (len > 3 && (cur[len - 1] == L'\\' || cur[len - 1] == L'/')) {
+        cur[--len] = L'\0';
+    }
+    for (;;) {
+        if (dir_has_v3mf_header(cur)) {
+            size_t out_len = wcslen(cur);
+            if (out_len + 1 > (size_t)cap) return 0;
+            memcpy(out_root, cur, (out_len + 1) * sizeof(wchar_t));
+            return 1;
+        }
+        wchar_t *sep = wcsrchr(cur, L'\\');
+        if (!sep) sep = wcsrchr(cur, L'/');
+        if (!sep || sep == cur) break;
+        if (sep - cur == 2 && cur[1] == L':') {
+            if (sep[1] == L'\0') break;
+            sep[1] = L'\0';
+        } else {
+            *sep = L'\0';
+        }
+    }
+    return 0;
+}
+
+static int find_v3mf_root(wchar_t *out_root, DWORD cap) {
+    wchar_t buf[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"V3MF_ROOT", buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH && dir_has_v3mf_header(buf)) {
+        DWORD full_len = GetFullPathNameW(buf, cap, out_root, NULL);
+        if (full_len > 0 && full_len < cap) {
+            while (full_len > 3 && (out_root[full_len - 1] == L'\\' || out_root[full_len - 1] == L'/')) {
+                out_root[--full_len] = L'\0';
+            }
+            return 1;
+        }
+    }
+    n = GetModuleFileNameW(NULL, buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        wchar_t *sep = wcsrchr(buf, L'\\');
+        if (!sep) sep = wcsrchr(buf, L'/');
+        if (sep) {
+            *sep = L'\0';
+            if (find_v3mf_root_from(buf, out_root, cap)) return 1;
+        }
+    }
+    n = GetCurrentDirectoryW(MAX_PATH, buf);
+    if (n > 0 && n < MAX_PATH) {
+        if (find_v3mf_root_from(buf, out_root, cap)) return 1;
+    }
+    return 0;
+}
+
+static void delete_dll_sidecars_w(const wchar_t *dll_path) {
+    static const wchar_t *exts[] = { L".pdb", L".ilk", L".exp", L".lib", NULL };
+    size_t len = wcslen(dll_path);
+    if (len < 4) return;
+    wchar_t buf[MAX_PATH];
+    for (int i = 0; exts[i]; ++i) {
+        if (len - 4 + wcslen(exts[i]) + 1 >= MAX_PATH) continue;
+        memcpy(buf, dll_path, (len - 4) * sizeof(wchar_t));
+        memcpy(buf + (len - 4), exts[i], (wcslen(exts[i]) + 1) * sizeof(wchar_t));
+        DeleteFileW(buf);
+    }
+}
+
 static int compile_fixture_w(const wchar_t *py_zig, const wchar_t *src, const wchar_t *inc,
                              const wchar_t *macro, const wchar_t *out_dll) {
+    wchar_t old_pp[4096];
+    DWORD old_pp_len = 0;
+    int changed_pp = 0;
+    if (py_zig && py_zig[0] != L'\0') {
+        old_pp_len = GetEnvironmentVariableW(L"PYTHONPATH", old_pp, 4096);
+        wchar_t new_pp[4096];
+        if (old_pp_len > 0 && old_pp_len < 4096) {
+            swprintf(new_pp, 4096, L"%s;%s", py_zig, old_pp);
+        } else {
+            swprintf(new_pp, 4096, L"%s", py_zig);
+        }
+        SetEnvironmentVariableW(L"PYTHONPATH", new_pp);
+        changed_pp = 1;
+    }
+
     wchar_t cmd[2048];
     swprintf(cmd, 2048,
-             L"cmd.exe /c \"set PYTHONPATH=%s && python -m ziglang cc -shared -O2 -std=c11 -I\"%s\" -D%s \"%s\" -o \"%s\"\"",
-             py_zig, inc, macro, src, out_dll);
+             L"python -m ziglang cc -shared -O2 -std=c11 -target x86_64-windows-gnu -I\"%s\" -D%s \"%s\" -o \"%s\"",
+             inc, macro, src, out_dll);
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si));
     memset(&pi, 0, sizeof(pi));
     si.cb = sizeof(si);
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+
+    if (changed_pp) {
+        SetEnvironmentVariableW(L"PYTHONPATH", (old_pp_len > 0 && old_pp_len < 4096) ? old_pp : NULL);
+    }
+
+    if (!ok) {
         return -1;
     }
     WaitForSingleObject(pi.hProcess, 60000);
@@ -142,6 +241,9 @@ static int compile_fixture_w(const wchar_t *py_zig, const wchar_t *src, const wc
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    if (code == 0) {
+        delete_dll_sidecars_w(out_dll);
+    }
     return (code == 0) ? 0 : -1;
 }
 
@@ -221,14 +323,24 @@ int main(int argc, char **argv) {
     }
 
     /* 2. 准备隔离临时沙盒：全局 plugins/ + 中文 UTF-8 Mod + content_load.json */
-    const wchar_t *py_zig = L"d:\\Bot\\Vic3\\V3ModFramework\\.local\\py_zig";
-    const wchar_t *inc_dir = L"d:\\Bot\\Vic3\\V3ModFramework\\include";
-    const wchar_t *src_path = L"d:\\Bot\\Vic3\\V3ModFramework\\tests\\test_chain_and_discovery.c";
-    if (GetFileAttributesW(py_zig) == INVALID_FILE_ATTRIBUTES ||
-        GetFileAttributesW(src_path) == INVALID_FILE_ATTRIBUTES) {
-        printf("  SKIP DAG/Chinese discovery compile (.local/py_zig or source not present)\n");
-        return (g_failures == 0) ? 0 : 1;
+    wchar_t v3mf_root[MAX_PATH];
+    wchar_t py_zig_buf[MAX_PATH];
+    wchar_t inc_dir[MAX_PATH];
+    wchar_t src_path[MAX_PATH];
+    EXPECT(find_v3mf_root(v3mf_root, MAX_PATH) == 1, "located V3ModFramework root directory");
+    if (!find_v3mf_root(v3mf_root, MAX_PATH)) {
+        fprintf(stderr, "[test_chain_and_discovery] FAILED: could not locate V3ModFramework root\n");
+        return 1;
     }
+    swprintf(py_zig_buf, MAX_PATH, L"%s\\.local\\py_zig", v3mf_root);
+    swprintf(inc_dir, MAX_PATH, L"%s\\include", v3mf_root);
+    swprintf(src_path, MAX_PATH, L"%s\\tests\\test_chain_and_discovery.c", v3mf_root);
+    EXPECT(GetFileAttributesW(src_path) != INVALID_FILE_ATTRIBUTES, "test_chain_and_discovery.c exists under V3MF root");
+    if (GetFileAttributesW(src_path) == INVALID_FILE_ATTRIBUTES) {
+        fprintf(stderr, "[test_chain_and_discovery] FAILED: missing test source under V3MF root\n");
+        return 1;
+    }
+    const wchar_t *py_zig = (GetFileAttributesW(py_zig_buf) != INVALID_FILE_ATTRIBUTES) ? py_zig_buf : NULL;
 
     wchar_t tmp_root[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp_root);

@@ -9,7 +9,7 @@
 
 namespace v3::diag {
 
-constexpr const char* kPatchVersion = "v0.5.4";
+constexpr const char* kPatchVersion = "v0.6.0";
 constexpr uint64_t kExpectedExeSize = 100431480ULL;
 constexpr const char* kExpectedExeSha256 =
     "e7fe351a1428a6fc402c3c3369e682671a3483c76cebc1969df50c84e8056a25";
@@ -144,6 +144,7 @@ inline bool is_v3perf_module_name(const char* basename, bool external_loader = f
            iequals_ascii(basename, "V3Performance.dll") ||
            iequals_ascii(basename, "V3Scheduler.dll") ||
            iequals_ascii(basename, "V3Memory.dll") ||
+           iequals_ascii(basename, "V3ModFramework.dll") ||
            iequals_ascii(basename, external_loader ? "V3PerformanceLoader.dll" : "version.dll");
 }
 

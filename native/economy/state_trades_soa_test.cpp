@@ -2,10 +2,14 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <thread>
+#include <vector>
 #include "state_trades_soa.hpp"
 
 namespace {
@@ -56,14 +60,47 @@ void test_env_gating_and_summary() {
     assert(compare_cap_used(11, 21, 10, 20) == (kDiffCap | kDiffUsed));
 
     char buf[256]{};
-    const std::size_t n = format_summary(buf, sizeof(buf), 1u, 1u, 1u, 100ULL, 3ULL, 50ULL, 1ULL, kDiffCap);
+    const std::size_t n = format_summary(buf, sizeof(buf), 1u, 1u, 1u, 100ULL, 3ULL, 50ULL, 1ULL, kDiffCap, 42ULL, 7ULL);
     assert(n > 0);
     assert(std::strcmp(
         buf,
         "[state_trades_soa] enabled=1 shadow=1 tripped=1 calls=100 fallbacks=3 "
-        "shadow_checked=50 shadow_mismatches=1 diff_mask=0x1\n") == 0);
+        "shadow_checked=50 shadow_mismatches=1 diff_mask=0x1 "
+        "pack_hits=42 pack_fb=7\n") == 0);
     assert(format_summary(buf, 8, 1u, 0u, 0u, 0ULL, 0ULL, 0ULL, 0ULL, 0u) == 0);
     assert(buf[0] == '\0');
+
+    // gate_da5940 validation (both serial 0xda5b50 and parallel 0xde1ad0 sites)
+    assert(is_pack_ret_site(kRetPackMapsSite));
+    assert(is_pack_ret_site(kRetParallelPackMapsSite));
+    assert(!is_pack_ret_site(kRetPackMapsSite + 1u));
+    assert(!is_pack_ret_site(kRetParallelPackMapsSite + 1u));
+
+    unsigned char dummy_map[kPackedMapsSize]{};
+    assert(gate_da5940(true, false, 0u, kRetPackMapsSite, dummy_map, dummy_map,
+                       dummy_map, dummy_map, dummy_map, dummy_map, dummy_map, dummy_map));
+    assert(gate_da5940(true, false, 2u, kRetPackMapsSite, dummy_map, dummy_map,
+                       dummy_map, dummy_map, dummy_map, dummy_map, dummy_map, dummy_map));
+    assert(gate_da5940(true, false, 0u, kRetParallelPackMapsSite, dummy_map, dummy_map,
+                       dummy_map, dummy_map, dummy_map, dummy_map, dummy_map, dummy_map));
+    assert(gate_da5940(true, false, 1u, kRetParallelPackMapsSite, dummy_map, dummy_map,
+                       dummy_map, dummy_map, dummy_map, dummy_map, dummy_map, dummy_map));
+    assert(gate_da5940(true, false, 2u, kRetParallelPackMapsSite, dummy_map, dummy_map,
+                       dummy_map, dummy_map, dummy_map, dummy_map, dummy_map, dummy_map));
+    assert(!gate_da5940(true, false, 3u, kRetPackMapsSite, dummy_map, dummy_map,
+                        dummy_map, dummy_map, dummy_map, dummy_map, dummy_map, dummy_map));
+    assert(!gate_da5940(true, false, 3u, kRetParallelPackMapsSite, dummy_map, dummy_map,
+                        dummy_map, dummy_map, dummy_map, dummy_map, dummy_map, dummy_map));
+    assert(!gate_da5940(false, false, 0u, kRetPackMapsSite, dummy_map, dummy_map,
+                        dummy_map, dummy_map, dummy_map, dummy_map, dummy_map, dummy_map));
+    assert(!gate_da5940(true, true, 0u, kRetPackMapsSite, dummy_map, dummy_map,
+                        dummy_map, dummy_map, dummy_map, dummy_map, dummy_map, dummy_map));
+    assert(!gate_da5940(true, false, 0u, kRetPackMapsSite + 1u, dummy_map, dummy_map,
+                        dummy_map, dummy_map, dummy_map, dummy_map, dummy_map, dummy_map));
+    assert(!gate_da5940(true, false, 0u, kRetParallelPackMapsSite + 1u, dummy_map, dummy_map,
+                        dummy_map, dummy_map, dummy_map, dummy_map, dummy_map, dummy_map));
+    assert(!gate_da5940(true, false, 0u, kRetPackMapsSite, dummy_map, dummy_map,
+                        dummy_map, dummy_map, dummy_map, dummy_map, dummy_map, nullptr));
 }
 
 void test_dd5b80_edge_cases() {
@@ -188,12 +225,500 @@ void test_soa_cache_and_dirty_versions() {
            cache.stores() > 0ULL && cache.invalidations() == 3ULL);
 }
 
+// ---------------------------------------------------------------------------
+// Phase 2: Simulated GoodsMap allocator & FLS pool unit tests
+// ---------------------------------------------------------------------------
+
+struct MockAllocCounters {
+    std::atomic<std::uint64_t> alloc_calls{0ULL};
+    std::atomic<std::uint64_t> free_calls{0ULL};
+};
+
+struct MockVtbl {
+    void* unused;
+    void* (*alloc)(void*, std::size_t, std::size_t);
+    void (*dealloc)(void*, void*);
+};
+
+struct MockAllocator {
+    const MockVtbl* vtbl = nullptr;
+    MockAllocCounters* counters = nullptr;
+};
+
+void* mock_alloc(void* self, std::size_t bytes, std::size_t) {
+    auto* a = static_cast<MockAllocator*>(self);
+    ++a->counters->alloc_calls;
+    return std::malloc(bytes);
+}
+
+void mock_dealloc(void* self, void* ptr) {
+    auto* a = static_cast<MockAllocator*>(self);
+    if (!ptr) return;
+    ++a->counters->free_calls;
+    std::free(ptr);
+}
+
+const MockVtbl g_mock_vtbl{nullptr, &mock_alloc, &mock_dealloc};
+const std::uintptr_t kMockMapVptr = 0x123456789abcdef0ULL;
+
+MockAllocCounters g_counters{};
+MockAllocator g_sub1_alloc{&g_mock_vtbl, &g_counters};
+MockAllocator g_arr_alloc{&g_mock_vtbl, &g_counters};
+
+void mock_init_8maps(unsigned char* buf) {
+    std::memset(buf, 0, kPackedMapsSize);
+    for (std::size_t i = 0; i < kPackedMapCount; ++i) {
+        unsigned char* s = buf + i * kGoodsMapSize;
+        std::uintptr_t vptr = kMockMapVptr;
+        void* sa = &g_sub1_alloc;
+        void* aa = &g_arr_alloc;
+        std::memcpy(s + 0x00u, &vptr, sizeof(vptr));
+        std::memcpy(s + kSub1AllocOff, &sa, sizeof(sa));
+        std::memcpy(s + kArrAllocOff, &aa, sizeof(aa));
+    }
+}
+
+void mock_destroy_8maps(unsigned char* buf) {
+    for (std::size_t i = 0; i < kPackedMapCount; ++i) {
+        unsigned char* s = buf + i * kGoodsMapSize;
+        void* p1 = nullptr;
+        void* p2 = nullptr;
+        MockAllocator* a1 = nullptr;
+        MockAllocator* a2 = nullptr;
+        std::memcpy(&p1, s + kSub1DataOff, sizeof(p1));
+        std::memcpy(&a1, s + kSub1AllocOff, sizeof(a1));
+        std::memcpy(&p2, s + kArrDataOff, sizeof(p2));
+        std::memcpy(&a2, s + kArrAllocOff, sizeof(a2));
+        if (p1 && a1) a1->vtbl->dealloc(a1, p1);
+        if (p2 && a2) a2->vtbl->dealloc(a2, p2);
+        std::memset(s + kSub1DataOff, 0, 16u);
+        std::memset(s + kArrDataOff, 0, 16u);
+    }
+}
+
+void mock_copy_seg(unsigned char* dst, const unsigned char* src,
+                   std::size_t data_off, std::size_t cap_off,
+                   std::size_t len_off, std::size_t alloc_off,
+                   std::size_t elem_size) {
+    std::int32_t src_len = 0;
+    std::int32_t dst_cap = 0;
+    const void* src_ptr = nullptr;
+    void* dst_ptr = nullptr;
+    MockAllocator* alloc = nullptr;
+    std::memcpy(&src_len, src + len_off, sizeof(src_len));
+    std::memcpy(&src_ptr, src + data_off, sizeof(src_ptr));
+    std::memcpy(&dst_cap, dst + cap_off, sizeof(dst_cap));
+    std::memcpy(&dst_ptr, dst + data_off, sizeof(dst_ptr));
+    std::memcpy(&alloc, dst + alloc_off, sizeof(alloc));
+
+    std::int32_t zero = 0;
+    std::memcpy(dst + len_off, &zero, sizeof(zero));
+    if (src_len > 0 && src_len > dst_cap) {
+        void* new_ptr = alloc->vtbl->alloc(alloc, static_cast<std::size_t>(src_len) * elem_size, 8u);
+        if (dst_ptr) alloc->vtbl->dealloc(alloc, dst_ptr);
+        dst_ptr = new_ptr;
+        dst_cap = src_len;
+        std::memcpy(dst + data_off, &dst_ptr, sizeof(dst_ptr));
+        std::memcpy(dst + cap_off, &dst_cap, sizeof(dst_cap));
+    }
+    std::memcpy(dst + len_off, &src_len, sizeof(src_len));
+    if (src_len > 0 && src_ptr && dst_ptr) {
+        std::memcpy(dst_ptr, src_ptr, static_cast<std::size_t>(src_len) * elem_size);
+    }
+}
+
+void mock_copy_map(unsigned char* dst, const void* src_v) {
+    const auto* src = static_cast<const unsigned char*>(src_v);
+    mock_copy_seg(dst, src, kSub1DataOff, kSub1CapOff, kSub1LenOff, kSub1AllocOff, kSub1ElemSize);
+    std::memcpy(dst + kBitmapOff, src + kBitmapOff, kBitmapSize);
+    mock_copy_seg(dst, src, kArrDataOff, kArrCapOff, kArrLenOff, kArrAllocOff, kArrElemSize);
+    std::memcpy(dst + kScalarU32Off, src + kScalarU32Off, sizeof(std::uint32_t));
+}
+
+void mock_sub_assign(unsigned char* dst, const void* src_v) {
+    const auto* src = static_cast<const unsigned char*>(src_v);
+    std::uint32_t d = 0, s = 0;
+    std::memcpy(&d, dst + kScalarU32Off, sizeof(d));
+    std::memcpy(&s, src + kScalarU32Off, sizeof(s));
+    d -= s;
+    std::memcpy(dst + kScalarU32Off, &d, sizeof(d));
+}
+
+void populate_mock_map(unsigned char* m, std::int32_t sub1_len, std::int32_t arr_len,
+                       std::uint64_t seed, std::uint32_t scalar) {
+    std::uint64_t bm[2]{seed, ~seed};
+    std::memcpy(m + kBitmapOff, bm, sizeof(bm));
+    std::memcpy(m + kScalarU32Off, &scalar, sizeof(scalar));
+    if (sub1_len > 0) {
+        void* p = std::malloc(static_cast<std::size_t>(sub1_len) * kSub1ElemSize);
+        auto* q = static_cast<std::uint64_t*>(p);
+        for (std::int32_t i = 0; i < sub1_len; ++i) q[i] = seed + static_cast<std::uint64_t>(i);
+        std::memcpy(m + kSub1DataOff, &p, sizeof(p));
+        std::memcpy(m + kSub1CapOff, &sub1_len, sizeof(sub1_len));
+        std::memcpy(m + kSub1LenOff, &sub1_len, sizeof(sub1_len));
+    }
+    if (arr_len > 0) {
+        void* p = std::malloc(static_cast<std::size_t>(arr_len) * kArrElemSize);
+        auto* b = static_cast<unsigned char*>(p);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(arr_len) * kArrElemSize; ++i) {
+            b[i] = static_cast<unsigned char>((seed + i) & 0xffu);
+        }
+        std::memcpy(m + kArrDataOff, &p, sizeof(p));
+        std::memcpy(m + kArrCapOff, &arr_len, sizeof(arr_len));
+        std::memcpy(m + kArrLenOff, &arr_len, sizeof(arr_len));
+    }
+}
+
+void free_mock_map_raw(unsigned char* m) {
+    void* p1 = nullptr;
+    void* p2 = nullptr;
+    std::memcpy(&p1, m + kSub1DataOff, sizeof(p1));
+    std::memcpy(&p2, m + kArrDataOff, sizeof(p2));
+    std::free(p1);
+    std::free(p2);
+}
+
+void assert_vptr_and_allocs_preserved(const unsigned char* maps) {
+    for (std::size_t i = 0; i < kPackedMapCount; ++i) {
+        const unsigned char* s = maps + i * kGoodsMapSize;
+        std::uintptr_t vptr = 0;
+        void* sa = nullptr;
+        void* aa = nullptr;
+        std::memcpy(&vptr, s + 0x00u, sizeof(vptr));
+        std::memcpy(&sa, s + kSub1AllocOff, sizeof(sa));
+        std::memcpy(&aa, s + kArrAllocOff, sizeof(aa));
+        assert(vptr == kMockMapVptr);
+        assert(sa == &g_sub1_alloc);
+        assert(aa == &g_arr_alloc);
+        void* d1 = nullptr;
+        std::int32_t c1 = -1, l1 = -1;
+        void* d2 = nullptr;
+        std::int32_t c2 = -1, l2 = -1;
+        std::memcpy(&d1, s + kSub1DataOff, sizeof(d1));
+        std::memcpy(&c1, s + kSub1CapOff, sizeof(c1));
+        std::memcpy(&l1, s + kSub1LenOff, sizeof(l1));
+        std::memcpy(&d2, s + kArrDataOff, sizeof(d2));
+        std::memcpy(&c2, s + kArrCapOff, sizeof(c2));
+        std::memcpy(&l2, s + kArrLenOff, sizeof(l2));
+        assert(d1 == nullptr && c1 == 0 && l1 == 0);
+        assert(d2 == nullptr && c2 == 0 && l2 == 0);
+    }
+}
+
+void mock_orig_da5940(const unsigned char* self, unsigned char* out,
+                      const void* a3, const void* a4,
+                      const void* a5, const void* a6,
+                      const void* a7, const void* a8) {
+    mock_init_8maps(out);
+    mock_copy_map(out + 0x000u, self + 0x60u);
+    mock_copy_map(out + 0x050u, self + 0x10u);
+    mock_copy_map(out + 0x0a0u, a4);
+    mock_copy_map(out + 0x0f0u, a3);
+    mock_copy_map(out + 0x140u, a5);
+    mock_copy_map(out + 0x190u, a6);
+    mock_copy_map(out + 0x1e0u, a8);
+    mock_copy_map(out + 0x230u, a7);
+    mock_sub_assign(out + 0x0a0u, self + 0x10u);
+    mock_sub_assign(out + 0x0f0u, self + 0x60u);
+}
+
+__attribute__((noinline))
+void simulate_unwound_frame(PackFramePool& pool,
+                            const unsigned char* self,
+                            const unsigned char* srcs) {
+    alignas(16) unsigned char leaked_out[kPackedMapsSize]{};
+    volatile std::uintptr_t sp_anchor = 0u;
+    PackFrame* f = pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor));
+    assert(f != nullptr);
+    pool.fill_frame(*f, self,
+                    srcs + 0 * kGoodsMapSize, srcs + 1 * kGoodsMapSize,
+                    srcs + 2 * kGoodsMapSize, srcs + 3 * kGoodsMapSize,
+                    srcs + 4 * kGoodsMapSize, srcs + 5 * kGoodsMapSize,
+                    mock_init_8maps, mock_copy_map, mock_sub_assign);
+    std::memcpy(leaked_out, f->buf, kPackedMapsSize);
+    f->active_out = leaked_out;
+    // Simulate C++ exception unwind skipping try_release().
+    (void)leaked_out[0];
+}
+
+void test_pack_frame_pool_and_shadow() {
+    g_counters.alloc_calls.store(0ULL, std::memory_order_relaxed);
+    g_counters.free_calls.store(0ULL, std::memory_order_relaxed);
+    alignas(16) unsigned char self[0x100]{};
+    alignas(16) unsigned char srcs[6 * kGoodsMapSize]{};
+    populate_mock_map(self + 0x10u, 3, 2, 100ULL, 11u);
+    populate_mock_map(self + 0x60u, 4, 3, 200ULL, 22u);
+    for (int i = 0; i < 6; ++i) {
+        populate_mock_map(srcs + i * kGoodsMapSize, 2 + i, 1 + i, 300ULL + i * 17ULL, 100u + i);
+    }
+
+    PackFramePool pool{};
+    alignas(16) unsigned char out[kPackedMapsSize]{};
+    alignas(16) unsigned char ref[kPackedMapsSize]{};
+
+    // 1) Warm-up round 0 + expansion round 10 + 100 steady-state rounds with 0 alloc/free!
+    for (int r = 0; r < 116; ++r) {
+        volatile std::uintptr_t sp_anchor = 0u;
+        PackFrame* f = pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor));
+        assert(f != nullptr);
+        // Trigger capacity expansion once at r == 10.
+        if (r == 10) {
+            free_mock_map_raw(srcs + 0 * kGoodsMapSize);
+            populate_mock_map(srcs + 0 * kGoodsMapSize, 12, 9, 999ULL, 555u);
+        }
+        pool.fill_frame(*f, self,
+                        srcs + 0 * kGoodsMapSize, srcs + 1 * kGoodsMapSize,
+                        srcs + 2 * kGoodsMapSize, srcs + 3 * kGoodsMapSize,
+                        srcs + 4 * kGoodsMapSize, srcs + 5 * kGoodsMapSize,
+                        mock_init_8maps, mock_copy_map, mock_sub_assign);
+
+        if (r == 0 || r == 10) {
+            mock_orig_da5940(self, ref,
+                             srcs + 0 * kGoodsMapSize, srcs + 1 * kGoodsMapSize,
+                             srcs + 2 * kGoodsMapSize, srcs + 3 * kGoodsMapSize,
+                             srcs + 4 * kGoodsMapSize, srcs + 5 * kGoodsMapSize);
+            assert(compare_packed_8maps(f->buf, ref));
+            mock_destroy_8maps(ref);
+        }
+
+        // Verify slot 6 got arg8 (srcs[5]) and slot 7 got arg7 (srcs[4]).
+        std::uint32_t s6 = 0, s7 = 0;
+        std::memcpy(&s6, f->buf + 0x1e0u + kScalarU32Off, sizeof(s6));
+        std::memcpy(&s7, f->buf + 0x230u + kScalarU32Off, sizeof(s7));
+        assert(s6 == 105u && s7 == 104u);
+
+        std::memcpy(out, f->buf, kPackedMapsSize);
+        f->active_out = out;
+        assert(pool.try_release(out));
+        assert_vptr_and_allocs_preserved(out);
+
+        if (r == 15) {
+            // Reset counters after warm-up and expansion; next 100 rounds must be 0/0!
+            g_counters.alloc_calls.store(0ULL, std::memory_order_relaxed);
+            g_counters.free_calls.store(0ULL, std::memory_order_relaxed);
+        }
+    }
+    assert(g_counters.alloc_calls.load(std::memory_order_relaxed) == 0ULL &&
+           g_counters.free_calls.load(std::memory_order_relaxed) == 0ULL);
+
+    // 1b) Empty-len shadow parity: reused buffer keeps cap/data while fresh ref has null data.
+    {
+        alignas(16) unsigned char empty_src[kGoodsMapSize]{};
+        volatile std::uintptr_t sp_anchor = 0u;
+        PackFrame* f = pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor));
+        assert(f != nullptr);
+        pool.fill_frame(*f, self,
+                        empty_src, srcs + 1 * kGoodsMapSize,
+                        srcs + 2 * kGoodsMapSize, srcs + 3 * kGoodsMapSize,
+                        srcs + 4 * kGoodsMapSize, srcs + 5 * kGoodsMapSize,
+                        mock_init_8maps, mock_copy_map, mock_sub_assign);
+        mock_orig_da5940(self, ref,
+                         empty_src, srcs + 1 * kGoodsMapSize,
+                         srcs + 2 * kGoodsMapSize, srcs + 3 * kGoodsMapSize,
+                         srcs + 4 * kGoodsMapSize, srcs + 5 * kGoodsMapSize);
+        assert(compare_packed_8maps(f->buf, ref));
+        mock_destroy_8maps(ref);
+        // Restore non-empty slot 3 content for subsequent tests.
+        pool.fill_frame(*f, self,
+                        srcs + 0 * kGoodsMapSize, srcs + 1 * kGoodsMapSize,
+                        srcs + 2 * kGoodsMapSize, srcs + 3 * kGoodsMapSize,
+                        srcs + 4 * kGoodsMapSize, srcs + 5 * kGoodsMapSize,
+                        mock_init_8maps, mock_copy_map, mock_sub_assign);
+    }
+
+    // 2) Reentrancy: 4 active layers succeed, 5th returns nullptr (fallback).
+    alignas(16) unsigned char nested[5][kPackedMapsSize]{};
+    PackFrame* acquired[4]{};
+    for (int i = 0; i < 4; ++i) {
+        volatile std::uintptr_t sp_anchor = 0u;
+        acquired[i] = pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor));
+        assert(acquired[i] != nullptr);
+        pool.fill_frame(*acquired[i], self,
+                        srcs + 0 * kGoodsMapSize, srcs + 1 * kGoodsMapSize,
+                        srcs + 2 * kGoodsMapSize, srcs + 3 * kGoodsMapSize,
+                        srcs + 4 * kGoodsMapSize, srcs + 5 * kGoodsMapSize,
+                        mock_init_8maps, mock_copy_map, mock_sub_assign);
+        std::memcpy(nested[i], acquired[i]->buf, kPackedMapsSize);
+        acquired[i]->active_out = nested[i];
+    }
+    {
+        volatile std::uintptr_t sp_anchor = 0u;
+        assert(pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor)) == nullptr);
+    }
+    for (int i = 3; i >= 0; --i) {
+        assert(pool.try_release(nested[i]));
+        assert_vptr_and_allocs_preserved(nested[i]);
+    }
+
+    // 3) Shadow single-byte mismatch detection (bitmap, scalar, sub1, arr).
+    mock_orig_da5940(self, ref,
+                     srcs + 0 * kGoodsMapSize, srcs + 1 * kGoodsMapSize,
+                     srcs + 2 * kGoodsMapSize, srcs + 3 * kGoodsMapSize,
+                     srcs + 4 * kGoodsMapSize, srcs + 5 * kGoodsMapSize);
+    assert(compare_packed_8maps(pool.frames[0].buf, ref));
+    // Inject single-byte flip in slot 7 arr payload.
+    unsigned char* arr_ptr = nullptr;
+    std::memcpy(&arr_ptr, ref + 0x230u + kArrDataOff, sizeof(arr_ptr));
+    arr_ptr[0] ^= 0x01u;
+    assert(!compare_packed_8maps(pool.frames[0].buf, ref));
+    arr_ptr[0] ^= 0x01u;
+    // Inject single-byte flip in slot 0 sub1 payload.
+    unsigned char* sub1_ptr = nullptr;
+    std::memcpy(&sub1_ptr, ref + 0x000u + kSub1DataOff, sizeof(sub1_ptr));
+    sub1_ptr[0] ^= 0x80u;
+    assert(!compare_packed_8maps(pool.frames[0].buf, ref));
+    sub1_ptr[0] ^= 0x80u;
+    // Inject single-byte flip in slot 3 bitmap.
+    ref[0x0f0u + kBitmapOff] ^= 0x04u;
+    assert(!compare_packed_8maps(pool.frames[0].buf, ref));
+    ref[0x0f0u + kBitmapOff] ^= 0x04u;
+    // Inject single-byte flip in slot 2 scalar.
+    ref[0x0a0u + kScalarU32Off] ^= 0x01u;
+    assert(!compare_packed_8maps(pool.frames[0].buf, ref));
+    mock_destroy_8maps(ref);
+
+    // 4) Stale exception-unwound frame cleanup via stack watermark (no double-free).
+    // Clean up existing frames first to keep heap leak-free before simulating unwind.
+    for (auto& f : pool.frames) {
+        if (f.inited && f.active_out == nullptr) {
+            mock_destroy_8maps(f.buf);
+            f.inited = false;
+        }
+    }
+    const std::uint64_t frees_before_stale = g_counters.free_calls.load(std::memory_order_relaxed);
+    simulate_unwound_frame(pool, self, srcs);
+    // Keep track of heap blocks allocated inside the simulated stale frame? Reap simply abandons them.
+    // Re-capture pointers ONLY to verify reap clears slot without calling dealloc.
+    void* stale_p1 = nullptr;
+    void* stale_p2 = nullptr;
+    std::memcpy(&stale_p1, pool.frames[0].buf + kSub1DataOff, sizeof(stale_p1));
+    std::memcpy(&stale_p2, pool.frames[0].buf + kArrDataOff, sizeof(stale_p2));
+    {
+        volatile std::uintptr_t sp_anchor = 0u;
+        const std::uintptr_t cur_sp = reinterpret_cast<std::uintptr_t>(&sp_anchor);
+        assert(reinterpret_cast<std::uintptr_t>(pool.frames[0].active_out) < cur_sp);
+        // Save all 16 raw blocks so ASan/heap stays tidy after verifying zero free calls.
+        void* raw_ptrs[16]{};
+        for (std::size_t i = 0; i < kPackedMapCount; ++i) {
+            std::memcpy(&raw_ptrs[i * 2], pool.frames[0].buf + i * kGoodsMapSize + kSub1DataOff, sizeof(void*));
+            std::memcpy(&raw_ptrs[i * 2 + 1], pool.frames[0].buf + i * kGoodsMapSize + kArrDataOff, sizeof(void*));
+        }
+        pool.reap_stale(cur_sp);
+        assert(g_counters.free_calls.load(std::memory_order_relaxed) == frees_before_stale);
+        assert(pool.frames[0].active_out == nullptr && !pool.frames[0].inited);
+        assert(stale_p1 != nullptr && stale_p2 != nullptr);
+        for (void* p : raw_ptrs) std::free(p);
+    }
+
+    free_mock_map_raw(self + 0x10u);
+    free_mock_map_raw(self + 0x60u);
+    for (int i = 0; i < 6; ++i) {
+        free_mock_map_raw(srcs + i * kGoodsMapSize);
+    }
+}
+
+void test_multithreaded_parallel_pack_pool() {
+    alignas(16) unsigned char self[0x100]{};
+    alignas(16) unsigned char srcs[6 * kGoodsMapSize]{};
+    populate_mock_map(self + 0x10u, 5, 4, 700ULL, 33u);
+    populate_mock_map(self + 0x60u, 6, 5, 800ULL, 44u);
+    for (int i = 0; i < 6; ++i) {
+        populate_mock_map(srcs + i * kGoodsMapSize, 3 + i, 2 + i, 900ULL + i * 29ULL, 200u + i);
+    }
+
+    alignas(16) unsigned char expected[kPackedMapsSize]{};
+    mock_orig_da5940(self, expected,
+                     srcs + 0 * kGoodsMapSize, srcs + 1 * kGoodsMapSize,
+                     srcs + 2 * kGoodsMapSize, srcs + 3 * kGoodsMapSize,
+                     srcs + 4 * kGoodsMapSize, srcs + 5 * kGoodsMapSize);
+
+    std::atomic<int> warmed_threads{0};
+    std::atomic<bool> go_steady{false};
+    constexpr int kWorkers = 4;
+    std::vector<std::thread> workers;
+    workers.reserve(kWorkers);
+
+    for (int t = 0; t < kWorkers; ++t) {
+        workers.emplace_back([&, t]() {
+            (void)t;
+            PackFramePool tls_pool{};
+            alignas(16) unsigned char stack_out[kPackedMapsSize]{};
+
+            // Warm-up pass (mirrors first 0xde1acb -> 0xde1b8a iteration on worker thread).
+            {
+                volatile std::uintptr_t sp_anchor = 0u;
+                PackFrame* f = tls_pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor));
+                assert(f != nullptr);
+                tls_pool.fill_frame(*f, self,
+                                    srcs + 0 * kGoodsMapSize, srcs + 1 * kGoodsMapSize,
+                                    srcs + 2 * kGoodsMapSize, srcs + 3 * kGoodsMapSize,
+                                    srcs + 4 * kGoodsMapSize, srcs + 5 * kGoodsMapSize,
+                                    mock_init_8maps, mock_copy_map, mock_sub_assign);
+                std::memcpy(stack_out, f->buf, kPackedMapsSize);
+                f->active_out = stack_out;
+                assert(compare_packed_8maps(stack_out, expected));
+                assert(tls_pool.try_release(stack_out));
+            }
+
+            warmed_threads.fetch_add(1, std::memory_order_acq_rel);
+            while (!go_steady.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+
+            for (int r = 0; r < 200; ++r) {
+                volatile std::uintptr_t sp_anchor = 0u;
+                PackFrame* f = tls_pool.acquire_free(reinterpret_cast<std::uintptr_t>(&sp_anchor));
+                assert(f != nullptr);
+                tls_pool.fill_frame(*f, self,
+                                    srcs + 0 * kGoodsMapSize, srcs + 1 * kGoodsMapSize,
+                                    srcs + 2 * kGoodsMapSize, srcs + 3 * kGoodsMapSize,
+                                    srcs + 4 * kGoodsMapSize, srcs + 5 * kGoodsMapSize,
+                                    mock_init_8maps, mock_copy_map, mock_sub_assign);
+                std::memcpy(stack_out, f->buf, kPackedMapsSize);
+                f->active_out = stack_out;
+                assert(compare_packed_8maps(stack_out, expected));
+                assert(tls_pool.try_release(stack_out));
+            }
+
+            // Simulate FLS worker_dtor cleanup on thread exit.
+            for (auto& f : tls_pool.frames) {
+                if (f.inited && f.active_out == nullptr) {
+                    mock_destroy_8maps(f.buf);
+                    f.inited = false;
+                }
+            }
+        });
+    }
+
+    while (warmed_threads.load(std::memory_order_acquire) < kWorkers) {
+        std::this_thread::yield();
+    }
+    const std::uint64_t allocs_after_warm = g_counters.alloc_calls.load(std::memory_order_relaxed);
+    const std::uint64_t frees_after_warm = g_counters.free_calls.load(std::memory_order_relaxed);
+    go_steady.store(true, std::memory_order_release);
+
+    for (auto& th : workers) th.join();
+
+    // Steady-state 4x200 parallel rounds did 0 allocations, and thread exit freed exactly 4*16 blocks!
+    assert(g_counters.alloc_calls.load(std::memory_order_relaxed) == allocs_after_warm);
+    assert(g_counters.free_calls.load(std::memory_order_relaxed) == frees_after_warm + kWorkers * 16ULL);
+
+    mock_destroy_8maps(expected);
+    free_mock_map_raw(self + 0x10u);
+    free_mock_map_raw(self + 0x60u);
+    for (int i = 0; i < 6; ++i) {
+        free_mock_map_raw(srcs + i * kGoodsMapSize);
+    }
+}
+
 } // namespace
 
 int main() {
     test_env_gating_and_summary();
     test_dd5b80_edge_cases();
     test_soa_cache_and_dirty_versions();
+    test_pack_frame_pool_and_shadow();
+    test_multithreaded_parallel_pack_pool();
     std::puts("state_trades_soa_test PASS");
     return 0;
 }

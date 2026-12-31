@@ -33,6 +33,7 @@ $reservedChainNames = @(
     'V3Scheduler.dll',
     'V3TaskQueue.dll',
     'V3Memory.dll',
+    'V3ModFramework.dll',
     'V3PerformanceLoader.dll',
     'steam_api64.dll'
 )
@@ -122,7 +123,7 @@ if ($Plugin) {
 $entry = Join-Path $bin $bootstrap
 $steamCmd = (-join [char[]]@(0x8BBE,0x7F6E)) + 'Steam' + (-join [char[]]@(0x4E00,0x952E,0x542F,0x52A8)) + '.cmd'
 $files = @($bootstrap, 'V3Performance\V3Performance.dll', 'V3Performance\V3Memory.dll',
-           'V3Performance\V3TaskQueue.dll',
+           'V3Performance\V3TaskQueue.dll', 'V3Performance\V3ModFramework.dll',
            'V3Performance\V3Scheduler.dll', 'V3Performance\Play.exe',
            "V3Performance\$steamCmd", 'V3Performance\Setup_Steam_Launch.cmd',
            'V3Performance\setup_steam_launch.ps1')

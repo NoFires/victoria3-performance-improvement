@@ -7,13 +7,12 @@ This patch cuts weekly stalls by speeding up construction, investment, trade and
 The patch helps the engine share work across CPU cores and avoid repeating calculations while keeping the original simulation rules.
 
 - **Parallel processing.** The engine breaks long construction queues and market updates across states into smaller jobs. Cores that finish early can pick up more work.
-- **Memory reuse and caching.** During a trade update, the engine reuses treaty and goods cost lookups and avoids copying entire tables of goods when simulating trades.
-- **Markets and pops.** The engine reuses earlier calculations for goods that haven't changed, processes migration in batches and speeds up employment updates.
-- **Weekly updates.** An index lets the engine look up project counts without scanning entire construction queues. Multiple cores calculate investment priorities in parallel, then the game processes the results in the original order.
-- **Rendering at Speed 5.** While you're idle, the game draws fewer frames and skips redundant interface updates, leaving more CPU time for the simulation.
-- **Low-memory & anti-OOM optimizations.** On PCs with 17 GB RAM or less, low-memory mode turns on automatically without modifying your saved graphics config or reducing visual detail. It enables runtime texture streaming with upload pacing (`-51.6%` zoom burst time), frees compressed save chunks as they are written, trims unused shader reflection data, maps font files read-only, and deduplicates immutable rendering resources—keeping the 16 GB laptop autosave peak at `14.95 GiB`.
-- **War response & smooth zooming.** Speeds up formation pathfinding, naval AI prep and supply pathfinding to cut mobilization stalls, boosts marker short-circuit hits `722×`, wakes hidden diorama entities immediately on zoom-in, and smooths Speed-5 frame-rate transitions.
-- **Multiplayer & diagnostics.** Reduces sync-check waiting, speeds up public-network join transfers, and fixes a multicore desync plus a chunk-boundary early desync. Release logs now include hardware/env details, sync status and 32-entry desync diffs for easier reporting.
+- **Memory reuse & Project Alice-style SoA.** During trade and employment updates, thread-local pools and flat CSR SoA indices eliminate millions of temporary `GoodsMap` heap allocations and `O(N²)` scans while runtime AVX2/SSE2 vector dispatch accelerates dense price updates.
+- **Markets & weekly updates.** Reuses unchanged goods calculations, batches migration, indexes construction project counts without full-queue scans, and evaluates investment priorities across cores in original order.
+- **Rendering at Speed 5.** While idle, the game draws fewer frames and skips redundant UI walks, leaving more CPU time for simulation.
+- **Low-memory & anti-OOM.** On PCs with <= 17 GB RAM, low-memory mode activates automatically without altering saved graphics configs or visual detail—enabling paced texture streaming (`-51.6%` zoom burst time), streaming save compression, slimmed shader reflection, read-only font mapping and resource deduplication (`14.95 GiB` 16 GB laptop autosave peak).
+- **Unified Native Mod Framework (`v0.6.0`).** Ships `V3ModFramework.dll` built in, automatically loading native plugins from `V3Performance\plugins\` and `<mod>\native\*.dll` inside enabled Paradox mods with frame-level SEH rollback.
+- **Multiplayer & diagnostics.** Cuts sync-check waiting, tunes public-net join transfers, fixes multicore/chunk desyncs, and logs hardware/env, sync status and 32-entry desync diffs.
 
 ## How much faster is the game?
 
@@ -36,21 +35,18 @@ The 1894 and 1902 saves both used [Naval Treaty Expanded](https://steamcommunity
 
 The unpatched average covers an earlier run of 50.25 game days. The patched average covers about 20 minutes.
 
-**16 GB laptop test (v0.5.4).** In a 60-day run on the 1878 VC save (with autosave, pure defaults, graphics config untouched), steady Private Bytes reached `14.0 GiB` (`-1.20 GiB` vs v0.5.1), autosave peak hit `14.95 GiB` (`-1.92 GiB` vs v0.5.1, inside 16 GB RAM), and page faults fell `22.8%` after the direct-launch allocator fix.
-
-**Other single-player tests.** In a 60-day run on the 1878 save, v0.5.0 cut the time from 2 minutes 37 seconds to 51 seconds (**3.06×**). In an unmodded 1836 campaign, eight years took 314.30 seconds with v0.4.3, down from 458.64 (**1.46×**).
+**16 GB laptop (v0.5.4) & v0.6.0 SoA/SIMD tests.** On the 16 GB laptop (1878 VC 60d, pure defaults), steady Private Bytes hit `14.0 GiB` and autosave peak stayed at `14.95 GiB` (`-1.92 GiB` vs v0.5.1). In v0.6.0 desktop same-day testing, 60 days on 1878 VC dropped from `140.97 s` stock to `54.41 s` (**2.59×**, `-52.6%` CPU cycles, `-50.6%` page faults, 3.17M shadow checks with `0` mismatches, byte-exact 265 MB save; peak Wave 3 setup reached `51.17 s` / **3.06×**). Unmodded 1836 8-year run: `458.64 → 314.30 s` (**1.46×**).
 
 Results vary with your hardware, save and mods. [See the full benchmarks and test conditions](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/en/RESULTS.md)
 
 ## How to install
 
-1. Open the [latest release](https://github.com/NoFires/victoria3-performance-improvement/releases/latest). Under **Assets**, download the ZIP starting with **V3Performance-** and `SHA256SUMS.txt`. Verify the ZIP's SHA-256 and skip both `Source code` archives.
-2. Close the game and launcher. In your Steam Library, right-click Victoria 3, choose Manage → Browse local files and open `binaries`.
-3. **Already have version.dll or an older patch?** Check the [installation and upgrade guide](https://github.com/NoFires/victoria3-performance-improvement/blob/main/README.en.md#installation) before replacing or renaming anything. For a clean install, extract `version.dll` and the entire `V3Performance` folder into `binaries`.
-4. Keep Steam running and start the game through `binaries\V3Performance\Play.exe` each time you play—or **close Steam completely first** and run `V3Performance\Setup_Steam_Launch.cmd` (`设置Steam一键启动.cmd` for Chinese) to configure or restore Steam launch options in one click (backs up `localconfig.vdf.v3perf.bak`).
-5. **Turn on VSync in the game's graphics settings** to avoid screen tearing.
-6. **Auto-update notice (ON by default):** `Play.exe` silently checks GitHub for updates in the background (zero networking in game DLLs, offline launches never block) and atomically swaps files after exit. Opt out by adding `--no-update` before `--` in Steam launch options, or setting `auto_update=off` in `V3Performance\update_config.txt`. **All multiplayer players must stay on the same version.**
-7. **Maintenance cadence:** With `v0.5.4` complete, recent optimization ideas are mostly exhausted, so updates will be less frequent—focusing mainly on maintenance, major game-version adaptation and community bug fixes.
+1. Open the [latest release](https://github.com/NoFires/victoria3-performance-improvement/releases/latest). Under **Assets**, download the **V3Performance-** ZIP and `SHA256SUMS.txt` (skip `Source code` archives) and verify SHA-256.
+2. Close the game and launcher. In Steam, right-click Victoria 3 → Manage → Browse local files → open `binaries`.
+3. **Existing version.dll or older patch?** Read the [installation and upgrade guide](https://github.com/NoFires/victoria3-performance-improvement/blob/main/README.en.md#installation) first. For a clean install, copy `version.dll` and `V3Performance\` (10 files total) into `binaries`.
+4. Launch via `binaries\V3Performance\Play.exe` with Steam open—or **close Steam completely** and run `V3Performance\Setup_Steam_Launch.cmd` (`设置Steam一键启动.cmd` for Chinese) to set or restore Steam launch options in one click.
+5. **Enable VSync** in graphics settings to prevent tearing.
+6. **Auto-update (ON by default):** `Play.exe` checks GitHub silently (zero DLL networking; swaps the 10 allowlisted files after exit). Opt out with `--no-update` before `--` or `auto_update=off` in `V3Performance\update_config.txt`. **Keep all MP players on the same version.**
 
 [Download the latest patch](https://github.com/NoFires/victoria3-performance-improvement/releases/latest) · [Check activation and troubleshoot](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/en/TROUBLESHOOTING.md) · [Report an issue](https://github.com/NoFires/victoria3-performance-improvement/issues)
 
@@ -60,9 +56,9 @@ Results vary with your hardware, save and mods. [See the full benchmarks and tes
 
 **Why does the frame rate drop when I leave Speed 5 running?** The patch gives the simulation more CPU time while you're idle. Move the mouse, click or pause to restore the normal refresh rate.
 
-**Can multiplayer still go out of sync?** Yes. Pure vanilla 1.15.3 hit a `MilitaryFormations` desync on game day 7 (`~25 s`). Version 0.5.4 tightens worker-pool and multicore boundaries and stayed in sync for **3,323 ticks (~831 in-game days / 22.6 min)** before a pre-existing desync occurred. Keep everyone on the same patch, game version, mods and load order. When reporting multiplayer issues, attach both host and client `V3Performance\v3perf_error.log`, the `oos/` folder and `updater.log` (if updater-related).
+**Can multiplayer still go out of sync?** Yes. Vanilla 1.15.3 hit a `MilitaryFormations` desync on day 7 (`~25 s`), while v0.5.4+ stayed in sync for **3,323 ticks (~831 days / 22.6 min)**. Keep everyone on the same patch, game version, mods and load order. Attach both host and client `V3Performance\v3perf_error.log`, `oos/` and `updater.log` when reporting issues.
 
-**How do I uninstall it?** Close the game, launcher and Steam. If you used the one-click Steam setup script, run its uninstall option first to restore launch options, then remove only the nine files from the ZIP. If you renamed a third-party DLL, follow the guide to restore it. Unsubscribing leaves the patch installed.
+**How do I uninstall it?** Close the game, launcher and Steam. If you used the one-click Steam setup script, run its uninstall option first to restore launch options, then remove only the ten files from the ZIP. If you renamed a third-party DLL, follow the guide to restore it. Unsubscribing leaves the patch installed.
 
 ## Compatibility and download
 

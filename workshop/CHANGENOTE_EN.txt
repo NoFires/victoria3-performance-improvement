@@ -1,13 +1,11 @@
-v0.5.4
+v0.6.0
 Supports single-player and multiplayer. The Workshop item contains instructions only. Install the patch manually.
 Download the latest patch at https://github.com/NoFires/victoria3-performance-improvement/releases/latest
-[Maintenance note] With v0.5.4 done, recent optimization ideas are mostly exhausted. Future updates will be less frequent, focusing mainly on maintenance, major game-version adaptation and community bug fixes.
-[Important] Play.exe enables silent background auto-update by default (zero DLL networking; atomic swap on exit; opt out via --no-update before -- or auto_update=off in update_config.txt; keep all MP players on the same version). Enable VSync in game settings to prevent screen tearing.
+[Important] Play.exe enables silent background auto-update by default (zero DLL networking; 10-file atomic swap on exit; opt out via --no-update before -- or auto_update=off in update_config.txt; keep all MP players on the same version). Enable VSync in game settings to prevent screen tearing.
 
-- Standard ZIP expanded to 9 files (chain forwarding still built in), adding bilingual one-click Steam launch scripts: Setup_Steam_Launch.cmd / 设置Steam一键启动.cmd / setup_steam_launch.ps1 (close Steam first; backs up localconfig.vdf.v3perf.bak; one-click restore).
-- Smoothness & war response: texture upload token bucket cuts zoom-burst upload time by -51.6% (-65.9% uploads); marker_diff hits jump 722×; military GUI cache grows to 7 bindings; adds formation pathfinding and naval AI prep speedups (0 shadow mismatches) plus missing supply pathfinding callers.
-- 16 GB laptop verification & direct-launch fix: fixes mimalloc defaults on direct launch (-22.8% page faults). VC 1878 60d auto Clean Release hit 14.0 GiB steady Private Bytes and 14.95 GiB autosave peak (-1.92 GiB vs v0.5.1, inside 16 GB RAM).
-- Multiplayer sync, public-net & Release Debug logs: pure vanilla 1.15.3 desynced on day 7 (~25 s, MilitaryFormations). v0.5.4 defaults pool_rebalance OFF (V3PERF_POOL_REBALANCE=1 SP opt-in) and limits trade_grain/ai_lpt to SP, restoring 3,323 ticks (~831 game days) in sync. Enables public-network join transfer tuning and expands v3perf_error.log (env/RAM, sync status, 32-entry desync diffs, 8 disconnect entries). Attach both host+client logs and oos/ when reporting MP issues.
+- Built-in unified native mod framework (10-file standard ZIP): ships V3Performance\V3ModFramework.dll, automatically loading plugins from V3Performance\plugins\ and <mod>\native\*.dll in enabled Paradox mods with frame-level SEH rollback (V3PERF_MOD_FRAMEWORK=0 disables).
+- Project Alice-style SoA & SIMD optimizations (100% SP+MP deterministic): adds state_trades_soa Phase 1+2 serial & parallel GoodsMap pools (eliminating ~11.09M heap alloc/free pairs over 60d, pack_fb=0), employment_soa_fast Phase 1+2 flat CSR SoA & dual O(N^2) scan elimination, goods_price_fast runtime AVX2/SSE2 vector dispatch & sorted merge, action_runtime_fast, Wave3Pool targeted wake (-53.6% helper wait), and invest_eval_fast PrologueGuard for third-party late hooks.
+- Verified parity & speedup: 3,167,740 online shadow comparisons across VC 1878 60d recorded 0 mismatches; same-day Clean Release dropped VC 1878 60d runtime from 140.97 s stock to 54.41 s (2.59x, -52.6% CPU cycles, -50.6% page faults, 1.52 s faster than v0.5.4) with byte-exact 265 MB saves.
 
 Victorian Century (VC)
 https://steamcommunity.com/sharedfiles/filedetails/?id=3219394272

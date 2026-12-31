@@ -350,56 +350,66 @@ def bootstrap_py_zig(repo_root: Path) -> bool:
 
 def detect_toolchain(repo_root: Path, bootstrap_zig: bool = False) -> Toolchain:
     py_zig_dir = repo_root / ".local" / "py_zig"
-    if not (py_zig_dir / "ziglang").exists() and bootstrap_zig:
-        if not bootstrap_py_zig(repo_root):
-            raise RuntimeError("自动安装 ziglang 到 .local/py_zig 失败。")
 
-    # 1) 项目内置便携 Zig Clang (.local/py_zig)
-    if py_zig_dir.exists():
-        env = _build_env_with_pythonpath(py_zig_dir)
-        test_cmd = [sys.executable, "-m", "ziglang", "cc", "--version"]
-        if _probe_cmd(test_cmd, env):
+    def _try_detect() -> Toolchain | None:
+        # 1) 项目内置便携 Zig Clang (.local/py_zig)
+        if py_zig_dir.exists():
+            env = _build_env_with_pythonpath(py_zig_dir)
+            test_cmd = [sys.executable, "-m", "ziglang", "cc", "--version"]
+            if _probe_cmd(test_cmd, env):
+                return Toolchain(
+                    kind="py_zig",
+                    cc_cmd=[sys.executable, "-m", "ziglang", "cc", "-target", "x86_64-windows-gnu"],
+                    cxx_cmd=[sys.executable, "-m", "ziglang", "c++", "-target", "x86_64-windows-gnu"],
+                    env=env,
+                    desc=f"便携 Zig Clang ({py_zig_dir})",
+                )
+
+        # 2) 系统已安装的 ziglang Python 包
+        env_sys = os.environ.copy()
+        if _probe_cmd([sys.executable, "-m", "ziglang", "cc", "--version"], env_sys):
             return Toolchain(
-                kind="py_zig",
+                kind="py_zig_sys",
                 cc_cmd=[sys.executable, "-m", "ziglang", "cc", "-target", "x86_64-windows-gnu"],
                 cxx_cmd=[sys.executable, "-m", "ziglang", "c++", "-target", "x86_64-windows-gnu"],
-                env=env,
-                desc=f"便携 Zig Clang ({py_zig_dir})",
+                env=env_sys,
+                desc="系统 Python ziglang",
             )
 
-    # 2) 系统已安装的 ziglang Python 包
-    env_sys = os.environ.copy()
-    if _probe_cmd([sys.executable, "-m", "ziglang", "cc", "--version"], env_sys):
-        return Toolchain(
-            kind="py_zig_sys",
-            cc_cmd=[sys.executable, "-m", "ziglang", "cc", "-target", "x86_64-windows-gnu"],
-            cxx_cmd=[sys.executable, "-m", "ziglang", "c++", "-target", "x86_64-windows-gnu"],
-            env=env_sys,
-            desc="系统 Python ziglang",
-        )
+        # 3) 系统 PATH 上的 zig
+        zig_exe = shutil.which("zig")
+        if zig_exe:
+            return Toolchain(
+                kind="zig",
+                cc_cmd=[zig_exe, "cc", "-target", "x86_64-windows-gnu"],
+                cxx_cmd=[zig_exe, "c++", "-target", "x86_64-windows-gnu"],
+                env=env_sys,
+                desc=f"系统 Zig ({zig_exe})",
+            )
 
-    # 3) 系统 PATH 上的 zig
-    zig_exe = shutil.which("zig")
-    if zig_exe:
-        return Toolchain(
-            kind="zig",
-            cc_cmd=[zig_exe, "cc", "-target", "x86_64-windows-gnu"],
-            cxx_cmd=[zig_exe, "c++", "-target", "x86_64-windows-gnu"],
-            env=env_sys,
-            desc=f"系统 Zig ({zig_exe})",
-        )
+        # 4) 系统 PATH 上的 clang / clang++
+        clang_exe = shutil.which("clang")
+        clangxx_exe = shutil.which("clang++") or clang_exe
+        if clang_exe and clangxx_exe:
+            return Toolchain(
+                kind="clang",
+                cc_cmd=[clang_exe, "-target", "x86_64-windows-gnu"],
+                cxx_cmd=[clangxx_exe, "-target", "x86_64-windows-gnu"],
+                env=env_sys,
+                desc=f"系统 Clang ({clang_exe})",
+            )
+        return None
 
-    # 4) 系统 PATH 上的 clang / clang++
-    clang_exe = shutil.which("clang")
-    clangxx_exe = shutil.which("clang++") or clang_exe
-    if clang_exe and clangxx_exe:
-        return Toolchain(
-            kind="clang",
-            cc_cmd=[clang_exe, "-target", "x86_64-windows-gnu"],
-            cxx_cmd=[clangxx_exe, "-target", "x86_64-windows-gnu"],
-            env=env_sys,
-            desc=f"系统 Clang ({clang_exe})",
-        )
+    found = _try_detect()
+    if found is not None:
+        return found
+
+    if bootstrap_zig:
+        if not bootstrap_py_zig(repo_root):
+            raise RuntimeError("自动安装 ziglang 到 .local/py_zig 失败。")
+        found = _try_detect()
+        if found is not None:
+            return found
 
     raise RuntimeError(
         "未找到可用的 C/C++ 编译器！请安装 zig / clang，或传入 --bootstrap-zig 自动下载便携 Zig 到 .local/py_zig。"
@@ -429,6 +439,17 @@ def _run_compiler(cmd: list[str], env: dict[str, str], label: str) -> None:
 # ---------------------------------------------------------------------------
 # 构建目标实现
 # ---------------------------------------------------------------------------
+
+def _cleanup_link_artifacts(out_dll: Path) -> None:
+    """清理编译器在 .dll 同目录下顺带生成的链接副产物（.pdb/.ilk/.exp/.lib）。"""
+    for ext in (".pdb", ".ilk", ".exp", ".lib"):
+        sidecar = out_dll.with_suffix(ext)
+        if sidecar.is_file():
+            try:
+                sidecar.unlink()
+            except OSError:
+                pass
+
 
 def _collect_minhook_sources(repo_root: Path) -> list[Path]:
     mh_src = repo_root / "third_party" / "minhook" / "src"
@@ -534,6 +555,7 @@ def build_host(repo_root: Path, tc: Toolchain, werror: bool = False) -> bool:
             *link_libs,
         ]
         _run_compiler(cmd, tc.env, f"宿主 {dll_name} (PROXY={proxy_flag})")
+        _cleanup_link_artifacts(out_dll)
 
         errors = check_pe_compliance(
             out_dll,
@@ -636,6 +658,7 @@ def compile_plugin_target(
     *,
     werror: bool = False,
     strict_imports: bool = True,
+    update_manifest: bool = True,
 ) -> Path:
     root_dir, sources, pj = _collect_plugin_sources(target_path.resolve())
     out_dll = _resolve_plugin_output_path(root_dir, sources, pj)
@@ -691,6 +714,7 @@ def compile_plugin_target(
         cmd.append("-Werror")
 
     _run_compiler(cmd, tc.env, f"插件 {out_dll.name} ({'C++' if is_cpp else 'C'})")
+    _cleanup_link_artifacts(out_dll)
 
     errors = check_pe_compliance(out_dll, is_host=False, strict_imports=strict_imports)
     if errors:
@@ -703,13 +727,18 @@ def compile_plugin_target(
         f"导出={', '.join(info['exports'][:8])}"
     )
 
-    if pj is not None:
+    if pj is not None and update_manifest:
         _update_plugin_json_sha256(pj, out_dll)
 
     return out_dll
 
 
-def build_examples(repo_root: Path, tc: Toolchain, werror: bool = False) -> int:
+def build_examples(
+    repo_root: Path,
+    tc: Toolchain,
+    werror: bool = False,
+    update_manifest: bool = True,
+) -> int:
     examples_dir = repo_root / "examples"
     if not examples_dir.exists():
         print("[跳过] 未找到 examples/ 目录，示例尚未就绪。")
@@ -723,7 +752,14 @@ def build_examples(repo_root: Path, tc: Toolchain, werror: bool = False) -> int:
             _collect_plugin_sources(child)
         except FileNotFoundError:
             continue
-        compile_plugin_target(repo_root, tc, child, werror=werror, strict_imports=True)
+        compile_plugin_target(
+            repo_root,
+            tc,
+            child,
+            werror=werror,
+            strict_imports=True,
+            update_manifest=update_manifest,
+        )
         built += 1
 
     if built == 0:
@@ -811,6 +847,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-pe", type=str, default=None, help="仅对指定 DLL 执行 PE 导入/导出合规检查")
     parser.add_argument("--check-cli", action="store_true", help="仅检测工具链与环境就绪状态")
     parser.add_argument("--werror", action="store_true", help="将编译警告视为错误 (-Werror)")
+    parser.add_argument("--no-update-manifest", action="store_true", help="编译插件/示例时不回写 plugin.json 的 dll_sha256")
     parser.add_argument("--bootstrap-zig", action="store_true", help="若未找到编译器，自动安装 ziglang 到 .local/py_zig")
     args = parser.parse_args(argv)
 
@@ -854,12 +891,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
+        update_manifest = not args.no_update_manifest
         if args.plugin:
-            compile_plugin_target(repo_root, tc, Path(args.plugin), werror=args.werror)
+            compile_plugin_target(
+                repo_root,
+                tc,
+                Path(args.plugin),
+                werror=args.werror,
+                update_manifest=update_manifest,
+            )
         if args.all or args.host:
             build_host(repo_root, tc, werror=args.werror)
         if args.all or args.examples:
-            build_examples(repo_root, tc, werror=args.werror)
+            build_examples(repo_root, tc, werror=args.werror, update_manifest=update_manifest)
         if args.all or args.tests:
             run_tests(repo_root, tc, werror=args.werror)
     except Exception as exc:
