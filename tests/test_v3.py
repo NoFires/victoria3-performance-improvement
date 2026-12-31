@@ -849,6 +849,25 @@ class MeasureTest(unittest.TestCase):
             save.write_bytes(sample.replace(b'1894', b'1914'))
             self.assertNotEqual(benchmark.state_digest(save, '1914.7.1'), original)
 
+    def test_save_comparison_across_host_date_widths(self):
+        def snapshot(date):
+            meta = b'meta_data={\n\tgame_date=1902.7.1\n\treal_date=' + date + b'\n}\n'
+            return (b'SAV0100abcdef12%08x\n' % len(meta) + meta +
+                    b'local_date_time={\n\tpacked_date_time=123\n}\npopulation=45\n')
+
+        with tempfile.TemporaryDirectory() as temp:
+            save = Path(temp) / 'test.v3'
+            save.write_bytes(snapshot(b'126.12.31'))
+            expected = benchmark.state_digest(save, '1902.7.1')
+            short = snapshot(b'127.1.1')
+            save.write_bytes(short)
+            self.assertEqual(benchmark.state_digest(save, '1902.7.1'), expected)
+            save.write_bytes(short.replace(b'=45', b'=46'))
+            self.assertNotEqual(benchmark.state_digest(save, '1902.7.1'), expected)
+            save.write_bytes(short[:15] + b'00000001' + short[23:])
+            with self.assertRaises(ValueError):
+                benchmark.state_digest(save, '1902.7.1')
+
     def test_process_peaks_include_load_and_checkpoint(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)

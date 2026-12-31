@@ -207,9 +207,20 @@ def state_digest(save, date='1894.7.1', *, war_check=False):
             raise ValueError(f'未找到 {date} 的文本存档')
         # Match only the host date directly after the verified save date.
         # Use the original fixture's host date so earlier digests stay comparable.
+        original_size = len(head)
         head = re.sub(re.escape(stamp) + rb'\treal_date=\d{1,3}\.\d{1,2}\.\d{1,2}\n',
                       stamp + b'\treal_date=126.12.19\n', head, count=1)
         head, headers = re.subn(rb'^SAV0100[\da-fA-F]{8}(?=[\da-fA-F]{8}\n)', b'SAV0100--------', head)
+        # The last header word counts metadata bytes, including the host date.
+        delta = len(head) - original_size
+        if headers and delta:
+            line, _, body = head.partition(b'\n')
+            length = int(line[-8:], 16)
+            stream.seek(len(line) + 1 + length - 3)
+            if length < 3 or stream.read(3) != b'\n}\n':
+                raise ValueError('存档元数据长度与日期不符')
+            stream.seek(original_size)
+            head = line[:-8] + b'%08x\n' % (length + delta) + body
         head, stamps = re.subn(rb'\nlocal_date_time=\{\n\tpacked_date_time=\d+\n\}', b'', head)
         if (headers, stamps) != (1, 1):
             raise ValueError('存档格式与验证样本不匹配')
