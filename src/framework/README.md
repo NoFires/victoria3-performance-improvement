@@ -42,6 +42,8 @@ python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --all --no-update-manifest
 
 单独构建生成的 `dist/version.dll` 和 `dist/v3mod_framework.dll` 供独立版与旧版链式安装使用。不要用它们覆盖标准包。仅构建宿主时，将 `--all` 换成 `--host`。
 
+链式加载和异常回滚测试会临时编译插件。使用 Zig 时，测试插件和宿主都要指定 `-target x86_64-windows-gnu`，以复用编译缓存。回滚测试应同时显示子进程 `9/9` 和主进程 `54/54` 通过。
+
 ### 创建 C++ 插件
 
 在仓库的 `src/framework/` 目录或独立 SDK 根目录执行下列命令。第一条生成示例项目，第二条编译插件并将 DLL 的 SHA-256 写入 `native/plugin.json`。请使用新的项目名，避免覆盖已有源码。

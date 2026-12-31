@@ -263,7 +263,7 @@ static const char *find_host_dll(void) {
 static int compile_fixture_dll(const char *flag_macro, const char *out_dll) {
     char cmd[2048];
     snprintf(cmd, sizeof(cmd),
-             "python -m ziglang cc -shared -O2 -std=c11 -Iinclude -D%s "
+             "python -m ziglang cc -shared -O2 -std=c11 -target x86_64-windows-gnu -Iinclude -D%s "
              "tests\\test_safe_hook_and_rollback.c -o \"%s\"", flag_macro, out_dll);
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
@@ -271,11 +271,18 @@ static int compile_fixture_dll(const char *flag_macro, const char *out_dll) {
     memset(&pi, 0, sizeof(pi));
     si.cb = sizeof(si);
     if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        fprintf(stderr, "%s: compiler launch failed (error=%lu)\n", flag_macro, GetLastError());
         return -1;
     }
-    WaitForSingleObject(pi.hProcess, 60000);
+    DWORD wait = WaitForSingleObject(pi.hProcess, 60000);
     DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
+    if (wait == WAIT_TIMEOUT) {
+        fprintf(stderr, "%s: fixture build timed out after 60s\n", flag_macro);
+    } else if (wait != WAIT_OBJECT_0 || !GetExitCodeProcess(pi.hProcess, &code)) {
+        fprintf(stderr, "%s: compiler status failed (error=%lu)\n", flag_macro, GetLastError());
+    } else if (code != 0) {
+        fprintf(stderr, "%s: compiler exited with %lu\n", flag_macro, code);
+    }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return (code == 0) ? 0 : -1;
