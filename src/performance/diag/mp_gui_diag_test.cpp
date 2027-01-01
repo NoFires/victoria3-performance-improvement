@@ -1,6 +1,7 @@
 // Offline unit tests for Stage M1 mp_gui_diag state machine, rings, privacy redaction,
 // paused-time exclusion, OOS Auditor Fix #3 guard, alert rate-limiting, concurrency & formatting.
 #include "mp_gui_diag.hpp"
+#include "../economy/invest_stage2_fast.hpp"
 #include "../scheduling/features.hpp"
 #ifdef V3_PROFILE
 #include "../scheduling/join_transfer.hpp"
@@ -957,6 +958,8 @@ int main() {
     test_host_server_false_pause_fix();
     test_role_without_graphics();
     test_concurrent_8_threads();
+    static_assert(std::is_same_v<InvScore167OrigFn, v3::invest_stage2_fast::Stage2OrigFn>);
+    static_assert(std::is_same_v<InvScore167Delegate, decltype(&v3::invest_stage2_fast::dispatch)>);
     std::puts("mp_gui_diag_test: all assertions passed");
     return 0;
 }

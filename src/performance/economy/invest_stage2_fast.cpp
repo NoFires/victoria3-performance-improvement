@@ -9,12 +9,14 @@
 #include <cstdint>
 #include <cstring>
 #include <new>
+#include <type_traits>
 #include "invest_stage2_fast.hpp"
 
 namespace v3::invest_stage2_fast {
 namespace {
 
 using Stage2Fn = std::uintptr_t (WINAPI*)(void*, std::int32_t);
+static_assert(std::is_same_v<Stage2Fn, Stage2OrigFn>);
 using Stage2ParFn = void (WINAPI*)(const Stage2Ctx*, const Stage2Payload*,
                                    void*, void*, const Stage2Meta*);
 using Stage2ItemFn = void (WINAPI*)(void*, const void*, void*, std::int32_t, std::int32_t);
@@ -102,19 +104,45 @@ bool grow_scratch_heap(ScratchState& s, std::int32_t new_cap) noexcept {
     return true;
 }
 
+struct ScratchGuard {
+    ScratchState* s = nullptr;
+    ~ScratchGuard() noexcept {
+        if (s) s->in_use = false;
+    }
+    void release() noexcept {
+        if (s) {
+            s->in_use = false;
+            s = nullptr;
+        }
+    }
+};
+
+std::uintptr_t call_orig(Stage2OrigFn orig_fn, void* pool_mgr_v, std::int32_t mode) {
+    return orig_fn ? orig_fn(pool_mgr_v, mode) : 0u;
+}
+
 std::uintptr_t WINAPI hook_167fca0(void* pool_mgr_v, std::int32_t mode) {
+    return dispatch(pool_mgr_v, mode, orig_167fca0);
+}
+
+} // namespace
+
+std::uintptr_t dispatch(void* pool_mgr_v, std::int32_t mode, Stage2OrigFn orig_fn) {
+    if (!g_enabled || !fn_16bc650 || !fn_167f6b0 || !fn_1681e50) {
+        return call_orig(orig_fn, pool_mgr_v, mode);
+    }
     if (mode != 2) {
 #ifdef V3_PROFILE
         g_non_mode2.fetch_add(1u, std::memory_order_relaxed);
 #endif
-        return orig_167fca0(pool_mgr_v, mode);
+        return call_orig(orig_fn, pool_mgr_v, mode);
     }
     if (!pool_mgr_v || !g_image || !stage2_allowed(g_image + kRvaMpFlag) ||
         load_pod<std::int32_t>(g_image + kRvaAssertReadyFlag) == 0) {
 #ifdef V3_PROFILE
         g_fallbacks.fetch_add(1u, std::memory_order_relaxed);
 #endif
-        return orig_167fca0(pool_mgr_v, mode);
+        return call_orig(orig_fn, pool_mgr_v, mode);
     }
 
     auto* const app = load_pod<const unsigned char*>(g_image + kRvaAppPtr);
@@ -122,14 +150,14 @@ std::uintptr_t WINAPI hook_167fca0(void* pool_mgr_v, std::int32_t mode) {
 #ifdef V3_PROFILE
         g_fallbacks.fetch_add(1u, std::memory_order_relaxed);
 #endif
-        return orig_167fca0(pool_mgr_v, mode);
+        return call_orig(orig_fn, pool_mgr_v, mode);
     }
     auto* const logic = load_pod<const unsigned char*>(app + kAppLogicOff);
     if (!logic) {
 #ifdef V3_PROFILE
         g_fallbacks.fetch_add(1u, std::memory_order_relaxed);
 #endif
-        return orig_167fca0(pool_mgr_v, mode);
+        return call_orig(orig_fn, pool_mgr_v, mode);
     }
     const void* const tick_ptr = logic + kLogicTickOff;
 
@@ -138,7 +166,7 @@ std::uintptr_t WINAPI hook_167fca0(void* pool_mgr_v, std::int32_t mode) {
 #ifdef V3_PROFILE
         g_fallbacks.fetch_add(1u, std::memory_order_relaxed);
 #endif
-        return orig_167fca0(pool_mgr_v, mode);
+        return call_orig(orig_fn, pool_mgr_v, mode);
     }
 
     const auto* const pool_mgr = static_cast<const unsigned char*>(pool_mgr_v);
@@ -148,6 +176,7 @@ std::uintptr_t WINAPI hook_167fca0(void* pool_mgr_v, std::int32_t mode) {
 #endif
 
     scratch->in_use = true;
+    ScratchGuard guard{scratch};
     std::int32_t matched = 0;
     bool did_grow = false;
     const bool ok = collect_dirty_candidates(
@@ -155,11 +184,11 @@ std::uintptr_t WINAPI hook_167fca0(void* pool_mgr_v, std::int32_t mode) {
         [](ScratchState& s, std::int32_t cap) noexcept { return grow_scratch_heap(s, cap); },
         did_grow);
     if (!ok || !stage2_allowed(g_image + kRvaMpFlag)) {
-        scratch->in_use = false;
+        guard.release();
 #ifdef V3_PROFILE
         g_fallbacks.fetch_add(1u, std::memory_order_relaxed);
 #endif
-        return orig_167fca0(pool_mgr_v, mode);
+        return call_orig(orig_fn, pool_mgr_v, mode);
     }
 
 #ifdef V3_PROFILE
@@ -172,7 +201,7 @@ std::uintptr_t WINAPI hook_167fca0(void* pool_mgr_v, std::int32_t mode) {
 #endif
 
     if (matched == 0) {
-        scratch->in_use = false;
+        guard.release();
         return fn_1681e50(pool_mgr_v);
     }
 
@@ -183,7 +212,7 @@ std::uintptr_t WINAPI hook_167fca0(void* pool_mgr_v, std::int32_t mode) {
         for (std::int32_t i = 0; i < matched; ++i) {
             fn_167f6b0(pool_mgr_v, tick_ptr, scratch->vec.data[i], 1, mode);
         }
-        scratch->in_use = false;
+        guard.release();
         return fn_1681e50(pool_mgr_v);
     }
 
@@ -192,11 +221,11 @@ std::uintptr_t WINAPI hook_167fca0(void* pool_mgr_v, std::int32_t mode) {
         ? stage2_chunks(load_pod<std::int32_t>(task_mgr + kTaskMgrWorkersOff))
         : 0;
     if (max_chunks <= 0) {
-        scratch->in_use = false;
+        guard.release();
 #ifdef V3_PROFILE
         g_fallbacks.fetch_add(1u, std::memory_order_relaxed);
 #endif
-        return orig_167fca0(pool_mgr_v, mode);
+        return call_orig(orig_fn, pool_mgr_v, mode);
     }
 
 #ifdef V3_PROFILE
@@ -218,18 +247,22 @@ std::uintptr_t WINAPI hook_167fca0(void* pool_mgr_v, std::int32_t mode) {
     meta.file = reinterpret_cast<const char*>(g_image + kRvaMetaFile);
     meta.func = reinterpret_cast<const char*>(g_image + kRvaMetaFunc);
     fn_16bc650(&ctx, &payload, nullptr, nullptr, &meta);
-    scratch->in_use = false;
+    guard.release();
     return fn_1681e50(pool_mgr_v);
 }
 
-} // namespace
-
-bool prepare(unsigned char* base, bool enable, bool allow_167fca0_hook) {
+bool prepare(unsigned char* base, bool enable,
+             bool allow_167fca0_hook,
+             bool use_external_delegate) {
     g_image = base;
     g_enabled = false;
     g_hooked = false;
+    orig_167fca0 = nullptr;
+    fn_16bc650 = nullptr;
+    fn_167f6b0 = nullptr;
+    fn_1681e50 = nullptr;
     g_inline_max = kDefaultInlineMax;
-    if (!enable || !base || !allow_167fca0_hook) return true;
+    if (!enable || !base || (!allow_167fca0_hook && !use_external_delegate)) return true;
 
     char env_buf[32]{};
     if (read_env("V3PERF_INVEST_STAGE2_FAST", env_buf, sizeof(env_buf)) &&
@@ -262,15 +295,20 @@ bool prepare(unsigned char* base, bool enable, bool allow_167fca0_hook) {
     fn_167f6b0 = reinterpret_cast<Stage2ItemFn>(base + kRvaStage2Item);
     fn_1681e50 = reinterpret_cast<Stage2FinishFn>(base + kRvaStage2Finish);
 
-    void* orig = nullptr;
-    if (MH_CreateHook(base + kRvaStage2, reinterpret_cast<void*>(&hook_167fca0), &orig) != MH_OK) {
-        if (allocate_fls) {
-            FlsFree(g_fls_index);
-            g_fls_index = FLS_OUT_OF_INDEXES;
+    if (allow_167fca0_hook) {
+        void* orig = nullptr;
+        if (MH_CreateHook(base + kRvaStage2, reinterpret_cast<void*>(&hook_167fca0), &orig) != MH_OK) {
+            if (allocate_fls) {
+                FlsFree(g_fls_index);
+                g_fls_index = FLS_OUT_OF_INDEXES;
+            }
+            fn_16bc650 = nullptr;
+            fn_167f6b0 = nullptr;
+            fn_1681e50 = nullptr;
+            return true;
         }
-        return true;
+        orig_167fca0 = reinterpret_cast<Stage2Fn>(orig);
     }
-    orig_167fca0 = reinterpret_cast<Stage2Fn>(orig);
     g_enabled = true;
     g_hooked = true;
     return true;

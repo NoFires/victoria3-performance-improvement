@@ -214,7 +214,7 @@
 | `hotjoin_ser` | `0x3695090` | `48895c2408488974241048897c24185541564157488d6c24` | `uint8_t(self, out_buf)`；热加入/共享存档序列化，内部持世界锁 `0x36af840`（`0x36950c9`）。 |
 | `xfer_start` | `0x366bae0` | `48895c2408488974241848897c2420554154415541564157` | `void*(mgr, info)`；文件传输创建入口。 |
 | `steam_send` | `0x3b6cb60` | `48894c24085541544155415641574881ecf0000000488d6c` | `uint8_t(ctx, peer, data, u32 size, u8 reliable)`；缓冲区满时于 `0x3b6ce86`/`0x3b6d142` 自旋 `Sleep(1)`。 |
-| `inv_score_167` | `0x167fca0` | `488bc4488958208950104889480855565741544155415641` | `uintptr_t(pool, i32 mode)`；仅在未启用 `timing`/`wall_profile` 时挂钩，统计自治投资评分耗时。 |
+| `inv_score_167` | `0x167fca0` | `488bc4488958208950104889480855565741544155415641` | `uintptr_t(pool, i32 mode)`；仅在未启用 `timing`/`wall_profile` 时挂钩，统计自治投资评分耗时，并经 `set_inv_score_167_delegate` 委托给 `invest_stage2_fast::dispatch`（`V3_PROFILE` 下 `weekly::active()` 时不委托，以免破坏 `valuation::candidate` 对 `0x16bc7cd`/`0x170c47e` 返回地址的校验）。 |
 
 ### 2.5 锁顺序与“长卡顿引发联机掉线”链路
 

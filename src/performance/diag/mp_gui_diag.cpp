@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #include "mp_gui_diag.hpp"
 #include "auto_resync.hpp"
@@ -31,6 +32,7 @@ DiagState g_state{};
 std::atomic<HotjoinSerObserver> g_hotjoin_ser_obs{nullptr};
 std::atomic<XferStartObserver> g_xfer_start_obs{nullptr};
 std::atomic<SteamSendObserver> g_steam_send_obs{nullptr};
+std::atomic<InvScore167Delegate> g_inv_score_167_delegate{nullptr};
 
 using PdxLogFn = void (WINAPI*)(const char*, int, int, int, const PdxStringView*);
 using OosDetectedFn = void (WINAPI*)(void*);
@@ -44,6 +46,7 @@ using HotjoinSerFn = std::uint8_t (WINAPI*)(void*, void*);
 using XferStartFn = void* (WINAPI*)(void*, const void*);
 using SteamSendFn = std::uint8_t (WINAPI*)(void*, const void*, const void*, std::uint32_t, std::uint8_t);
 using InvScore167Fn = std::uintptr_t (WINAPI*)(void*, std::int32_t);
+static_assert(std::is_same_v<InvScore167Fn, InvScore167OrigFn>);
 
 PdxLogFn orig_pdx_log = nullptr;
 OosDetectedFn orig_oos_detected = nullptr;
@@ -369,7 +372,10 @@ std::uintptr_t WINAPI hook_inv_score_167(void* pool, std::int32_t mode) {
     v3::valuation::Pass pass(cost.parent && mode == 2, pool);
 #endif
     const std::uint64_t t0 = qpc_now();
-    const std::uintptr_t res = orig_inv_score_167(pool, mode);
+    const auto delegate = g_inv_score_167_delegate.load(std::memory_order_acquire);
+    const std::uintptr_t res = delegate
+        ? delegate(pool, mode, orig_inv_score_167)
+        : orig_inv_score_167(pool, mode);
     const std::uint64_t t1 = qpc_now();
     g_state.on_inv_score_167(t1 > t0 ? (t1 - t0) : 0ULL);
 #ifdef V3_PROFILE
@@ -403,7 +409,12 @@ void set_steam_send_observer(SteamSendObserver cb) noexcept {
     g_steam_send_obs.store(cb, std::memory_order_release);
 }
 
+void set_inv_score_167_delegate(InvScore167Delegate cb) noexcept {
+    g_inv_score_167_delegate.store(cb, std::memory_order_release);
+}
+
 std::uint32_t prepare(unsigned char* base, std::uint64_t mode) noexcept {
+    g_inv_score_167_delegate.store(nullptr, std::memory_order_release);
     if (!base) return 0;
     g_image = base;
     LARGE_INTEGER freq{};

@@ -318,8 +318,15 @@ inline std::size_t format_summary(char* buf, std::size_t cap,
 }
 #endif
 
-// allow_167fca0_hook=false skips hook installation cleanly (e.g., when mp_gui_diag owns 0x167fca0).
-bool prepare(unsigned char* base, bool enable, bool allow_167fca0_hook = true);
+using Stage2OrigFn = std::uintptr_t (*)(void*, std::int32_t);
+
+// allow_167fca0_hook=true installs a direct MinHook on 0x167fca0.
+// When mp_gui_diag already owns 0x167fca0, pass allow_167fca0_hook=false,
+// use_external_delegate=true and register &dispatch via mp_gui_diag::set_inv_score_167_delegate.
+bool prepare(unsigned char* base, bool enable,
+             bool allow_167fca0_hook = true,
+             bool use_external_delegate = false);
+std::uintptr_t dispatch(void* pool_mgr_v, std::int32_t mode, Stage2OrigFn orig_fn);
 bool is_hooked() noexcept;
 std::size_t summary_compact(char* buf, std::size_t cap);
 #ifdef V3_PROFILE

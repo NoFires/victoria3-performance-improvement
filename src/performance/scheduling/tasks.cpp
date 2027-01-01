@@ -533,13 +533,25 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     }
     // M1 probes are optional unless an experiment depends on their observer slots.
     [[maybe_unused]] const auto mask = v3::mp_gui_diag::prepare(image, mode);
+#ifdef V3_PROFILE
+    // Weekly valuation::candidate validates native return addresses into 0x167f6b0.
+    const bool stage2_allow_weekly = !v3::weekly::active();
+#else
+    constexpr bool stage2_allow_weekly = true;
+#endif
+    const bool mp_hooked_167 = v3::mp_gui_diag::is_167fca0_hooked();
+    const bool stage2_eligible =
+        (mode & feature::queue_eval_fast) != 0 &&
+        (mode & (feature::timing | feature::wall_profile)) == 0 &&
+        stage2_allow_weekly;
     if (!v3::invest_stage2_fast::prepare(
-            image,
-            (mode & feature::queue_eval_fast) != 0 && (mode & feature::wall_profile) == 0,
-            !v3::mp_gui_diag::is_167fca0_hooked())) {
+            image, stage2_eligible, !mp_hooked_167, mp_hooked_167)) {
         log_task_fail("prepare_invest_stage2_fast", mode);
         MH_Uninitialize();
         return FALSE;
+    }
+    if (mp_hooked_167 && v3::invest_stage2_fast::is_hooked()) {
+        v3::mp_gui_diag::set_inv_score_167_delegate(&v3::invest_stage2_fast::dispatch);
     }
 #ifdef V3_PROFILE
     if (v3::weekly::active() && !v3::mp_gui_diag::is_167fca0_hooked()) {

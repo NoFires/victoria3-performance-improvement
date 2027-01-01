@@ -1894,10 +1894,15 @@ struct XferStartScope {
 using SteamSendObserver = void (*)(void* ctx, const void* peer, const void* data,
                                    std::uint32_t size, std::uint8_t reliable,
                                    bool is_post, bool result) noexcept;
+using InvScore167OrigFn = std::uintptr_t (*)(void* pool, std::int32_t mode);
+// Not noexcept: native 0x167fca0 and its inner calls may unwind via C++/SEH exceptions.
+using InvScore167Delegate = std::uintptr_t (*)(void* pool, std::int32_t mode,
+                                               InvScore167OrigFn orig);
 
 void set_hotjoin_ser_observer(HotjoinSerObserver cb) noexcept;
 void set_xfer_start_observer(XferStartObserver cb) noexcept;
 void set_steam_send_observer(SteamSendObserver cb) noexcept;
+void set_inv_score_167_delegate(InvScore167Delegate cb) noexcept;
 
 // Runtime module entry points (implemented in mp_gui_diag.cpp).
 std::uint32_t prepare(unsigned char* base, std::uint64_t mode) noexcept;

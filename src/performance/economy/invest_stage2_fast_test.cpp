@@ -1,6 +1,12 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -251,6 +257,102 @@ void test_call_rel32_helper() {
     assert(!call_rel32_matches(img.data(), 0x100u, 0x504u));
 }
 
+int g_mock_orig_calls = 0;
+void* g_mock_orig_pool = nullptr;
+std::int32_t g_mock_orig_mode = -1;
+
+std::uintptr_t mock_stage2_orig(void* pool, std::int32_t mode) {
+    ++g_mock_orig_calls;
+    g_mock_orig_pool = pool;
+    g_mock_orig_mode = mode;
+    return 0x5a5a0000u + static_cast<std::uintptr_t>(mode);
+}
+
+void write_call_rel32(unsigned char* base, std::uintptr_t site_rva, std::uintptr_t target_rva) {
+    base[site_rva] = 0xe8u;
+    const auto rel = static_cast<std::int32_t>(
+        static_cast<std::intptr_t>(target_rva) - static_cast<std::intptr_t>(site_rva + 5u));
+    store_pod<std::int32_t>(base + site_rva + 1u, rel);
+}
+
+void commit_range(unsigned char* base, std::uintptr_t rva, std::size_t len) {
+    void* const p = VirtualAlloc(base + rva, len, MEM_COMMIT, PAGE_READWRITE);
+    assert(p != nullptr);
+}
+
+void test_external_delegate_mode() {
+    // 1. Disabled dispatch always forwards directly to orig_fn.
+    alignas(16) unsigned char dummy_pool[0x300]{};
+    g_mock_orig_calls = 0;
+    assert(prepare(dummy_pool, true, false, false));
+    assert(!is_hooked());
+    assert(dispatch(dummy_pool, 2, &mock_stage2_orig) == 0x5a5a0002u);
+    assert(g_mock_orig_calls == 1 && g_mock_orig_pool == dummy_pool && g_mock_orig_mode == 2);
+
+    // 2. Reserve a sparse virtual image covering all verified 1.15.3 RVAs without huge RAM use.
+    constexpr std::size_t kReserveSize = 0x5cb0000u;
+    auto* const img = static_cast<unsigned char*>(
+        VirtualAlloc(nullptr, kReserveSize, MEM_RESERVE, PAGE_NOACCESS));
+    assert(img != nullptr);
+
+    commit_range(img, kRvaHashLookup, sizeof(kSigHashLookup));
+    commit_range(img, kRvaStage2Item, 0x3000u); // covers 0x167f6b0..0x1682000 (Stage2, Body, Finish, calls)
+    commit_range(img, kRvaStage2Par, 0x1000u);  // covers 0x16bc650..0x16bc7d0
+    commit_range(img, kRvaAssertReadyFlag, 0x1000u);
+    commit_range(img, kRvaAppPtr, 0x1000u);
+    commit_range(img, kRvaMpFlag, 0x1000u);
+    commit_range(img, kRvaTaskMgrPtr, 0x1000u);
+
+    std::memcpy(img + kRvaStage2, kSigStage2, sizeof(kSigStage2) - 1u);
+    std::memcpy(img + kRvaStage2Body, kSigStage2Body, sizeof(kSigStage2Body) - 1u);
+    std::memcpy(img + kRvaStage2Item, kSigStage2Item, sizeof(kSigStage2Item) - 1u);
+    std::memcpy(img + kRvaStage2Finish, kSigStage2Finish, sizeof(kSigStage2Finish) - 1u);
+    std::memcpy(img + kRvaHashLookup, kSigHashLookup, sizeof(kSigHashLookup) - 1u);
+    write_call_rel32(img, kSiteCallHashLookup, kRvaHashLookup);
+    write_call_rel32(img, kSiteCallStage2Par, kRvaStage2Par);
+    write_call_rel32(img, kSiteCallStage2Item, kRvaStage2Item);
+    write_call_rel32(img, kSiteCallStage2Finish, kRvaStage2Finish);
+
+    // Delegate prepare succeeds WITHOUT calling MH_CreateHook (pages are PAGE_READWRITE, not executable).
+    assert(prepare(img, true, /*allow_167fca0_hook=*/false, /*use_external_delegate=*/true));
+    assert(is_hooked());
+    char buf[128]{};
+    assert(summary_compact(buf, sizeof(buf)) > 0);
+    assert(std::strcmp(buf, "[diag_invest_stage2] enabled=1 hooked=1 inline_max=4\n") == 0);
+
+    // mode != 2 forwards to orig_fn (never dereferences null orig_167fca0).
+    g_mock_orig_calls = 0;
+    assert(dispatch(dummy_pool, 1, &mock_stage2_orig) == 0x5a5a0001u);
+    assert(g_mock_orig_calls == 1 && g_mock_orig_mode == 1);
+
+    // assert_ready == 0 falls back cleanly to orig_fn.
+    store_pod<std::int32_t>(img + kRvaAssertReadyFlag, 0);
+    img[kRvaMpFlag] = 0u;
+    assert(dispatch(dummy_pool, 2, &mock_stage2_orig) == 0x5a5a0002u);
+    assert(g_mock_orig_calls == 2 && g_mock_orig_mode == 2);
+
+    // MP role != 0 falls back cleanly to orig_fn even when assert_ready == 1.
+    store_pod<std::int32_t>(img + kRvaAssertReadyFlag, 1);
+    img[kRvaMpFlag] = 2u;
+    assert(dispatch(dummy_pool, 2, &mock_stage2_orig) == 0x5a5a0002u);
+    assert(g_mock_orig_calls == 3 && g_mock_orig_mode == 2);
+
+    // Single-player with null app pointer falls back cleanly to orig_fn.
+    img[kRvaMpFlag] = 0u;
+    store_pod<const unsigned char*>(img + kRvaAppPtr, nullptr);
+    assert(dispatch(dummy_pool, 2, &mock_stage2_orig) == 0x5a5a0002u);
+    assert(g_mock_orig_calls == 4 && g_mock_orig_mode == 2);
+
+    // Corrupted signature disables delegation cleanly without failing prepare().
+    img[kRvaStage2Finish] ^= 0xffu;
+    assert(prepare(img, true, /*allow_167fca0_hook=*/false, /*use_external_delegate=*/true));
+    assert(!is_hooked());
+    assert(dispatch(dummy_pool, 2, &mock_stage2_orig) == 0x5a5a0002u);
+    assert(g_mock_orig_calls == 5);
+
+    VirtualFree(img, 0, MEM_RELEASE);
+}
+
 } // namespace
 
 int main() {
@@ -258,6 +360,7 @@ int main() {
     test_fnv_and_dirty_set_probe();
     test_collect_order_reuse_grow_and_fallback();
     test_call_rel32_helper();
+    test_external_delegate_mode();
     std::printf("invest_stage2_fast_test PASS\n");
     return 0;
 }
