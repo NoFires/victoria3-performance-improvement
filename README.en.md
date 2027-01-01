@@ -239,6 +239,8 @@ There is one `v0.5.5` release package with the built-in native mod framework and
 
 The release keeps summary counters. It excludes M3A ZIP and transfer experiments, raw formation samples and experimental timing probes. See the [architecture guide](docs/en/ARCHITECTURE.md) for activation conditions.
 
+Current release builds enable investment goods preparation (`eval_goods`) by default in single-player. It reduces copying only for estimates with supplied orders and no breakdown. The game handles order generation and multiplayer calculations as usual.
+
 | Area | What changes |
 |---|---|
 | Construction queue and weekly updates | Use queue counts, foreign-investment buckets and cached validation results (`queue_eval_fast`) alongside finer construction parallelism (`construction_grain`). The full patch reduced the slowest weekly update day in *[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)* from `109.96 s` to `2.60 s`. |

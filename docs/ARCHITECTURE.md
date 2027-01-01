@@ -109,7 +109,7 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 
 ## 2. 特性位完整清单（`src/performance/scheduling/features.hpp`）
 
-`v3::feature::player = 3816307413915568132ULL` 仍选择原有 **27 项生产特性**。`v0.5.0` 正式包在 `mode == feature::player` 时自动安装下列五项优化，不占新位（并统一开放 18 个确定性/本地渲染位至 `role <= 2`；`smart_pace` 与 `gui_update_skip` 在联机改走纯墙钟空闲节流）。普通 `Play.exe` 启动和使用相同掩码的 Release 基准都适用。历史五档成绩只覆盖当时的组合。
+`v3::feature::player = 3816307413915568132ULL` 仍选择原有 **27 项生产特性**。当前源码的正式构建在 `mode == feature::player` 时按下表自动启用优化，不占新位。`v0.5.0` 起，18 个确定性和本地渲染位开放至 `role <= 2`，`smart_pace` 与 `gui_update_skip` 在联机改用墙钟控制空闲节流。普通 `Play.exe` 启动和使用相同掩码的 Release 基准都适用。历史五档成绩只覆盖当时的组合。
 
 | 优化 | 单机 | 房主 | 客户端 | 范围 |
 |---|---|---|---|---|
@@ -118,6 +118,7 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 | 军事编队区域排序 | 是 | 是 | 是 | 原生并行任务汇合后，按模板序号整理待更新区域，保留原有成员。 |
 | 无锁 OOS 校验（`oos_checksum_fast`） | 是 | 是 | 是 | `0x3e4b180` 无锁读取不可变 `max_token` 并内联 2 字节 Fletcher-16；`0x3de69f0` 展开短缓冲并按 `4096 B` 分块免除除法折叠（保留 `0xffff` 语义）。两处均为零栈帧叶函数，可与 `formation_trace` 共存；开关 `V3PERF_OOS_CHECKSUM_FAST=0`、`V3PERF_OOS_FLETCHER=0`。 |
 | 基础设施任务联机串行（`infra_sync_fix`） | 否（直通） | 是 | 是 | 挂钩 `CTickTask_UpdateStateInfrastructure`（`0xdde080`）；在 `mp_role == 1 \|\| 2` 时将并行位 `0` 替换为确定性串行位 `2`，根除 `[edge+4]` / `[world+0x4958]` 无锁并发写引发的 `4:Counters` 失步；开关 `V3PERF_INFRA_SERIAL=0`。 |
+| 投资商品表构造（[`eval_goods`](../src/performance/economy/eval_goods.cpp)） | 是 | 否 | 否 | 单机无明细估价且有传入订单时，减少构造商品表所需的复制。未提供订单时由原版判断是否需要生成订单。`-TaskTiming` 将入口留给诊断探针。入口校验或挂钩准备失败只跳过本模块。 |
 
 **基础设施并行实验。** 仅 `-TaskTiming` 可用 `V3PERF_INFRA_PARALLEL=1` 试验。保持默认联机保护开启。通过签名和分派条件检查后，原生工作线程各算一段州，将交通网络写入暂存在本段，汇合后按原序提交。每 32 州的区间占用标记放在 16 字节记录的空隙内。空指针、越界和重叠分块在进入回调前拒绝，已修改计数的批次禁止重放。分派前的分配失败或忙碌走串行。核对 `[diag_infra_parallel]` 时要求实际发生并发、提交数与入队数相等且 `bad=0`。任一异常都应废弃该轮。尚未完成双端联机零失步验证，正式包保持串行保护。
 
@@ -294,7 +295,7 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 
 ## 4. 离线单元测试矩阵
 
-每次 `./build.ps1` 构建自动编译并运行全部 C++ 单元测试（Release **55 项**，`-TaskTiming` **64 项**，均含 `auto_resync_test`、`infra_sync_fix_test`、`oos_checksum_fast_test`、`invest_priority_fast_test`、`load_crash_guard_test`、`tex_share_test`、`shader_reflect_mini_test`、`font_map_ro_test`、`building_eval_fast_test` 和用诊断选项编译的 `cnpm_pool_test`）。Python 离线测试通过 `python -B -m unittest discover -s tests -t . -p "test_*.py"` 独立运行（无需启动游戏）。保留 `-t .`，让测试发现过程通过 `tests/__init__.py` 把 `scripts/` 加入模块搜索路径。
+下表列出部分测试目标，完整清单见 [build.ps1](../build.ps1)。正式版与 `-TaskTiming` 均运行 `eval_goods_test`。诊断版只运行该模块的离线测试，游戏内保留估价探针。Python 离线测试通过 `python -B -m unittest discover -s tests -t . -p "test_*.py"` 独立运行（无需启动游戏）。保留 `-t .`，让测试发现过程通过 `tests/__init__.py` 把 `scripts/` 加入模块搜索路径。
 
 | 类别 | 测试目标（`build.ps1` / `unittest`） | 数量 | 覆盖重点 |
 |---|---|---:|---|
@@ -303,7 +304,7 @@ v0.4.2 将单份 `V3Performance\v3perf_error.log` 升级为涵盖“启动激活
 | 地图与 GUI | `diorama_opt_test`, `marker_diff_test`, `military_cache_test`, `gui_update_fast_test` | 4 | 近景 0 帧恢复、标记差量、2048 槽 TLS 军事缓存失效、单机 4-tick 与联机墙钟 UI 控件树跳帧及 `0x4bc` 邮戳保护 |
 | AI 与寻路 | `ai_fast_test`, `action_batch_test`, `astar_fast_test`, `supply_astar_fast_test`, `ship_queue_batch_fast_test` | 5 | 造船刷新作用域、跨代失效、重复编号和预算边界、定点 `isqrt` 逐位边界、州邻接临时数组复用、A* 开放集与回退、补给双生 A* 与 `UpdateAI` 作用域缓存 |
 | 人口与迁移 | `pop_fast_test`, `employment_commit_fast_test`, `pop_set_fast_test`, `cnpm_fast_test`, `cnpm_pool_test`, `growth_test`, `migration_test`, `migration_commit_test`, `population_test`, `pop_test` | 10 | 人口资质与 SSE2 就业提交、IG/运动 `O(1)` 尾交换影子表、CNPM 按需扩容、批内窃取、迟到助手与确定性归并、迁移查找与提交缓存、离线人口模型核验 |
-| 经济与市场 | `state_trades_fast_test`, `employment_candidates_test`, `market_delta_fast_test`, `goods_price_fast_test`, `queue_eval_fast_test`, `invest_priority_fast_test`, `invest_eval_fast_test`, `building_eval_fast_test` | 8 | 建筑估价原子引用计数合并与归零释放、投资剪枝与商品估价、贸易按代失效 TLS 缓存与 `0xda4650` P1 原地快照恢复、就业候选分桶、市场定点数溢出与裁剪、`goods_price_fast` 映射操作、Robin-Hood 多投资方键隔离与 `QevDiagSnapshot` 契约、Wave 3 `0x166b2d0` 准入/重入/PRNG 分离与影子并行核对 |
+| 经济与市场 | `state_trades_fast_test`, `employment_candidates_test`, `market_delta_fast_test`, `goods_price_fast_test`, `queue_eval_fast_test`, `invest_priority_fast_test`, `invest_eval_fast_test`, `building_eval_fast_test`, `eval_goods_test` | 9 | 投资商品表准入、容量、所有权和无订单回退、建筑估价原子引用计数合并与归零释放、投资剪枝与商品估价、贸易按代失效 TLS 缓存与 `0xda4650` P1 原地快照恢复、就业候选分桶、市场定点数溢出与裁剪、`goods_price_fast` 映射操作、Robin-Hood 多投资方键隔离与 `QevDiagSnapshot` 契约、Wave 3 `0x166b2d0` 准入/重入/PRNG 分离与影子并行核对 |
 | 内存与存档 | `task_pool_test`, `save_capacity_test`, `oos_checksum_fast_test`, `low_mem_gfx_test`, `tex_share_test`, `shader_reflect_mini_test`, `font_map_ro_test`, `particle_pages_test`, `stream_save_test` | 9 | 粒子只读页、跨线程销毁、纹理配置还原、Trim 触发条件、SHA-256 纹理去重、反射精简 COM 查表与计数、字体内核拒写映射与冲突回退、存档流回读、任务对象池并发安全、存档缓冲预留策略、Fletcher-16 `0xffff` 分块折叠与无锁 token 读取 |
 | 会话重置 | `session_reset_test` | 1 | 入口签名拒绝、部分失败回滚、跨线程换代和异常展开 |
 | 进房与编队 | `combat_join_test`, `region_order_test` | 2 | 战斗单位修正的定点计算、区域成员与排序 |
