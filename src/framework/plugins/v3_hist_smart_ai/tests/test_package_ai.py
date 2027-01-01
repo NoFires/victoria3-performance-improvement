@@ -6,14 +6,16 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
+from zlib import crc32
 
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN / "tools"))
 import package_ai
 
 
-def pe(exports, machine=0x8664):
+def pe(exports, machine=0x8664, version="9.8.7", dependency=False):
     """One synthetic section for the framework's offline PE reader. Never loaded."""
     data = bytearray(4096)
     data[:2] = b"MZ"
@@ -22,6 +24,16 @@ def pe(exports, machine=0x8664):
     struct.pack_into("<III", data, 0x98 + 108, 1, 0x200, 40)
     struct.pack_into("<4I", data, 0x98 + 240 + 8, 3584, 0x200, 3584, 0x200)
     struct.pack_into("<I4xI", data, 0x200 + 24, len(exports), 0x240)
+    if "v3mf_plugin_manifest" in exports:
+        base = 0x180000000
+        struct.pack_into("<Q", data, 0x98 + 24, base)
+        struct.pack_into("<IIII", data, 0x200 + 24, len(exports), 0x500, 0x240, 0x540)
+        struct.pack_into("<I", data, 0x500, 0x600)
+        struct.pack_into("<4I7Q", data, 0x600, 72, 1, 1, 0, base + 0x700, base + 0x740,
+                         0, 0, base + 0x780, base + 0x800 if dependency else 0, 0)
+        for pos, text in ((0x700, "v3_hist_smart_ai"), (0x740, version),
+                          (0x780, "release/1.15.3"), (0x800, "missing_plugin")):
+            data[pos:pos + len(text)] = text.encode("ascii")
     offset = 0x300
     for i, name in enumerate(exports):
         struct.pack_into("<I", data, 0x240 + 4 * i, offset)
@@ -55,6 +67,10 @@ class TestPackage(unittest.TestCase):
             (self.fw / name).parent.mkdir(parents=True, exist_ok=True)
             (self.fw / name).write_bytes((PLUGIN.parents[1] / name).read_bytes())
         (self.native / "stray.dll").write_bytes(b"exclude")
+        self.model = self.native / "weights/v3ai_model.bin"
+        self.tested_model = self.native.parent / "weights/v3ai_model.bin"
+        self.tested_model.parent.mkdir()
+        self.tested_model.write_bytes(self.model.read_bytes())
 
     def test_contents(self):
         original = self.manifest.read_bytes()
@@ -62,6 +78,9 @@ class TestPackage(unittest.TestCase):
         self.assertEqual(original, self.manifest.read_bytes())
         self.assertEqual([p.name for p in paths], [
             f"v3_hist_smart_ai-v9.8.7-win64-{kind}.zip" for kind in ("plugin", "standalone")])
+        sums = paths[0].parent / "SHA256SUMS.txt"
+        self.assertEqual(sums.read_text("ascii"), "".join(
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in paths))
         prefix = "binaries/V3ModFramework/plugins/v3_hist_smart_ai/"
         files = {"INSTALL.md", "LICENSE", "third_party/minhook/LICENSE.txt",
                  prefix + "v3_hist_smart_ai.dll", prefix + "plugin.json",
@@ -79,6 +98,47 @@ class TestPackage(unittest.TestCase):
                 expected = json.loads(original)
                 expected["dll_sha256"] = hashlib.sha256(self.dll.read_bytes()).hexdigest()
                 self.assertEqual(json.loads(archive.read(prefix + "plugin.json")), expected)
+
+    def test_version_and_dependencies(self):
+        for data in (pe(self.exports, version="9.8.6"), pe(self.exports, dependency=True)):
+            self.dll.write_bytes(data)
+            with self.assertRaises(ValueError):
+                package_ai.package(self.fw)
+        self.dll.write_bytes(pe(self.exports))
+        metadata = json.loads(self.manifest.read_bytes())
+        metadata["dependencies"] = ["missing_plugin"]
+        self.manifest.write_text(json.dumps(metadata), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            package_ai.package(self.fw)
+
+    def test_model_with_correct_crc(self):
+        original = self.model.read_bytes()
+        for offset, value in ((8, 999), (12, 0), (16, 65535)):
+            data = bytearray(original)
+            struct.pack_into("<I", data, offset, value)
+            struct.pack_into("<I", data, 60, crc32(data[:60]))
+            self.model.write_bytes(data)
+            self.tested_model.write_bytes(data)
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                package_ai.package(self.fw)
+        self.model.write_bytes(original)
+        with self.assertRaises(ValueError):
+            package_ai.package(self.fw)
+
+    def test_locked_second_archive_preserves_pair(self):
+        paths = package_ai.package(self.fw)
+        before = {p: p.read_bytes() for p in paths}
+        self.dll.write_bytes(self.dll.read_bytes() + b"new build")
+        replace = Path.replace
+
+        def locked(path, dest):
+            if dest == paths[1]:
+                raise PermissionError("locked")
+            return replace(path, dest)
+
+        with patch.object(Path, "replace", locked), self.assertRaises(PermissionError):
+            package_ai.package(self.fw)
+        self.assertEqual(before, {p: p.read_bytes() for p in paths})
 
     def test_reject_wrong_arch_or_entry(self):
         for path, invalid in ((self.dll, pe(self.exports, 0xAA64)), (self.dll, pe(["v3mf_plugin_load"])),

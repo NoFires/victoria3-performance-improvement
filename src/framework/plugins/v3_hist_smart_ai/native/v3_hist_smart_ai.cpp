@@ -105,6 +105,7 @@ struct PluginGlobalState {
     /* Fiscal, queue & PM unblocking/damping counters for live diagnostics */
     volatile LONG64              fiscal_healthy_unblocks;
     volatile LONG64              fiscal_debt_brakes;
+    volatile LONG64              building_writes;
     volatile LONG64              gold_reserve_gate_unblocks;
     volatile LONG64              queue_depth_unblocks;
     volatile LONG64              tax_drop_blocks;
@@ -322,13 +323,14 @@ int read_file_bounded_utf8(const char *utf8_path, void *dst, size_t max_bytes, s
     return V3MF_OK;
 }
 
-void parse_ini_into_slot(const char *text, size_t len, RuntimeConfigSlot &slot) noexcept {
+bool parse_ini_into_slot(const char *text, size_t len, RuntimeConfigSlot &slot, bool require_mode = false) noexcept {
     init_default_slot(slot);
-    if (!text || len == 0) return;
+    if (!text || len == 0) return !require_mode;
 
     char mode_str[64];
-    v3mf_ini_get_str(text, len, "general", "mode", mode_str, sizeof(mode_str), "neural");
-    slot.configured_mode = parse_mode_name(mode_str, V3AI_MODE_NEURAL);
+    v3mf_ini_get_str(text, len, "general", "mode", mode_str, sizeof(mode_str), nullptr);
+    slot.configured_mode = parse_mode_name(mode_str, require_mode ? -1 : V3AI_MODE_NEURAL);
+    if (slot.configured_mode < 0) return false;
 
     char fb_str[64];
     v3mf_ini_get_str(text, len, "general", "neural_fallback", fb_str, sizeof(fb_str), "planner");
@@ -399,6 +401,7 @@ void parse_ini_into_slot(const char *text, size_t len, RuntimeConfigSlot &slot) 
     pm.labor_saving_scarce_boost    = ini_get_f32(text, len, "pm", "labor_saving_scarce_boost", pm.labor_saving_scarce_boost, 1.0f, 2.0f);
     pm.scarce_output_relief_thresh  = ini_get_f32(text, len, "pm", "scarce_output_relief_thresh", pm.scarce_output_relief_thresh, 0.10f, 0.75f);
     pm.scarce_output_relief_boost   = ini_get_f32(text, len, "pm", "scarce_output_relief_boost", pm.scarce_output_relief_boost, 1.0f, 1.80f);
+    return true;
 }
 
 int get_requested_mode(const RuntimeConfigSlot &slot) noexcept {
@@ -441,32 +444,31 @@ inline uint8_t read_live_mp_role_safe() noexcept {
     return role_byte;
 }
 
-bool reload_from_disk(bool clear_mode_override) noexcept {
+bool reload_from_disk(bool initial_load) noexcept {
     ensure_initialized();
     LONG cur_idx, next_idx;
     if (!begin_reload(cur_idx, next_idx)) return false;
 
-    (void)v3ai::page_tlb_advance_epoch(g_st.page_tlb);
-
     RuntimeConfigSlot &next_slot = g_st.slots[next_idx];
-    init_default_slot(next_slot);
-    next_slot.generation = static_cast<uint64_t>(InterlockedIncrement64(&g_st.reload_generation));
 
-    // Only a playset Mod may keep its settings one level above native/.
-    const char *root = g_st.plugin_dir_utf8;
+    // Keep using the startup location if a playset config disappears during an edit.
     char path[kMaxPathBuf];
-    if (g_st.mod_root_utf8[0]) {
+    if (initial_load && g_st.mod_root_utf8[0]) {
         std::snprintf(path, sizeof(path), "%sv3_hist_smart_ai.ini", g_st.mod_root_utf8);
-        if (file_exists_utf8(path)) root = g_st.mod_root_utf8;
+        if (!file_exists_utf8(path)) g_st.mod_root_utf8[0] = '\0';
     }
+    const char *root = g_st.mod_root_utf8[0] ? g_st.mod_root_utf8 : g_st.plugin_dir_utf8;
     size_t ini_len = 0;
     const int ini_size = std::snprintf(path, sizeof(path), "%sv3_hist_smart_ai.ini", root);
     const bool loaded_ini = *root && ini_size > 0 && static_cast<size_t>(ini_size) < sizeof(path) &&
         read_file_bounded_utf8(path, g_st.reload_ini_buf, kMaxIniBytes - 1u, &ini_len) == V3MF_OK;
-    if (loaded_ini) {
-        g_st.reload_ini_buf[ini_len] = '\0';
-        parse_ini_into_slot(g_st.reload_ini_buf, ini_len, next_slot);
-        next_slot.generation = static_cast<uint64_t>(g_st.reload_generation);
+    if (!parse_ini_into_slot(g_st.reload_ini_buf, ini_len, next_slot, !initial_load)) {
+        InterlockedExchange(&g_st.reload_busy, 0);
+        if (g_st.api && V3MF_HAS(g_st.api, log)) {
+            g_st.api->log(V3MF_LOG_WARN, kTag,
+                          "reload rejected: unreadable INI or missing/invalid [general] mode, keeping current settings");
+        }
+        return false;
     }
 
     size_t bin_len = 0;
@@ -493,11 +495,10 @@ bool reload_from_disk(bool clear_mode_override) noexcept {
                       next_slot.weights_rel_path, mode_to_name(next_slot.neural_fallback_mode));
     }
 
-    if (clear_mode_override) {
-        __atomic_store_n(&g_st.mode_override, -1, __ATOMIC_RELEASE);
-    }
-
+    next_slot.generation = static_cast<uint64_t>(InterlockedIncrement64(&g_st.reload_generation));
+    (void)v3ai::page_tlb_advance_epoch(g_st.page_tlb);
     __atomic_store_n(&g_st.active_slot_idx, next_idx, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_st.mode_override, -1, __ATOMIC_RELEASE);
     const ConfigRead log_view; /* Keep next_slot live across the host callback. */
     InterlockedExchange(&g_st.reload_busy, 0);
 
@@ -645,6 +646,18 @@ inline bool may_write() noexcept {
     return !hot_is_shutting_down() && read_live_mp_role_hot() == 0u;
 }
 
+inline bool config_allows_write(const RuntimeConfigSlot &cfg) noexcept {
+    // ConfigRead keeps this slot pinned until the callback returns.
+    return &cfg == &g_st.slots[__atomic_load_n(&g_st.active_slot_idx, __ATOMIC_SEQ_CST)] &&
+           hot_mode_is_intervening(get_effective_mode(cfg)) &&
+           !__atomic_load_n(&g_st.reload_busy, __ATOMIC_ACQUIRE);
+}
+
+inline bool may_commit(const RuntimeConfigSlot &cfg, uint32_t cid) noexcept {
+    return may_write() && v3ai::live_country_allowed(g_st.rt, cid, cfg.exempt_human_player) &&
+           config_allows_write(cfg) && may_write();
+}
+
 /*
  * [Hook 1] `ai.econ.eval_building_cand` (post):
  * Multi-threaded building candidate scorer (covers both `mode==0` gov & `mode==1` private pool).
@@ -668,11 +681,12 @@ void on_eval_building_cand_post(V3MF_HookCall *call) {
     bool arg_invalid   = false;
     bool human_skipped = false;
     int64_t raw_score  = 0LL;
+    uint32_t cid = v3ai::kInvalidHandle;
     V3AiCandidateInput in{};
     if (!v3ai::extract_live_building_candidate_fast(
             g_st.rt, g_st.page_tlb, g_st.db_catalog, g_st.sim_cache,
             cand_ptr, cfg.exempt_human_player, true,
-            &arg_invalid, &human_skipped, &raw_score, in)) {
+            &arg_invalid, &human_skipped, &raw_score, in, &cid)) {
         if (arg_invalid) {
             InterlockedIncrement64(&g_st.telemetry.fail_closed_fallbacks);
         } else if (human_skipped) {
@@ -683,7 +697,8 @@ void on_eval_building_cand_post(V3MF_HookCall *call) {
 
     int32_t reason = 0;
     const double new_score_f64 = evaluate_candidate_core(&in, read_live_mp_role_hot(), &reason, cfg);
-    if (!intervening || reason == V3AI_REASON_MP_BYPASS || !std::isfinite(new_score_f64)) {
+    if (!intervening || reason <= V3AI_REASON_SHADOW_OBSERVED || !std::isfinite(new_score_f64) ||
+        new_score_f64 == in.vanilla_score) {
         return;
     }
 
@@ -695,8 +710,11 @@ void on_eval_building_cand_post(V3MF_HookCall *call) {
     } else if (scaled_f64 > 1.0) {
         new_fixed = static_cast<int64_t>(scaled_f64);
     }
-    if (new_fixed != raw_score && may_write()) {
-        (void)v3ai::hot_out_param_write_pod<int64_t>(cand_ptr, 0x38u, new_fixed);
+    uint32_t current_id;
+    if (new_fixed != raw_score && get_effective_mode(cfg) == eff_mode &&
+        v3ai::hot_arg_read_pod(cand_ptr, 0x0Cu, &current_id) && current_id == cid &&
+        may_commit(cfg, cid) && v3ai::hot_out_param_write_pod<int64_t>(cand_ptr, 0x38u, new_fixed)) {
+        InterlockedIncrement64(&g_st.building_writes);
     }
 }
 
@@ -745,7 +763,7 @@ void on_is_budget_healthy_post(V3MF_HookCall *call) {
         if (snap.in_default != 0u ||
             (snap.debt_ratio_100k > 72000LL && snap.int_burden_100k > 24000LL) ||
             snap.debt_ratio_100k > 80000LL) {
-            if (!may_write()) return;
+            if (!may_commit(cfg, cid)) return;
             call->ret = (old_ret & ~0xFFULL);
             InterlockedIncrement64(&g_st.fiscal_debt_brakes);
         }
@@ -759,7 +777,7 @@ void on_is_budget_healthy_post(V3MF_HookCall *call) {
             new_ret = 0ULL;
         }
     }
-    if (new_ret != (old_ret & 0xFFULL) && may_write()) {
+    if (new_ret != (old_ret & 0xFFULL) && may_commit(cfg, cid)) {
         call->ret = (old_ret & ~0xFFULL) | (new_ret & 0xFFULL);
         if (new_ret != 0ULL) {
             InterlockedIncrement64(&g_st.fiscal_healthy_unblocks);
@@ -831,7 +849,7 @@ void on_can_queue_prod_building_post(V3MF_HookCall *call) {
         }
     }
 
-    if (allow_more && may_write()) {
+    if (allow_more && may_commit(cfg, cid)) {
         call->ret = (call->ret & ~0xFFULL) | 1ULL;
         InterlockedIncrement64(&g_st.queue_depth_unblocks);
     }
@@ -881,7 +899,7 @@ void on_get_predicted_gold_reserves_frac_post(V3MF_HookCall *call) {
 
     const auto delta_100k = static_cast<int64_t>(call->args[2]); /* negative expected weekly construction cost */
     const int64_t net_now = snap.tot_income_100k - snap.tot_expenses_100k;
-    const int64_t post_q_balance = net_now + delta_100k;
+    const __int128 post_q_balance = static_cast<__int128>(net_now) + delta_100k;
 
     bool allow_floor = false;
     if (snap.gov_queue_len == 0) {
@@ -899,10 +917,15 @@ void on_get_predicted_gold_reserves_frac_post(V3MF_HookCall *call) {
     if (allow_floor &&
         v3ai::hot_check_queue_unblock_cooldown(
             g_st.sim_cache.gold_frac_unblock_cooldown, cid, epoch, snap.gov_queue_len, 4u)) {
-        if (may_write() && v3ai::hot_out_param_write_pod<int64_t>(out_frac_ptr, 0u, 10000LL)) {
+        if (may_commit(cfg, cid) && v3ai::hot_out_param_write_pod<int64_t>(out_frac_ptr, 0u, 10000LL)) {
             InterlockedIncrement64(&g_st.gold_reserve_gate_unblocks);
         }
     }
+}
+
+inline int64_t damped_construction_score(int64_t score) noexcept {
+    const auto reduced = static_cast<int64_t>(static_cast<__int128>(score) * 2 / 5);
+    return reduced > 0 ? reduced : 1;
 }
 
 /*
@@ -972,8 +995,7 @@ void on_eval_construction_sector_post(V3MF_HookCall *call) {
             mutated = true;
         }
         if (res.priority_tier >= 1 && res.priority_tier <= 3) {
-            res.score_100k = (res.score_100k * 40LL) / 100LL;
-            if (res.score_100k < 1LL) res.score_100k = 1LL;
+            res.score_100k = damped_construction_score(res.score_100k);
             mutated = true;
         }
     } else if (cp_saturated && surplus_15 && b.debt_ratio_100k < 10000LL && max_mat_p <= 0.10f && !is_unreformed_feudal) {
@@ -986,7 +1008,7 @@ void on_eval_construction_sector_post(V3MF_HookCall *call) {
         }
     }
 
-    if (mutated && may_write() && v3ai::hot_out_param_write_pod(out_res_ptr, 0u, res)) {
+    if (mutated && may_commit(cfg, cid) && v3ai::hot_out_param_write_pod(out_res_ptr, 0u, res)) {
         InterlockedIncrement64(&g_st.cs_spending_mods);
     }
 }
@@ -1028,7 +1050,7 @@ void on_change_tax_level_pre(V3MF_HookCall *call) {
         (s.reg_income_100k * 100LL) < (s.tot_expenses_100k * 105LL) &&
         s.debt_ratio_100k < 48000LL &&
         (s.debt_principal_100k > 0LL || s.gold_reserves_100k < s.tot_expenses_100k * 40LL)) {
-        if (!may_write()) return;
+        if (!may_commit(cfg, cc.country_id)) return;
         call->skip_original = 1;
         InterlockedIncrement64(&g_st.tax_drop_blocks);
     }
@@ -1053,7 +1075,7 @@ void on_pause_construction_pre(V3MF_HookCall *call) {
     if (s.is_paused == 0u && s.in_default == 0u &&
         s.debt_ratio_100k >= 39000LL && s.debt_ratio_100k < 55000LL &&
         s.int_burden_100k < 20000LL) {
-        if (!may_write()) return;
+        if (!may_commit(cfg, cc.country_id)) return;
         call->skip_original = 1;
         InterlockedIncrement64(&g_st.pause_softened);
     }
@@ -1090,7 +1112,8 @@ void on_eval_pm_score_post(V3MF_HookCall *call) {
         cfg.exempt_human_player,
         true, /* Shadow also needs a populated catalog and snapshots. */
         intervening, /* write_out_score: strictly false in shadow mode (#96 rule 1) */
-        &g_st.pm_telemetry
+        &g_st.pm_telemetry,
+        [&](uint32_t cid) { return may_commit(cfg, cid); }
     );
 }
 
@@ -1191,7 +1214,7 @@ void cmd_v3ai_reload_on_main(void * /*user*/) {
         const ConfigRead view;
         const RuntimeConfigSlot &cfg = view.get();
         g_st.api->print("[%s] reload %s [gen=%llu]: requested=%s effective=%s weights=%s",
-                        kTag, ok ? "OK" : "BUSY",
+                        kTag, ok ? "OK" : "failed (settings unchanged)",
                         static_cast<unsigned long long>(cfg.generation),
                         mode_to_name(get_requested_mode(cfg)),
                         mode_to_name(get_effective_mode(cfg)),
@@ -1281,13 +1304,20 @@ void on_host_config_reload(const char * /*event_name*/, void *data, void * /*use
 void on_host_process_exit(const char * /*event_name*/, void * /*data*/, void * /*user*/) {
     /* Quiesce all hooks immediately upon `RtlExitUserProcess` so teardown touches 0 engine memory */
     if (InterlockedExchange(&g_st.shutting_down, 1) || !g_st.api || !V3MF_HAS(g_st.api, log)) return;
-    g_st.api->log(V3MF_LOG_INFO, kTag, "session: shadow=%lld neural=%lld planner=%lld pm=%lld queue=%lld mp_bypass=%lld",
+    const auto &pm = g_st.pm_telemetry;
+    const LONG64 pm_writes = __atomic_load_n(&pm.active_starved_damps, __ATOMIC_RELAXED) +
+        __atomic_load_n(&pm.cand_supply_damps, __ATOMIC_RELAXED) + __atomic_load_n(&pm.cand_qual_damps, __ATOMIC_RELAXED) +
+        __atomic_load_n(&pm.cand_labor_saving_damps, __ATOMIC_RELAXED) + __atomic_load_n(&pm.cand_automation_boosts, __ATOMIC_RELAXED) +
+        __atomic_load_n(&pm.cand_output_relief_boosts, __ATOMIC_RELAXED);
+    g_st.api->log(V3MF_LOG_INFO, kTag, "session: shadow=%lld neural=%lld planner=%lld pm=%lld queue=%lld mp_bypass=%lld building_writes=%lld pm_writes=%lld human_exempt=%lld",
                   __atomic_load_n(&g_st.telemetry.shadow_evals, __ATOMIC_RELAXED),
                   __atomic_load_n(&g_st.telemetry.neural_inferences, __ATOMIC_RELAXED),
                   __atomic_load_n(&g_st.telemetry.planner_interventions, __ATOMIC_RELAXED),
                   __atomic_load_n(&g_st.pm_telemetry.eval_calls, __ATOMIC_RELAXED),
                   __atomic_load_n(&g_st.queue_depth_unblocks, __ATOMIC_RELAXED),
-                  __atomic_load_n(&g_st.telemetry.mp_bypass_calls, __ATOMIC_RELAXED));
+                  __atomic_load_n(&g_st.telemetry.mp_bypass_calls, __ATOMIC_RELAXED),
+                  __atomic_load_n(&g_st.building_writes, __ATOMIC_RELAXED), pm_writes,
+                  __atomic_load_n(&g_st.telemetry.human_exempt_calls, __ATOMIC_RELAXED));
 }
 
 constexpr V3AiServiceTableV1 kServiceTableV1 = {
@@ -1499,6 +1529,7 @@ V3MF_EXPORT void v3ai_reset_telemetry(void) {
     v3ai::telemetry_init(g_st.telemetry);
     __atomic_store_n(&g_st.fiscal_healthy_unblocks, 0LL, __ATOMIC_RELAXED);
     __atomic_store_n(&g_st.fiscal_debt_brakes, 0LL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_st.building_writes, 0LL, __ATOMIC_RELAXED);
     __atomic_store_n(&g_st.gold_reserve_gate_unblocks, 0LL, __ATOMIC_RELAXED);
     __atomic_store_n(&g_st.queue_depth_unblocks, 0LL, __ATOMIC_RELAXED);
     __atomic_store_n(&g_st.tax_drop_blocks, 0LL, __ATOMIC_RELAXED);

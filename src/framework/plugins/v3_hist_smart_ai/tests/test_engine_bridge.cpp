@@ -71,9 +71,9 @@ void test_epoch() {
     clear_sim_cache(cache);
     alignas(8) uint8_t country[0x24E2]{}, slot[16]{};
     auto &meta = cache.refresh_meta;
-    meta.epoch = meta.ctrl_cap = meta.country_cap = 1;
-    meta.ctrl_valid = true;
-    meta.ctrl_human_flags[0] = 1;
+    meta.epoch = meta.country_cap = 1;
+    uint32_t mode = 1;
+    tlb.controls = {&mode, 1};
     meta.country_slots = slot;
     put(slot + 8, country);
     put(country + 0xB1C, 2u);
@@ -81,28 +81,31 @@ void test_epoch() {
     CountryCachePayload cc{};
     check(get_country_snapshot(bindings, tlb, catalog, cache, 1, 0, true, cc) &&
           cc.is_human && cc.market_id == 2 && cc.budget.gov_queue_len == 7, "human budget");
+    mode = 0;
+    check(get_country_snapshot(bindings, tlb, catalog, cache, 1, 0, false, cc) &&
+          !cc.is_human, "player left country this week");
+    mode = 2;
+    check(get_country_snapshot(bindings, tlb, catalog, cache, 1, 0, false, cc) &&
+          cc.is_human, "player took country this week");
+    tlb.controls.count = 0;
+    check(!get_country_snapshot(bindings, tlb, catalog, cache, 1, 0, false, cc), "no controller entry");
     MarketCachePayload mc{};
     StateCachePayload st{};
     mc.epoch = st.epoch = mc.is_valid = st.is_valid = 1;
     seqlock_publish_slot(cache.markets[0], mc);
     seqlock_publish_slot(cache.states[0], st);
     check(get_state_snapshot(bindings, tlb, catalog, cache, 1, 0, false, st), "current epoch hit");
-    mark_state_coastal(cache, 0, 1);
-    check(is_state_known_coastal(cache, 0, 1), "current coastal state");
     page_tlb_advance_epoch(tlb);
-    check(!is_state_known_coastal(cache, 0, 2), "same state ID in another epoch");
     check(!get_state_snapshot(bindings, tlb, catalog, cache, 1, 0, false, st), "invalidated caller epoch");
     check(!get_market_snapshot(bindings, tlb, catalog, cache, 2, 0, false, mc), "expired read-only market");
-    cache.refresh_lock = 1;
-    check(!get_state_snapshot(bindings, tlb, catalog, cache, 2, 0, true, st), "busy expired state");
-    cache.refresh_lock = 0;
+    check(!get_state_snapshot(bindings, tlb, catalog, cache, 2, 0, false, st), "expired read-only state");
     check(!get_country_snapshot(bindings, tlb, catalog, cache, 2, 0, true, cc), "failed country refresh");
     const auto count = cache.refresh_count;
     check(!get_country_snapshot(bindings, tlb, catalog, cache, 2, 0, true, cc) &&
           count == cache.refresh_count, "negative cache replaces expired entry");
     meta.epoch = page_tlb_advance_epoch(tlb);
-    meta.ctrl_valid = true;
-    meta.ctrl_cap = meta.country_cap = 1;
+    mode = 0;
+    tlb.controls.count = meta.country_cap = 1;
     meta.country_slots = slot;
     check(get_country_snapshot(bindings, tlb, catalog, cache, 3, 0, true, cc) &&
           !cc.is_human && cc.inst_epoch == 3, "new generation replaces cached failure");
@@ -119,8 +122,122 @@ void test_epoch() {
         return true;
     };
     check(!get_snapshot(tlb, cache, cache.states[0], &StateCachePayload::state_id, 4, 0, true, st, rebuild) &&
-          seqlock_read_slot(cache.states[0], st) && st.epoch == 1 && !cache.refresh_lock,
+          seqlock_read_slot(cache.states[0], st) && st.epoch == 1,
           "invalidation during refresh must not publish a result");
+}
+
+void test_clock() {
+    page_tlb_init(tlb);
+    alignas(8) uint8_t app[0x610]{}, logic[0x128]{}, replacement[0x128]{};
+    const void *app_ptr = app;
+    put(app + 0x608, logic);
+    put(logic + 8, 169);
+    put(logic + 0x120, app);
+    uint32_t mode = 0;
+    put(logic + 0xE0, &mode);
+    put(logic + 0xEC, 1u);
+    ResolvedEngineBindings rt{};
+    rt.global_app_slot = &app_ptr;
+    check(live_country_allowed(rt, 0, true), "AI controller");
+    mode = 1;
+    check(!live_country_allowed(rt, 0, true) && live_country_allowed(rt, 0, false), "human before write");
+    check(!live_country_allowed(rt, 1, false), "country beyond control table");
+    put(logic + 0xEC, 0u);
+    check(!live_country_allowed(rt, 0, false), "empty control table");
+    const auto original = simulation_epoch(tlb, &app_ptr);
+    put(logic + 0x120, uintptr_t{0});
+    check(!simulation_epoch(tlb, &app_ptr), "missing world");
+    put(logic + 0x120, app);
+    const auto restored = simulation_epoch(tlb, &app_ptr);
+    check(restored > original, "world address reused after unload");
+    std::memcpy(replacement, logic, sizeof(logic));
+    put(app + 0x608, replacement);
+    check(simulation_epoch(tlb, &app_ptr) > restored, "world address reused by different session");
+    SimulationClock delayed{};
+    const auto revision = tlb.clock_revision;
+    check(read_simulation_clock(&app_ptr, delayed), "captured old sample");
+    put(replacement + 8, 336);
+    const auto next_week = simulation_epoch(tlb, &app_ptr);
+    check(!publish_clock(tlb, revision, delayed) && simulation_epoch(tlb, &app_ptr) == next_week,
+          "late sample must not imitate a rewind");
+
+    uint64_t budgets[kCountryCacheSlots]{};
+    check(hot_check_queue_unblock_cooldown(budgets, 1, 5, 0, 1), "first queue attempt");
+    check(!hot_check_queue_unblock_cooldown(budgets, 1, 4, 0, 1), "late worker cannot rewind budget");
+    check(!hot_check_queue_unblock_cooldown(budgets, 1, 5, 0, 1), "new week budget retained");
+}
+
+void test_budget() {
+    alignas(8) uint8_t budget[0xED0]{};
+    CountryCachePayload cc{};
+    BudgetSnapshot out{};
+    put(budget + 0xA78, INT64_MAX);
+    put(budget + 0xA80, int64_t{1});
+    check(!hot_read_budget_from_arg(budget, cc, out), "expense overflow");
+    std::memset(budget, 0, sizeof(budget));
+    put(budget + 0xB28, INT64_MIN);
+    put(budget + 0xB60, int64_t{-1});
+    check(!hot_read_budget_from_arg(budget, cc, out), "transfer underflow");
+    put(budget + 0xB28, INT64_MAX / 100);
+    check(!hot_read_budget_from_arg(budget, cc, out), "percentage outside supported range");
+    put(budget + 0xB28, int64_t{1000});
+    check(hot_read_budget_from_arg(budget, cc, out) && out.reg_income_100k == 1000 &&
+          out.tot_income_100k == 999, "valid transfer");
+    out.tot_income_100k = 0;
+    out.tot_expenses_100k = INT64_MAX;
+    check(!eval_healthy_budget_override(0, out), "cannot unlock overflowing budget");
+}
+
+struct ColdRead {
+    HANDLE rebuilding, release, waiting;
+    LONG builds;
+    bool read() {
+        StateCachePayload out{};
+        return get_snapshot(tlb, cache, cache.states[1], &StateCachePayload::state_id, 1, 1, true, out,
+            [&](StateCachePayload &next) {
+                InterlockedIncrement(&builds);
+                SetEvent(rebuilding);
+                if (WaitForSingleObject(release, 5000) != WAIT_OBJECT_0) return false;
+                next = {};
+                next.epoch = next.state_id = next.is_valid = 1;
+                next.market_access = 0.75f;
+                return true;
+            }) && out.state_id == 1 && out.market_access == 0.75f;
+    }
+};
+
+DWORD WINAPI read_cold(void *arg) {
+    auto &c = *static_cast<ColdRead *>(arg);
+    SetEvent(c.waiting);
+    return c.read() ? 0 : 1;
+}
+
+void test_cold_read() {
+    page_tlb_init(tlb);
+    clear_sim_cache(cache);
+    ColdRead c{CreateEventW(nullptr, TRUE, FALSE, nullptr), CreateEventW(nullptr, TRUE, FALSE, nullptr),
+               CreateEventW(nullptr, FALSE, FALSE, nullptr), 0};
+    HANDLE writer = CreateThread(nullptr, 0, read_cold, &c, 0, nullptr);
+    check(WaitForSingleObject(c.rebuilding, 5000) == WAIT_OBJECT_0, "rebuild started");
+    ResetEvent(c.waiting);
+    StateCachePayload out{};
+    check(!get_state_snapshot(bindings, tlb, catalog, cache, 1, 1, false, out) &&
+          WaitForSingleObject(writer, 0) == WAIT_TIMEOUT, "read-only miss returns while writer is blocked");
+    HANDLE reader = CreateThread(nullptr, 0, read_cold, &c, 0, nullptr);
+    check(WaitForSingleObject(c.waiting, 5000) == WAIT_OBJECT_0, "second reader started");
+    check(WaitForSingleObject(reader, 100) == WAIT_TIMEOUT, "refreshable reader must wait");
+    SetEvent(c.release);
+    HANDLE threads[] = {writer, reader};
+    for (HANDLE t : threads) {
+        DWORD code;
+        check(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 0,
+              "both cold readers receive a snapshot");
+        CloseHandle(t);
+    }
+    check(c.builds == 1, "build once");
+    CloseHandle(c.waiting);
+    CloseHandle(c.release);
+    CloseHandle(c.rebuilding);
 }
 
 DWORD WINAPI publish_markets(void *) {
@@ -155,6 +272,9 @@ int main() {
     clear_db_catalog(catalog);
     test_orders();
     test_epoch();
+    test_clock();
+    test_budget();
+    test_cold_read();
     test_concurrent_publish();
     return failures != 0;
 }

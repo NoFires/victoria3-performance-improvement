@@ -37,11 +37,19 @@ constexpr size_t    kPageShift    = 12u; /* 4096-byte x64 page */
 constexpr size_t    kTlbSlots     = 4096u;
 constexpr size_t    kTlbMask      = kTlbSlots - 1u;
 
+struct ControlTable {
+    const uint32_t *modes;
+    uint32_t count;
+};
+
 struct alignas(64) PageValidTlb {
     volatile LONG64   epoch;
     SRWLOCK           clock_lock;
+    uint32_t          clock_revision;
+    const void        *logic;
     const void        *world;
     int32_t           last_hour;
+    ControlTable      controls;
     volatile uint64_t entries[kTlbSlots];
 };
 
@@ -57,27 +65,54 @@ inline uint32_t page_tlb_advance_epoch(PageValidTlb &tlb) noexcept {
     return static_cast<uint32_t>(next_ep);
 }
 
-/* Queue budgets and snapshots follow the simulation week, including after a rewind.
- * Use the host-verified application slot and the same logic clock as profiling/weekly.cpp. */
-inline uint32_t simulation_epoch(PageValidTlb &tlb, const void *const *app_slot) noexcept {
-    const uint8_t *app = nullptr, *logic = nullptr;
+struct SimulationClock {
+    const uint8_t *logic;
+    const void *world;
+    int32_t hour;
+    ControlTable controls;
+};
+
+inline bool read_simulation_clock(const void *const *app_slot, SimulationClock &clock) noexcept {
+    const uint8_t *app = nullptr;
     uint8_t header[0x128];
     if (!app_slot || v3mf_safe_mem_read(app_slot, &app, sizeof(app)) != V3MF_OK || !app ||
-        v3mf_safe_mem_read(app + 0x608, &logic, sizeof(logic)) != V3MF_OK || !logic ||
-        v3mf_safe_mem_read(logic, header, sizeof(header)) != V3MF_OK) return 0;
-    int32_t hour;
-    const void *world;
-    std::memcpy(&hour, header + 8, sizeof(hour));
-    std::memcpy(&world, header + 0x120, sizeof(world));
-    if (hour <= 0 || !world) return 0;
+        v3mf_safe_mem_read(app + 0x608, &clock.logic, sizeof(clock.logic)) != V3MF_OK || !clock.logic ||
+        v3mf_safe_mem_read(clock.logic, header, sizeof(header)) != V3MF_OK) return false;
+    std::memcpy(&clock.hour, header + 8, sizeof(clock.hour));
+    std::memcpy(&clock.world, header + 0x120, sizeof(clock.world));
+    std::memcpy(&clock.controls.modes, header + 0xE0, sizeof(clock.controls.modes));
+    std::memcpy(&clock.controls.count, header + 0xEC, sizeof(clock.controls.count));
+    return clock.hour > 0 && clock.world;
+}
+
+/* Clock reads can finish out of order. A delayed worker must not publish a false rewind. */
+inline uint32_t publish_clock(PageValidTlb &tlb, uint32_t revision, const SimulationClock &clock) noexcept {
     AcquireSRWLockExclusive(&tlb.clock_lock);
-    if (world != tlb.world || hour < tlb.last_hour || hour / 168 != tlb.last_hour / 168)
-        page_tlb_advance_epoch(tlb);
-    tlb.world = world;
-    tlb.last_hour = hour;
-    const auto epoch = static_cast<uint32_t>(__atomic_load_n(&tlb.epoch, __ATOMIC_ACQUIRE));
+    const bool changed_world = clock.logic != tlb.logic || clock.world != tlb.world;
+    if (changed_world || clock.hour != tlb.last_hour ||
+        clock.controls.modes != tlb.controls.modes || clock.controls.count != tlb.controls.count) {
+        if (revision != __atomic_load_n(&tlb.clock_revision, __ATOMIC_RELAXED)) {
+            ReleaseSRWLockExclusive(&tlb.clock_lock);
+            return 0;
+        }
+        if (changed_world || clock.hour < tlb.last_hour || clock.hour / 168 != tlb.last_hour / 168)
+            page_tlb_advance_epoch(tlb);
+        tlb.logic = clock.logic;
+        tlb.world = clock.world;
+        tlb.last_hour = clock.hour;
+        tlb.controls = clock.controls;
+        __atomic_store_n(&tlb.clock_revision, revision + 1u, __ATOMIC_RELEASE);
+    }
+    const auto epoch = clock.world ? static_cast<uint32_t>(__atomic_load_n(&tlb.epoch, __ATOMIC_ACQUIRE)) : 0u;
     ReleaseSRWLockExclusive(&tlb.clock_lock);
     return epoch;
+}
+
+inline uint32_t simulation_epoch(PageValidTlb &tlb, const void *const *app_slot) noexcept {
+    const auto revision = __atomic_load_n(&tlb.clock_revision, __ATOMIC_ACQUIRE);
+    SimulationClock clock{};
+    if (!read_simulation_clock(app_slot, clock)) clock = {};
+    return publish_clock(tlb, revision, clock);
 }
 
 inline bool is_valid_user_range(const void *ptr, size_t byte_size, size_t alignment = 1u) noexcept {

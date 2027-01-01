@@ -306,8 +306,6 @@ struct StateCachePayload {
 
 using StateCacheSlot = SnapshotSlot<StateCachePayload>;
 
-constexpr uint32_t kMaxCachedCtrlSlots = 1024u;
-
 /* Owned EXCLUSIVELY by the single thread holding `EngineSimCache::refresh_lock` (zero race, zero stack bloat) */
 struct SnapshotEpochMeta {
     uint32_t        epoch;
@@ -321,9 +319,6 @@ struct SnapshotEpochMeta {
     uint32_t        law_cap;
 
     const uint8_t  *gamestate;
-    uint32_t        ctrl_cap;
-    uint8_t         ctrl_human_flags[kMaxCachedCtrlSlots];
-    bool            ctrl_valid;
 
     const uint32_t *law_sparse;
     uint32_t        law_sparse_cap;
@@ -343,8 +338,7 @@ struct alignas(64) EngineSimCache {
     MarketCacheSlot   markets[kMarketCacheSlots];
     StateCacheSlot    states[kStateCacheSlots];
 
-    /* Single global refresher token: at most ONE thread rebuilds any snapshot entry at a time */
-    alignas(64) volatile LONG refresh_lock;
+    alignas(64) SRWLOCK       refresh_lock;
     volatile LONG64           refresh_count;
     SnapshotEpochMeta         refresh_meta;
 
@@ -353,9 +347,6 @@ struct alignas(64) EngineSimCache {
     volatile uint64_t              cptr_vals[kCountryPtrLutSlots];   /* (1 << 32) | country_id */
     volatile uintptr_t             strat_keys[kCountryPtrLutSlots];
     volatile uint64_t              strat_vals[kCountryPtrLutSlots];  /* (1 << 32) | country_id */
-
-    /* Pack epoch and state ID together so a new save cannot inherit a previous coastal flag. */
-    volatile uint64_t              coastal_state_ids[kStateCacheSlots];
 
     /* Per-country per-epoch failed-bid cooldowns (#68 / #87): stops re-triggering engine eval when queue stalls */
     alignas(64) volatile uint64_t  gov_unblock_cooldown[kCountryCacheSlots];
@@ -366,6 +357,7 @@ struct alignas(64) EngineSimCache {
 
 inline void clear_sim_cache(EngineSimCache &sc) noexcept {
     std::memset(&sc, 0, sizeof(sc));
+    InitializeSRWLock(&sc.refresh_lock);
 }
 
 inline uint32_t hash_ptr_u64(uintptr_t p) noexcept {
@@ -1515,7 +1507,7 @@ inline const uint8_t *snapshot_resolve_cached_pool(
 
 /*
  * Once-per-epoch metadata loader (called ONLY under single-thread `sc.refresh_lock`):
- * caches all 4 sparse pool headers, `gamestate`, the human player control table, and ECS law/IG manager headers
+ * caches all 4 sparse pool headers, `gamestate`, and ECS law/IG manager headers
  * in ~10 syscalls total, saving >4,000 redundant `VirtualQuery + ReadProcessMemory` calls per epoch (#77).
  */
 inline void snapshot_prepare_epoch_meta(
@@ -1533,46 +1525,17 @@ inline void snapshot_prepare_epoch_meta(
     m.market_slots   = nullptr; m.market_cap  = 0u;
     m.law_slots      = nullptr; m.law_cap     = 0u;
     m.gamestate      = nullptr;
-    m.ctrl_cap       = 0u;
-    m.ctrl_valid     = false;
     m.law_sparse     = nullptr; m.law_sparse_cap = 0u; m.law_dense = nullptr; m.law_mgr_ok = false;
     m.ig_sparse      = nullptr; m.ig_sparse_cap  = 0u; m.ig_dense  = nullptr; m.ig_mgr_ok  = false;
-    std::memset(m.ctrl_human_flags, 0, sizeof(m.ctrl_human_flags));
 
     snapshot_load_pool_header(tlb, rt.country_pool_slot, &m.country_slots, &m.country_cap);
     snapshot_load_pool_header(tlb, rt.state_pool_slot,   &m.state_slots,   &m.state_cap);
     snapshot_load_pool_header(tlb, rt.market_pool_slot,  &m.market_slots,  &m.market_cap);
     snapshot_load_pool_header(tlb, rt.law_pool_slot,     &m.law_slots,     &m.law_cap);
 
-    const uint8_t *app_ptr   = nullptr;
-    const uint8_t *logic_ptr = nullptr;
-    if (rt.global_app_slot &&
-        snapshot_read_pod(tlb, rt.global_app_slot, &app_ptr, false) && app_ptr &&
-        snapshot_read_pod(tlb, app_ptr + 0x608u, &logic_ptr, false) && logic_ptr) {
-        uint8_t logic_hdr[0x48u] = {0}; /* covers logic + 0xE0 .. + 0x128 in 1 read */
-        if (snapshot_read_bytes(tlb, logic_ptr + 0xE0u, logic_hdr, sizeof(logic_hdr), alignof(void *), false)) {
-            const uint32_t *ctrl_arr = nullptr;
-            uint32_t ctrl_cap = 0u;
-            const uint8_t *gs = nullptr;
-            std::memcpy(&ctrl_arr, logic_hdr + 0x00u, sizeof(ctrl_arr));
-            std::memcpy(&ctrl_cap, logic_hdr + 0x0Cu, sizeof(uint32_t));
-            std::memcpy(&gs,       logic_hdr + 0x40u, sizeof(gs));
-            m.gamestate = gs;
-            m.ctrl_cap  = ctrl_cap;
-            if (ctrl_arr && ctrl_cap > 0u) {
-                const uint32_t read_n = (ctrl_cap < kMaxCachedCtrlSlots) ? ctrl_cap : kMaxCachedCtrlSlots;
-                uint32_t raw_modes[kMaxCachedCtrlSlots];
-                if (snapshot_read_bytes(tlb, ctrl_arr, raw_modes, static_cast<size_t>(read_n) * sizeof(uint32_t), 4u, false)) {
-                    for (uint32_t i = 0u; i < read_n; ++i) {
-                        m.ctrl_human_flags[i] = (raw_modes[i] == 1u || raw_modes[i] == 2u) ? 1u : 0u;
-                    }
-                    m.ctrl_valid = true;
-                }
-            } else if (ctrl_cap == 0u) {
-                m.ctrl_valid = true;
-            }
-        }
-    }
+    AcquireSRWLockShared(&tlb.clock_lock);
+    m.gamestate = static_cast<const uint8_t *>(tlb.world);
+    ReleaseSRWLockShared(&tlb.clock_lock);
 
     if (m.gamestate) {
         uint8_t mgr_hdr[0x20u] = {0}; /* +0xA8 sparse_arr, +0xB4 sparse_cap, +0xC0 dense_arr */
@@ -1742,18 +1705,6 @@ inline uint32_t ptr_lut_lookup(const volatile uintptr_t *keys, const volatile ui
     return kInvalidHandle;
 }
 
-inline void mark_state_coastal(EngineSimCache &sc, uint32_t state_id, uint32_t epoch) noexcept {
-    if (!epoch || state_id == kInvalidHandle) return;
-    const uint64_t key = (static_cast<uint64_t>(epoch) << 32u) | state_id;
-    __atomic_store_n(&sc.coastal_state_ids[state_id & kStateCacheMask], key, __ATOMIC_RELEASE);
-}
-
-inline bool is_state_known_coastal(const EngineSimCache &sc, uint32_t state_id, uint32_t epoch) noexcept {
-    if (!epoch || state_id == kInvalidHandle) return false;
-    const uint64_t key = (static_cast<uint64_t>(epoch) << 32u) | state_id;
-    return __atomic_load_n(&sc.coastal_state_ids[state_id & kStateCacheMask], __ATOMIC_ACQUIRE) == key;
-}
-
 /*
  * Lock-free O(1) per-epoch failed-bid cooldown (#68):
  * Packs `(uint64_t(epoch) << 32) | (uint32_t(q_len & 0xFFFF) << 16) | uint32_t(attempts & 0xFFFF)`.
@@ -1767,12 +1718,13 @@ inline bool hot_check_queue_unblock_cooldown(
     int32_t cur_q_len,
     uint32_t max_attempts
 ) noexcept {
-    if (!cooldown_arr || country_id == kInvalidHandle) return false;
+    if (!cooldown_arr || !epoch || country_id == kInvalidHandle) return false;
     const uint32_t slot = country_id & kCountryCacheMask;
     const uint32_t clamped_q = (cur_q_len < 0) ? 0u : ((cur_q_len > 32767) ? 32767u : static_cast<uint32_t>(cur_q_len));
     uint64_t prev = __atomic_load_n(&cooldown_arr[slot], __ATOMIC_RELAXED);
     do {
         const auto prev_ep = static_cast<uint32_t>(prev >> 32u);
+        if (prev_ep > epoch) return false;
         const auto prev_q = static_cast<uint32_t>((prev >> 16u) & 0xFFFFu);
         const bool reset = prev_ep != epoch || clamped_q > prev_q;
         const auto tries = reset ? 0u : static_cast<uint32_t>(prev & 0xFFFFu);
@@ -1786,17 +1738,17 @@ inline bool hot_check_queue_unblock_cooldown(
 }
 
 /* ============================================================================
- * At most one worker rebuilds an entry at a time. Other workers use current snapshots or fall back.
+ * A cold lookup must not silently skip scoring because another worker is refreshing.
+ * Cache hits do not take this lock. Rebuilders only read data and never call the engine.
  * ============================================================================ */
 
-inline bool refresh_try_acquire(EngineSimCache &sc) noexcept {
-    if (__atomic_load_n(&sc.refresh_lock, __ATOMIC_RELAXED) != 0) return false;
-    return InterlockedCompareExchange(&sc.refresh_lock, 1, 0) == 0;
+inline void refresh_acquire(EngineSimCache &sc) noexcept {
+    AcquireSRWLockExclusive(&sc.refresh_lock);
 }
 
 inline void refresh_release(EngineSimCache &sc) noexcept {
     InterlockedIncrement64(&sc.refresh_count);
-    InterlockedExchange(&sc.refresh_lock, 0);
+    ReleaseSRWLockExclusive(&sc.refresh_lock);
 }
 
 // Checking seq twice cannot make racing memcpy calls safe. Both sides transfer atomic words.
@@ -1832,9 +1784,34 @@ inline void seqlock_publish_slot(SnapshotSlot<T> &slot, const T &val) noexcept {
     __atomic_store_n(&slot.seq, s0 + 2ULL, __ATOMIC_RELEASE);
 }
 
+// The largest downstream weekly percentage compares expenses * 115. This bound
+// also permits (expenses - income) * 24 without signed overflow.
+inline bool safe_budget_total(__int128 value) noexcept {
+    constexpr int64_t limit = INT64_MAX / 115;
+    return value >= -limit && value <= limit;
+}
+
+inline bool read_budget_totals(
+    const int64_t (&expenses)[22], const int64_t (&income)[16], BudgetSnapshot &out
+) noexcept {
+    __int128 total_expenses = 0, regular = 0;
+    for (int64_t value : expenses) total_expenses += value;
+    for (size_t i = 0; i < 16u; ++i) {
+        if (i != 7u) regular += income[i];
+    }
+    const __int128 total_income = regular + income[7];
+    if (!safe_budget_total(total_expenses) || !safe_budget_total(regular) || !safe_budget_total(total_income))
+        return false;
+    out.tot_expenses_100k = static_cast<int64_t>(total_expenses);
+    out.reg_income_100k   = static_cast<int64_t>(regular);
+    out.inv_transfer_100k = income[7];
+    out.tot_income_100k   = static_cast<int64_t>(total_income);
+    return true;
+}
+
 /*
  * Single-thread bulk rebuild of one `CCountry` entry (#77):
- * - Uses per-epoch cached pool & player-control table + ONE `0x24E2`-byte bulk `snapshot_read_bytes`
+ * - Uses per-epoch cached pool + ONE `0x24E2`-byte bulk `snapshot_read_bytes`
  *   covering the entire `CCountry` & embedded `CCountryBudget (+0x1310)` (collapsing ~18 syscalls -> 2!).
  */
 inline bool rebuild_country_snapshot_entry(
@@ -1850,10 +1827,6 @@ inline bool rebuild_country_snapshot_entry(
     snapshot_prepare_epoch_meta(rt, tlb, sc, epoch);
     SnapshotEpochMeta &meta = sc.refresh_meta;
     if (!meta.country_slots) return false;
-
-    const uint32_t cid_idx = country_id & kHandleIndexMask;
-    if (!meta.ctrl_valid || (cid_idx < meta.ctrl_cap && cid_idx >= kMaxCachedCtrlSlots)) return false;
-    const bool is_human = cid_idx < meta.ctrl_cap && meta.ctrl_human_flags[cid_idx] != 0u;
 
     const uint8_t *country_ptr = snapshot_resolve_cached_pool(tlb, meta.country_slots, meta.country_cap, country_id);
     if (!country_ptr) return false;
@@ -1884,7 +1857,7 @@ inline bool rebuild_country_snapshot_entry(
     if (cae >= 0) {
         bsnap.in_default = (cae > 1) ? 1u : 0u;
     } else {
-        bsnap.in_default = ((((ca8 - kDefaultBaseHour) / 24) / 365) > 1) ? 1u : 0u;
+        bsnap.in_default = ((((static_cast<int64_t>(ca8) - kDefaultBaseHour) / 24) / 365) > 1) ? 1u : 0u;
     }
 
     int64_t exp_arr[22];
@@ -1899,17 +1872,7 @@ inline bool rebuild_country_snapshot_entry(
     std::memcpy(&bsnap.tax_level,          cbuf + 0x24D0u, sizeof(int32_t));
     bsnap.is_paused = cbuf[0x24E1u];
 
-    int64_t tot_exp = 0, reg_inc = 0, inv_tr = 0;
-    for (size_t k = 0; k < 22u; ++k) tot_exp += exp_arr[k];
-    for (size_t k = 0; k < 16u; ++k) {
-        if (k == 7u) inv_tr = inc_arr[k];
-        else         reg_inc += inc_arr[k];
-    }
-    const int64_t tot_inc      = reg_inc + inv_tr;
-    bsnap.reg_income_100k      = reg_inc;
-    bsnap.inv_transfer_100k    = inv_tr;
-    bsnap.tot_income_100k      = tot_inc;
-    bsnap.tot_expenses_100k    = tot_exp;
+    if (!read_budget_totals(exp_arr, inc_arr, bsnap)) return false;
     bsnap.credit_limit_100k    = credit_and_debt[0];
     bsnap.debt_principal_100k  = credit_and_debt[1];
     if (bsnap.in_default == 0u && bsnap.credit_limit_100k > 0 &&
@@ -1923,7 +1886,7 @@ inline bool rebuild_country_snapshot_entry(
         } else {
             bsnap.debt_ratio_100k = (bsnap.debt_principal_100k * kFixedScale) / bsnap.credit_limit_100k;
         }
-        const int64_t denom = (tot_inc > kFixedScale) ? tot_inc : kFixedScale;
+        const int64_t denom = (bsnap.tot_income_100k > kFixedScale) ? bsnap.tot_income_100k : kFixedScale;
         bsnap.int_burden_100k = ((bsnap.debt_principal_100k / 1000LL) * 135LL) / (denom / 100LL + 1LL);
     }
 
@@ -1932,7 +1895,6 @@ inline bool rebuild_country_snapshot_entry(
     built.market_id   = market_id;
     built.country_ptr = reinterpret_cast<uintptr_t>(country_ptr);
     built.is_valid    = 1u;
-    built.is_human    = is_human ? 1u : 0u;
     built.in_default  = bsnap.in_default;
     built.budget      = bsnap;
 
@@ -2168,7 +2130,8 @@ inline bool get_snapshot(
                (snap.is_valid || snap.neg_cached);
     };
     if (!cached()) {
-        if (!allow_refresh || !refresh_try_acquire(sc)) return false;
+        if (!allow_refresh) return false;
+        refresh_acquire(sc);
         // Another worker might have completed this refresh since our first read.
         if (!current()) {
             refresh_release(sc);
@@ -2190,14 +2153,40 @@ inline bool get_snapshot(
     return true;
 }
 
+inline bool read_country_control(const ControlTable &table, uint32_t country_id, uint8_t &human) noexcept {
+    const uint32_t idx = country_id & kHandleIndexMask;
+    if (country_id == kInvalidHandle || idx >= table.count || table.count > kHandleIndexMask + 1u ||
+        !is_valid_user_range(table.modes, (idx + 1u) * sizeof(uint32_t), alignof(uint32_t))) return false;
+    uint32_t mode;
+    if (v3mf_safe_mem_read(table.modes + idx, &mode, sizeof(mode)) != V3MF_OK) return false;
+    human = mode == 1u || mode == 2u;
+    return true;
+}
+
+/* Read the current table again before committing a decision, including a mid-week country switch. */
+inline bool live_country_allowed(
+    const ResolvedEngineBindings &rt, uint32_t country_id, bool exempt_human
+) noexcept {
+    SimulationClock clock{};
+    uint8_t human;
+    return read_simulation_clock(rt.global_app_slot, clock) &&
+           read_country_control(clock.controls, country_id, human) && !(exempt_human && human);
+}
+
 inline bool get_country_snapshot(
     const ResolvedEngineBindings &rt, PageValidTlb &tlb, EngineDbCatalog &cat, EngineSimCache &sc,
     uint32_t epoch, uint32_t country_id, bool allow_refresh, CountryCachePayload &out
 ) noexcept {
-    return get_snapshot(tlb, sc, sc.countries[country_id & kCountryCacheMask], &CountryCachePayload::country_id,
-                        epoch, country_id, allow_refresh, out, [&](CountryCachePayload &snap) {
+    if (!get_snapshot(tlb, sc, sc.countries[country_id & kCountryCacheMask], &CountryCachePayload::country_id,
+                      epoch, country_id, allow_refresh, out, [&](CountryCachePayload &snap) {
         return rebuild_country_snapshot_entry(rt, tlb, cat, sc, epoch, country_id, snap);
-    });
+    })) return false;
+    // The economy is weekly. Player control is live and must never be stored in that snapshot.
+    AcquireSRWLockShared(&tlb.clock_lock);
+    const auto controls = tlb.controls;
+    ReleaseSRWLockShared(&tlb.clock_lock);
+    return read_country_control(controls, country_id, out.is_human) &&
+           static_cast<uint32_t>(__atomic_load_n(&tlb.epoch, __ATOMIC_ACQUIRE)) == epoch;
 }
 
 inline bool get_market_snapshot(
@@ -2220,12 +2209,13 @@ inline bool get_state_snapshot(
     });
 }
 
-/* Non-blocking DB catalog gate for hot paths: only the refresh-token owner may build the catalog */
+/* refresh_db_catalog_snapshot checks readiness again under the lock. */
 inline bool hot_db_catalog_ready(
     const ResolvedEngineBindings &rt, PageValidTlb &tlb, EngineDbCatalog &cat, EngineSimCache &sc, bool allow_refresh
 ) noexcept {
     if (__atomic_load_n(&cat.ready, __ATOMIC_ACQUIRE) != 0) return true;
-    if (!allow_refresh || !refresh_try_acquire(sc)) return false;
+    if (!allow_refresh) return false;
+    refresh_acquire(sc);
     const bool ok = refresh_db_catalog_snapshot(rt, tlb, cat);
     refresh_release(sc);
     return ok;
@@ -2249,8 +2239,7 @@ inline float lookup_cached_good_price(
  *    (eliminates 144-byte stack copy & epoch clock read for ~85%+ of rejected/non-positive candidates).
  *  - Stage 2 (< 5 ns): `btype_ptr (+0x10)` lookup in `BTypePtrLut` short-circuits all military /
  *    subsistence / ownership / urban-center candidates before touching any SeqLock cache slot.
- *  - Stage 3 (~35 ns): reads remaining 6 scalar fields at fixed offsets and assembles `V3AiCandidateInput`
- *    from `.bss` SeqLock snapshots. Zero pointer chasing, zero kernel syscalls on cache hits.
+ *  - Stage 3: combine fixed-offset fields, live player control and weekly economic snapshots.
  */
 inline bool extract_live_building_candidate_fast(
     const ResolvedEngineBindings &rt,
@@ -2263,11 +2252,13 @@ inline bool extract_live_building_candidate_fast(
     bool *out_arg_invalid,
     bool *out_human_skipped,
     int64_t *out_raw_score,
-    V3AiCandidateInput &out_in
+    V3AiCandidateInput &out_in,
+    uint32_t *out_country_id = nullptr
 ) noexcept {
     if (out_arg_invalid)   *out_arg_invalid   = false;
     if (out_human_skipped) *out_human_skipped = false;
     if (out_raw_score)     *out_raw_score     = 0LL;
+    if (out_country_id)    *out_country_id    = kInvalidHandle;
     if (!rt.bound) return false;
 
     if (!hot_arg_range_ok(cand_ptr, 0u, 0x90u, 8u)) {
@@ -2325,7 +2316,6 @@ inline bool extract_live_building_candidate_fast(
     const uint32_t epoch = simulation_epoch(tlb, rt.global_app_slot);
     if (!epoch) return false;
     if (out_raw_score) *out_raw_score = raw_score;
-    if (bm.category == V3AI_BLDG_INFRA_PORT) mark_state_coastal(sc, best_state_id, epoch);
 
     CountryCachePayload cc{};
     if (!get_country_snapshot(rt, tlb, cat, sc, epoch, country_id, allow_refresh, cc)) {
@@ -2357,7 +2347,8 @@ inline bool extract_live_building_candidate_fast(
     out_in.gov_ig_mask           = cc.gov_ig_mask;
     out_in.building_category     = bm.category;
     out_in.state_is_incorporated = 1u;
-    out_in.state_is_coastal      = (bm.category == V3AI_BLDG_INFRA_PORT || is_state_known_coastal(sc, best_state_id, epoch)) ? 1u : 0u;
+    // A port proves coastal access for this candidate. Other scores must not depend on worker order.
+    out_in.state_is_coastal      = (bm.category == V3AI_BLDG_INFRA_PORT) ? 1u : 0u;
 
     out_in.literacy_rate            = cc.literacy_rate;
     out_in.scaled_debt_ratio        = (pool_mode == 1 && cc.in_default == 0u)
@@ -2431,6 +2422,7 @@ inline bool extract_live_building_candidate_fast(
     const float spread_roi = (0.32f + 0.90f * out_p - 0.55f * ((max_in_p > 0.0f) ? max_in_p : 0.0f)) *
                              (0.40f + 0.60f * out_in.state_market_access);
     out_in.expected_roi = v3ai_clampf(spread_roi, -1.0f, 2.5f);
+    if (out_country_id) *out_country_id = country_id;
     return true;
 }
 
@@ -2506,16 +2498,7 @@ inline bool hot_read_budget_from_arg(const void *budget_arg, const CountryCacheP
         (void)hot_arg_read_pod(country_base, 0x24D0u, &out.tax_level);
         (void)hot_arg_read_pod(country_base, 0x24E1u, &out.is_paused);
     }
-    int64_t tot_exp = 0, reg_inc = 0, inv_tr = 0;
-    for (size_t k = 0; k < 22u; ++k) tot_exp += exp_arr[k];
-    for (size_t k = 0; k < 16u; ++k) {
-        if (k == 7u) inv_tr = inc_arr[k];
-        else         reg_inc += inc_arr[k];
-    }
-    out.reg_income_100k     = reg_inc;
-    out.inv_transfer_100k   = inv_tr;
-    out.tot_income_100k     = reg_inc + inv_tr;
-    out.tot_expenses_100k   = tot_exp;
+    if (!read_budget_totals(exp_arr, inc_arr, out)) return false;
     out.gold_reserves_100k  = gold;
     out.credit_limit_100k   = credit_and_debt[0];
     out.debt_principal_100k = credit_and_debt[1];
@@ -2541,6 +2524,7 @@ inline bool hot_read_budget_from_arg(const void *budget_arg, const CountryCacheP
 /* Core Gate-3 decision for `ai.budget.is_budget_healthy` (`0x0952e20`, post-hook) */
 inline uint64_t eval_healthy_budget_override(uint64_t vanilla_ret_u64, const BudgetSnapshot &s) noexcept {
     const uint8_t vanilla_ok = static_cast<uint8_t>(vanilla_ret_u64 & 0xFFu);
+    if (!safe_budget_total(s.tot_expenses_100k) || !safe_budget_total(s.tot_income_100k)) return vanilla_ok;
 
     if (s.in_default != 0u ||
         (s.debt_ratio_100k > 72000LL && s.int_burden_100k > 24000LL) ||

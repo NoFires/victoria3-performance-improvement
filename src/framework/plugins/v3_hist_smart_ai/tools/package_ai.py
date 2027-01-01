@@ -14,11 +14,49 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 from zlib import crc32
 
 FRAMEWORK = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(FRAMEWORK / "tools"))
+sys.path[:0] = [str(FRAMEWORK / "tools"), str(FRAMEWORK / "trainer")]
 import v3mf_build
+from distill_mlp_gbdt import load_binary_model
 
 PLUGIN = "v3_hist_smart_ai"
 WEIGHTS = "weights/v3ai_model.bin"
+
+
+def check_manifest(data: bytes, manifest: dict) -> None:
+    """Read the exported V3MF_PluginManifest without executing the plugin."""
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    count, size = struct.unpack_from("<H12xH", data, pe + 6)
+    optional = pe + 24
+    base = struct.unpack_from("<Q", data, optional + 24)[0]
+    sections = []
+    for i in range(count):
+        length, start, raw_size, raw = struct.unpack_from("<4I", data, optional + size + 40 * i + 8)
+        sections.append((start, length, raw, raw_size))
+
+    def offset(rva):
+        pos = v3mf_build._rva_to_offset(rva, sections, len(data))
+        if pos is None:
+            raise ValueError("Unmapped AI manifest data")
+        return pos
+
+    directory = offset(struct.unpack_from("<I", data, optional + 112)[0])
+    names, functions, strings, ordinals = struct.unpack_from("<4I", data, directory + 24)
+    for i in range(names):
+        name = struct.unpack_from("<I", data, offset(strings) + i * 4)[0]
+        if data.startswith(b"v3mf_plugin_manifest\0", offset(name)):
+            ordinal = struct.unpack_from("<H", data, offset(ordinals) + i * 2)[0]
+            address = struct.unpack_from("<I", data, offset(functions) + ordinal * 4)[0]
+            size, flags, api, _, ident, version, _, _, builds, deps, _ = struct.unpack_from(
+                "<4I7Q", data, offset(address))
+            # v3mf.h bits 0/1 require the specified build and declare multiplayer safety.
+            if (size < 72 or api != manifest["min_api_version"] or flags & 3 != 1
+                    or not data.startswith(PLUGIN.encode() + b"\0", offset(ident - base))
+                    or not data.startswith(manifest["version"].encode() + b"\0", offset(version - base))
+                    or not data.startswith(";".join(manifest["game_builds"]).encode() + b"\0", offset(builds - base))
+                    or (deps and data[offset(deps - base)])):
+                raise ValueError("AI DLL manifest does not match the standalone plugin")
+            return
+    raise ValueError("Missing AI manifest")
 
 
 def checked_dll(path: Path, *, host: bool) -> bytes:
@@ -40,10 +78,12 @@ def package(framework: Path) -> list[Path]:
     native = plugin / "native"
     manifest = json.loads((native / "plugin.json").read_text(encoding="utf-8-sig"))
     version = manifest["version"]
-    if (manifest["id"] != PLUGIN or manifest["dll"] != f"{PLUGIN}.dll"
+    if (manifest["id"] != PLUGIN or manifest["dll"] != f"{PLUGIN}.dll" or manifest.get("dependencies")
+            or not manifest["require_build"] or manifest["multiplayer_safe"]
             or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.-]+)?", version)):
-        raise ValueError("Invalid AI plugin.json identity or version")
+        raise ValueError("Invalid AI plugin.json identity, version, dependencies or single-player settings")
     dll = checked_dll(native / manifest["dll"], host=False)
+    check_manifest(dll, manifest)
     host = checked_dll(framework / "dist/version.dll", host=True)
     manifest["dll_sha256"] = hashlib.sha256(dll).hexdigest()
 
@@ -53,10 +93,10 @@ def package(framework: Path) -> list[Path]:
     if config.get("general", "weights_path", fallback="") != WEIGHTS:
         raise ValueError("AI configuration does not select the packaged weights")
     model = (native / WEIGHTS).read_bytes()
-    if (len(model) <= 64 or model[:8] != b"V3AI\x01\0\0\0"
-            or struct.unpack_from("<II", model, 32) != (len(model) - 64, crc32(model[64:]))
+    _, meta = load_binary_model(model)
+    if (model != (plugin / WEIGHTS).read_bytes() or meta["payload_bytes"] != len(model) - 64
             or struct.unpack_from("<I", model, 60)[0] != crc32(model[:60])):
-        raise ValueError("Invalid V3AI v1 model header, length or CRC")
+        raise ValueError("AI weights differ from the tested model or have an invalid length or header CRC")
 
     prefix = f"binaries/V3ModFramework/plugins/{PLUGIN}/"
     files = {
@@ -86,11 +126,27 @@ def package(framework: Path) -> list[Path]:
                 if z.namelist() != list(entries) or any(z.read(k) != v for k, v in entries.items()):
                     raise ValueError(f"ZIP verification failed: {name}")
             paths.append(output / name)
-        for path in paths:
-            (Path(tmp) / path.name).replace(path)
+        sums = output / "SHA256SUMS.txt"
+        (Path(tmp) / sums.name).write_text("".join(
+            f"{hashlib.sha256((Path(tmp) / p.name).read_bytes()).hexdigest()}  {p.name}\n" for p in paths
+        ), encoding="ascii", newline="\n")
+        # A locked second ZIP must not leave a mixed release.
+        previous = {}
+        try:
+            for path in [*paths, sums]:
+                old = path.read_bytes() if path.exists() else None
+                (Path(tmp) / path.name).replace(path)
+                previous[path] = old
+        except OSError:
+            for path, old in previous.items():
+                if old is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(old)
+            raise
     return paths
 
 
 if __name__ == "__main__":
-    for archive in package(FRAMEWORK):
-        print(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive}")
+    output = package(FRAMEWORK)[0].parent
+    print((output / "SHA256SUMS.txt").read_text("ascii"), end="")

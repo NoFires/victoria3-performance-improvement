@@ -20,7 +20,7 @@
  *      sentinels (`<= -900000000000000LL`) are strictly preserved untouched.
  * 3. Single-Thread Cold Catalog Rebuild & Zero Runtime Engine Function Calls:
  *    `rebuild_pm_catalog_snapshot` reads statically RIP-decoded Jomini DB slots (`goods_db_slot`,
- *    `pop_db_slot`, `btype_db_slot`) only after `*_db_created != 0` under the global `refresh_lock` CAS
+ *    `pop_db_slot`, `btype_db_slot`) only after `*_db_created != 0` under the global `refresh_lock`
  *    token, decoding `CProductionMethod` input/output `CGoodsBundle` (`+0x48` / `+0x98`) and 1-level
  *    `building_modifiers` Robin-Hood hash buckets (`(*(pm + 0x5A0))[0] + 0x10`).
  * 4. Sign-Aware Monotonic Score Scaling:
@@ -264,6 +264,8 @@ struct PmSnapshotAdapter {
     PmQueryStateFn   query_state;
     PmQueryGoodFn    query_good;
     const uint8_t   *mp_role_flag = nullptr; /* Only offline adapters omit the live flag. */
+    const void      *commit_ctx = nullptr;
+    bool (*can_commit)(const void *, uint32_t) = nullptr;
 };
 
 /* ============================================================================
@@ -343,7 +345,7 @@ inline bool rebuild_pm_read_std_string(
     std::memcpy(&len, raw + 0x10u, sizeof(uint64_t));
     std::memcpy(&cap, raw + 0x18u, sizeof(uint64_t));
     if (len == 0u) return true;
-    if (len > 256u) return false;
+    if (len > cap || len > 256u) return false;
 
     size_t copy_n = static_cast<size_t>(len);
     if (copy_n >= out_cap) copy_n = out_cap - 1u;
@@ -567,6 +569,7 @@ inline bool rebuild_pm_catalog_snapshot_from_dbs(
                     if (lut.pm_count >= kPmMaxCatalogPms) continue;
                     pm_lut_id = static_cast<uint16_t>(lut.pm_count);
                     PmCatalogEntry &pe = lut.pms[pm_lut_id];
+                    pe = {};
                     pe.pm_ptr = pm_key;
                     if (!snapshot_read_pod(tlb, pm_ptr + kOffEntrySeqIdx,    &pe.pm_seq_idx,    false) ||
                         !snapshot_read_pod(tlb, pm_ptr + kOffPmOverrideKind, &pe.override_kind, false) ||
@@ -574,8 +577,6 @@ inline bool rebuild_pm_catalog_snapshot_from_dbs(
                         !rebuild_pm_decode_bundle(tlb, pm_ptr + kOffPmOutputBundle, lut, pe.outputs, pe.output_count)) {
                         continue;
                     }
-                    ++lut.pm_count;
-
                     for (uint8_t k = 0u; k < pe.input_count; ++k) {
                         pe.input_value_per_lvl += pe.inputs[k].amount_per_lvl * pe.inputs[k].base_price;
                     }
@@ -586,24 +587,28 @@ inline bool rebuild_pm_catalog_snapshot_from_dbs(
                     /* 1-level merged `building_modifiers` Robin-Hood hash node at `(*(pm + 0x5A0))[0] + 0x10` */
                     const void *const *compiled_arr_ptr = nullptr;
                     const uint8_t *mod0_ptr = nullptr;
-                    if (pop_count > 0u &&
-                        snapshot_read_pod(tlb, pm_ptr + kOffPmCompiledModsPtr, &compiled_arr_ptr, false) &&
-                        compiled_arr_ptr &&
-                        snapshot_read_pod(tlb, compiled_arr_ptr, &mod0_ptr, false) &&
-                        mod0_ptr) {
+                    if (!snapshot_read_pod(tlb, pm_ptr + kOffPmCompiledModsPtr, &compiled_arr_ptr, false) ||
+                        (compiled_arr_ptr && !snapshot_read_pod(tlb, compiled_arr_ptr, &mod0_ptr, false))) {
+                        continue;
+                    }
+                    if (mod0_ptr) {
                         const uint8_t *node_ptr = mod0_ptr + kOffModNodeInline;
                         const uint8_t *buckets_ptr = nullptr;
                         int32_t node_cnt  = 0;
                         int32_t mask      = 0;
                         uint8_t max_probe = 0u;
-                        if (snapshot_read_pod(tlb, node_ptr + kOffModNodeBucketsPtr, &buckets_ptr, false) &&
-                            snapshot_read_pod(tlb, node_ptr + kOffModNodeCount,      &node_cnt,    false) &&
-                            snapshot_read_pod(tlb, node_ptr + kOffModNodeMask,       &mask,        false) &&
-                            snapshot_read_pod(tlb, node_ptr + kOffModNodeMaxProbe,   &max_probe,   false) &&
-                            buckets_ptr && node_cnt > 0 && mask >= 0 && mask < 4096) {
+                        if (!snapshot_read_pod(tlb, node_ptr + kOffModNodeCount, &node_cnt, false) ||
+                            node_cnt < 0 || node_cnt > 256) continue;
+                        if (node_cnt > 0) {
+                            if (!pop_count ||
+                                !snapshot_read_pod(tlb, node_ptr + kOffModNodeBucketsPtr, &buckets_ptr, false) ||
+                                !snapshot_read_pod(tlb, node_ptr + kOffModNodeMask,       &mask,        false) ||
+                                !snapshot_read_pod(tlb, node_ptr + kOffModNodeMaxProbe,   &max_probe,   false) ||
+                                !buckets_ptr || mask < 0 || mask >= 4096) continue;
                             int32_t span = mask + 1 + static_cast<int32_t>(max_probe);
                             if (span > 256) span = 256;
-                            for (int32_t b_idx = 0; b_idx < span; ++b_idx) {
+                            int32_t remaining = node_cnt;
+                            for (int32_t b_idx = 0; b_idx < span && remaining > 0; ++b_idx) {
                                 uint8_t bkt[kModNodeBucketStride] = {0};
                                 if (!snapshot_read_bytes(
                                         tlb,
@@ -611,12 +616,15 @@ inline bool rebuild_pm_catalog_snapshot_from_dbs(
                                         bkt, sizeof(bkt), alignof(uint64_t), false)) {
                                     break;
                                 }
-                                if (bkt[0x04u] < 1u) continue;
+                                if (bkt[0x04u] == 0u || bkt[0x04u] == 0xffu) continue;
                                 uint16_t mod_id = 0u;
                                 int64_t val_fp5 = 0LL;
                                 std::memcpy(&mod_id,  bkt + 0x08u, sizeof(uint16_t));
                                 std::memcpy(&val_fp5, bkt + 0x10u, sizeof(int64_t));
-                                if (val_fp5 <= 0LL) continue;
+                                if (val_fp5 == INT64_MIN) break;
+                                --remaining;
+                                /* Automation can remove jobs. Employment modifiers are signed deltas. */
+                                if (val_fp5 == 0LL) continue;
                                 for (uint32_t pi = 0u; pi < pop_count; ++pi) {
                                     if (pop_emp_mod_ids[pi] != 0xFFFFu && pop_emp_mod_ids[pi] == mod_id) {
                                         const float headcount = static_cast<float>(val_fp5) / static_cast<float>(kFixedScale);
@@ -632,9 +640,11 @@ inline bool rebuild_pm_catalog_snapshot_from_dbs(
                                     }
                                 }
                             }
+                            if (remaining != 0) continue;
                         }
                     }
 
+                    ++lut.pm_count;
                     (void)pm_ptr_map_insert(lut.pm_ptr_map, kPmPtrHashSlotsPms, pm_key, pm_lut_id);
                 }
 
@@ -698,7 +708,7 @@ inline bool rebuild_pm_catalog_snapshot(
     return rebuild_pm_catalog_snapshot_from_dbs(tlb, goods_db_ptr, pop_db_ptr, btype_db_ptr, lut);
 }
 
-/* Non-blocking hot-path readiness check: only the single `refresh_lock` winner rebuilds */
+/* Recheck readiness after a concurrent first build. */
 inline bool hot_pm_catalog_ready(
     const ResolvedEngineBindings &rt,
     PageValidTlb &tlb,
@@ -707,7 +717,8 @@ inline bool hot_pm_catalog_ready(
     bool allow_refresh
 ) noexcept {
     if (__atomic_load_n(&lut.ready, __ATOMIC_ACQUIRE) != 0) return true;
-    if (!allow_refresh || !refresh_try_acquire(sc)) return false;
+    if (!allow_refresh) return false;
+    refresh_acquire(sc);
     const bool ok = __atomic_load_n(&lut.ready, __ATOMIC_ACQUIRE) != 0 ||
                     rebuild_pm_catalog_snapshot(rt, tlb, lut);
     refresh_release(sc);
@@ -736,7 +747,8 @@ inline bool pm_query_orders(const PmSnapshotAdapter &adapter, uint32_t market_id
            view.price_rel >= -0.75f && view.price_rel <= 0.75f;
 }
 
-inline bool pm_write_score(const PmSnapshotAdapter &adapter, void *dst, int64_t score) noexcept {
+inline bool pm_write_score(const PmSnapshotAdapter &adapter, uint32_t country_id, void *dst, int64_t score) noexcept {
+    if (adapter.can_commit && !adapter.can_commit(adapter.commit_ctx, country_id)) return false;
     if (adapter.mp_role_flag && __atomic_load_n(adapter.mp_role_flag, __ATOMIC_ACQUIRE) != 0u) return false;
     return hot_out_param_write_pod<int64_t>(dst, 0u, score);
 }
@@ -752,6 +764,8 @@ inline int64_t apply_pm_monotonic_adjustment(
     int64_t additive_penalty_fp5,
     float mult
 ) noexcept {
+    /* Clamping a pre-existing outlier can reverse the direction of a penalty or boost. */
+    if (raw_score_fp5 < kPmScoreClampMinFp5 || raw_score_fp5 > kPmScoreClampMaxFp5) return raw_score_fp5;
     const double base = static_cast<double>(raw_score_fp5) - static_cast<double>(additive_penalty_fp5);
     double scaled = base;
     if (mult < 0.02f) mult = 0.02f;
@@ -895,7 +909,7 @@ inline PmEvalDecisionKind eval_pm_score_with_adapter(
         );
         if (new_score == raw_score) return kPmDecUnchanged;
         if (write_out_score) {
-            if (!pm_write_score(adapter, out_score_ptr, new_score)) return kPmDecUnchanged;
+            if (!pm_write_score(adapter, country_id, out_score_ptr, new_score)) return kPmDecUnchanged;
             if (counters) InterlockedIncrement64(&counters->active_starved_damps);
         } else if (counters) {
             InterlockedIncrement64(&counters->shadow_evals);
@@ -1006,7 +1020,8 @@ inline PmEvalDecisionKind eval_pm_score_with_adapter(
             if (cov < params.min_skilled_cov_ratio) {
                 const float damp = v3ai_clampf(0.18f + 0.65f * cov, 0.18f, 0.78f);
                 mult        *= damp;
-                penalty_fp5 += static_cast<int64_t>((1.0f - cov) * 250.0f * static_cast<float>(kFixedScale));
+                if (cov < 1.0f)
+                    penalty_fp5 += static_cast<int64_t>((1.0f - cov) * 250.0f * static_cast<float>(kFixedScale));
                 if (reason == kPmDecUnchanged) reason = kPmDecQualShortageDamp;
             }
         } else if ((cand_pe.machinists_per_lvl - base_pe.machinists_per_lvl) * lvl_f > 1.0f &&
@@ -1073,7 +1088,7 @@ inline PmEvalDecisionKind eval_pm_score_with_adapter(
     if (new_score == raw_score) return kPmDecUnchanged;
 
     if (write_out_score) {
-        if (!pm_write_score(adapter, out_score_ptr, new_score)) return kPmDecUnchanged;
+        if (!pm_write_score(adapter, country_id, out_score_ptr, new_score)) return kPmDecUnchanged;
         if (counters) {
             switch (reason) {
                 case kPmDecSupplyShortageDamp:
@@ -1208,6 +1223,7 @@ inline bool live_pm_query_good(
  * Drop-in live `post` handler for `[Hook 8] ai.pm.eval_pm_score`:
  * - Checks UI tooltip bypass before touching the catalog or simulation epoch.
  */
+template <class CanCommit = bool (*)(uint32_t)>
 inline PmEvalDecisionKind eval_pm_score_live_post(
     V3MF_HookCall *call,
     const ResolvedEngineBindings &rt,
@@ -1219,7 +1235,8 @@ inline PmEvalDecisionKind eval_pm_score_live_post(
     bool exempt_human,
     bool allow_refresh,
     bool write_out_score,
-    PmTelemetryCounters *counters = nullptr
+    PmTelemetryCounters *counters = nullptr,
+    CanCommit can_commit = [](uint32_t) { return true; }
 ) noexcept {
     if (!call || !params.enable_pm_eval) return kPmDecUnchanged;
     if (call->args[7] != 0ULL) {
@@ -1241,7 +1258,9 @@ inline PmEvalDecisionKind eval_pm_score_live_post(
         &live_pm_query_country,
         &live_pm_query_state,
         &live_pm_query_good,
-        rt.mp_role_flag_ptr
+        rt.mp_role_flag_ptr,
+        &can_commit,
+        [](const void *ctx, uint32_t cid) { return (*static_cast<const CanCommit *>(ctx))(cid); }
     };
     return eval_pm_score_with_adapter(
         call, pm_lut, adapter, params, exempt_human, write_out_score, counters

@@ -25,19 +25,31 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Check AI tag against plugin version
-        if: github.ref_type == 'tag'
+      - name: Check AI version and release tag
+        id: ai
         run: |
           $version = (Get-Content native/plugin.json -Raw | ConvertFrom-Json).version
-          if ($env:GITHUB_REF_NAME -cne "ai-v$version") { throw "Expected ai-v$version" }
+          $metadata = (Get-Content .metadata/metadata.json -Raw | ConvertFrom-Json).version
+          if ($metadata -cne $version -or (Get-Content descriptor.mod -Raw) -cnotmatch ('(?m)^version\s*=\s*"' + [regex]::Escape($version) + '"')) {
+            throw 'Mod metadata must match native/plugin.json'
+          }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "ai-v$version") {
+            throw "Expected ai-v$version"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
       - run: python -m pip install ziglang numpy
       - run: python -B ../../tools/v3mf_build.py --host --no-update-manifest --werror
       - run: python -B tools/run_offline_tests.py --werror
       - run: python -B ../../trainer/test_trainer_pipeline.py
       - run: python -B tests/test_package_ai.py
       - run: python -B tools/package_ai.py
+      - run: Copy-Item -LiteralPath RELEASE_NOTES.md -Destination ../../release_out/v3_hist_smart_ai/
       - uses: actions/upload-artifact@v6
         with:
-          name: v3-hist-smart-ai-win64
-          path: src/framework/release_out/v3_hist_smart_ai/*.zip
+          name: v3-hist-smart-ai-v${{ steps.ai.outputs.version }}-win64
+          path: |
+            src/framework/release_out/v3_hist_smart_ai/v3_hist_smart_ai-v${{ steps.ai.outputs.version }}-win64-plugin.zip
+            src/framework/release_out/v3_hist_smart_ai/v3_hist_smart_ai-v${{ steps.ai.outputs.version }}-win64-standalone.zip
+            src/framework/release_out/v3_hist_smart_ai/SHA256SUMS.txt
+            src/framework/release_out/v3_hist_smart_ai/RELEASE_NOTES.md
           if-no-files-found: error
