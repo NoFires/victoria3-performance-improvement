@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace up = v3::updater;
@@ -299,6 +300,8 @@ void test_sha256_and_zip_and_rollback() {
         {"V3Performance/Setup_Steam_Launch.cmd", {'@', 'r', 'e', 'm'}, {}, 0u, 0u, false},
         {"V3Performance/setup_steam_launch.ps1", {'#', 'p', 's', '1'}, {}, 0u, 0u, false},
         {"V3Performance/chain_dll.txt", {'X'}, {}, 0u, 0u, false},
+        {"version_orig.dll", {'X'}, {}, 0u, 0u, false},
+        {"V3Performance/plugins/other.dll", {'X'}, {}, 0u, 0u, false},
     });
     const std::filesystem::path zip_file = root / L"good.zip";
     write_bytes(zip_file, good_zip);
@@ -379,38 +382,45 @@ void test_sha256_and_zip_and_rollback() {
     write_bytes(zip_file, build_zip({{"version.dll", new_ver, {}, 0u, 0xdeadbeefu, true}}));
     assert(!up::extract_allowlisted_zip(zip_file, staging, "", members, err) && err == "zip_crc_mismatch");
 
-    // Atomic apply + rollback when a target file is exclusively locked.
-    write_text(bin / L"version.dll", "OLD_VER");
-    write_text(play_dir / L"V3Memory.dll", "OLD_MEM");
-    write_text(play_dir / L"chain_dll.txt", "KEEP_CHAIN");
-    write_text(staging / L"version.dll", "NEW_VER");
-    write_text(staging / L"V3Performance" / L"V3Memory.dll", "NEW_MEM");
-    const std::vector<std::string> apply_list = {"version.dll", "V3Performance/V3Memory.dll"};
+    // A v0.5.4 updater left nine files. A later standard update must restore the framework.
+    write_bytes(zip_file, good_zip);
+    assert(up::extract_allowlisted_zip(zip_file, staging, sums, members, err));
+    const auto framework = play_dir / L"V3ModFramework.dll";
+    std::vector<std::pair<std::filesystem::path, std::string>> expected;
+    for (const auto& member : members) {
+        const std::filesystem::path rel = std::u8string(member.begin(), member.end());
+        if (bin / rel != framework) write_text(bin / rel, "OLD_" + member);
+        expected.emplace_back(bin / rel, read_text(staging / rel));
+    }
+    write_text(play_dir / L"chain_dll.txt", "version_orig.dll\n");
+    write_text(bin / L"version_orig.dll", "PARTNER");
+    write_text(play_dir / L"plugins" / L"other.dll", "PLUGIN");
+    const auto check_partner = [&] {
+        assert(read_text(play_dir / L"chain_dll.txt") == "version_orig.dll\n");
+        assert(read_text(bin / L"version_orig.dll") == "PARTNER");
+        assert(read_text(play_dir / L"plugins" / L"other.dll") == "PLUGIN");
+    };
 
-    // Hold exclusive handle without FILE_SHARE_DELETE on V3Memory.dll to force mid-swap failure.
-    HANDLE lock_h = CreateFileW((play_dir / L"V3Memory.dll").c_str(), GENERIC_READ,
+    // Block the last replacement, after Play.exe was renamed and the framework was added.
+    HANDLE lock_h = CreateFileW((play_dir / L"setup_steam_launch.ps1").c_str(), GENERIC_READ,
                                 FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     assert(lock_h != INVALID_HANDLE_VALUE);
     DWORD werr = 0;
-    assert(!up::apply_staged_update(bin, staging, backup, apply_list, err, werr));
+    assert(!up::apply_staged_update(bin, staging, backup, members, err, werr));
     CloseHandle(lock_h);
-    // version.dll MUST have rolled back cleanly to OLD_VER!
-    assert(read_text(bin / L"version.dll") == "OLD_VER");
-    assert(read_text(play_dir / L"V3Memory.dll") == "OLD_MEM");
-    assert(read_text(play_dir / L"chain_dll.txt") == "KEEP_CHAIN");
+    assert(err == "replace_file_failed");
+    assert(!std::filesystem::exists(framework));
+    assert(!std::filesystem::exists(play_dir / L"Play.exe.old"));
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        if (expected[i].first != framework) assert(read_text(expected[i].first) == "OLD_" + members[i]);
+    check_partner();
 
-    // Successful apply (including Play.exe -> Play.exe.old + cleanup_old_launcher).
-    write_text(play_dir / L"Play.exe", "OLD_PLAY");
-    write_text(staging / L"V3Performance" / L"Play.exe", "NEW_PLAY");
-    const std::vector<std::string> full_list = {
-        "version.dll", "V3Performance/V3Memory.dll", "V3Performance/Play.exe",
-    };
-    assert(up::apply_staged_update(bin, staging, backup, full_list, err, werr));
-    assert(read_text(bin / L"version.dll") == "NEW_VER");
-    assert(read_text(play_dir / L"V3Memory.dll") == "NEW_MEM");
-    assert(read_text(play_dir / L"Play.exe") == "NEW_PLAY");
-    assert(read_text(play_dir / L"Play.exe.old") == "OLD_PLAY");
-    assert(read_text(play_dir / L"chain_dll.txt") == "KEEP_CHAIN");
+    // Retry the same staged files without a second download.
+    assert(up::apply_staged_update(bin, staging, backup, members, err, werr));
+    for (const auto& [path, content] : expected) assert(read_text(path) == content);
+    assert(read_text(framework) == "V3MF");
+    assert(read_text(play_dir / L"Play.exe.old") == "OLD_V3Performance/Play.exe");
+    check_partner();
     up::cleanup_old_launcher(play_dir / L"Play.exe");
     assert(!std::filesystem::exists(play_dir / L"Play.exe.old"));
 

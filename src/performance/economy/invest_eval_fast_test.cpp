@@ -169,13 +169,16 @@ void test_prologue_guard_and_shadow_trip() {
     assert(!prologue_guard_intact(nullptr, g));
     assert(!prologue_guard_intact(fake_img.data(), PrologueGuard{}));
 
-    // Simulate a delayed E9 jmp hook on each of the 3 inlined functions.
+    // #26: a late change can leave the first opcode intact. Check every guarded byte.
     for (std::uintptr_t rva : {kRvaInitPriceCtx, kRvaInitMarketCtx, kRvaApplyOrders}) {
         const std::uint64_t saved = load_pod<std::uint64_t>(fake_img.data() + rva);
-        fake_img[rva] = 0xE9u;
-        assert(!prologue_guard_intact(fake_img.data(), g));
-        store_pod<std::uint64_t>(fake_img.data() + rva, saved);
-        assert(prologue_guard_intact(fake_img.data(), g));
+        for (std::size_t i = 0; i < sizeof(saved); ++i) {
+            if (i == 0) fake_img[rva] = 0xE9u;
+            else fake_img[rva + i] ^= 1u;
+            assert(!prologue_guard_intact(fake_img.data(), g));
+            store_pod<std::uint64_t>(fake_img.data() + rva, saved);
+            assert(prologue_guard_intact(fake_img.data(), g));
+        }
     }
 
     // Shadow compare: exact match with zero RNG advance -> diff == 0.
@@ -197,6 +200,27 @@ void test_prologue_guard_and_shadow_trip() {
         [&]() noexcept { store_pod<std::int64_t>(r13 + 0x08u, 777LL); });
     assert(diff == kDiffR13Acc);
     assert(load_pod<std::int64_t>(r13 + 0x08u) == 777LL);
+
+    // The reference must see the original minima, price accumulators and iterator,
+    // even when the trial modified all of them without changing the final sum.
+    const unsigned char* goods[2]{};
+    using It = const unsigned char* const*;
+    auto write_state = [&](int i) {
+        store_pod<std::int64_t>(r13 + kR13Min1Off, i);
+        store_pod<std::int64_t>(rbp + kRbpAcc290Off, -i);
+        store_pod<It>(rbp + kRbpItOff, goods + i);
+    };
+    auto check_state = [&](int i) {
+        assert(load_pod<std::int64_t>(r13 + kR13Min1Off) == i);
+        assert(load_pod<std::int64_t>(rbp + kRbpAcc290Off) == -i);
+        assert(load_pod<It>(rbp + kRbpItOff) == goods + i);
+    };
+    write_state(1);
+    diff = run_shadow_compare(rbp, r13, &seed_cursor,
+                              [&] { write_state(0); },
+                              [&] { check_state(1); write_state(2); });
+    assert(diff == (kDiffR13Min | kDiffPriceCtx | kDiffIt));
+    check_state(2);
 
     // RNG cursor movement in fast pass sets kDiffSeedMoved (never mutates global seed on restore).
     diff = run_shadow_compare(

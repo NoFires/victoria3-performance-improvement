@@ -340,6 +340,30 @@ void test_construction() {
     }
 }
 
+void test_constructor_fallbacks() {
+    // #20: a shared good with a distinct 64-bit amount needs a 33rd slot.
+    // Discard the partial list and let the native constructor consume two copies.
+    Native f(Path::supplied, true, true);
+    for (unsigned i = 0; i < 31; ++i) mark(f.first, i);
+    mark(f.first, 64);
+    mark(f.second, 64);
+    f.values[1][64] = INT64_MIN;
+    Byte before[sizeof(f.source)];
+    std::memcpy(before, f.source, sizeof(before));
+    Scratch scratch;
+    assert(construct(f, f.out, f.args, f.manager, scratch) == Path::supplied);
+    assert(f.step == 7 && !f.owner && !scratch.inlined && !scratch.transferred);
+    assert(!std::memcmp(before, f.source, sizeof(before)));
+
+    // Even with the pool available, a short capacity must take the original
+    // range path exactly once, before the first merge or owner acquisition.
+    Native existing(Path::existing, true, false);
+    put(existing.bld + 0x1f0, int32_t{2}); // three entries
+    scratch.pool = &existing.owner;
+    assert(construct(existing, existing.out, existing.args, existing.manager, scratch) == Path::existing);
+    assert(existing.step == 3 && !existing.owner && !scratch.transferred);
+}
+
 void test_copy_failure() {
     struct CopyFailure : Native {
         CopyFailure() : Native(Path::supplied, true, false) {}
@@ -615,6 +639,7 @@ int main() {
     test_gate();
     test_list();
     test_overlap();
+    test_constructor_fallbacks();
     test_copy_failure();
     test_supplied_inline();
     test_equivalence();

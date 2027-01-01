@@ -1,5 +1,8 @@
-#include "gui_update_fast.hpp"
-#include "../scheduling/pace.hpp"
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <MinHook.h>
+#include <cstdint>
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -8,8 +11,131 @@
 #include <cstdio>
 #include <initializer_list>
 
+// Run the actual GUI callbacks against a synthetic session. No live hooks or wall clock.
+namespace {
+alignas(8) unsigned char game[0x5c9d6dc], app[0x610], logic[0x158], pause_state[0x21];
+alignas(8) unsigned char gui[0x700], sub[0x158];
+uintptr_t caller;
+long long now = 1;
+}
+#undef NOMINMAX
+#define __builtin_return_address(depth) (game + caller)
+#define QueryPerformanceCounter(q) ((q)->QuadPart = now)
+#define GetForegroundWindow() nullptr
+#include "gui_update_fast.cpp"
+#undef GetForegroundWindow
+#undef QueryPerformanceCounter
+#undef __builtin_return_address
+
+MH_STATUS WINAPI MH_CreateHook(void*, void*, void**) { return MH_ERROR_NOT_INITIALIZED; }
+MH_STATUS WINAPI MH_RemoveHook(void*) { return MH_ERROR_NOT_INITIALIZED; }
+uint64_t v3::pace::command_epoch() noexcept { return 42; }
+unsigned v3::pace::mp_pace_ms() noexcept { return 50; }
+void v3::mp_gui_diag::on_gui_update_sample(uint32_t, bool, bool, bool, bool) noexcept {}
+
 namespace {
 using namespace v3::gui_update_fast;
+
+enum class Change { none, before_walk, between_walks, after_walks, close, reenter };
+Change change;
+unsigned walks;
+
+void WINAPI native_walk(void*, void*, uint16_t, void**) { ++walks; }
+
+void WINAPI native_update(unsigned char* ctx) {
+    store<uint16_t>(ctx + 0x4bc, load<uint16_t>(ctx + 0x4bc) + 1);
+    if (change == Change::reenter) {
+        change = Change::none;
+        on_update_ctx(ctx);
+    }
+    if (change == Change::before_walk) store<uint32_t>(ctx + 0x1c4, 1);
+    caller = 0x38cfe8b;
+    on_walk_root(nullptr, nullptr, 0, nullptr);
+    if (change == Change::between_walks) store<uint32_t>(ctx + 0x1c4, 1);
+    caller = 0x38cfeae;
+    on_walk_root(nullptr, nullptr, 0, nullptr);
+    if (change == Change::after_walks) store<uint32_t>(ctx + 0x1c4, 1);
+    if (change == Change::close) store<uint32_t>(ctx + 0x1c4, 0);
+}
+
+void frame(unsigned expected, bool cacheable, Change event = Change::none) {
+    change = event;
+    walks = 0;
+    caller = 0x239e88d;
+    const auto stamp = load<uint16_t>(gui + 0x4bc);
+    on_update_ctx(gui);
+    if (walks != expected || tl_cache.valid != cacheable) {
+        std::fprintf(stderr, "GUI role=%u time=%d tooltips=%u event=%d walks=%u cache=%d "
+                     "speed=%d paused=%d focus_changed=%d\n",
+                     game[0x5c9d578], load<int32_t>(logic + 8), load<uint32_t>(gui + 0x1c4),
+                     static_cast<int>(event), walks, tl_cache.valid, load<int32_t>(logic + 0x70),
+                     pause_state[0x20], load<uintptr_t>(gui + 0x110) != 0);
+    }
+    assert(walks == expected && tl_cache.valid == cacheable);
+    assert(!tl_in_update_ctx && !tl_skip_ctx);
+    const int visits = event == Change::reenter ? 2 : (walks != 0);
+    assert(load<uint16_t>(gui + 0x4bc) == static_cast<uint16_t>(stamp + visits));
+}
+
+void check_widget_lifetime() {
+    image = game;
+    orig_update_ctx = native_update;
+    orig_walk_root = native_walk;
+    hz = 1000;
+    game[0x5c9d6db] = 1;
+    store(game + 0x5c70d70, app);
+    store(game + 0x5c70d28, pause_state);
+    store<uint64_t>(app + 0x588, 4ULL | (6ULL << 32));
+    store(app + 0x608, logic);
+    store(gui + 0x448, sub);
+    store<int32_t>(logic + 0x70, 4);
+    for (unsigned role = 0; role <= 2; ++role) {
+        game[0x5c9d578] = static_cast<uint8_t>(role);
+        // #30: sampled game hours from both reports. Focus never changes.
+        for (int32_t date : {60098616, 60243720}) {
+            ++v3::session_reset::g_session_gen;
+            const auto start = date - v3::pace::kHoursPerTick;
+            store(logic + 8, start - v3::pace::kStartupWarmupHours);
+            frame(2, false);
+            store(logic + 8, start);
+            frame(2, true);
+            frame(0, true);
+            store(logic + 8, date);
+            store<uint32_t>(gui + 0x1c4, 1);
+            frame(2, false);
+            frame(2, false);
+            frame(2, false, Change::close);
+            frame(2, true);
+            frame(0, true);
+            for (auto event : {Change::before_walk, Change::between_walks, Change::after_walks}) {
+                frame(event == Change::before_walk ? 2 : event == Change::between_walks ? 1 : 0,
+                      false, event);
+                frame(2, false);
+                frame(2, false, Change::close);
+                frame(2, true);
+            }
+            // Start every combination with a reusable idle frame. Only uninterrupted
+            // idle speed five may reuse it. Resuming must rebuild once before reuse.
+            for (int speed = 0; speed < 5; ++speed) {
+                for (unsigned flags = 0; flags < 16; ++flags) {
+                    store<int32_t>(logic + 0x70, speed);
+                    pause_state[0x20] = flags & 1u;
+                    store<uintptr_t>(gui + 0x110, flags & 2u);
+                    store<uint32_t>(gui + 0x1c4, flags >> 2);
+                    const bool idle = speed == 4 && flags == 0;
+                    frame(idle ? 0 : 2, idle);
+                    store<int32_t>(logic + 0x70, 4);
+                    pause_state[0x20] = 0;
+                    store<uintptr_t>(gui + 0x110, 0);
+                    store<uint32_t>(gui + 0x1c4, 0);
+                    frame(idle ? 0 : 2, true);
+                    frame(0, true);
+                }
+            }
+            frame(4, false, Change::reenter);
+        }
+    }
+}
 
 struct FakeCtx {
     uint16_t stamp = 100;
@@ -184,28 +310,7 @@ int main() {
     assert(!h.cache.valid);
     assert(ctx.stamp == 49);
 
-    // #30: a stationary tooltip can outlive its timed modifier even with unchanged focus.
-    for (int32_t date : {60098616, 60243720}) {
-        SimHarness gui{};
-        FakeCtx window{};
-        auto idle = base; idle.tick_date = date - kH;
-        assert(!gui.step(window, idle, idle, 4u));
-        auto tip = idle; tip.tick_date = date; tip.tt_cnt = 1;
-        assert(!gui.step(window, tip, tip, 4u));
-        assert(!gui.cache.valid);
-        assert(!gui.step(window, tip, tip, 4u));
-        tip.tick_date += kH;
-        assert(!gui.step(window, tip, tip, 4u));
-        idle.tick_date = tip.tick_date;
-        assert(!gui.step(window, tip, idle, 4u));
-        assert(!gui.cache.valid);
-        assert(!gui.step(window, idle, idle, 4u));
-        assert(gui.step(window, idle, idle, 4u));
-        assert(window.stamp == 106);
-        assert(gui.step(window, idle, tip, 4u)); // opens after both walks
-        assert(!gui.cache.valid);
-        assert(!gui.step(window, idle, idle, 4u));
-    }
+    check_widget_lifetime();
 
     // End-to-end #105 WarmupTracker: ticks T0..T0+15 never skip, reload resets.
     {

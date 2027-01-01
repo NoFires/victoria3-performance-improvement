@@ -84,6 +84,17 @@ int main() {
     assert(lg::format_summary(buf, 8) == 0 && buf[0] == '\0');
     assert(lg::format_summary(nullptr, 16) == 0);
 
+    // 7. Reload in the same process: neither readiness nor the sentinel survives teardown.
+    int next_sentinel = 444;
+    put_ptr(fake_app, lg::kOffAppLogic, nullptr);
+    put_ptr(img, lg::kRvaInvalidSentinelPtr, nullptr);
+    assert(lg::hook_resolve_state_region(&g_regions) == &g_regions);
+    put_ptr(img, lg::kRvaInvalidSentinelPtr, &next_sentinel);
+    assert(lg::hook_resolve_state_region(&g_regions) == &next_sentinel);
+    put_ptr(fake_app, lg::kOffAppLogic, fake_logic);
+    assert(lg::hook_resolve_state_region(&g_regions) == &g_regions);
+    assert(g_orig_calls == 4 && lg::guarded_count() == 4);
+
     VirtualFree(img, 0, MEM_RELEASE);
     std::puts("PASS load_crash_guard_test: null app/logic/regions guard, sentinel fallback, passthrough, summary");
     return 0;

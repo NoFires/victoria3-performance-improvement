@@ -241,6 +241,21 @@ int main() {
         assert(scratch.begin(2, {0, 0, e_port.a, 0, 0}));
         assert(!scratch.complete_path(e_port.a, e_port.b, 2, 1)); // stale edge
         alloc_limit = SIZE_MAX;
+
+        // Land 0 -> sea 0 -> land 1. Only the goal may still be open during A* reconstruction.
+        FakeNode dest = land_n;
+        dest.id = 1;
+        FakeEdge arrival = e_port;
+        arrival.a = reinterpret_cast<const unsigned char*>(&dest);
+        assert(scratch.begin(3, {0, 0, e_port.a, 0, 0}));
+        scratch.came_from[1] = reinterpret_cast<const unsigned char*>(&arrival);
+        scratch.came_from[2] = port;
+        scratch.mark[1] = scratch.mark[2] = scratch.generation;
+        assert(!scratch.complete_path(e_port.a, arrival.a, 3, 2));
+        scratch.mark[2] = scratch.generation + 1;
+        assert(scratch.complete_path(e_port.a, arrival.a, 3, 2));
+        e_port.a = arrival.a; // stale port references another valid land node
+        assert(!resolve_endpoint_node(reinterpret_cast<const unsigned char*>(&land_n), true, port) && !port);
     }
 
     // 3. EpochStatePassCache isolation across epoch, land_country, sea_country, state_id, is_sea.
@@ -508,8 +523,16 @@ int main() {
         for (unsigned epoch = 3; epoch < 6; ++epoch)
             assert(cache.insert(epoch, first, true, hdr, route.data(), 1, 0, 0));
         assert(!cache.insert(5, next, true, hdr, route.data(), route.size(), 0, 0));
+
+        // Same key, new epoch. Failed growth must not resurrect the previous route.
+        assert(!cache.insert(6, first, true, hdr, route.data(), route.size(), 0, 0));
+        assert(!cache.lookup(6, first) && !cache.entry_count() && !cache.arena_size());
+        assert(cache.insert(6, first, false, hdr, nullptr, 0, 0, 0));
+        const auto* miss = cache.lookup(6, first);
+        assert(miss && !miss->found && !miss->seg_count);
+        cache.replay(*miss, [](const Seg80*) { assert(false); });
         cache.reset_session();
-        assert(!cache.insert(5, first, true, hdr, route.data(), 1, 0, 0));
+        assert(!cache.insert(6, first, true, hdr, route.data(), 1, 0, 0));
         alloc_limit = SIZE_MAX;
     }
 

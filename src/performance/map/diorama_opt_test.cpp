@@ -111,6 +111,15 @@ int main() {
     assert(!cache.is_synced(0x1000, 0x2000, 0, 10, 5));
     assert(cache.is_synced(0x1000, 0x2000, 0, 11, 6));
 
+    // A frame without fog breaks continuity even when all object addresses and ticks recur.
+    cache.mark_synced(0x1060, 0x2000, 1, 11, 6);
+    cache.begin_frame(nullptr);
+    assert(!cache.fog() && !cache.is_synced(0x1000, 0x2000, 0, 11, 6));
+    assert(!cache.is_synced(0x1060, 0x2000, 1, 11, 6));
+    cache.mark_synced(0x1060, 0x2000, 1, 11, 6);
+    cache.begin_frame(&new_fog);
+    assert(cache.fog() == &new_fog && !cache.is_synced(0x1060, 0x2000, 1, 11, 6));
+
     // Saturation/eviction stays memory-safe and bounded
     for (uintptr_t i = 0; i < 200; ++i) {
         cache.mark_synced(0x10000 + i * 0x40, 0x30000 + i * 0x10, 0, 12, 7);

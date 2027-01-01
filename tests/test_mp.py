@@ -917,6 +917,33 @@ class MPTests(unittest.TestCase):
         self.assertIn('unverified_tick_counts', bad['issues'])
         self.assertNotIn('earlier_counters', bad['client']['first_diff'])
 
+    def test_infra_counters_oos_even_with_equal_seeds(self):
+        # The travel_connection counter is outside the per-tick RNG/command trace.
+        dates = ('1879.12.21.12', '1879.12.21.18', '1879.12.22.0', '1879.12.22.6', '1879.12.22.12')
+        self.pair(dates=dates)
+        for p, role in ((self.host, 2), (self.client, 1)):
+            meta = json.loads((p / 'pid.json').read_text())
+            run.save_json(p / 'pid.json', dict(meta, formation_trace=True, region_order=1))
+            path = p / 'diagnostics.log'
+            timing = (f'[diag_check_time] role={role} gen=7 n6=3 check6_ms=1.0 write6_ms=0.2 '
+                      'n54=3 check54_ms=2.0 write54_ms=0.5 overlap=0 lost=0\n')
+            raw = path.read_text().replace('[diag_join]', timing + '[diag_join]')
+            raw = raw.replace('first_tick=11 last_tick=15', 'first_tick=1786 last_tick=1788')
+            if role == 1:
+                raw = raw.replace('equal=3', 'equal=2 first_diff_tick=1788 first_diff_hour=60268566')
+                raw = raw.replace('oos=0/', 'oos=1/').replace('dump=0 sync=0 mis=0', 'dump=1 sync=1788 mis=1')
+                raw = raw.replace('[diag_join]', 'oos_diff: [4:Counters]\n[diag_join]')
+            path.write_text(raw)
+            (p / 'formation').mkdir()
+            (p / 'formation/tick-counts-0000.bin').write_bytes(b''.join(
+                formation.TICK.pack(7, report.game_hour(report.stamp(date)), role, 1785+i, i, 152397029, i, 1, i)
+                for i, date in enumerate(dates)))
+        r = report.compare(self.host, self.client)
+        self.assertEqual(r['status'], 'oos')
+        self.assertNotIn('unverified_tick_counts', r['issues'])
+        self.assertEqual(r['client']['first_diff'], dict(tick=1788, hour=60268566, categories={'4': 'Counters'}))
+        self.assertEqual(r['common'], ['1879-12-21T18:00:00', '1879-12-22T00:00:00'])
+
     def test_first_diff_after_february(self):
         self.pair(dates=('1836.2.28.12', '1836.2.28.18', '1836.3.1', '1836.3.1.6', '1836.3.1.12'))
         path = self.client / 'diagnostics.log'

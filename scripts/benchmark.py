@@ -165,15 +165,17 @@ def mod_digest(content):
 
 # Section length and full normalized save digest, each verified on two stock runs.
 NAVAL_1902 = ('1902.7.1', 1511392)
+FULL_NAVAL_1902 = ('1902.7.1', 1550681)
+FULL_IW_1920 = ('1921.1.1', 1578322)
 WAR_STATE = {
     ('1879.1.1', 16215511): 'f059a4d1ea625eedd35e8f37adf33bf19b584e9694ab8e3e7f92668b8aac7a8d',
-    ('1902.7.1', 1550681): '18cc9aad35b7cce8c44a9e21e8d2985e730b3cb2794ec568454802b9c2702720',
+    FULL_NAVAL_1902: '18cc9aad35b7cce8c44a9e21e8d2985e730b3cb2794ec568454802b9c2702720',
     ('1908.7.1', 830101): 'bb8146108b43a42f5f71c4feac6cede16a7135b335ab6485e404d529dd081551',
-    ('1921.1.1', 1578322): 'f0704832a8a343b6fa3ead11ab5afb163a85ddf86989f001ae7013b8e4f16f68',
+    FULL_IW_1920: 'f0704832a8a343b6fa3ead11ab5afb163a85ddf86989f001ae7013b8e4f16f68',
     NAVAL_1902: '211c1efbf18e4716759e58a3ce14b5d1fa947d0aacb769cb832719d7f4056abe',
 }
 SHIP_TOKEN = re.compile(rb'(\n\t\t\tend_ships_breakdown="\x16ships!\x15v; [0-9]+\x15!\x15tooltippable_concept '
-                        rb'\x15tooltip:dw_1813705710,)(c[DN][A-Za-z0-9+/]{6}AAA=)'
+                        rb'\x15tooltip:dw_1813705710,)(c[DEN][A-Za-z0-9+/]{6}AAA=)'
                         rb'(?=,DATA_GAME_CONCEPT_TYPE_NAME_TOOLTIP,GameConceptTypeTooltip )')
 
 
@@ -188,12 +190,18 @@ def war_section(block, date='1902.7.1'):
         raise ValueError('未验证的战争存档')
     # Keep the tooltip tokens inherited from the input save, including their positions.
     inherited = b'cDP/B8gCAAA=' if date == '1908.7.1' else (b'cDP/EcEDAAA=' if date == '1879.1.1' else None)
+    key = (date, len(block))
+    counts, prefix = expected[date], b'cD'
+    if key == NAVAL_1902:
+        counts, prefix = (110, 110, 1), b'cN'
+    elif key in (FULL_NAVAL_1902, FULL_IW_1920):
+        prefix = (b'cD', b'cE')
+        if key == FULL_IW_1920:
+            inherited, counts = b'cEuDF6YDAAA=', (134, 128, 1)
     tokens = [m[2] for m in SHIP_TOKEN.finditer(block)]
     current = [t for t in tokens if t != inherited]
-    recent = (date, len(block)) == NAVAL_1902
-    counts = (110, 110, 1) if recent else expected[date]
     if ((len(tokens), len(current), len(set(current))) != counts or
-            not current[0].startswith(b'cN' if recent else b'cD')):
+            not current[0].startswith(prefix)):
         raise ValueError('海战提示令牌数量或值与校验样本不符')
     return SHIP_TOKEN.sub(lambda m: m[0] if m[2] == inherited else m[1] + b'------------', block)
 

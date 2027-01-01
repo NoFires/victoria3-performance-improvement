@@ -124,9 +124,16 @@ void test_parallel_roads(Byte* base) {
         apply_post_setup(base, words);
         assert(*words == 3);
     }
-    base[kMpRoleRva] = 0;
     desc[0xb0] = 1;
     assert(!ip::eligible(desc));
+    for (Byte role : {1, 2}) {
+        base[kMpRoleRva] = role;
+        *words = 0x11;
+        apply_post_setup(base, words);
+        assert(*words == 0x12);
+    }
+    base[kMpRoleRva] = 0;
+    *words = 3;
     desc[0xb0] = 0;
     ip::fallback = 0;
     std::vector<RoadCall> expected;
@@ -161,6 +168,26 @@ void test_parallel_roads(Byte* base) {
     }
     assert(ip::fallback == 2 && ip::batches == 4);
     ip::local = nullptr;
+
+    // 4:Counters: only A and B change, with an entirely clean chunk between them.
+    // Finishing B first must not produce the two transient travel_connection changes.
+    ip::run_range = [](void*, void*, const int* range, const bool*) {
+        for (int i = range[0]; i < range[1]; ++i) {
+            if (i == 31) assert(ip::local->capture(state_order[0], 4, 0, 255));
+            if (i == 96) assert(ip::local->capture(state_order[1], 4, 1, 254));
+        }
+    };
+    ip::dispatch = [](void*, Byte* d, void*) {
+        auto* ctx = ip::load<Byte*>(d, 0x88) + 8;
+        const int a[]{0, 32}, clean[]{32, 96}, b[]{96, kStates};
+        for (auto* range : {b, clean, a}) ip::on_range(ctx, nullptr, range, nullptr);
+        assert(g_network.calls.empty());
+    };
+    g_network = {};
+    ip::run_batch(nullptr, desc, nullptr);
+    assert(g_network.calls == std::vector<RoadCall>(expected.begin(), expected.begin() + 2));
+    assert(!g_network.travel_connection && !ip::bad);
+    assert(ip::queued == 4 * kStates + 2 && ip::committed == ip::queued);
 
     // No road calls. Overlap at index 8 hides a missing last state from a length sum.
     unsigned calls = 0;

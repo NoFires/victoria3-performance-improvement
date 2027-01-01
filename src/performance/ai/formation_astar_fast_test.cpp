@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 #include "formation_astar_fast.hpp"
@@ -199,26 +200,32 @@ void test_sea_path_and_filters_and_tiebreak() {
     partial.push(&q.storage[0]);
     partial.f58 = 50;
     partial.f60 = 100;
-    const auto expect_fallback = [&](const unsigned char* predecessor) {
+    unsigned char before[0x68];
+    std::memcpy(before, &partial, sizeof(before));
+    const auto expect_fallback = [&](const unsigned char* predecessor, bool stale = false) {
         store_u<std::int32_t>(self + 0x28, 99);
         const auto result = run_dijkstra(
             self, e01.a, reinterpret_cast<unsigned char*>(&partial), 0, 4, true, 1000, scratch,
             [&](const unsigned char* cur) {
                 if (cur != e13.b) return false;
                 scratch.came_from[1] = predecessor;
+                if (stale) scratch.mark[1] = scratch.generation - 1; // closed in the previous search
                 return true;
             },
             [](const unsigned char*, const unsigned char*, std::uint8_t) { return true; },
-            [&](unsigned char*, const Seg80* s) { partial.push(s); },
-            [](Seg80* b, Seg80* e) { std::reverse(b, e); }, goal);
+            [](unsigned char*, const Seg80*) { assert(false); },
+            [](Seg80*, Seg80*) { assert(false); }, goal);
         assert(result == SearchStatus::fallback && !goal);
         assert(load_u<std::int32_t>(self + 0x28) == 99);
-        assert(partial.hdr[0] == 17 && !partial.hdr[0x10] && !partial.hdr[0x30]);
-        assert(partial.len == 1 && partial.f58 == 50 && partial.f60 == 100);
+        assert(!std::memcmp(before, &partial, sizeof(before)));
     };
     expect_fallback(nullptr);
     expect_fallback(adj0[1]); // disconnected predecessor
     expect_fallback(adj1[0]); // cycle n3 -> n1 -> n3
+    expect_fallback(adj0[2], true); // valid edge, stale intermediate node
+    FakeEdge detached = e01;
+    detached.meta = nullptr;
+    expect_fallback(reinterpret_cast<const unsigned char*>(&detached));
 
     // Skip empty slots and incomplete objects, but do not infer a route from a missing table.
     FakeEdge missing = e01;
@@ -259,6 +266,88 @@ void test_sea_path_and_filters_and_tiebreak() {
         goal);
     assert(st == SearchStatus::ok && goal == nullptr);
     assert(load_u<std::int32_t>(self + 0x28u) == 3); // n0, n1, n2 popped; n3 (g=70) pruned.
+}
+
+// Each of the six undirected edges is absent or costs 0, 1 or 3. Reuse scratch
+// across all graphs, including after a failed reconstruction in the previous one.
+void test_four_node_routes() {
+    constexpr int inf = 1000, costs[] = {inf, 0, 1, 3};
+    SearchScratch scratch;
+    FakeMeta sea{};
+    FakeEdgeMeta water{{}, 1, {}, 7};
+    for (int graph = 0; graph < 4096; ++graph) {
+        FakeNode nodes[4]{};
+        FakeEdge edges[6]{};
+        const unsigned char* adj[4][3]{};
+        const auto node = [&](int i) { return reinterpret_cast<const unsigned char*>(&nodes[i]); };
+        int weight[4][4]{}, slot = 0;
+        for (int i = 0; i < 4; ++i) {
+            nodes[i].id = nodes[i].prov = i;
+            nodes[i].meta = &sea;
+            nodes[i].edges = adj[i];
+            for (int j = i + 1; j < 4; ++j) {
+                const int cost = costs[(graph >> (2 * slot)) & 3];
+                weight[i][j] = weight[j][i] = cost;
+                auto& edge = edges[slot++];
+                if (cost == inf) continue;
+                edge = FakeEdge{0, &water, node(i), node(j), cost};
+                for (int k : {i, j})
+                    adj[k][nodes[k].edge_count++] = reinterpret_cast<const unsigned char*>(&edge);
+            }
+        }
+        // Independent shortest cost by relaxing all edges for up to three hops.
+        int dist[] = {0, inf, inf, inf};
+        for (int pass = 0; pass < 3; ++pass)
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j)
+                    dist[j] = std::min(dist[j], dist[i] + weight[i][j]);
+
+        int broken = -1;
+        const auto check = [&](bool ok) {
+            if (ok) return;
+            std::fprintf(stderr, "formation graph=%d broken_predecessor=%d\n", graph, broken);
+            std::abort();
+        };
+        const auto run = [&](FakeQuery& q) {
+            unsigned char self[0x40]{}, before[0x68];
+            store_u<std::int32_t>(self + 0x28, 91);
+            std::memcpy(before, &q, sizeof(before));
+            const unsigned char* goal = nullptr;
+            const auto status = run_dijkstra(
+                self, node(0), reinterpret_cast<unsigned char*>(&q), 0, 4, true, dist[3], scratch,
+                [&](const unsigned char* cur) {
+                    if (cur != node(3)) return false;
+                    if (broken >= 0) scratch.came_from[broken] = nullptr;
+                    return true;
+                },
+                [](const unsigned char*, const unsigned char*, std::uint8_t) { return true; },
+                [&](unsigned char*, const Seg80* s) { check(broken < 0); q.push(s); },
+                [&](Seg80* b, Seg80* e) { check(broken < 0); std::reverse(b, e); }, goal);
+            if (broken >= 0) {
+                check(status == SearchStatus::fallback && !goal && load_u<int>(self + 0x28) == 91);
+            } else {
+                check(status == SearchStatus::ok && goal == (dist[3] < inf ? node(3) : nullptr));
+            }
+            if (!goal) check(!std::memcmp(before, &q, sizeof(before)));
+        };
+        FakeQuery q{};
+        run(q);
+        if (dist[3] == inf) continue;
+        check(q.len >= 1 && q.len <= 3 && q.storage.size() == static_cast<std::size_t>(q.len));
+        int last = 0, total = 0;
+        for (const auto& seg : q.storage) {
+            const int next = seg.to_prov;
+            check(next < 4 && next != last && seg.from_node == node(last) && seg.to_node == node(next));
+            check(seg.from_prov == last && weight[last][next] == seg.edge_cost);
+            total += weight[last][next];
+            last = next;
+        }
+        check(last == 3 && total == dist[3] && q.f58 == total && q.f60 == 7 * q.len);
+        for (const auto& seg : q.storage) {
+            broken = seg.to_prov;
+            run(q); // The prior successful result must survive a break at any depth.
+        }
+    }
 }
 
 void test_same_region_only_land() {
@@ -312,6 +401,7 @@ void test_same_region_only_land() {
 int main() {
     test_env_and_summary();
     test_sea_path_and_filters_and_tiebreak();
+    test_four_node_routes();
     test_same_region_only_land();
     std::printf("formation_astar_fast_test PASS\n");
     return 0;

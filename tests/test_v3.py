@@ -815,6 +815,20 @@ class MeasureTest(unittest.TestCase):
         for bad in (iw_a * 127, iw_a * 127 + iw_b):
             with self.assertRaises(ValueError):
                 benchmark.war_section(bad, '1921.1.1')
+        # Full-DLC checkpoints also emit cE tokens. Preserve the six inherited I&W values.
+        e = line.replace(b'cD', b'cE')
+        war = lambda rows: benchmark.war_section(rows.ljust(1550681, b' '))
+        self.assertEqual(war(e * 106), war(line * 106))
+        iw = lambda rows: benchmark.war_section(rows.ljust(1578322, b' '), '1921.1.1')
+        inherited = line.replace(b'cDP/VWwDAAA=', b'cEuDF6YDAAA=')
+        self.assertEqual(iw(inherited * 6 + e * 128), iw(inherited * 6 + iw_a * 128))
+        self.assertNotEqual(iw(inherited * 6 + e * 128), iw(e * 128 + inherited * 6))
+        for bad in (e * 128, inherited * 5 + e * 129, inherited * 6 + e * 127 + iw_a,
+                    inherited * 6 + current * 128):
+            with self.assertRaises(ValueError):
+                iw(bad)
+        with self.assertRaises(ValueError):
+            benchmark.war_section(e * 106)
         vc_keep = line.replace(b'VWwD', b'EcED')
         vc_a = line.replace(b'cDP/VWwDAAA=', b'cDP/p44DAAA=')
         vc_b = line.replace(b'cDP/VWwDAAA=', b'cDP/k68CAAA=')

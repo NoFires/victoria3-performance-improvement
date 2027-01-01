@@ -20,6 +20,7 @@ namespace sr = v3::session_reset;
 static unsigned resets[5]{};
 static std::uint64_t ticks{};
 static bool unwind{};
+static bool load_ok{};
 namespace v3::pop_set_fast { void reset_session() noexcept { ++resets[0]; ticks += 7; } }
 namespace v3::supply_astar_fast { void reset_session() noexcept { ++resets[1]; } }
 namespace v3::state_trades_fast { void reset_session() noexcept { ++resets[2]; } }
@@ -42,16 +43,19 @@ void WINAPI command(void* cmd) {
     const auto event = sr::history[gen % sr::history_size].load();
     assert((event >> 40) == gen && static_cast<std::uint32_t>(event >> 8) == GetCurrentThreadId());
     assert(sr::active_hotjoins.load() == ((event & 255u) == 'H' ? 1u : 0u));
+    if ((event & 255u) == 'R') assert(sr::resync_pending.load());
     ticks += 300;
     if (unwind) throw 1;
 }
 bool WINAPI load(void* mgr, const void* path, void* cb) {
     assert(mgr == image && path == image + 1 && cb == image + 2);
+    assert(!sr::resync_pending.load());
+    if (unwind) throw 1;
     const auto before = sr::generation();
     reinterpret_cast<AccessFn>(detours[0])();
     reinterpret_cast<AccessFn>(detours[1])();
     assert(sr::generation() == before + 2);
-    return false;
+    return load_ok;
 }
 } // namespace
 
@@ -102,9 +106,11 @@ int main() {
     sync.arrive_and_wait();
     assert(!reinterpret_cast<decltype(&load)>(detours[2])(image, image + 1, image + 2));
     assert(sr::generation() == 5);
-    reinterpret_cast<CommandFn>(detours[3])(image);
+    const auto resync = reinterpret_cast<CommandFn>(detours[3]);
+    resync(image);
+    assert(sr::resync_pending.load());
     reinterpret_cast<CommandFn>(detours[4])(image);
-    assert(sr::generation() == 8 && !sr::active_hotjoins.load());
+    assert(sr::generation() == 8 && !sr::active_hotjoins.load() && !sr::resync_pending.load());
     constexpr unsigned char sequence[] = "LDIFRHh"; // Load failed after Destroy/Init, resync, hotjoin.
     for (std::uint64_t gen = 2; gen <= 8; ++gen) {
         const auto event = sr::history[gen % sr::history_size].load();
@@ -131,6 +137,7 @@ int main() {
     assert(cmd.calls == 1 && !cmd.failed && cmd.begin == 107 && cmd.end == 407);
     assert(out.calls == 1 && out.begin == 407 && out.end == 414);
 #endif
+    resync(image);
     const auto before = sr::generation();
     unwind = true;
     try { hotjoin(image); assert(false); } catch (int) {}
@@ -140,6 +147,28 @@ int main() {
     assert(jd::h_in.calls == 2 && jd::h_cmd.calls == 2 && jd::h_out.calls == 2);
     assert(jd::h_cmd.failed == 1);
 #endif
-    assert(!sr::active_hotjoins.load());
+    assert(!sr::active_hotjoins.load() && !sr::resync_pending.load());
     assert((sr::history[sr::generation() % sr::history_size].load() & 255u) == 'U');
+
+    // A resync can be abandoned before hotjoin. No subsequent session may inherit it.
+    unwind = false;
+    for (int i : {0, 1}) {
+        resync(image);
+        reinterpret_cast<AccessFn>(detours[i])();
+        assert(!sr::resync_pending.load());
+    }
+    const auto load_game = reinterpret_cast<decltype(&load)>(detours[2]);
+    for (char end : {'l', 'F', 'U'}) {
+        resync(image);
+        auto seen = sr::generation();
+        load_ok = end == 'l';
+        unwind = end == 'U';
+        try {
+            assert(load_game(image, image + 1, image + 2) == load_ok && !unwind);
+        } catch (int) { assert(unwind); }
+        assert(sr::generation() == seen + (unwind ? 2 : 4));
+        assert(sr::changed(seen) && !sr::changed(seen) && !sr::resync_pending.load());
+        assert((sr::history[seen % sr::history_size].load() & 255u) == static_cast<unsigned>(end));
+        for (const auto n : resets) assert(n == seen - 1);
+    }
 }

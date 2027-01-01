@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -212,6 +213,61 @@ void test_replay_spanning_forward_and_invalid_seeks(std::mt19937& rng) {
     assert(g_total_freed == static_cast<int>(segs.size()));
 }
 
+void test_fragmented_replay() {
+    // Use a flat, immutable stream as the oracle. Partial replays and seeks
+    // within a replay must not shift the history window or release more data.
+    static_assert(kRingCap == 32768);
+    for (unsigned trial = 0; trial < 32; ++trial) {
+        const unsigned seed = 0x30a50000u + trial;
+        std::mt19937 rng(seed);
+        std::vector<std::size_t> sizes(64);
+        for (auto& size : sizes) size = rng() % 5 ? rng() % 8192 : 0;
+        std::vector<std::uint8_t> meta, expected;
+        std::vector<MockSeg> mocks;
+        std::vector<VirtualSaveStream::Seg> segs;
+        build_fixture(rng, 1 + rng() % 4096, sizes, meta, mocks, segs, expected);
+        std::array<std::uint8_t, kRingCap> ring{};
+        std::vector<std::uint8_t> out(kRingCap + 1);
+        g_total_freed = g_double_free = 0;
+        VirtualSaveStream s(meta.data(), meta.size(), segs.data(), segs.size(), ring.data(), &mock_release);
+        long long pos = 0, high = 0;
+        std::uint64_t failures = 0;
+        for (unsigned step = 0; step < 256; ++step) {
+            const auto check = [&](bool ok, const char* what) {
+                if (ok) return;
+                std::fprintf(stderr, "fragmented replay seed=%u step=%u pos=%lld high=%lld %s\n",
+                             seed, step, pos, high, what);
+                std::abort();
+            };
+            if (rng() % 2) {
+                const auto low = std::max(0LL, high - kRingCap);
+                const auto inside = low + static_cast<long long>(rng()) % (high - low + 1);
+                const long long targets[]{low - 1, low, high, high + 1, inside};
+                const auto target = targets[rng() % std::size(targets)];
+                const bool valid = low <= target && target <= high;
+                check(s.seek(target) == valid, "seek");
+                if (valid) pos = target;
+                else ++failures;
+            } else {
+                const std::uint32_t n = rng() % 8 ? rng() % 16384 : kRingCap + 1;
+                const bool valid = n <= expected.size() - pos;
+                check(s.read(out.data(), n) == valid, "read");
+                if (valid) {
+                    check(std::equal(out.begin(), out.begin() + n, expected.begin() + pos), "bytes");
+                    pos += n;
+                    high = std::max(high, pos);
+                }
+            }
+            check(s.tell() == pos && s.seek_fails() == failures, "cursor");
+            std::size_t end = meta.size();
+            for (std::size_t i = 0; i < sizes.size(); ++i) {
+                end += sizes[i];
+                check(mocks[i].freed == (end <= std::size_t(high)), "segment lifetime");
+            }
+        }
+    }
+}
+
 void test_history_after_scratch_reuse(std::mt19937& rng) {
     std::vector<std::uint8_t> meta, expected;
     std::vector<MockSeg> mocks;
@@ -337,6 +393,7 @@ int main() {
     test_store_sequential(rng);
     test_deflate_chunk_and_dict_seek(rng);
     test_replay_spanning_forward_and_invalid_seeks(rng);
+    test_fragmented_replay();
     test_history_after_scratch_reuse(rng);
     test_overflow_descriptor_lifetime(rng);
     test_exact_1mib_boundary_and_validation(rng);

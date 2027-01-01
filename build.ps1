@@ -147,7 +147,7 @@ Build-Target src/performance/scheduling/pace_test.cpp @traceFlags -o .local/pace
 Build-Target src/performance/map/diorama_opt_test.cpp -o .local/diorama_opt_test.exe
 Build-Target src/performance/map/marker_diff_test.cpp -o .local/marker_diff_test.exe
 Build-Target src/performance/gui/military_cache_test.cpp @traceFlags -I "$mh\include" -o .local/military_cache_test.exe
-Build-Target src/performance/gui/gui_update_fast_test.cpp -o .local/gui_update_fast_test.exe
+Build-Target src/performance/gui/gui_update_fast_test.cpp @traceFlags -I "$mh\include" -o .local/gui_update_fast_test.exe
 Build-Target src/performance/ai/fast_paths_test.cpp -o .local/ai_fast_test.exe
 Build-Target src/performance/ai/action_batch_test.cpp @traceFlags -o .local/action_batch_test.exe
 Build-Target src/performance/ai/astar_fast_test.cpp @traceFlags -I "$mh\include" -o .local/astar_fast_test.exe
