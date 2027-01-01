@@ -13,7 +13,10 @@ Steam 版 `1.15.3` · Windows x64
 [![Game](https://img.shields.io/badge/Victoria%203-1.15.3%20Steam%20Win64-informational)](#安装与使用)
 [![License](https://img.shields.io/badge/License-MITNC--1.1-orange)](LICENSE)
 
-[下载最新补丁](https://github.com/NoFires/victoria3-performance-improvement/releases/latest) · [安装与使用](#安装与使用) · [原生 Mod 开发](#原生-mod-开发) · [实测成绩](#实测性能提升) · [报错排查与日志反馈](#报错排查与日志反馈) · [优化一览](#核心优化一览) · [更新日志](docs/CHANGELOG.md) · [开发者指南](#开发者指南) · [贡献指南](docs/CONTRIBUTING.md)
+**[在 Steam 创意工坊订阅《引擎性能优化》](https://steamcommunity.com/sharedfiles/filedetails/?id=3865560872&l=schinese)**，帮助更多遇到后期卡顿的玩家找到这款 Mod。<br>
+订阅不会自动安装补丁。请[下载最新补丁](https://github.com/NoFires/victoria3-performance-improvement/releases/latest)并按[安装指南](#安装与使用)手动安装。
+
+[原生 Mod 开发](#原生-mod-开发) · [实测成绩](#实测性能提升) · [报错排查与日志反馈](#报错排查与日志反馈) · [优化一览](#核心优化一览) · [更新日志](docs/CHANGELOG.md) · [开发者指南](#开发者指南) · [贡献指南](docs/CONTRIBUTING.md)
 
 </div>
 

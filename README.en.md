@@ -12,7 +12,10 @@ Steam `1.15.3` · Windows x64
 [![Build](https://img.shields.io/github/actions/workflow/status/NoFires/victoria3-performance-improvement/release.yml?branch=main&label=Win64%20CI)](https://github.com/NoFires/victoria3-performance-improvement/actions/workflows/release.yml)
 [![License](https://img.shields.io/badge/License-MITNC--1.1-orange)](LICENSE)
 
-[Download the latest patch](https://github.com/NoFires/victoria3-performance-improvement/releases/latest) · [Installation](#installation) · [Native mod development](#native-mod-development) · [Benchmarks](#benchmarks) · [Troubleshooting](#troubleshooting) · [Optimizations](#optimizations) · [Changelog](docs/en/CHANGELOG.md) · [Development](#development)
+**[Subscribe to Engine Performance Optimization on the Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3865560872&l=english)** to help more players discover the mod.<br>
+Subscribing won't install the patch. [Download the latest patch](https://github.com/NoFires/victoria3-performance-improvement/releases/latest) and follow the [installation guide](#installation).
+
+[Native mod development](#native-mod-development) · [Benchmarks](#benchmarks) · [Troubleshooting](#troubleshooting) · [Optimizations](#optimizations) · [Changelog](docs/en/CHANGELOG.md) · [Development](#development)
 
 </div>
 
