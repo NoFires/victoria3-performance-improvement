@@ -151,7 +151,26 @@ python -B scripts/weekly_tasks.py ".local/<run>" --offset 4 --details
 
 ## 单项优化实验
 
-普通命令运行默认组合。`scripts/benchmark.py` 启动时清除外部 `V3PERF_*`。`Play.exe` 从继承的 `V3PERF_*` 中只保留玩家设置 `PACE_MS`、`PACE_MAX_MS`、`MP_PACE_MS`、`GUI_TICKS` 和 `AUTO_TASKTHREADS`（均带 `V3PERF_` 前缀），直启游戏或创建 `dowser.exe` 前再设置 `V3PERF_ACTIVE=1`。已运行的 Steam 或启动器仍使用自己的环境。只在终端设置 `V3PERF_TASK_TEST` 无法完成单项实验。
+### 跨模块 Hook 对照
+
+- **先确认两边实际加载**。标准基准的 `scripts/v3.py` 会在设置测试参数时清除继承的 `V3PERF_*`。引擎发现 `V3PERF_TEST_TRACE` 后默认跳过内置框架，单在父终端设置变量无法覆盖。做专项验证时，在隔离启动器构造好的游戏子进程环境中同时指定 `V3PERF_ACTIVE=1`、`V3PERF_TEST_TRACE=<本轮输出文件>`、`V3PERF_MOD_FRAMEWORK=1`。将 `V3MF_FRAMEWORK_DIR` 和 `V3MF_USER_DIR` 指向本轮独立目录。核对 `v3perf_error.log` 的 PID、`framework_loaded`、`session_active` 与 `session_exit`，并检查本轮 `v3mf.log` 初始化记录。
+- **区分管理成本与插件开销**。旧版和新版均启用 V3P 与框架，空插件目录交叉测量。两边分别记录构建文件哈希，确认整套切换成功。保持同档、渲染器、DLC、工作线程、预热和速度一致。另跑一次[只读示例](../src/framework/examples/03_hook_stats_c/hook_stats.c)，检查样本和退出查询。消息循环停止前可能有未送达的变化，最终值与 `[ship_queue_batch] hits` 对照，不能把样本数当作命中数。
+- **校验口径**。不同构建的 DLL 哈希本应不同，常规 `compare.py` 会拒绝混用安装清单。对专项采集的运行目录使用 `python -B scripts/compare.py --multi-speed <旧版目录> <新版目录>`，另用 `benchmark.tick_times` 确认五速。120 天应对齐 481 个时间点，核对 `same_simulation`、`same_fast_paths` 和错误增减，另行比对图形配置、工作线程与实际载入的文件。该对照只评价两版差异，默认优化合入仍按原版与补丁标准流程验收。
+
+若整包数据提示性能回退，保持任务掩码、记录开关和 DLL 不变，分开检查三个问题。
+
+1. **任务模块本身是否稳定变慢**。在两版各自的子进程环境里设 `V3PERF_MOD_FRAMEWORK=0`。确认会话记录里有 `MOD_FRAMEWORK=0`，且没有框架加载记录和宿主初始化日志。按旧、新、新、旧运行。再以相反顺序开启宿主、保持插件目录为空复测。每版始终用配套 DLL，避免旧协议触发拒绝登记。报告逐对差值和方向，不能把两批均值直接相减当作框架成本。
+2. **采样检查实际耗时多少**。只在单独的诊断宿主内，用 `QueryPerformanceCounter` 包围 `deliver_hook_samples()`，另量整个 `drain_main_queue_and_frames()`。主线程累计调用次数和耗时，退出时集中输出一次。检查是否有活动订阅或帧回调。内层计时已经包含在外层，均含读钟成本。全程累计与 120 天计时区间不同，只用于判断量级。计时版和带示例插件的结果单列。
+3. **两轮实际做了多少工作**。以相同游戏时间点截取进程累计 CPU 时间，结合五速墙钟耗时、等待次数、等待策略和调度器记录分析。CPU 秒除以墙钟秒得到平均占用的逻辑处理器数。引擎 CSV 第 4 列是理想处理器提示数，不能据此确定实际在哪些核心执行。未收集线程就绪时间、上下文切换或锁等待证据时，不能仅凭耗时差断定调度或锁竞争是根因。
+4. **是否只在记录模式复现**。仍用原来两套 DLL 和同一个隔离启动器，保留 `V3PERF_ACTIVE=1`、`V3PERF_MOD_FRAMEWORK=1`，删除子进程的 `V3PERF_TEST_TRACE` 和 `V3PERF_TASK_TEST`。从会话日志核对默认掩码和框架加载，确认没有生成 `engine.csv`。用外部记录的五速时间点、存档与错误日志复核，缺失的调度器统计留空。`record` 还影响等待入口的原子计数、AI 和其他模块的诊断分支，不能把组间差值解释为单次写文件或加计数的代价。保留 `-debug_mode -handsoff` 的结果只代表自动推进场景。
+
+**先核对实际线程数。** [启动入口](../src/bootstrap/version.cpp)的 `InitAutoTaskThreadsCmdLine` 在存在 `V3PERF_TEST_TRACE` 时跳过混合架构 CPU 的自动线程推荐。关闭追踪时要彻底删除变量，不能只写空字符串。记录 `debug.log` 中两条 `Spawning … worker threads`，分别确认普通优先级和低优先级工作线程数。仅看原始命令行或 `cmd_taskthreads=<unset>` 可能漏掉运行时推荐。在未显式指定 `-taskthreads` 的同一台机器上，关闭追踪后再单独设置 `V3PERF_AUTO_TASKTHREADS=0`，可跳过自动推荐。实测线程数与记录组一致后，才能在相同线程配置下对照。只在每对新旧版的线程数和追踪条件都一致时计算差值。
+
+若怀疑链接布局，固定同一批目标文件、库、编译选项和 DLL 首选基址。先按原顺序重链并校验 SHA-256 完全一致，再只移动管理代码对应的目标文件。MinGW 的默认基址可能随输出路径变化。对照前核对其余文件的哈希，不能仅凭跨批次最快值决定改动。
+
+### 模拟任务与调度
+
+普通命令运行默认组合。`scripts/benchmark.py` 启动时清除外部 `V3PERF_*`。`Play.exe` 从继承的 `V3PERF_*` 中只保留玩家设置 `PACE_MS`、`PACE_MAX_MS`、`MP_PACE_MS`、`GUI_TICKS`、`AUTO_TASKTHREADS`、`LOW_MEM` 和 `MOD_FRAMEWORK`（均带 `V3PERF_` 前缀），直启游戏或创建 `dowser.exe` 前再设置 `V3PERF_ACTIVE=1`。已运行的 Steam 或启动器仍使用自己的环境。只在终端设置 `V3PERF_TASK_TEST` 无法完成单项实验。
 
 当前公开命令行没有单独选择实验特性的参数。开发测试入口须在启动游戏进程时同时传入 `V3PERF_TEST_TRACE` 和 `V3PERF_TASK_TEST`，并从 `engine.csv` 核对实际模式与预期掩码。未确认模式时，不把默认组合的收益归给单项优化。
 

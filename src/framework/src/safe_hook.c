@@ -11,6 +11,7 @@
  *   - Per-HMODULE attribution and deterministic byte-accurate patch rollback
  */
 #include "safe_hook.h"
+#include "hook_registry.h"
 #include "../third_party/minhook/include/MinHook.h"
 #include <string.h>
 #include <stdlib.h>
@@ -283,7 +284,7 @@ static V3mfSafeSlot *alloc_or_reuse_slot_locked(void *target) {
     return NULL;
 }
 
-static int ensure_slot_hook_enabled_locked(V3mfSafeSlot *slot, void *target, void *jump_dest, void **out_orig) {
+static int enable_slot_locked(V3mfSafeSlot *slot, void *target, void *jump_dest, void **out_orig) {
     InterlockedExchangePointer((PVOID volatile *)&slot->thunk_addr, jump_dest);
     if (!slot->mh_created) {
         void *orig = NULL;
@@ -319,6 +320,21 @@ static int ensure_slot_hook_enabled_locked(V3mfSafeSlot *slot, void *target, voi
     return V3MF_OK;
 }
 
+/* Only the first writer takes a claim. A disabled slot still owns a trampoline,
+ * but must reacquire its entry before reusing it. */
+static int ensure_slot_hook_enabled_locked(V3mfSafeSlot *slot, void *target, void *jump_dest,
+                                            void **out_orig, uint32_t kind) {
+    int rc = v3_hook_claim(target, kind, 0);
+    if (rc != V3MF_OK) return rc;
+    SRWLOCK *writer = v3_hook_writer_lock();
+    AcquireSRWLockExclusive(writer);
+    rc = enable_slot_locked(slot, target, jump_dest, out_orig);
+    ReleaseSRWLockExclusive(writer);
+    if (rc == V3MF_OK) v3_hook_update(target, kind, V3MF_HOOK_ACTIVE, 1);
+    else v3_hook_release(target, kind);
+    return rc;
+}
+
 int v3mf_hook_safe_add(HMODULE owner, void *target, v3mf_hook_fn pre, v3mf_hook_fn post, void *user) {
     if (!target || (!pre && !post)) return V3MF_EARG;
 
@@ -350,7 +366,7 @@ int v3mf_hook_safe_add(HMODULE owner, void *target, v3mf_hook_fn pre, v3mf_hook_
         slot->raw_owner = NULL;
         slot->in_use = 1;
 
-        int rc = ensure_slot_hook_enabled_locked(slot, target, (void *)&v3mf_safe_thunk, NULL);
+        int rc = ensure_slot_hook_enabled_locked(slot, target, (void *)&v3mf_safe_thunk, NULL, V3MF_HOOK_SAFE);
         if (rc != V3MF_OK) {
             slot->in_use = 0;
             slot->sub_count = 0;
@@ -381,6 +397,7 @@ int v3mf_hook_safe_add(HMODULE owner, void *target, v3mf_hook_fn pre, v3mf_hook_
     slot->subs[free_idx].post = post;
     slot->subs[free_idx].user = user;
     slot->sub_count++;
+    v3_hook_update(target, V3MF_HOOK_SAFE, V3MF_HOOK_ACTIVE, slot->sub_count);
 
     ReleaseSRWLockExclusive(&g_hook_lock);
     return V3MF_OK;
@@ -405,7 +422,7 @@ int v3mf_hook_raw_add(HMODULE owner, void *target, void *detour, void **out_orig
         return V3MF_EHOOK_CONFLICT;
     }
 
-    int rc = ensure_slot_hook_enabled_locked(slot, target, detour, out_original);
+    int rc = ensure_slot_hook_enabled_locked(slot, target, detour, out_original, V3MF_HOOK_RAW);
     if (rc != V3MF_OK) {
         ReleaseSRWLockExclusive(&g_hook_lock);
         return rc;
@@ -422,27 +439,42 @@ int v3mf_hook_raw_add(HMODULE owner, void *target, void *detour, void **out_orig
 }
 
 /* Disable hook without calling MH_RemoveHook so in-flight threads in trampoline/thunk never fault */
-static void slot_disable_keep_trampoline_locked(V3mfSafeSlot *slot) {
+static int slot_disable_keep_trampoline_locked(V3mfSafeSlot *slot) {
+    uint32_t kind = slot->is_raw_mode ? V3MF_HOOK_RAW : V3MF_HOOK_SAFE;
+    int rc = V3MF_OK;
     if (slot->hook_installed && slot->target) {
-        MH_DisableHook(slot->target);
-        slot->hook_installed = 0;
+        SRWLOCK *writer = v3_hook_writer_lock();
+        AcquireSRWLockExclusive(writer);
+        MH_STATUS st = MH_DisableHook(slot->target);
+        ReleaseSRWLockExclusive(writer);
+        if (st == MH_OK || st == MH_ERROR_DISABLED) {
+            slot->hook_installed = 0;
+            v3_hook_release(slot->target, kind);
+        } else {
+            /* Do not let another writer overwrite a failed rollback, or keep
+             * dispatching to a faulted raw plugin. */
+            InterlockedExchangePointer((PVOID volatile *)&slot->thunk_addr, slot->original);
+            v3_hook_update(slot->target, kind, V3MF_HOOK_RETAINED, 0);
+            rc = (int)st;
+        }
     }
     slot->in_use = 0;
     slot->is_raw_mode = 0;
     slot->raw_owner = NULL;
     slot->sub_count = 0;
     memset(slot->subs, 0, sizeof(slot->subs));
+    return rc;
 }
 
-static void safe_slot_teardown_if_empty_locked(V3mfSafeSlot *slot) {
+static int safe_slot_teardown_if_empty_locked(V3mfSafeSlot *slot) {
     uint32_t remaining = 0;
     for (uint32_t i = 0; i < V3MF_HOOK_MAX_SUBSCRIBERS; ++i) {
         if (slot->subs[i].active) ++remaining;
     }
     slot->sub_count = remaining;
-    if (remaining == 0) {
-        slot_disable_keep_trampoline_locked(slot);
-    }
+    if (remaining == 0) return slot_disable_keep_trampoline_locked(slot);
+    v3_hook_update(slot->target, V3MF_HOOK_SAFE, V3MF_HOOK_ACTIVE, remaining);
+    return V3MF_OK;
 }
 
 int v3mf_hook_remove(HMODULE owner, void *target) {
@@ -461,9 +493,9 @@ int v3mf_hook_remove(HMODULE owner, void *target) {
             ReleaseSRWLockExclusive(&g_hook_lock);
             return V3MF_EPERM;
         }
-        slot_disable_keep_trampoline_locked(ss);
+        int rc = slot_disable_keep_trampoline_locked(ss);
         ReleaseSRWLockExclusive(&g_hook_lock);
-        return V3MF_OK;
+        return rc;
     }
 
     int removed = 0;
@@ -477,9 +509,9 @@ int v3mf_hook_remove(HMODULE owner, void *target) {
         ReleaseSRWLockExclusive(&g_hook_lock);
         return V3MF_EPERM;
     }
-    safe_slot_teardown_if_empty_locked(ss);
+    int rc = safe_slot_teardown_if_empty_locked(ss);
     ReleaseSRWLockExclusive(&g_hook_lock);
-    return V3MF_OK;
+    return rc;
 }
 
 int v3mf_patch_bytes_apply(HMODULE owner, void *addr, const void *data, size_t len) {
@@ -506,8 +538,19 @@ int v3mf_patch_bytes_apply(HMODULE owner, void *addr, const void *data, size_t l
         return V3MF_EFAIL;
     }
 
+    int rc = v3_hook_claim(addr, V3MF_HOOK_PATCH, len);
+    if (rc != V3MF_OK) {
+        free(backup);
+        ReleaseSRWLockExclusive(&g_hook_lock);
+        return rc;
+    }
+
     DWORD old_prot = 0;
+    SRWLOCK *writer = v3_hook_writer_lock();
+    AcquireSRWLockExclusive(writer);
     if (!VirtualProtect(addr, len, PAGE_EXECUTE_READWRITE, &old_prot)) {
+        ReleaseSRWLockExclusive(writer);
+        v3_hook_release(addr, V3MF_HOOK_PATCH);
         free(backup);
         ReleaseSRWLockExclusive(&g_hook_lock);
         return V3MF_EFAIL;
@@ -519,12 +562,14 @@ int v3mf_patch_bytes_apply(HMODULE owner, void *addr, const void *data, size_t l
     DWORD dummy = 0;
     VirtualProtect(addr, len, old_prot, &dummy);
     FlushInstructionCache(GetCurrentProcess(), addr, len);
+    ReleaseSRWLockExclusive(writer);
 
     g_patch_logs[rec_idx].in_use = 1;
     g_patch_logs[rec_idx].owner = owner;
     g_patch_logs[rec_idx].addr = addr;
     g_patch_logs[rec_idx].len = len;
     g_patch_logs[rec_idx].orig_bytes = backup;
+    v3_hook_update(addr, V3MF_HOOK_PATCH, V3MF_HOOK_ACTIVE, 1);
 
     ReleaseSRWLockExclusive(&g_hook_lock);
     return V3MF_OK;
@@ -536,6 +581,8 @@ void v3mf_hook_rollback_owner(HMODULE owner) {
     AcquireSRWLockExclusive(&g_hook_lock);
 
     /* 1. Revert memory patches in reverse chronological order */
+    SRWLOCK *writer = v3_hook_writer_lock();
+    AcquireSRWLockExclusive(writer);
     for (int i = (int)V3MF_PATCH_MAX_LOGS - 1; i >= 0; --i) {
         if (!g_patch_logs[i].in_use || g_patch_logs[i].owner != owner) continue;
         DWORD old_prot = 0;
@@ -544,10 +591,16 @@ void v3mf_hook_rollback_owner(HMODULE owner) {
             DWORD dummy = 0;
             VirtualProtect(g_patch_logs[i].addr, g_patch_logs[i].len, old_prot, &dummy);
             FlushInstructionCache(GetCurrentProcess(), g_patch_logs[i].addr, g_patch_logs[i].len);
+            v3_hook_release(g_patch_logs[i].addr, V3MF_HOOK_PATCH);
+        } else {
+            v3_hook_update(g_patch_logs[i].addr, V3MF_HOOK_PATCH, V3MF_HOOK_RETAINED, 0);
+            continue;
         }
         free(g_patch_logs[i].orig_bytes);
         memset(&g_patch_logs[i], 0, sizeof(g_patch_logs[i]));
     }
+
+    ReleaseSRWLockExclusive(writer);
 
     /* 2. Disable raw & safe hooks owned by this module (keep trampolines alive!) */
     if (g_safe_slots) {

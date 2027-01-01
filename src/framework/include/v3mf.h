@@ -69,6 +69,74 @@ extern "C" {
 #define V3MF_EVENT_PROCESS_EXIT   "process_exit"   /* Emitted once when RtlExitUserProcess begins; data = const int32_t* exit_code */
 #define V3MF_EVENT_PLUGIN_FAULTED "plugin_faulted" /* Emitted when a plugin faults and is disabled; data = const V3MF_PluginFaultInfo* */
 
+/* Optional startup observations, emitted once on the host thread before its
+ * first on_frame callbacks. VFS_READY means the base roots were verified.
+ * CONTENT_READY reports the result, including failures or a missed window.
+ * FIRST_FRAME marks the first host poll, not a rendered frame. */
+#define V3MF_EVENT_VFS_READY      "vfs_ready"
+#define V3MF_EVENT_CONTENT_READY  "content_ready"
+#define V3MF_EVENT_FIRST_FRAME    "first_frame"
+#define V3MF_CONTENT_SERVICE      "v3mf.content.v1"
+#define V3MF_CONTENT_MAX_PACKS    64u
+
+typedef struct V3MF_StartupEvent {
+    uint32_t struct_size;
+    uint32_t sequence;       /* Starts at 1, process local. */
+    uint32_t thread_id;
+    uint32_t vfs_ready;      /* Base VFS observed before DLC / playset mounts. */
+    uint32_t requested;
+    uint32_t mounted;
+    uint32_t failed;         /* Count of failed or skipped requests after closing registration. */
+    uint32_t content_enabled;
+} V3MF_StartupEvent;
+
+typedef struct V3MF_Content {
+    uint32_t struct_size;
+    uint32_t version;
+    /* Queue <DLL directory>/content_packs/<id> until vfs_ready returns.
+     * V3MF_OK means queued. Require the content capability on the main thread.
+     * Check mounted() from content_ready or later for the actual result. */
+    int (*request_pack)(const char *id);
+    int (*mounted)(const char *id); /* 1 mounted, 0 absent, negative error if busy or invalid. */
+} V3MF_Content;
+
+/* Optional [lifecycle] enabled=1. The host queues snapshots from engine threads
+ * and delivers them on the main thread. Both edges may arrive on one frame.
+ * The load_transition event is the END of a state change, including menu/exit.
+ * The borrowed V3MF_LifecycleEvent is valid only for this callback. */
+#define V3MF_EVENT_LOAD_TRANSITION_BEGIN "load_transition_begin"
+#define V3MF_EVENT_LOAD_TRANSITION       "load_transition"
+#define V3MF_EVENT_SAVE_BEGIN            "save_begin"
+#define V3MF_EVENT_SAVE_END              "save_end"
+
+#define V3MF_LIFECYCLE_BEGIN      0u
+#define V3MF_LIFECYCLE_RETURNED   1u /* Engine call returned, not proof of success or disk durability. */
+#define V3MF_LIFECYCLE_UNWOUND    2u /* Original exception continues unwinding. */
+#define V3MF_LIFECYCLE_INCOMPLETE 3u /* Main-thread shutdown before the matching end was observed. */
+
+typedef struct V3MF_LifecycleEvent {
+    uint32_t struct_size;
+    uint32_t status;             /* V3MF_LIFECYCLE_* */
+    uint64_t sequence;           /* Ordered publication number within this process, starting at 1. */
+    uint64_t operation_id;       /* Sequence of the matching begin, including nested saves. */
+    uint64_t generation;         /* Advances at each observed transition begin. Saves retain their generation. */
+    uint64_t elapsed_us;         /* Engine call only, 0 on begin or incomplete. */
+    uint32_t source_thread_id;   /* Thread entering the engine call, not the delivery thread. */
+    uint32_t save_format;        /* Raw format byte for saves, UINT32_MAX for transitions. */
+    char from_state[48];         /* Empty for saves or unavailable labels. No file names or engine pointers. */
+    char to_state[48];
+} V3MF_LifecycleEvent;
+
+/* Optional read-only service. get_service returns NULL if capture is off or
+ * unavailable. Both queries are thread-safe and return process-local counts. */
+#define V3MF_LIFECYCLE_SERVICE "v3mf.lifecycle.v1"
+typedef struct V3MF_Lifecycle {
+    uint32_t struct_size;
+    uint32_t version;
+    uint64_t (*generation)(void);         /* Most recently delivered transition begin. */
+    uint64_t (*dropped_operations)(void); /* Pairs omitted because the queue was full. */
+} V3MF_Lifecycle;
+
 /* ---- Per-plugin resource quotas ---- */
 #define V3MF_HOOK_MAX_ARGS        16
 #define V3MF_HOOK_MAX_SUBSCRIBERS 8
@@ -152,7 +220,7 @@ typedef struct V3MF_PluginManifest {
     const char *description;     /* Short one-line summary */
     const char *game_builds;     /* ';'-separated build filters, e.g. "release/1.15.3;release/1.15*" or "*" */
     const char *dependencies;    /* ';'/','-separated required plugin IDs loaded before this plugin, or NULL */
-    const char *capabilities;    /* Space/comma-separated subset of "hook patch exec script", or NULL (= all) */
+    const char *capabilities;    /* "hook patch exec script content gui data config" subset, NULL retains hook/patch/exec */
 } V3MF_PluginManifest;
 
 #define V3MF_PLUGIN_MANIFEST_EX(id_, ver_, author_, desc_, builds_, deps_, caps_, flags_, min_api_) \
@@ -172,6 +240,30 @@ typedef struct V3MF_PluginManifest {
 
 #define V3MF_PLUGIN_MANIFEST(id_, ver_, author_, desc_, builds_) \
     V3MF_PLUGIN_MANIFEST_EX((id_), (ver_), (author_), (desc_), (builds_), (const char *)0, (const char *)0, 0u, 1u)
+
+/* Entry ownership. The kind identifies the manager, not an individual subscriber.
+ * A nonempty counter name identifies an opt-in, read-only V3P statistic. */
+#define V3MF_HOOK_TASK     1u
+#define V3MF_HOOK_SAFE     2u
+#define V3MF_HOOK_RAW      3u
+#define V3MF_HOOK_PATCH    4u
+#define V3MF_HOOK_PREPARED 1u
+#define V3MF_HOOK_ACTIVE   2u
+#define V3MF_HOOK_RETAINED 3u
+#define V3MF_EVENT_HOOK_SAMPLE "hook_sample"
+
+typedef struct V3MF_HookInfo {
+    uint32_t struct_size;      /* Set to sizeof(V3MF_HookInfo) before query_hook. */
+    uint32_t kind;
+    uint32_t state;
+    uint32_t writers;          /* Includes safe hook subscribers, excludes observers. */
+    const void *target;
+    const void *protected_begin;
+    size_t protected_size;
+    uint64_t value;            /* Latest counter value, not necessarily total calls. */
+    char counter[48];          /* Empty for exclusive entries without telemetry. */
+} V3MF_HookInfo;
+typedef void (*v3mf_enum_hook_fn)(const V3MF_HookInfo *info, void *user);
 
 /* Payload of V3MF_EVENT_PLUGIN_FAULTED */
 typedef struct V3MF_PluginFaultInfo {
@@ -245,6 +337,14 @@ typedef struct V3MF_API {
     int         (*register_service)(const char *service_name, const void *service_table);
     int         (*unregister_service)(const char *service_name);
     const void *(*get_service)(const char *service_name);
+
+    /* Optional v1 tail. Enumeration and samples use copies valid during the callback.
+     * subscribe_hook delivers V3MF_EVENT_HOOK_SAMPLE with a V3MF_HookInfo copy
+     * on the host thread. Values are coalesced, never sent from the game's hook. */
+    int (*query_hook)(const void *target, V3MF_HookInfo *info);
+    int (*enum_hooks)(v3mf_enum_hook_fn fn, void *user);
+    int (*subscribe_hook)(const void *target, v3mf_event_fn fn, void *user);
+    int (*unsubscribe_hook)(const void *target, v3mf_event_fn fn, void *user);
 } V3MF_API;
 
 #define V3MF_HAS(api, field) \

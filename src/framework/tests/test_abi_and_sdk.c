@@ -76,6 +76,12 @@ static void test_abi_layout(void) {
     EXPECT(sizeof(V3MF_PluginManifest) == 72, "V3MF_PluginManifest size == 72 on x64");
 }
 
+static int dummy_query(const void *target, V3MF_HookInfo *info) {
+    (void)target;
+    (void)info;
+    return V3MF_ENOTFOUND;
+}
+
 static void test_v3mf_has_boundaries(void) {
     V3MF_API api;
     memset(&api, 0, sizeof(api));
@@ -86,6 +92,14 @@ static void test_v3mf_has_boundaries(void) {
     EXPECT(!V3MF_HAS((const V3MF_API *)NULL, log), "V3MF_HAS(NULL, ...) must be false");
     EXPECT(V3MF_HAS(&api, log), "V3MF_HAS must be true for present non-null field");
     EXPECT(!V3MF_HAS(&api, hook_safe), "V3MF_HAS must be false for NULL field");
+
+    EXPECT(offsetof(V3MF_API, query_hook) == 320, "preserve all 39 legacy v1 functions on x64");
+    EXPECT(sizeof(V3MF_HookInfo) == 96, "hook snapshot layout on x64");
+    api.query_hook = dummy_query;
+    api.struct_size = 320;
+    EXPECT(!V3MF_HAS(&api, query_hook), "old host has no hook query");
+    api.struct_size += sizeof(api.query_hook);
+    EXPECT(V3MF_HAS(&api, query_hook), "query available at exact size boundary");
 
     /* 模拟旧版宿主提供的较小 struct_size */
     api.struct_size = (uint32_t)offsetof(V3MF_API, log);

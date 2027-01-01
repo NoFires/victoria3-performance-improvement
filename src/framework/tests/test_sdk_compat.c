@@ -86,6 +86,15 @@ static int stub_emit(const char *e, void *d) { (void)e; (void)d; return 0; }
 static int stub_reg_svc(const char *n, const void *t) { (void)n; (void)t; return V3MF_OK; }
 static int stub_unreg_svc(const char *n) { (void)n; return V3MF_OK; }
 static const void *stub_get_svc(const char *n) { (void)n; return NULL; }
+static int stub_query_hook(const void *target, V3MF_HookInfo *info) {
+    (void)target; (void)info; return V3MF_ENOTFOUND;
+}
+static int stub_enum_hooks(v3mf_enum_hook_fn fn, void *u) {
+    (void)fn; (void)u; return V3MF_OK;
+}
+static int stub_hook_subscription(const void *target, v3mf_event_fn fn, void *u) {
+    (void)target; (void)fn; (void)u; return V3MF_ENOTFOUND;
+}
 
 static uint32_t g_v3nl_calls = 0;
 static uint32_t legacy_v3nl_ok(void *ctx) {
@@ -143,6 +152,10 @@ static V3MF_API make_full_api(void) {
     api.register_service   = stub_reg_svc;
     api.unregister_service = stub_unreg_svc;
     api.get_service        = stub_get_svc;
+    api.query_hook         = stub_query_hook;
+    api.enum_hooks         = stub_enum_hooks;
+    api.subscribe_hook     = stub_hook_subscription;
+    api.unsubscribe_hook   = stub_hook_subscription;
     return api;
 }
 
@@ -189,6 +202,14 @@ static void test_api_forward_and_backward_compat(void) {
 
     truncated.struct_size = (uint32_t)(offsetof(V3MF_API, get_service) + sizeof(void *) - 1);
     EXPECT(!V3MF_HAS(&truncated, get_service), "get_service absent when partially covered");
+
+    truncated.struct_size = (uint32_t)offsetof(V3MF_API, query_hook);
+    EXPECT(V3MF_HAS(&truncated, get_service), "last original v1 slot remains available");
+    EXPECT(!V3MF_HAS(&truncated, query_hook), "original v1 host has no observer API");
+    truncated.struct_size = (uint32_t)sizeof(V3MF_API) - 1;
+    EXPECT(V3MF_HAS(&truncated, subscribe_hook), "fully covered observer slot available");
+    EXPECT(!V3MF_HAS(&truncated, unsubscribe_hook), "partial final observer slot rejected");
+    EXPECT(V3MF_HAS(&full, unsubscribe_hook), "full observer table available");
 
     truncated = full;
     truncated.hook_safe = NULL;

@@ -5,6 +5,9 @@
 #include <atomic>
 #include <cstring>
 #include "ship_queue_batch_fast.hpp"
+#ifdef V3_TASK_QUEUE
+#include "../../framework/src/hook_registry.h"
+#endif
 #include "ship_queue_pass.hpp"
 #include "../scheduling/session_reset.hpp"
 #ifdef V3_PROFILE
@@ -239,10 +242,11 @@ bool prepare(unsigned char* base, bool enabled) {
         void* detour;
         void** original;
     };
+    constexpr std::uintptr_t scalar_rva = 0xd4d5c0;
     const Hook hooks[] = {
         {0x1512320, reinterpret_cast<void*>(on_command), reinterpret_cast<void**>(&orig_command)},
         {0xd51800, reinterpret_cast<void*>(on_refresh), reinterpret_cast<void**>(&orig_refresh)},
-        {0xd4d5c0, reinterpret_cast<void*>(on_scalar), reinterpret_cast<void**>(&orig_scalar)},
+        {scalar_rva, reinterpret_cast<void*>(on_scalar), reinterpret_cast<void**>(&orig_scalar)},
         {0xd4e120, reinterpret_cast<void*>(on_queue), reinterpret_cast<void**>(&orig_queue)},
     };
     for (const auto& hook : hooks) {
@@ -255,6 +259,11 @@ bool prepare(unsigned char* base, bool enabled) {
             return false;
         }
     }
+#ifdef V3_TASK_QUEUE
+    v3_hook_counter(base + scalar_rva, "ship_queue.hits", []() -> uint64_t {
+        return hits.load(std::memory_order_relaxed);
+    });
+#endif
     return true;
 }
 

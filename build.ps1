@@ -70,7 +70,7 @@ rule resources
 '@)
 # The framework host is independent of the performance DLLs.
 $fw = 'src/framework'
-$fwFiles = Get-ChildItem "$fw/src", "$fw/include", "$fw/sdk", "$fw/third_party/minhook" -Recurse -File -Include *.c,*.h,*.def |
+$fwFiles = Get-ChildItem "$fw/src", "$fw/include", "$fw/sdk", "$fw/third_party/minhook" -Recurse -File -Include *.c,*.h,*.inc,*.def |
     ForEach-Object { $_.FullName.Substring($PSScriptRoot.Length + 1).Replace('\', '/').Replace(' ', '$ ') }
 # A removed source disappears from Ninja's input list. Include the list itself in the stamp.
 Write-BuildStamp framework "$fwFiles $env:PYTHONPATH"
@@ -86,6 +86,13 @@ foreach ($source in 'buffer', 'hook', 'trampoline', 'hde/hde64') {
     [void]$graph.AppendLine("  compiler = ${cache}gcc.exe")
     [void]$graph.AppendLine("  flags = -O2 -Ithird_party/minhook/include")
 }
+# Share hook ownership between the framework and every task-engine hook.
+[void]$graph.AppendLine("build .local/hook_registry.o: compile src/framework/src/hook_registry.c | $native/toolchain")
+[void]$graph.AppendLine("  compiler = ${cache}gcc.exe")
+[void]$graph.AppendLine("  flags = -std=c11 -Wall -Wextra -O2 -DV3_TASK_QUEUE")
+$taskHooks = @('-DV3_TASK_QUEUE', 'src/performance/scheduling/task_hooks.cpp', '.local/hook_registry.o',
+               '-Wl,--wrap=MH_CreateHook', '-Wl,--wrap=MH_RemoveHook', '-Wl,--wrap=MH_EnableHook',
+               '-Wl,--wrap=MH_DisableHook', '-Wl,--wrap=MH_Uninitialize')
 [void]$graph.AppendLine("build .local/licenses.o: resources src/launcher/licenses.rc | LICENSE third_party/minhook/LICENSE.txt src/framework/LICENSE $native/toolchain")
 
 # Keep each source's full relative path. The same file can have multiple macro sets.
@@ -150,7 +157,7 @@ Build-Target src/performance/memory/combat_join_test.cpp @traceFlags -o .local/c
 Build-Target src/performance/diag/region_order_test.cpp @traceFlags -I "$mh\include" -o .local/region_order_test.exe
 Build-Target src/performance/diag/auto_resync_test.cpp @traceFlags -o .local/auto_resync_test.exe
 Build-Target src/performance/scheduling/session_reset_test.cpp src/performance/scheduling/session_reset.cpp src/performance/memory/mi_worker_collect.cpp @traceFlags -I "$mh\include" -lpsapi -o .local/session_reset_test.exe
-Build-Target -shared src/performance/scheduling/tasks.cpp src/performance/scheduling/session_reset.cpp src/performance/scheduling/pace.cpp src/performance/scheduling/join_transfer.cpp src/performance/scheduling/multicore_boost.cpp src/performance/diag/mp_gui_diag.cpp src/performance/diag/log_filter.cpp src/performance/map/diorama_opt.cpp src/performance/map/marker_diff.cpp src/performance/gui/military_cache.cpp src/performance/gui/gui_update_fast.cpp src/performance/population/parallel.cpp src/performance/population/migration.cpp src/performance/population/migration_commit.cpp src/performance/population/cnpm_fast.cpp src/performance/population/pop_fast.cpp src/performance/population/employment_commit_fast.cpp src/performance/population/pop_set_fast.cpp src/performance/population/pop_rewrite_fast.cpp src/performance/population/pop_aux_fast.cpp src/performance/economy/state_trades_fast.cpp src/performance/economy/state_trades_soa.cpp src/performance/economy/employment_soa_fast.cpp src/performance/economy/market_delta_fast.cpp src/performance/economy/goods_price_fast.cpp src/performance/economy/queue_eval_fast.cpp src/performance/economy/invest_priority_fast.cpp src/performance/economy/invest_eval_fast.cpp src/performance/economy/eval_goods.cpp src/performance/economy/invest_stage2_fast.cpp src/performance/economy/post_cmd_refresh_fast.cpp src/performance/economy/building_eval_fast.cpp src/performance/memory/save_capacity.cpp src/performance/memory/oos_checksum_fast.cpp src/performance/memory/low_mem_gfx.cpp src/performance/memory/shader_reflect_mini.cpp src/performance/memory/font_map_ro.cpp src/performance/memory/particle_pages.cpp src/performance/memory/stream_save.cpp src/performance/memory/vfs_neg_cache.cpp src/performance/memory/gui_anim_pool.cpp src/performance/memory/mi_worker_collect.cpp src/performance/memory/debug_mesh_skip.cpp src/performance/memory/token_lookup_fast.cpp src/performance/memory/gfx_driver_opt.cpp src/performance/ai/fast_paths.cpp src/performance/ai/astar_fast.cpp src/performance/ai/supply_astar_fast.cpp src/performance/ai/formation_astar_fast.cpp src/performance/ai/action_runtime_fast.cpp src/performance/ai/ai_a39_fast.cpp src/performance/ai/navy_ai_prep_fast.cpp src/performance/ai/ship_queue_batch_fast.cpp src/performance/memory/join_deflate.cpp @traceFlags @traceSource -I "$mh\include" .local/memory.a .local/buffer.o .local/hook.o .local/trampoline.o .local/hde64.o -luser32 -lpsapi -luuid '-Wl,--out-implib,.local/tasks.a' -o "$out\V3TaskQueue.dll"
+Build-Target -shared @taskHooks src/performance/scheduling/tasks.cpp src/performance/scheduling/session_reset.cpp src/performance/scheduling/pace.cpp src/performance/scheduling/join_transfer.cpp src/performance/scheduling/multicore_boost.cpp src/performance/diag/mp_gui_diag.cpp src/performance/diag/log_filter.cpp src/performance/map/diorama_opt.cpp src/performance/map/marker_diff.cpp src/performance/gui/military_cache.cpp src/performance/gui/gui_update_fast.cpp src/performance/population/parallel.cpp src/performance/population/migration.cpp src/performance/population/migration_commit.cpp src/performance/population/cnpm_fast.cpp src/performance/population/pop_fast.cpp src/performance/population/employment_commit_fast.cpp src/performance/population/pop_set_fast.cpp src/performance/population/pop_rewrite_fast.cpp src/performance/population/pop_aux_fast.cpp src/performance/economy/state_trades_fast.cpp src/performance/economy/state_trades_soa.cpp src/performance/economy/employment_soa_fast.cpp src/performance/economy/market_delta_fast.cpp src/performance/economy/goods_price_fast.cpp src/performance/economy/queue_eval_fast.cpp src/performance/economy/invest_priority_fast.cpp src/performance/economy/invest_eval_fast.cpp src/performance/economy/eval_goods.cpp src/performance/economy/invest_stage2_fast.cpp src/performance/economy/post_cmd_refresh_fast.cpp src/performance/economy/building_eval_fast.cpp src/performance/memory/save_capacity.cpp src/performance/memory/oos_checksum_fast.cpp src/performance/memory/low_mem_gfx.cpp src/performance/memory/shader_reflect_mini.cpp src/performance/memory/font_map_ro.cpp src/performance/memory/particle_pages.cpp src/performance/memory/stream_save.cpp src/performance/memory/vfs_neg_cache.cpp src/performance/memory/gui_anim_pool.cpp src/performance/memory/mi_worker_collect.cpp src/performance/memory/debug_mesh_skip.cpp src/performance/memory/token_lookup_fast.cpp src/performance/memory/gfx_driver_opt.cpp src/performance/ai/fast_paths.cpp src/performance/ai/astar_fast.cpp src/performance/ai/supply_astar_fast.cpp src/performance/ai/formation_astar_fast.cpp src/performance/ai/action_runtime_fast.cpp src/performance/ai/ai_a39_fast.cpp src/performance/ai/navy_ai_prep_fast.cpp src/performance/ai/ship_queue_batch_fast.cpp src/performance/memory/join_deflate.cpp @traceFlags @traceSource -I "$mh\include" .local/memory.a .local/buffer.o .local/hook.o .local/trampoline.o .local/hde64.o -luser32 -lpsapi -luuid '-Wl,--out-implib,.local/tasks.a' -o "$out\V3TaskQueue.dll"
 Build-Target -shared src/performance/engine.cpp @traceFlags .local/scheduler.a .local/memory.a .local/tasks.a -lcrypt32 -o "$out\V3Performance.dll"
 Build-Target -mwindows -municode src/launcher/play.cpp src/launcher/updater.cpp .local/licenses.o -lcrypt32 -o "$out\Play.exe"
 Build-Target -shared src/bootstrap/version.cpp -Wno-cast-function-type -o dist/version.dll
@@ -236,6 +243,10 @@ Build-Target -shared src/performance/population/module.cpp '-Wl,--out-implib,.lo
 Build-Target src/performance/population/test.cpp .local/population.a -o .local/population_test.exe
 Build-Target src/performance/population/pop_test.cpp -lcrypt32 -o .local/pop_test.exe
 
+Build-Target -shared tests/hook_service.cpp -DV3_TEST_OBSERVER_DLL -I "$mh\include" -o "$native/hook-service/observer.dll"
+Build-Target -shared @taskHooks tests/hook_service.cpp -DV3_TEST_TASK_DLL -I "$mh\include" .local/buffer.o .local/hook.o .local/trampoline.o .local/hde64.o -o "$native/hook-service/V3TaskQueue.dll"
+Build-Target tests/hook_service.cpp -I "$mh\include" -luser32 -o "$native/hook-service/check.exe"
+
 $hash.Dispose()
 $file = "$native/build.ninja"
 [IO.File]::WriteAllText((Join-Path $PSScriptRoot $file), $graph.ToString(), [Text.UTF8Encoding]::new($false))
@@ -266,6 +277,24 @@ foreach ($tool in $steamCmd, 'Setup_Steam_Launch.cmd', 'setup_steam_launch.ps1')
     Copy-Item -LiteralPath $srcTool -Destination 'dist-plugin/V3Performance' -Force
 }
 # Tests run even when all binaries are up to date.
+# Offline test with two independent MinHook engines and the actual host.
+$hookTest = Join-Path '.local' ('hook-service-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path "$hookTest\V3ModFramework\plugins" | Out-Null
+Copy-Item -LiteralPath "$native/hook-service/observer.dll" -Destination "$hookTest\V3ModFramework\plugins"
+Copy-Item -LiteralPath "$native/hook-service/V3TaskQueue.dll", "$native/hook-service/check.exe" -Destination $hookTest
+Copy-Item -LiteralPath "$out\V3ModFramework.dll" -Destination "$hookTest\V3ModFramework.dll" -Force
+Push-Location -LiteralPath $hookTest
+try {
+    foreach ($order in 'task-first', 'host-first') {
+        & .\check.exe $order
+        if ($LASTEXITCODE -ne 0) { throw "Hook service test failed ($order)" }
+    }
+} finally { Pop-Location }
+$testDir = (Resolve-Path -LiteralPath $hookTest).Path
+if ((Split-Path -Parent $testDir) -eq (Resolve-Path -LiteralPath '.local').Path -and
+    (Split-Path -Leaf $testDir) -match '^hook-service-[a-f0-9]{32}$') {
+    Remove-Item -LiteralPath $testDir -Recurse -Force
+}
 if ($TaskTiming) {
     foreach ($unit in 'weekly_trace', 'valuation', 'wave3') {
         & ".local/${unit}_test.exe"

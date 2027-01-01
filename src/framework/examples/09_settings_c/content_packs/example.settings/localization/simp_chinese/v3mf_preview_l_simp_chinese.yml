@@ -1,0 +1,10 @@
+﻿l_simp_chinese:
+ V3MF_SAMPLE_ENABLED: "启用预览"
+ V3MF_SAMPLE_SCALE: "显示倍率"
+ V3MF_SAMPLE_STYLE: "信息密度"
+ V3MF_SAMPLE_ROWS: "显示行数"
+ V3MF_SAMPLE_A: "紧凑"
+ V3MF_SAMPLE_B: "标准"
+ V3MF_SAMPLE_C: "详细"
+ V3MF_SAMPLE_TITLE: "当前生效的配置"
+ V3MF_SAMPLE_FOOT: "预览开关 · 显示倍率 · 信息密度 · 行数"

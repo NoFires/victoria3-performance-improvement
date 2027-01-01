@@ -1,0 +1,10 @@
+﻿l_english:
+ V3MF_SAMPLE_ENABLED: "Enable preview"
+ V3MF_SAMPLE_SCALE: "Display scale"
+ V3MF_SAMPLE_STYLE: "Detail level"
+ V3MF_SAMPLE_ROWS: "Visible rows"
+ V3MF_SAMPLE_A: "Compact"
+ V3MF_SAMPLE_B: "Normal"
+ V3MF_SAMPLE_C: "Detailed"
+ V3MF_SAMPLE_TITLE: "Active settings"
+ V3MF_SAMPLE_FOOT: "Preview · Scale · Detail level · Rows"

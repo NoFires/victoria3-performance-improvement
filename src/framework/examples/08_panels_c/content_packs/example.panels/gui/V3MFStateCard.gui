@@ -1,0 +1,25 @@
+types V3MFStateCardTypes {
+    type V3MFStateCard = widget {
+        size = { 540 64 }
+        using = Window_Background_Popup
+
+        text_single = {
+            position = { 16 6 }
+            default_format = "#gold"
+            text = "V3MF_TOTALS_TITLE"
+        }
+        text_single = {
+            position = { 16 31 }
+            maximumsize = { 370 26 }
+            raw_text = "[V3MFPlayerTotals]"
+        }
+        button_primary = {
+            parentanchor = right|vcenter
+            position = { -12 0 }
+            size = { 138 38 }
+            text = "V3MF_OPEN_MARKET"
+            enabled = "[V3MFHasState]"
+            onclick = "[V3MFVisitMarket]"
+        }
+    }
+}

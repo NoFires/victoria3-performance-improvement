@@ -1,0 +1,28 @@
+types V3MFDemoTypes {
+    type V3MFDemoPanel = widget {
+        size = { 304 142 }
+        using = Window_Background_Popup
+
+        text_single = {
+            parentanchor = hcenter
+            position = { 0 15 }
+            text = "V3MF_DEMO_TITLE"
+            default_format = "#gold"
+            using = fontsize_large
+        }
+        text_single = {
+            parentanchor = hcenter
+            position = { 0 50 }
+            text = "[SelectLocalization(V3MFDemoHasReply, 'V3MF_DEMO_REPLY', 'V3MF_DEMO_IDLE')]"
+        }
+        button_primary_big = {
+            name = "v3mf_demo_send"
+            parentanchor = hcenter|bottom
+            position = { 0 -16 }
+            text = "[SelectLocalization(V3MFDemoHasReply, 'V3MF_DEMO_RESET', 'V3MF_DEMO_SEND')]"
+            tooltip = "V3MF_DEMO_HINT"
+            shortcut = "center_capital"
+            onclick = "[V3MFDemoSend]"
+        }
+    }
+}

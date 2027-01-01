@@ -110,6 +110,23 @@ public:
         return V3MF_HAS(api_, unhook) ? api_->unhook(target) : V3MF_EFAIL;
     }
 
+    [[nodiscard]] int query_hook(const void *target, V3MF_HookInfo &info) const noexcept {
+        info.struct_size = sizeof(info);
+        return V3MF_HAS(api_, query_hook) ? api_->query_hook(target, &info) : V3MF_EFAIL;
+    }
+
+    [[nodiscard]] int enum_hooks(v3mf_enum_hook_fn fn, void *user = nullptr) const noexcept {
+        return V3MF_HAS(api_, enum_hooks) ? api_->enum_hooks(fn, user) : V3MF_EFAIL;
+    }
+
+    [[nodiscard]] int subscribe_hook(const void *target, v3mf_event_fn fn, void *user = nullptr) const noexcept {
+        return V3MF_HAS(api_, subscribe_hook) ? api_->subscribe_hook(target, fn, user) : V3MF_EFAIL;
+    }
+
+    [[nodiscard]] int unsubscribe_hook(const void *target, v3mf_event_fn fn, void *user = nullptr) const noexcept {
+        return V3MF_HAS(api_, unsubscribe_hook) ? api_->unsubscribe_hook(target, fn, user) : V3MF_EFAIL;
+    }
+
     [[nodiscard]] int register_command(const char *name, const char *help, v3mf_command_fn fn, void *user = nullptr) const noexcept {
         return V3MF_HAS(api_, register_command) ? api_->register_command(name, help, fn, user) : V3MF_EFAIL;
     }

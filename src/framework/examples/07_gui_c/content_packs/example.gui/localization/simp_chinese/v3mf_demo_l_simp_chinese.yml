@@ -1,0 +1,7 @@
+﻿l_simp_chinese:
+ V3MF_DEMO_TITLE:0 "V3MF · 原生插件"
+ V3MF_DEMO_IDLE:0 "等待测试信号"
+ V3MF_DEMO_SEND:0 "发送测试信号"
+ V3MF_DEMO_REPLY:0 "#P 原生插件已响应#!"
+ V3MF_DEMO_RESET:0 "重置"
+ V3MF_DEMO_HINT:0 "在主菜单测试插件响应，不会改变存档。"

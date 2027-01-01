@@ -38,12 +38,12 @@ __declspec(dllexport) DWORD WINAPI V3NL_PluginInit(LPVOID reserved) {
             CloseHandle(hf);
         }
     }
-    return (reserved == NULL) ? 0u : 1u;
+    return (reserved == NULL && !getenv("V3MF_TEST_FAIL_LEGACY")) ? 0u : 1u;
 }
 
 #elif defined(V3MF_FIXTURE_DEP_A) || defined(V3MF_FIXTURE_DEP_B) || \
       defined(V3MF_FIXTURE_CYCLE_X) || defined(V3MF_FIXTURE_CYCLE_Y) || \
-      defined(V3MF_FIXTURE_DISABLED)
+      defined(V3MF_FIXTURE_DEP_C) || defined(V3MF_FIXTURE_DISABLED)
 
 static void append_trace_line(const char *id, const char *plugin_dir_utf8) {
     char trace_path[MAX_PATH];
@@ -71,6 +71,9 @@ V3MF_PLUGIN_MANIFEST_EX("test.dep.a", "1.0.0", "V3MF", "DAG root A", "*", NULL, 
 #elif defined(V3MF_FIXTURE_DEP_B)
 V3MF_PLUGIN_MANIFEST_EX("test.dep.b", "1.0.0", "V3MF", "DAG child B", "*", "test.dep.a", NULL, 0u, 1u);
 #define THIS_ID "test.dep.b"
+#elif defined(V3MF_FIXTURE_DEP_C)
+V3MF_PLUGIN_MANIFEST_EX("test.dep.c", "1.0.0", "V3MF", "DAG child C", "*", "TEST.DEP.B", NULL, 0u, 1u);
+#define THIS_ID "test.dep.c"
 #elif defined(V3MF_FIXTURE_CYCLE_X)
 V3MF_PLUGIN_MANIFEST_EX("test.cycle.x", "1.0.0", "V3MF", "Cycle X", "*", "test.cycle.y", NULL, 0u, 1u);
 #define THIS_ID "test.cycle.x"
@@ -82,14 +85,30 @@ V3MF_PLUGIN_MANIFEST_EX("test.disabled.one", "1.0.0", "V3MF", "Disabled by INI l
 #define THIS_ID "test.disabled.one"
 #endif
 
+#if defined(V3MF_FIXTURE_DEP_A)
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
+    (void)instance;
+    (void)reserved;
+    return reason != DLL_PROCESS_ATTACH || !GetEnvironmentVariableA("V3MF_TEST_FAIL_MAP", NULL, 0);
+}
+#endif
+
 V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
     if (!api) return V3MF_EFAIL;
     const char *pdir = V3MF_HAS(api, plugin_dir_utf8) ? api->plugin_dir_utf8() : "";
     append_trace_line(THIS_ID, pdir);
+#if defined(V3MF_FIXTURE_DEP_A)
+    if (getenv("V3MF_TEST_FAIL_INIT")) return V3MF_EFAIL;
+    if (getenv("V3MF_TEST_FAULT")) RaiseException(0xE00000A1u, 0, 0, NULL);
+#endif
     return V3MF_OK;
 }
 
 #else /* ---------------- Main test harness ---------------- */
+
+#include "v3mf_gui.h"
+#include "v3mf_data.h"
+#include "v3mf_config.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -286,9 +305,38 @@ static int run_child_discovery(const char *host_dll) {
     int rc = init_fn();
     EXPECT(rc == V3MF_OK, "child: v3mf_host_init_sync succeeded with DAG + cycle plugins");
 
+    if (getenv("V3MF_TEST_BLOCK_CHILDREN")) {
+        EXPECT(!GetModuleHandleW(L"plugin_b.dll"), "direct dependent never mapped");
+        EXPECT(!GetModuleHandleW(L"plugin_c.dll"), "transitive dependent never mapped");
+    }
     const V3MF_API *api = get_api();
     EXPECT(api != NULL, "child: get_api non-null");
     if (api) {
+        EXPECT(!api->get_service(V3MF_LIFECYCLE_SERVICE) &&
+               api->register_service("V3MF.LIFECYCLE.V1", api) == V3MF_EPERM,
+               "child: cannot publish a fake host lifecycle service when disabled");
+        EXPECT(!v3mf_config_get(api) &&
+               api->register_service("V3MF.CONFIG.V1", api) == V3MF_EPERM &&
+               api->emit_event(V3MF_EVENT_CONFIG_CHANGED, NULL) == V3MF_EPERM,
+               "child: reserved config service and change events cannot be spoofed");
+        EXPECT(!v3mf_data_get(api) &&
+               api->register_service("V3MF.DATA.V1", api) == V3MF_EPERM,
+               "child: reserved data service cannot be spoofed");
+        EXPECT(!v3mf_gui_get(api) &&
+               api->register_service("V3MF.GUI.V1", api) == V3MF_EPERM,
+               "child: reserved GUI service cannot be spoofed");
+        EXPECT(!api->get_service(V3MF_CONTENT_SERVICE) &&
+               api->register_service("V3MF.CONTENT.V1", api) == V3MF_EPERM,
+               "child: reserved content service cannot be spoofed");
+        EXPECT(api->emit_event("VfS_ReAdY", NULL) == V3MF_EPERM &&
+               api->emit_event(V3MF_EVENT_CONTENT_READY, NULL) == V3MF_EPERM &&
+               api->emit_event(V3MF_EVENT_FIRST_FRAME, NULL) == V3MF_EPERM,
+               "child: startup events are host-only");
+        EXPECT(api->emit_event("LoAd_Transition_begin", NULL) == V3MF_EPERM &&
+               api->emit_event(V3MF_EVENT_LOAD_TRANSITION, NULL) == V3MF_EPERM &&
+               api->emit_event(V3MF_EVENT_SAVE_BEGIN, NULL) == V3MF_EPERM &&
+               api->emit_event(V3MF_EVENT_SAVE_END, NULL) == V3MF_EPERM,
+               "child: lifecycle events are host-only, including case variants");
         EXPECT(api->load_mode() == V3MF_MODE_CHAINED_PARTNER,
                "child: detected V3MF_MODE_CHAINED_PARTNER via binaries\\V3Performance\\chain_dll.txt");
         EXPECT(strcmp(api->game_version(), "release/1.15.3") == 0,
@@ -383,6 +431,18 @@ int main(int argc, char **argv) {
         CopyFileW(self_exe_w, child_exe, FALSE);
     }
 
+    wchar_t primary[MAX_PATH], dll_c[MAX_PATH], manifest[MAX_PATH], report[MAX_PATH];
+    swprintf(primary, MAX_PATH, L"%s\\plugins", v3p_dir);
+    CreateDirectoryW(primary, NULL);
+    swprintf(dll_c, MAX_PATH, L"%s\\plugin_c.dll", primary);
+    swprintf(report, MAX_PATH, L"%s\\plugins.last.tsv", fw_dir);
+    swprintf(manifest, MAX_PATH, L"%s\\plugin.json", cn_native_dir);
+    FILE *meta = _wfopen(manifest, L"wb");
+    EXPECT(meta != NULL, "created JSON dependency on legacy plugin");
+    if (meta) {
+        fputs("{\"dll\":\"plugin_b.dll\",\"dependencies\":[\"v3nl_legacy\",\"TEST.DEP.A\"]}", meta);
+        fclose(meta);
+    }
     wchar_t dll_a[MAX_PATH], dll_b[MAX_PATH], dll_x[MAX_PATH], dll_y[MAX_PATH], dll_dis[MAX_PATH], dll_v3nl[MAX_PATH];
     swprintf(dll_a, MAX_PATH, L"%s\\plugin_a.dll", plugins_dir);
     swprintf(dll_b, MAX_PATH, L"%s\\plugin_b.dll", cn_native_dir);
@@ -393,11 +453,12 @@ int main(int argc, char **argv) {
 
     int ca = compile_fixture_w(py_zig, src_path, inc_dir, L"V3MF_FIXTURE_DEP_A", dll_a);
     int cb = compile_fixture_w(py_zig, src_path, inc_dir, L"V3MF_FIXTURE_DEP_B", dll_b);
+    int cc = compile_fixture_w(py_zig, src_path, inc_dir, L"V3MF_FIXTURE_DEP_C", dll_c);
     int cx = compile_fixture_w(py_zig, src_path, inc_dir, L"V3MF_FIXTURE_CYCLE_X", dll_x);
     int cy = compile_fixture_w(py_zig, src_path, inc_dir, L"V3MF_FIXTURE_CYCLE_Y", dll_y);
     int cd = compile_fixture_w(py_zig, src_path, inc_dir, L"V3MF_FIXTURE_DISABLED", dll_dis);
     int cv = compile_fixture_w(py_zig, src_path, inc_dir, L"V3MF_FIXTURE_V3NL", dll_v3nl);
-    EXPECT(ca == 0 && cb == 0 && cx == 0 && cy == 0 && cd == 0 && cv == 0,
+    EXPECT(ca == 0 && cb == 0 && cc == 0 && cx == 0 && cy == 0 && cd == 0 && cv == 0,
            "compiled DAG, cycle, disabled, and V3NL fixture DLLs");
 
     /* 写入 UTF-8 content_load.json */
@@ -421,14 +482,20 @@ int main(int argc, char **argv) {
         CloseHandle(hf);
     }
 
-    if (ca == 0 && cb == 0 && cx == 0 && cy == 0 && cd == 0 && cv == 0) {
+    if (ca == 0 && cb == 0 && cc == 0 && cx == 0 && cy == 0 && cd == 0 && cv == 0) {
         SetEnvironmentVariableW(L"V3MF_FRAMEWORK_DIR", fw_dir);
         SetEnvironmentVariableW(L"V3MF_USER_DIR", user_dir);
         SetEnvironmentVariableW(L"V3MF_TEST_TRACE_FILE", trace_path);
         wchar_t bundled[MAX_PATH];
         swprintf(bundled, MAX_PATH, L"%s\\V3ModFramework.dll", v3p_dir);
         EXPECT(CopyFileW(whost, bundled, TRUE), "copied bundled framework");
-        for (int mode = 0; mode < 3; ++mode) {
+        /* Chain, bundled default, opt-in, init error, SEH, LoadLibrary failure, V3NL failure. */
+        for (int mode = 0; mode < 7; ++mode) {
+            SetEnvironmentVariableW(L"V3MF_TEST_BLOCK_CHILDREN", mode == 1 || mode >= 3 ? L"1" : NULL);
+            SetEnvironmentVariableW(L"V3MF_TEST_FAIL_INIT", mode == 3 ? L"1" : NULL);
+            SetEnvironmentVariableW(L"V3MF_TEST_FAULT", mode == 4 ? L"1" : NULL);
+            SetEnvironmentVariableW(L"V3MF_TEST_FAIL_MAP", mode == 5 ? L"1" : NULL);
+            SetEnvironmentVariableW(L"V3MF_TEST_FAIL_LEGACY", mode == 6 ? L"1" : NULL);
             DeleteFileW(trace_path);
             SetEnvironmentVariableW(L"V3MF_HOST_DLL", mode == 0 ? whost : bundled);
             if (mode == 2) {
@@ -465,11 +532,12 @@ int main(int argc, char **argv) {
 
                 const char *pos_a = strstr(buf, "test.dep.a|");
                 const char *pos_b = strstr(buf, "test.dep.b|");
-                EXPECT(pos_a != NULL, "test.dep.a loaded");
-                if (mode == 1) {
-                    EXPECT(!pos_b, "bundled host skips mod native directories by default");
+                const char *pos_c = strstr(buf, "test.dep.c|");
+                EXPECT((pos_a != NULL) == (mode != 5), "A entry runs unless mapping failed");
+                if (mode == 1 || mode >= 3) {
+                    EXPECT(!pos_b && !pos_c, "unavailable dependency blocks B and C");
                 } else {
-                    EXPECT(pos_b && pos_a && pos_a < pos_b, "enabled mod loads in dependency order");
+                    EXPECT(pos_c && pos_b && pos_a && pos_a < pos_b && pos_b < pos_c, "A, B, C in order");
                 }
                 EXPECT(strstr(buf, "test.cycle.x|") == NULL, "cycle_x skipped safely");
                 EXPECT(strstr(buf, "test.cycle.y|") == NULL, "cycle_y skipped safely");
@@ -477,6 +545,28 @@ int main(int argc, char **argv) {
                 EXPECT(strstr(buf, "v3nl_compat|NULL") != NULL, "V3NL_PluginInit(NULL) loaded and received NULL");
                 if (pos_b) {
                     EXPECT(strstr(pos_b, cn_mod_utf8) != NULL, "plugin_dir_utf8 returned Chinese UTF-8 mod directory");
+                }
+            }
+            FILE *snapshot = _wfopen(report, L"rb");
+            EXPECT(snapshot != NULL, "startup report exists");
+            if (snapshot) {
+                char buf[4096];
+                size_t n = fread(buf, 1, sizeof(buf) - 1, snapshot);
+                buf[n] = '\0';
+                fclose(snapshot);
+                const char *a = mode == 3 ? "\tFAILED\tinit\ttest.dep.a\t" :
+                                mode == 4 ? "\tFAULTED\texception\ttest.dep.a\t" :
+                                mode == 5 ? "\tFAILED\tload_library\ttest.dep.a\t" :
+                                            "\tLOADED\t\ttest.dep.a\t";
+                EXPECT(strstr(buf, a) != NULL, "A final state recorded");
+                EXPECT(strstr(buf, mode == 6 ? "\tFAILED\tinit\tv3nl_legacy\t" :
+                                              "\tLOADED\t\tv3nl_legacy\t") != NULL, "independent legacy entry result");
+                if (mode >= 3) {
+                    EXPECT(strstr(buf, mode == 6 ? "\tSKIPPED\tdependency_failed\ttest.dep.b\tv3nl_legacy\n" :
+                                                  "\tSKIPPED\tdependency_failed\ttest.dep.b\ttest.dep.a\n") != NULL,
+                           "direct dependency from JSON and PE checked");
+                    EXPECT(strstr(buf, "\tSKIPPED\tdependency_failed\ttest.dep.c\tTEST.DEP.B\n") != NULL,
+                           "C blocked by B with case-insensitive ID");
                 }
             }
         }
@@ -488,6 +578,10 @@ int main(int argc, char **argv) {
     DeleteFileW(log_w);
     DeleteFileW(trace_path);
     DeleteFileW(cl_path);
+    DeleteFileW(report);
+    DeleteFileW(manifest);
+    DeleteFileW(dll_c);
+    RemoveDirectoryW(primary);
     DeleteFileW(dll_a);
     DeleteFileW(dll_b);
     DeleteFileW(dll_x);
