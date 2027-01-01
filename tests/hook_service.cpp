@@ -156,7 +156,7 @@ static void verify_task_claim() {
     assert(invoke(3) == 45 && invoke(4) == 46 && observed == 0);
     poll();
     assert(fixture.deliveries == 1 && observed == 1 && latest == 2);
-    assert(api->emit_event(V3MF_EVENT_HOOK_SAMPLE, nullptr) == V3MF_OK && observed == 1);
+    assert(api->emit_event(V3MF_EVENT_HOOK_SAMPLE, nullptr) == V3MF_EPERM && observed == 1);
     assert(invoke(8) == 50);
     Sleep(270);
     poll();
@@ -241,7 +241,7 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     main_tid = GetCurrentThreadId();
     SetEnvironmentVariableW(L"V3MF_ALLOW_HOST", L"1");
-    SetEnvironmentVariableW(L"V3MF_FRAMEWORK_DIR", L".\\V3ModFramework");
+    SetEnvironmentVariableW(L"V3MF_FRAMEWORK_DIR", nullptr);
     SetEnvironmentVariableW(L"V3MF_USER_DIR", L".\\empty");
     if (!strcmp(argv[1], "host-first")) {
         load_host();

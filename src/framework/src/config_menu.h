@@ -180,7 +180,10 @@ static void cfg_text(char *out, size_t n, void *user) {
     case UI_Enabled: s = p && p->draft ? "V3MF_CFG_ON" : "V3MF_CFG_OFF"; break;
     case UI_Load:
         if (p) s = p->fault ? "V3MF_CFG_FAULT" : p->owner ? "V3MF_CFG_ACTIVE" :
-                   !strcmp(p->reason, "disabled") ? "V3MF_CFG_DISABLED" : "V3MF_CFG_SKIPPED";
+                   !strcmp(p->reason, "disabled") ? "V3MF_CFG_DISABLED" :
+                   !strcmp(p->reason, "quarantined") ? "V3MF_CFG_QUARANTINED" :
+                   (!strcmp(p->reason, "untrusted") || !strcmp(p->reason, "trust_changed") ||
+                    !strcmp(p->reason, "trust_invalid")) ? "V3MF_CFG_UNTRUSTED" : "V3MF_CFG_SKIPPED";
         break;
     case UI_Name:
         if (cfg.ui.first+i < cfg.count) {

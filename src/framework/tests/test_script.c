@@ -12,6 +12,12 @@ static V3MF_API host;
 static uint8_t *image;
 static DWORD main_id;
 static HMODULE active;
+static int reported;
+static void report_fault(HMODULE plugin, uint32_t code, const char *stage) {
+    assert(plugin == GetModuleHandleW(NULL) && code == 0xe0012346);
+    assert(!strcmp(stage, "script_trigger"));
+    ++reported;
+}
 static uint32_t next_id;
 static int num_entries, deletes, top_frees, string_frees, calls, throws, inject;
 static ScEntry entries[SC_MAX_KEYS];
@@ -138,7 +144,7 @@ int main(void) {
     if (exe && *exe) {
         const V3MF_API *offline = v3mf_testkit_open_exe(exe, 1);
         assert(offline && sc_layout(offline));
-        v3mf_script_start(offline,owner,swap);
+        v3mf_script_start(offline,owner,swap,NULL);
         assert(!v3mf_script_service());
         v3mf_testkit_close();
         puts("[script] 1.15.3 real image: signatures and vtables verified");
@@ -158,10 +164,10 @@ int main(void) {
         image[sc_checks[i].offset] ^= 1;
     }
     image[SC_EFFECT_TABLE + 22*8] ^= 1;
-    v3mf_script_start(&host,owner,swap);
+    v3mf_script_start(&host,owner,swap,report_fault);
     assert(!v3mf_script_get(&host));
     image[SC_EFFECT_TABLE + 22*8] ^= 1;
-    v3mf_script_start(&host,owner,swap);
+    v3mf_script_start(&host,owner,swap,report_fault);
     mock_methods();
     const V3MF_Script *s=v3mf_script_get(&host);
     assert(s && (s->features()&V3MF_SCRIPT_REGISTERING));
@@ -227,6 +233,7 @@ int main(void) {
     throws=1;
     assert(s->eval_trigger_text("x",&v,NULL,0)==0 && !v && !s->is_registered("v3mf_test"));
     assert(s->eval_trigger_text("x",&v,NULL,0)==0 && !v && calls==3 && active==plugin);
+    assert(reported == 1);
     v3mf_script_disable(plugin);
     assert(!s->is_registered("v3mf_note") && s->run_effect_text("x",NULL,0)==0 && calls==3);
     inject=1;

@@ -1,6 +1,6 @@
 # V3ModFramework 原生 Mod 框架
 
-自 v0.5.5 起，V3Performance 标准包同时提供性能优化和原生 Mod 框架，适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。玩家按[标准版安装指南](https://github.com/NoFires/victoria3-performance-improvement#安装与使用)安装一次即可，无需另装框架、运行管理器或配置 `chain_dll.txt`。
+自 v0.5.5 起，V3Performance 标准包同时提供性能优化和原生 Mod 框架，适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。玩家按[标准版安装指南](https://github.com/NoFires/victoria3-performance-improvement#安装与使用)安装一次即可，无需另装框架或配置 `chain_dll.txt`。使用原生插件时需要先在管理器中逐个授权。
 
 ## 安装方式
 
@@ -14,7 +14,7 @@
 
 ## 安装插件
 
-只安装可信来源的 DLL。内置框架默认加载 `binaries\V3Performance\plugins\` 中的兼容插件，也兼容旧目录 `binaries\V3ModFramework\plugins\`。全局插件不随播放集切换。
+**升级后，已有 DLL 也需要重新审核。** 内置框架默认扫描 `binaries\V3Performance\plugins\` 中的兼容插件，也兼容旧目录 `binaries\V3ModFramework\plugins\`。全局插件不随播放集切换。
 
 若希望插件随播放集启停，请将插件放进对应 Mod 的 `native\` 子目录。内置版默认关闭此项。要开启扫描，请在 `binaries\V3ModFramework\framework.ini` 中设置下列选项，重启游戏后生效。
 
@@ -25,11 +25,29 @@ scan_enabled_mods=1
 
 此选项适用于播放集中所有已启用的 Mod。独立版和旧链式版默认开启扫描，可将值改为 `0` 关闭。框架日志位于 `binaries\V3ModFramework\v3mf.log`。如需停用内置框架，可在启动游戏的环境中设置 `V3PERF_MOD_FRAMEWORK=0`。
 
+### 授权与解除隔离
+
+1. 退出游戏，使用与宿主配套的 [管理器](tools/v3mf_manager.py) 打开“插件与播放集”。选择实际生效的副本，点击“权限与信任…”。核对来源、路径、版本、游戏构建和完整 SHA-256。请通过可信发布渠道独立确认文件。随包 `dll_sha256` 只能检查文件与清单是否一致。
+2. 只勾选需要的权限，点击“授权所选权限”。未勾选任何权限仍允许该 DLL 执行原生代码。权限仅约束 V3MF 接口，无法阻止 DLL 直接访问进程、文件或网络。来源不明时保留“待授权”。插件开关、启用播放集和打开服务都不会授予权限。
+3. 重启游戏。授权绑定到所选 DLL 的来源、路径、ID、SHA-256、申请权限集合与游戏 PE 构建。更新 DLL、改名、切换副本、变更权限或升级游戏后请重新核对。无法读取游戏构建时拒绝授权。标准包、独立版、链式版和 V3NL 插件均执行检查。
+4. 发生异常时先用 `doctor` 查找 `D014` 中依赖链末端的故障插件。`startup` 表示加载尚未结束，也可能是进程被强制关闭。确认游戏已退出并查明原因后，选择“解除隔离”再重试。撤销授权不会清除隔离，解除隔离也不会补发授权。撤销对已运行的 DLL 在重启后生效。
+
+在框架源码目录可用下列命令完成相同操作。以只读示例 `example.lifecycle` 为例，`none` 表示允许加载且不给受控接口权限。其他插件可指定申请范围内的名称，例如 `--allow "gui,content"`。后三条命令按需单独使用。自定义用户目录时每条命令都要传入同一 `--user-dir`。
+
+```powershell
+python -B -X utf8 tools/v3mf_manager.py list-plugins --game-dir "<游戏根目录>"
+python -B -X utf8 tools/v3mf_manager.py trust-plugin example.lifecycle --game-dir "<游戏根目录>" --sha256 "<核对过的完整摘要>" --allow none
+python -B -X utf8 tools/v3mf_manager.py revoke-plugin example.lifecycle --game-dir "<游戏根目录>" --sha256 "<核对过的完整摘要>"
+python -B -X utf8 tools/v3mf_manager.py clear-quarantine example.lifecycle --game-dir "<游戏根目录>" --sha256 "<核对过的完整摘要>"
+```
+
+授权和隔离记录位于框架配置目录下的 `trust\`，默认在 `binaries\V3ModFramework\trust\`。它们是本机玩家状态，请勿随 Mod 分发或从他人处导入。无法写入启动保护记录时，宿主跳过该 DLL。旧版 `.crash_guard` 仍按 ID 跳过一次。
+
 ## 检查插件加载结果
 
 用 Python 启动 [管理器](tools/v3mf_manager.py)，打开“插件与播放集”。双击插件查看路径、前置依赖和原因。已安装标准包时，自动安装会沿用内置框架。启用、禁用和播放集开关写入 `binaries\V3ModFramework\framework.ini`，下次启动生效。打开播放集扫描前，请确认已启用 Mod 的来源都可信。
 
-在框架源码目录执行下列命令。安装目录参数指向包含 `binaries` 的游戏根目录。如游戏指定了 `-userdir`，查询时用 `--user-dir` 指向相同位置。若同时保留多种宿主，`list-plugins` 可用 `--mode bundled`、`--mode standalone` 或 `--mode chain` 指定实际启动方式。
+在框架源码目录执行下列命令。安装目录参数指向包含 `binaries` 的游戏根目录。如游戏指定了 `-userdir`，查询时用 `--user-dir` 指向相同位置。若同时保留多种宿主，`list-plugins` 和授权相关命令可用 `--mode bundled`、`--mode standalone` 或 `--mode chain` 指定实际启动方式。
 
 ```powershell
 python -B -X utf8 tools/v3mf_manager.py
@@ -38,9 +56,9 @@ python -B -X utf8 tools/v3mf_manager.py doctor --game-dir "<游戏根目录>" --
 ```
 
 - **发现与覆盖**　全局目录优先级从高到低为 `V3Performance\plugins\`、`V3MF_FRAMEWORK_DIR\plugins\` 和 `V3ModFramework\plugins\`。自定义目录仅在指定环境变量时存在。全局插件优先于播放集。同一 ID 在播放集内采用 `content_load.json` 中靠后的已启用副本。管理器的 `shadowed` 和 `overridden` 列出被覆盖文件。`plugins` 包含被拒绝的文件，`rejected` 单列这些记录，统计总数时不要重复相加。校验失败的副本不参与覆盖。
-- **下次预计**　`configured_enabled` 表示候选插件的配置开关。`enabled` 还考虑框架开关、崩溃保护和版本检查等条件。`load_order` 进一步排除缺失依赖和循环依赖。`[plugins] disabled` 列表和单独的 `插件ID=0` 都可禁用插件。启用时两处限制都会清除。管理器只读取 DLL，不执行入口，也不清除 `.crash_guard`。`READY` 表示具备尝试加载的条件。
-- **离线诊断**　`doctor` 输出 `D001` 到 `D012`。先查 `D004` 的入口、清单和哈希，再查 `D006` 的前置依赖。`runtime_status=disk_only` 表示本次扫描只检查磁盘。`source` 使用诊断名称，如 `primary_plugins`。`host_source` 使用宿主记录中的名称，如 `primary`。两者标识同一来源。报告会遮盖用户主目录，分享前仍需检查自定义路径。
-- **上次启动**　宿主完成初始化后在配置目录更新 `plugins.last.tsv`。管理器按来源、ID、路径摘要和 DLL 的 SHA-256 匹配 `last_state`、`last_reason` 和 `last_blocked_by`。`FAILED` 表示映射或入口失败，`FAULTED` 表示发生异常，`SKIPPED` 表示跳过。沿直接前置逐级查找首个失败项。没有匹配记录时显示“无记录”。启动记录反映最近一次成功写出的快照，游戏运行中发生的后续故障请查 `plugins` 命令和 `v3mf.log`。
+- **下次预计**　`configured_enabled` 表示候选插件的配置开关。`enabled` 还考虑框架开关、授权、隔离和版本检查。`trust`、`requested_capabilities`、`granted_capabilities` 和 `quarantine` 分别显示授权状态、申请权限、实授权限和隔离原因。`load_order` 进一步排除缺失依赖和循环依赖。`[plugins] disabled` 列表和单独的 `插件ID=0` 都可禁用插件。启用时两处限制都会清除。管理器只读取 DLL，不执行入口，也不清除 `.crash_guard`。`READY` 表示具备尝试加载的条件。
+- **离线诊断**　`doctor` 输出 `D001` 到 `D014`。先查 `D004` 的入口、清单和哈希，以及 `D013` 的授权和 `D014` 的隔离，再查 `D006` 的前置依赖。`runtime_status=disk_only` 表示本次扫描只检查磁盘。`source` 使用诊断名称，如 `primary_plugins`。`host_source` 使用宿主记录中的名称，如 `primary`。两者标识同一来源。报告会遮盖用户主目录，分享前仍需检查自定义路径。
+- **最近记录**　宿主初始化完成或捕获运行期插件异常后，在配置目录更新 `plugins.last.tsv`。管理器按来源、ID、路径摘要和 DLL 的 SHA-256 匹配 `last_state`、`last_reason` 和 `last_blocked_by`。`FAILED` 表示映射或入口失败，`FAULTED` 表示发生异常，`SKIPPED` 表示跳过。沿直接前置逐级查找首个失败项。没有匹配记录时显示“无记录”。进程突然退出时可能仍显示旧快照，请结合隔离原因、`plugins` 命令和 `v3mf.log` 判断。
 
 ## 构建与开发
 
@@ -70,7 +88,7 @@ python -B -X utf8 tools/v3mf_manager.py new-mod my_first_mod --out .local/mods -
 python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --plugin .local/mods/my_first_mod
 ```
 
-编译结果位于 `.local/mods/my_first_mod/native/`。要单独测试这个插件，把其中的 `my_first_mod.dll` 和 `plugin.json` 一起复制到 `binaries\V3Performance\plugins\my_first_mod\`，重启游戏。打开 `binaries\V3ModFramework\v3mf.log`，查找包含插件 ID 的 `loaded plugin` 记录。
+编译结果位于 `.local/mods/my_first_mod/native/`。要单独测试这个插件，把其中的 `my_first_mod.dll` 和 `plugin.json` 一起复制到 `binaries\V3Performance\plugins\my_first_mod\`，在管理器中[核对并授权](#授权与解除隔离)后重启游戏。打开 `binaries\V3ModFramework\v3mf.log`，查找包含插件 ID 的 `loaded plugin` 记录。
 
 如果要随 Mod 分发，请按[安装插件](#安装插件)一节启用扫描。测试播放集开关前先移走全局副本，同一 ID 的全局插件优先。API 与测试示例见[插件开发者指南](docs/PLUGIN_DEVELOPER_GUIDE.md)。如需读取 V3P 已开放的统计，可参考[只读订阅示例](examples/03_hook_stats_c/hook_stats.c)，通过名称查找计数器，避免重复接管游戏入口。
 

@@ -922,6 +922,10 @@ _REASONS = {
     "missing_dependency": "缺少可用前置", "cycle": "受循环依赖阻塞",
     "load_library": "DLL 加载失败", "init": "入口返回失败", "exception": "插件异常",
     "dependency_failed": "前置加载失败",
+    "untrusted": "等待玩家授权", "trust_changed": "文件、来源、构建或权限有变，需重新审核",
+    "trust_invalid": "授权记录无效", "unknown_build": "无法确认游戏构建",
+    "quarantined": "已隔离", "guard_unavailable": "无法建立启动保护",
+    "invalid_capabilities": "权限声明无效", "trusted": "已授权",
 }
 
 
@@ -999,6 +1003,35 @@ def _scan_directory(folder: Path, issues: list[str], *, child: bool = False, see
         issues.append(f"无法枚举 {folder}，{exc}")
 
 
+# Bit order is part of the cross-language on-disk format. None of these
+# permissions can constrain code a DLL executes directly in the game process.
+_CAPS = {
+    "hook": "安装或移除函数挂钩", "patch": "写入内存补丁", "exec": "执行框架命令",
+    "script": "调用游戏脚本和注册关键词", "content": "申请挂载内容包",
+    "gui": "注册界面动作和文本", "data": "读取战局数据", "config": "读写本插件的配置",
+}
+
+
+def _cap_mask(raw: Any, *, declaration: bool = False) -> int:
+    if isinstance(raw, list) and all(isinstance(item, str) and item for item in raw):
+        raw = ",".join(raw) or "none"
+    if not isinstance(raw, str) or len(raw.encode()) >= 256:
+        raise ValueError("权限声明格式不正确")
+    if (declaration and not raw) or raw.lower() == "none":
+        return 0
+    tokens = set(re.split(r"[ \t,;]+", raw.lower())) - {""}
+    known = set(_CAPS) | ({"all", "*"} if declaration else set())
+    if not tokens or tokens - known:
+        raise ValueError("请指定权限名称或 none，授权时不能使用通配符")
+    if tokens & {"all", "*"}:
+        return 255
+    return sum(1 << i for i, name in enumerate(_CAPS) if name in tokens)
+
+
+def _cap_names(mask: int) -> list[str]:
+    return [name for i, name in enumerate(_CAPS) if mask & (1 << i)]
+
+
 def _inspect_plugin_candidate(
     dll: Path,
     pj_meta: dict[str, Any] | None,
@@ -1035,6 +1068,11 @@ def _inspect_plugin_candidate(
     has_v3mf_load = "v3mf_plugin_load" in pe_exports
     has_v3nl_init = "V3NL_PluginInit" in pe_exports
     file_disabled = dll.name.lower().endswith(".dll.disabled")
+    try:
+        raw = manifest.get("capabilities") or meta.get("capabilities", "")
+        requested = _cap_names(_cap_mask(raw, declaration=True)) if has_v3mf_load else []
+    except ValueError:
+        requested = None
 
     enabled = True
     disabled_reason: str | None = None
@@ -1071,6 +1109,7 @@ def _inspect_plugin_candidate(
         "sha256_ok": sha_ok,
         "enabled": enabled,
         "disabled_reason": disabled_reason,
+        "requested_capabilities": requested,
         "has_pe_manifest": pe_manifest is not None,
         "manifest_struct_size": manifest_struct_size,
         "has_v3mf_load": has_v3mf_load,
@@ -1124,6 +1163,115 @@ def _path_key(path: str) -> str:
     normalized = os.path.abspath(path).replace("/", "\\")
     normalized = re.sub("[A-Z]", lambda m: m[0].lower(), normalized)
     return hashlib.sha256(normalized.encode("utf-16-le")).hexdigest()
+
+
+def _grant_prefix(p: dict[str, Any]) -> bytes:
+    return ("V3MF1\t{}\t{}\t{}\t{}\t{}\t{:02x}\t".format(
+        p["path_key"], p["host_source"], p["id"], p["sha256"], p["build_id"],
+        _cap_mask(p["requested_capabilities"]))).encode("utf-8")
+
+
+def _policy_files(fw_dir: Path, p: dict[str, Any]) -> tuple[Path, Path, Path]:
+    store = fw_dir / "trust"
+    key = p["path_key"]
+    binary = hashlib.sha256(f"{key}-{p['sha256']}".encode("ascii")).hexdigest()
+    return store / f"{key}.allow", store / f"{binary}.fault", store / f"{binary}.pending"
+
+
+def _load_policy(fw_dir: Path, p: dict[str, Any], build: str | None) -> str:
+    p.update(path_key=_path_key(p["dll_path"]), build_id=build,
+             granted_capabilities=[], quarantine=None, authorized=False)
+    allow, fault, pending = _policy_files(fw_dir, p)
+    try:
+        # stat() propagates access failures on all supported Python versions.
+        fault.stat()
+        with fault.open("rb") as stream:
+            data = stream.read(97)
+        m = re.fullmatch(rb"([A-Za-z0-9_]{1,64})\t([0-9a-f]{8})\n", data)
+        p["quarantine"] = {"stage": m[1].decode(), "code": m[2].decode()} if m else {"stage": "unknown"}
+    except FileNotFoundError:
+        try:
+            pending.stat()
+            p["quarantine"] = {"stage": "startup"}
+        except FileNotFoundError:
+            pass
+        except OSError:
+            p["quarantine"] = {"stage": "unknown"}
+    except OSError:
+        p["quarantine"] = {"stage": "unknown"}
+    if p["requested_capabilities"] is None:
+        return "invalid_capabilities"
+    if not build or build in ("00000000-00000000", "00000000-0"):
+        return "unknown_build"
+    if not p["id"] or re.search(r"[\t\r\n\x00]", p["id"]) or len(p["id"].encode()) >= 128:
+        return "trust_invalid"
+    try:
+        if allow.is_symlink():
+            return "trust_invalid"
+        with allow.open("rb") as stream:
+            record = stream.read(512)
+    except FileNotFoundError:
+        return "untrusted"
+    except OSError:
+        return "trust_invalid"
+    if len(record) >= 512 or b"\0" in record or not re.fullmatch(rb"[0-9a-f]{2}\n", record[-3:]):
+        return "trust_invalid"
+    if record[:-3] != _grant_prefix(p):
+        return "trust_changed"
+    granted = int(record[-3:-1], 16)
+    if granted & ~_cap_mask(p["requested_capabilities"]):
+        return "trust_invalid"
+    p.update(authorized=True, granted_capabilities=_cap_names(granted))
+    return "trusted"
+
+
+def _write_grant(fw_dir: Path, p: dict[str, Any], mask: int) -> None:
+    if mask & ~_cap_mask(p["requested_capabilities"]):
+        raise ValueError("不能授予插件未申请的权限")
+    allow, _, _ = _policy_files(fw_dir, p)
+    allow.parent.mkdir(parents=True, exist_ok=True)
+    data = _grant_prefix(p) + f"{mask:02x}\n".encode()
+    stream = tempfile.NamedTemporaryFile(dir=allow.parent, delete=False)
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, allow)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def plugin_decision(game_dir: Path, plugin_id: str, action: str, sha256: str, *,
+                    allow: str | None = None, user_dir: Path | None = None,
+                    reviewed: dict[str, Any] | None = None, bundled: bool | None = None) -> dict[str, Any]:
+    """Re-scan the winning DLL before persisting a user's explicit decision."""
+    listing = list_plugins(game_dir, user_dir, bundled=bundled)
+    matches = [p for p in listing["plugins"] if p["id"].lower() == plugin_id.lower()
+               and "order_index" in p and "reason" not in p]
+    if len(matches) != 1:
+        raise ValueError("找不到可操作的候选插件，请先检查目录、文件和清单")
+    p = matches[0]
+    if p["sha256"] != sha256.lower() or (reviewed and any(
+            p[key] != reviewed[key] for key in ("id", "host_source", "path_key", "build_id",
+                                                "requested_capabilities", "quarantine"))):
+        raise ValueError("插件、权限或游戏构建已变化，请刷新并再次审核")
+    fw_dir = _framework_dir(game_dir)
+    grant, fault, pending = _policy_files(fw_dir, p)
+    if action == "trust-plugin":
+        if p["trust"] in ("invalid_capabilities", "unknown_build") or (
+                not p["id"] or len(p["id"].encode()) >= 128 or re.search(r"[\t\r\n\x00]", p["id"])):
+            raise ValueError("无法确认插件身份、权限或游戏构建，拒绝授权")
+        _write_grant(fw_dir, p, _cap_mask(allow))
+    elif action == "revoke-plugin":
+        grant.unlink(missing_ok=True)
+    elif action == "clear-quarantine":
+        pending.unlink(missing_ok=True)
+        fault.unlink(missing_ok=True)
+    else:
+        raise ValueError("未知操作")
+    return {"id": p["id"], "action": action, "sha256": p["sha256"], "restart_required": True}
 
 
 def _last_startup(fw_dir: Path) -> dict[tuple[str, str, str, str], tuple[str, str, str]]:
@@ -1199,6 +1347,7 @@ def list_plugins(game_dir: Path, user_dir: Path | None = None, *, bundled: bool 
     build_id = parse_pe_build_id_fast(binaries / "victoria3.exe")
     for p in plugins:
         key = p["id"].lower()
+        p["trust"] = _load_policy(fw_dir, p, build_id)
         key_enabled = _bool_value(ini.get(("plugins", key), ""))
         p["configured_enabled"] = key not in disabled and key_enabled
         if p["disabled_reason"] == "file_disabled":
@@ -1216,6 +1365,10 @@ def list_plugins(game_dir: Path, user_dir: Path | None = None, *, bundled: bool 
             reason, detail = "api_version", "min_api_version"
         elif p["require_build"] and not _build_filter_matches(p["game_builds"], version, build_id):
             reason, detail = "build", "build_mismatch"
+        elif p["quarantine"]:
+            reason = detail = "quarantined"
+        elif not p["authorized"]:
+            reason = detail = p["trust"]
         else:
             reason, detail = "", None
         p.update(enabled=not reason, disabled_reason=detail, skip_reason=reason)
@@ -1331,7 +1484,7 @@ def run_doctor(
     user_dir: Path | None = None,
     check_process: bool = True,
 ) -> dict[str, Any]:
-    """Run read-only offline health diagnostics (D001..D012)."""
+    """Run read-only offline health diagnostics (D001..D014)."""
     checks: list[dict[str, str]] = []
 
     def add(cid: str, name: str, status: str, message: str, hint: str = "") -> None:
@@ -1494,6 +1647,33 @@ def run_doctor(
     else:
         add("D012", "disk_vs_runtime", "OK", "process check skipped; plugin status is disk_only")
 
+    active = {p["id"].lower(): p for p in plugins if "order_index" in p}
+    waiting = [f"{p['id']} ({p['trust']})" for p in active.values()
+               if p["configured_enabled"] and not p["authorized"]]
+    add("D013", "plugin_trust", "WARN" if waiting else "OK",
+        ", ".join(waiting) or "No active DLLs awaiting a trust decision",
+        "Review the selected DLL, game build and capabilities before granting access." if waiting else "")
+
+    failures = []
+    for item in active.values():
+        p = item
+        chain = [p["id"]]
+        seen = {p["id"].lower()}
+        while p["blocked_by"] and p["blocked_by"].lower() in active:
+            key = p["blocked_by"].lower()
+            if key in seen:
+                break
+            seen.add(key)
+            p = active[key]
+            chain.append(p["id"])
+        if p["quarantine"]:
+            q = p["quarantine"]
+            failures.append(" -> ".join(chain) + f" ({q['stage']} {q.get('code', '')})")
+    add("D014", "plugin_quarantine", "WARN" if failures else "OK",
+        "; ".join(failures) or "No quarantined DLLs in the current selection",
+        "Inspect the root fault before clearing quarantine. Enabling a plugin does not clear it."
+        if failures else "")
+
     counts = {
         "ok": sum(1 for c in checks if c["status"] == "OK"),
         "warn": sum(1 for c in checks if c["status"] == "WARN"),
@@ -1503,7 +1683,14 @@ def run_doctor(
         "ok": counts["problem"] == 0,
         "summary": counts,
         "checks": _redact_obj(checks),
-        "plugins": _redact_obj(listing),
+        # Export only diagnostic fields, not author-controlled descriptions or local paths.
+        "plugins": _redact_obj({
+            "load_order": listing["load_order"],
+            "plugins": [{k: p.get(k) for k in (
+                "id", "host_source", "sha256", "trust", "requested_capabilities", "granted_capabilities",
+                "quarantine", "skip_reason", "blocked_by", "last_state", "last_reason", "last_blocked_by",
+                "disabled_reason")} for p in plugins],
+        }),
     }
 
 
@@ -2177,7 +2364,7 @@ def launch_gui() -> int:
     table = ttk.Frame(tab_plugins)
     table.pack(fill="both", expand=True)
     columns = (("id", "插件 ID", 188), ("ver", "版本", 72), ("source", "来源", 92),
-               ("enabled", "开关", 55), ("next", "下次预计", 210), ("last", "上次启动", 220))
+               ("enabled", "开关", 55), ("next", "下次预计", 210), ("last", "最近记录", 220))
     plugin_tree = ttk.Treeview(table, columns=[c[0] for c in columns], show="headings",
                                selectmode="browse", height=7)
     for col, title, width in columns:
@@ -2220,9 +2407,13 @@ def launch_gui() -> int:
                 upcoming = f"{order[p['id']]}. {upcoming}"
             last = status_name(p["last_state"], p["last_reason"], p["last_blocked_by"])
             p["details"] = [
-                p["dll_path"], f"下次预计  {upcoming}", f"上次启动  {last}",
+                p["dll_path"], f"下次预计  {upcoming}", f"最近记录  {last}",
                 f"依赖  {', '.join(p['dependencies']) or '无'}",
                 f"游戏版本  {p['game_builds']}", f"SHA-256  {p['sha256']}",
+                f"授权  {_REASONS[p['trust']]}    构建  {p['build_id'] or '未知'}",
+                f"申请  {', '.join(p['requested_capabilities'] or []) or '无'}",
+                f"已授予  {', '.join(p['granted_capabilities']) or '无'}",
+                f"隔离  {p['quarantine'] or '无'}",
             ]
             tag = "problem" if p["last_state"] in ("FAILED", "FAULTED") else (
                 "inactive" if p["skip_reason"] else "")
@@ -2266,6 +2457,77 @@ def launch_gui() -> int:
         except (OSError, ValueError) as exc:
             messagebox.showerror("操作失败", str(exc))
 
+    def edit_trust() -> None:
+        selected = plugin_tree.selection()
+        if game_when_scanned != game_dir_var.get().strip():
+            refresh_plugins()
+            return
+        if not selected:
+            messagebox.showinfo("插件授权", "请先选择要审核的 DLL。")
+            return
+        p = plugin_rows[selected[0]]
+        if "order_index" not in p or "trust" not in p:
+            plugin_details()
+            return
+        dialog = tk.Toplevel(root)
+        dialog.title("权限与信任")
+        dialog.transient(root)
+        dialog.resizable(False, False)
+        panel = ttk.Frame(dialog, padding=16)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text=f"{p['id']}   {p['version']}   {sources[p['host_source']]}",
+                  wraplength=540).pack(anchor="w")
+        ttk.Label(panel, text=p["dll_path"], wraplength=540).pack(anchor="w", pady=(4, 0))
+        ttk.Label(panel, text=f"游戏构建  {p['build_id'] or '未知'}    {_REASONS[p['trust']]}").pack(anchor="w")
+        digest = ttk.Entry(panel, width=68)
+        digest.insert(0, p["sha256"])
+        digest.configure(state="readonly")
+        digest.pack(fill="x", pady=6)
+        ttk.Label(panel, foreground="#A13620", wraplength=540, text=(
+            "授权允许这份 DLL 在游戏进程中运行。即使不勾选任何权限，它仍能执行原生代码。"
+            "下列选项仅限制框架接口，请先独立核对文件来源和 SHA-256。")).pack(anchor="w")
+        choices = {}
+        for name in p["requested_capabilities"] or []:
+            var = tk.BooleanVar(dialog, name in p["granted_capabilities"])
+            choices[name] = var
+            ttk.Checkbutton(panel, text=f"{name}    {_CAPS[name]}", variable=var).pack(anchor="w")
+        if not choices:
+            ttk.Label(panel, text="未申请受控接口" if p["requested_capabilities"] == [] else "声明无效").pack(anchor="w")
+        if p["quarantine"]:
+            q = p["quarantine"]
+            stage = "加载期间进程中断或仍在加载" if q["stage"] == "startup" else q["stage"]
+            ttk.Label(panel, text=f"已隔离    {stage}   {q.get('code', '')}", foreground="#A13620").pack(anchor="w")
+
+        def decide(action: str) -> None:
+            caps = ",".join(k for k, v in choices.items() if v.get()) or "none"
+            prompt = {
+                "trust-plugin": f"确认允许此 DLL 执行并授予 {caps} 权限？已有隔离会保留。",
+                "revoke-plugin": "撤销当前路径上的授权？已在运行的 DLL 需退出游戏后才会停止。",
+                "clear-quarantine": "仅解除这份 DLL 的隔离？若有有效授权，下次启动将再次尝试加载。",
+            }[action]
+            if not messagebox.askyesno("确认操作", prompt, parent=dialog, default="no"):
+                return
+            try:
+                plugin_decision(Path(game_when_scanned), p["id"], action, p["sha256"],
+                                allow=caps, reviewed=p)
+                append_log(f"[插件] {p['id']} {action}，重启生效")
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("未更改授权", str(exc), parent=dialog)
+            dialog.destroy()
+            refresh_plugins()
+
+        buttons = ttk.Frame(panel)
+        buttons.pack(fill="x", pady=(12, 0))
+        for label, action in (("授权所选权限", "trust-plugin"), ("撤销授权", "revoke-plugin"),
+                              ("解除隔离", "clear-quarantine")):
+            button = ttk.Button(buttons, text=label, command=lambda a=action: decide(a))
+            if (action == "clear-quarantine" and not p["quarantine"]) or (
+                    action == "trust-plugin" and p["trust"] in ("unknown_build", "invalid_capabilities")):
+                button.state(["disabled"])
+            button.pack(side="left", padx=(0, 6))
+        ttk.Button(buttons, text="取消", command=dialog.destroy).pack(side="right")
+        dialog.grab_set()
+
     def change_mod_scan() -> None:
         if game_when_scanned and game_when_scanned == game_dir_var.get().strip():
             try:
@@ -2283,7 +2545,8 @@ def launch_gui() -> int:
     ttk.Button(pbtn_row, text="详情", command=plugin_details).pack(side="left", padx=4)
     ttk.Button(pbtn_row, text="启用选中", command=lambda: toggle_selected(True)).pack(side="left")
     ttk.Button(pbtn_row, text="禁用选中", command=lambda: toggle_selected(False)).pack(side="left", padx=4)
-    ttk.Checkbutton(pbtn_row, text="允许加载已启用 Mod 的原生 DLL", variable=mod_scan,
+    ttk.Button(pbtn_row, text="权限与信任…", command=edit_trust).pack(side="left", padx=4)
+    ttk.Checkbutton(pbtn_row, text="扫描已启用 Mod 的原生 DLL", variable=mod_scan,
                     command=change_mod_scan).pack(side="left", padx=4)
 
     def show_mods_popup() -> None:
@@ -2431,11 +2694,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_plugins.add_argument("--user-dir", help="游戏 -userdir 指向的目录")
     p_plugins.add_argument("--mode", choices=("auto", "bundled", "standalone", "chain"), default="auto")
 
-    p_doctor = sub.add_parser("doctor", help="只读离线健康诊断（D001..D012）")
+    p_doctor = sub.add_parser("doctor", help="只读离线健康诊断（D001..D014）")
     p_doctor.add_argument("--game-dir", type=str, required=True)
     p_doctor.add_argument("--user-dir", type=str, default=None)
     p_doctor.add_argument("--format", choices=["json", "text"], default="text")
     p_doctor.add_argument("--report", type=str, default=None)
+
+    for name, help_text in (("trust-plugin", "审核并授权指定 DLL"),
+                            ("revoke-plugin", "撤销当前插件文件的授权"),
+                            ("clear-quarantine", "解除故障隔离，保留授权状态")):
+        decision = sub.add_parser(name, help=help_text)
+        decision.add_argument("plugin_id")
+        decision.add_argument("--game-dir", required=True)
+        decision.add_argument("--user-dir")
+        decision.add_argument("--mode", choices=("auto", "bundled", "standalone", "chain"), default="auto")
+        decision.add_argument("--sha256", required=True, help="已核对的完整 DLL SHA-256")
+        if name == "trust-plugin":
+            decision.add_argument("--allow", required=True, help="以逗号分隔的权限列表，或 none")
 
     p_toggle = sub.add_parser("toggle-plugin", help="启用或禁用指定插件")
     p_toggle.add_argument("plugin_id", type=str)
@@ -2512,6 +2787,13 @@ def main(argv: list[str] | None = None) -> int:
                 Path(args.report).write_text(rendered, encoding="utf-8")
             print(rendered, end="")
             return 0 if report["ok"] else 1
+
+        if args.command in ("trust-plugin", "revoke-plugin", "clear-quarantine"):
+            res = plugin_decision(Path(args.game_dir), args.plugin_id, args.command, args.sha256,
+                                  allow=getattr(args, "allow", None), user_dir=find_user_dir(args.user_dir),
+                                  bundled=None if args.mode == "auto" else args.mode == "bundled")
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
 
         if args.command == "toggle-plugin":
             res = toggle_plugin(Path(args.game_dir), args.plugin_id, enable=bool(args.enable))

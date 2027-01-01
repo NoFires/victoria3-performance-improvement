@@ -15,6 +15,8 @@
  V3MF_CFG_ACTIVE: "运行中"
  V3MF_CFG_FAULT: "插件异常"
  V3MF_CFG_DISABLED: "已停用"
+ V3MF_CFG_UNTRUSTED: "待授权"
+ V3MF_CFG_QUARANTINED: "已隔离"
  V3MF_CFG_SKIPPED: "未加载"
  V3MF_CFG_HINT: "修改后点“应用更改”保存。插件启停在下次启动生效。"
  V3MF_CFG_WRITING: "正在保存…"

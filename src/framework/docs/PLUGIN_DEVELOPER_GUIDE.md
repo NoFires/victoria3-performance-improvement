@@ -11,7 +11,7 @@
 - **全局插件**　将编译好的插件安装到 `binaries\V3Performance\plugins\`，框架也会检查旧目录 `binaries\V3ModFramework\plugins\`。
 - **随 Mod 发布**　将 DLL 与清单放入 `<Mod>\native\`。内置框架仅在 `binaries\V3ModFramework\framework.ini` 的 `[discovery]` 节设置 `scan_enabled_mods=1` 后，才会依据 `content_load.json` 扫描已启用的 Mod。独立版与旧链式版默认开启该选项。
 
-框架读取插件的 `v3mf_plugin_manifest` 和 `plugin.json`，按依赖关系排列加载顺序，并兼容导出 `V3NL_PluginInit` 的旧插件。完整示例见 [C 插件](../examples/01_hello_tick_c/) 和 [C++ 插件与 Paradox Mod](../examples/02_mod_with_dll_cpp/)。
+首次安装或更新 DLL 后请先[核对并授权](../README.md#授权与解除隔离)，包括下文所有示例。框架读取插件的 `v3mf_plugin_manifest` 和 `plugin.json`，按依赖关系排列加载顺序，并兼容导出 `V3NL_PluginInit` 的旧插件。完整示例见 [C 插件](../examples/01_hello_tick_c/) 和 [C++ 插件与 Paradox Mod](../examples/02_mod_with_dll_cpp/)。
 
 ### 扩展插件、服务还是宿主
 
@@ -25,7 +25,23 @@
 
 标准包的加载顺序见 `src/performance/engine.cpp`。性能模块先准备，随后加载宿主 DLL，宿主通常在首次拦截到 `PeekMessageW` 时初始化插件。要观察更早的启动阶段，可在已有性能模块中记录有界的只读数据，待宿主就绪后再提供查询。V3MF 和 V3TaskQueue 使用同一份入口登记表。设置了 `V3PERF_TEST_TRACE` 时内置宿主默认跳过，需在游戏子进程环境中同时指定 `V3PERF_MOD_FRAMEWORK=1`。标准基准会清除父进程的 `V3PERF_*` 变量。
 
-插件清单要与二进制一致。宿主的最低 API 版本和强制构建匹配取自 DLL 导出的清单。需要限制版本时用 `V3MF_PLUGIN_MANIFEST_EX` 并设置 `V3MF_FLAG_REQUIRE_BUILD`。当前宿主读取 JSON 时仅识别字符串形式的 `capabilities`，示例 JSON 使用数组，因此应在导出清单中显式声明能力。未读到能力声明时保留原有 Hook、补丁和命令权限，不授予脚本、GUI 或内容包申请权限。只加载可信 DLL。用 `--no-update-manifest` 测试构建后，分发前再用 `--plugin` 重新生成匹配的 `dll_sha256`。
+插件清单要与二进制一致。宿主的最低 API 版本和强制构建匹配取自 DLL 导出的清单。需要限制版本时用 `V3MF_PLUGIN_MANIFEST_EX` 并设置 `V3MF_FLAG_REQUIRE_BUILD`。用 `--no-update-manifest` 测试构建后，分发前再用 `--plugin` 重新生成匹配的 `dll_sha256`。
+
+### 权限声明和故障处理
+
+导出的非空 `capabilities` 优先，否则读取 `plugin.json` 中的字符串或字符串数组。缺省、空数组和 `none` 均不申请受控接口。`all` 和 `*` 申请全部八项，未知名称会阻止加载。旧插件如需安装挂钩、修改内存或执行命令，请补上对应声明。仅记录日志、订阅事件、注册命令或读取开放的 V3P 统计时可用 `none`。V3NL 插件只审核执行资格。
+
+| 申请项 | 受控接口 |
+| --- | --- |
+| `hook`、`patch`、`exec` | 安装或撤销挂钩、写字节补丁、执行命令或捕获输出 |
+| `script`、`content`、`gui` | 游戏脚本、内容包、原生 GUI 绑定。带界面的内容包同时需要 `gui` 和 `content` |
+| `data`、`config` | 战局数据和本插件配置。导航到原版面板还需 `gui` |
+
+玩家可以只授予部分权限。使用前检查服务指针和 `V3MF_EPERM`，可选功能缺失时禁用对应功能。核心条件不满足时入口返回非零值，宿主回滚注册并阻断下游，下次启动仍可重试。受控服务还要满足开关、线程、游戏版本和时机要求。保留事件由宿主发出，插件自定义事件请使用自己的命名空间。
+
+宿主在入口、事件、命令及其输出接收、主线程任务、帧回调、安全挂钩、GUI 与脚本关键词等边界捕获可处理的结构化异常。故障 DLL 进入持久隔离，已经加载的必需依赖方沿依赖链停用。只有根故障需要手动解除隔离。服务表直调、独占挂钩内部、插件自建线程、已造成的内存破坏以及已挂载的内容不保证可回滚。请只在可丢弃的测试环境中验证异常处理。
+
+运行 `python -B -X utf8 tools/v3mf_build.py --all --werror --no-update-manifest`。其中 [管理器集成测试](../tests/test_manager_py.py) 在子进程中核对 `DllMain` 是否执行、授权收窄、文件替换、回调抛错、初始化中断和恢复。验证依赖时应同时保留一个无关插件，确认它仍可收取事件并执行队列任务。
 
 ### 读取 V3P 统计
 
@@ -146,7 +162,7 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
 2. **优先使用 `api->hook_safe` 而非手写 `hook_raw`**：
    - 手写 Detour 一旦猜错引擎函数的参数个数（比如把 6 参数函数写成 4 参数），会直接破坏栈上传参导致几分钟后莫名闪退；
    - `hook_safe` 转发 16 个整数参数槽（`RCX, RDX, R8, R9` 和 12 个栈槽）及浮点参数（`XMM0..XMM3`）。同一目标最多允许 8 个订阅者。修改参数或跳过原函数会影响其他订阅者。
-3. **坚持 Fail-Closed（宁可不生效，绝不盲猜地址）**：不要把 `exe + 0x123456` 硬编码写死在插件里。使用 `V3mfAnchor` 先验证字符串、XREF 与函数头特征字节；一旦游戏更新导致匹配失败，返回非 `0`，宿主会回滚经框架安装的挂钩和补丁，撤销命令、帧回调、事件及服务注册，并在 `v3mf.log` 中记录原因。已入队的 `run_on_main` 任务和插件自建线程不在上述清理范围内。
+3. **坚持 Fail-Closed（宁可不生效，绝不盲猜地址）**：不要把 `exe + 0x123456` 硬编码写死在插件里。使用 `V3mfAnchor` 先验证字符串、XREF 与函数头特征字节；一旦游戏更新导致匹配失败，返回非 `0`，宿主会回滚经框架安装的挂钩和补丁，撤销命令、帧回调、事件及服务注册，并在 `v3mf.log` 中记录原因。宿主还会移除尚未执行的 `run_on_main` 任务。插件自建线程和正在执行的代码需自行管理。
 4. **注意线程边界**：
    - 宿主记录首次初始化的线程为主线程。在该线程的首次 `PeekMessageW` 轮询先处理可选启动事件。每轮再依次分发生命周期事件、处理 `run_on_main` 队列、调用 `on_frame`。一次回调对应一次消息轮询，不能据此计算渲染帧率或游戏 tick 数。投递时需检查返回值，保持 `user` 的生命周期直到任务执行结束。
    - `emit_event` 在发送线程同步调用订阅者，传入的 `data` 没有自动复制。异步处理前自行复制需要的字段，避免持有引擎锁时分发事件。
@@ -168,7 +184,7 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
    ```c
    const MyBridgeVTable *bridge = (const MyBridgeVTable *)api->get_service("core.my_bridge.v1");
    ```
-   前置检查发生在启动阶段。已完成加载的插件不会因后续回调故障而自动卸载。表和函数指针由提供者维护。建议共用 C 头文件，表头声明版本和字节数。提供者故障后宿主会注销服务，后续查询可能返回 `NULL`，已经缓存的指针不会自动清空。用真实宿主测试插件间通信。`v3mf_testkit.h` 的 `get_service` 固定返回 `NULL`，适合验证缺失分支。
+   运行中必需前置发生回调故障时，宿主先停止派发给下游，再从依赖链末端逐个回滚框架资源。DLL 保持映射。表和函数指针由提供者维护。建议共用 C 头文件，表头声明版本和字节数。提供者故障后宿主会注销服务，后续查询可能返回 `NULL`，已经缓存的指针不会自动清空。用真实宿主测试插件间通信。`v3mf_testkit.h` 的 `get_service` 固定返回 `NULL`，适合验证缺失分支。
 
 ---
 
@@ -176,7 +192,7 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
 
 宿主扫描插件根目录及一层子目录。`plugin.json` 的 `dll` 可明确指定安全的相对路径，只有被点名的文件使用这份清单。未指定时，清单用于同目录的 DLL。导出清单的 ID 优先，其次为 JSON 的 ID，最后由文件名派生。同一 ID 只保留一个候选，选定后若初始化失败，不会改用低优先级副本。详见[发现规则和管理器输出](../README.md#检查插件加载结果)。
 
-排查时先看 `skip_reason` 和 `blocked_by`。预检缺少可用前置会返回 `missing_dependency`。若预检可加载，但上次启动因前置初始化失败而跳过，`last_reason` 为 `dependency_failed`，`last_blocked_by` 指向直接前置。测试时同时检查入口调用记录和模块是否已映射，避免在下游 DLL 初始化代码已经执行后才跳过入口。
+排查时先看 `skip_reason` 和 `blocked_by`。预检缺少可用前置会返回 `missing_dependency`。上次运行因前置初始化失败或回调故障而停用时，`last_reason` 为 `dependency_failed`，`last_blocked_by` 指向直接前置。测试时同时检查入口调用记录和模块是否已映射，避免在下游 DLL 初始化代码已经执行后才跳过入口。
 
 ### 插件配置与自定义页面
 

@@ -23,7 +23,7 @@
 /* ---------------- Fixture DLL modes ---------------- */
 #if defined(V3MF_FIXTURE_GOOD)
 
-V3MF_PLUGIN_MANIFEST_EX("test.fixture.good", "1.0.0", "V3MF", "Good fixture", "*", NULL, NULL, 0u, 1u);
+V3MF_PLUGIN_MANIFEST_EX("test.fixture.good", "1.0.0", "V3MF", "Good fixture", "*", NULL, "hook patch", 0u, 1u);
 
 static const uint32_t kGoodSvcMagic = 0x600DCAFEu;
 
@@ -35,10 +35,10 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
 #elif defined(V3MF_FIXTURE_FAIL) || defined(V3MF_FIXTURE_CRASH)
 
 #if defined(V3MF_FIXTURE_FAIL)
-V3MF_PLUGIN_MANIFEST_EX("test.fixture.fail", "1.0.0", "V3MF", "Fail return fixture", "*", NULL, NULL, 0u, 1u);
+V3MF_PLUGIN_MANIFEST_EX("test.fixture.fail", "1.0.0", "V3MF", "Fail return fixture", "*", NULL, "hook patch", 0u, 1u);
 #define FIXTURE_SVC_NAME "fixture.fail.v1"
 #else
-V3MF_PLUGIN_MANIFEST_EX("test.fixture.crash", "1.0.0", "V3MF", "SEH crash fixture", "*", NULL, NULL, 0u, 1u);
+V3MF_PLUGIN_MANIFEST_EX("test.fixture.crash", "1.0.0", "V3MF", "SEH crash fixture", "*", NULL, "hook patch", 0u, 1u);
 #define FIXTURE_SVC_NAME "fixture.crash.v1"
 #endif
 
@@ -360,6 +360,8 @@ static void test_seh_rollback_subprocess(const char *self_exe, const char *host_
 
     if (c1 == 0 && c2 == 0 && c3 == 0) {
         SetEnvironmentVariableA("V3MF_FRAMEWORK_DIR", sandbox);
+        EXPECT(system("python -B -X utf8 tests/fixture_grants.py rollback") == 0,
+               "authorize only the test rollback DLLs");
         SetEnvironmentVariableA("V3MF_HOST_DLL", host_dll);
 
         char cmd[1024];
@@ -379,6 +381,8 @@ static void test_seh_rollback_subprocess(const char *self_exe, const char *host_
             CloseHandle(pi.hProcess);
             EXPECT(code == 0, "child SEH rollback process exited 0 without crashing");
         }
+        EXPECT(system("python -B -X utf8 tests/fixture_grants.py rollback --cleanup") == 0,
+               "handled rollback leaves no pending startup guards");
     }
 
     DeleteFileA(dll_good);

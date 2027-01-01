@@ -30,7 +30,7 @@ Steam 版 `1.15.3` · Windows x64
 > [!IMPORTANT]
 > **v0.5.7 安装与升级提示**
 > - **升级方式**　`v0.5.5` 与 `v0.5.6` 标准版可正常自动更新。仍在使用 `v0.5.4` 的玩家请[手动安装完整包](#升级与卸载)，以免旧更新器漏装 `V3ModFramework.dll`。
-> - **原生插件**　内置框架默认加载手动安装在 `binaries\V3Performance\plugins\` 或旧目录 `binaries\V3ModFramework\plugins\` 的兼容插件。默认不扫描已启用 Mod 的 `native\` 目录。如需开启，请在 `binaries\V3ModFramework\framework.ini` 的 `[discovery]` 节设置 `scan_enabled_mods=1`。只加载可信插件。设置 `V3PERF_MOD_FRAMEWORK=0` 可关闭框架。
+> - **原生插件**　内置框架默认扫描手动安装在 `binaries\V3Performance\plugins\` 或旧目录 `binaries\V3ModFramework\plugins\` 的兼容插件。首次使用和升级后，请先在[插件管理器](src/framework/README.md#授权与解除隔离)逐个审核授权。默认不扫描已启用 Mod 的 `native\` 目录。如需开启，请在 `binaries\V3ModFramework\framework.ini` 的 `[discovery]` 节设置 `scan_enabled_mods=1`。只加载可信插件。设置 `V3PERF_MOD_FRAMEWORK=0` 可关闭框架。
 > - **自动更新**　标准版的 `Play.exe` 默认在后台检查更新，游戏退出后安装。普通插件版跳过标准包自动更新。**联机时请保持所有玩家的补丁和插件版本一致。**
 > - **画面防撕裂**：建议在游戏图形设置中开启 **垂直同步（VSync）**，避免五速与操作切换高帧率时出现画面撕裂。
 > - **双语 Steam 一键启动**：包内附带 `设置Steam一键启动.cmd` 与 `Setup_Steam_Launch.cmd`，可自动备份并配置或还原 Steam 启动项。
@@ -322,7 +322,7 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 | `V3Performance/V3Scheduler.dll` | 动态匹配活跃线程与物理核心（Windows 首选处理器提示） |
 | `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验、原有特性位与按角色启用的优化 |
 | `V3Performance/V3Memory.dll` | 配置 mimalloc 按需提交及回收延迟 |
-| `V3Performance/V3ModFramework.dll` | 加载手动安装的兼容原生插件。扫描已启用 Mod 的 `native\` 目录需另行开启 |
+| `V3Performance/V3ModFramework.dll` | 加载已获授权的兼容原生插件。扫描已启用 Mod 的 `native\` 目录需另行开启 |
 | `V3Performance/设置Steam一键启动.cmd` | 中文入口：一键配置、查询或还原 Steam 启动项（需先关闭 Steam） |
 | `V3Performance/Setup_Steam_Launch.cmd` | 英文入口：一键配置、查询或还原 Steam 启动项（需先关闭 Steam） |
 | `V3Performance/setup_steam_launch.ps1` | Steam `localconfig.vdf` 安全解析、自动备份与原子写入脚本 |

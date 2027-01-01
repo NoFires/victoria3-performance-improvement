@@ -305,6 +305,10 @@ static int run_child_discovery(const char *host_dll) {
     int rc = init_fn();
     EXPECT(rc == V3MF_OK, "child: v3mf_host_init_sync succeeded with DAG + cycle plugins");
 
+    if (getenv("V3MF_TEST_POLICY")) {
+        MSG msg;
+        PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE);
+    }
     if (getenv("V3MF_TEST_BLOCK_CHILDREN")) {
         EXPECT(!GetModuleHandleW(L"plugin_b.dll"), "direct dependent never mapped");
         EXPECT(!GetModuleHandleW(L"plugin_c.dll"), "transitive dependent never mapped");
@@ -490,7 +494,11 @@ int main(int argc, char **argv) {
         swprintf(bundled, MAX_PATH, L"%s\\V3ModFramework.dll", v3p_dir);
         EXPECT(CopyFileW(whost, bundled, TRUE), "copied bundled framework");
         /* Chain, bundled default, opt-in, init error, SEH, LoadLibrary failure, V3NL failure. */
-        for (int mode = 0; mode < 7; ++mode) {
+        EXPECT(system("python -B -X utf8 tests/fixture_grants.py discovery") == 0,
+               "authorize only the known discovery fixtures");
+        const int modes[] = {0, 1, 2, 3, 5, 6, 4};
+        for (size_t run = 0; run < sizeof(modes)/sizeof(modes[0]); ++run) {
+            int mode = modes[run];
             SetEnvironmentVariableW(L"V3MF_TEST_BLOCK_CHILDREN", mode == 1 || mode >= 3 ? L"1" : NULL);
             SetEnvironmentVariableW(L"V3MF_TEST_FAIL_INIT", mode == 3 ? L"1" : NULL);
             SetEnvironmentVariableW(L"V3MF_TEST_FAULT", mode == 4 ? L"1" : NULL);
@@ -571,6 +579,8 @@ int main(int argc, char **argv) {
             }
         }
         DeleteFileW(bundled);
+        EXPECT(system("python -B -X utf8 tests/fixture_grants.py discovery --cleanup") == 0,
+               "startup guards cleared after all normal and handled exits");
     }
 
     wchar_t log_w[MAX_PATH];

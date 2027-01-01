@@ -7,7 +7,8 @@
 /* The host supplies attribution for callbacks and permission checks. */
 typedef HMODULE (*ScriptOwner)(void);
 typedef HMODULE (*ScriptSwap)(HMODULE);
-void v3mf_script_start(const V3MF_API *api, ScriptOwner owner, ScriptSwap swap);
+typedef void (*ScriptFault)(HMODULE owner, uint32_t code, const char *stage);
+void v3mf_script_start(const V3MF_API *api, ScriptOwner owner, ScriptSwap swap, ScriptFault fault);
 int v3mf_script_busy(void);
 void v3mf_script_publish(void);
 void v3mf_script_disable(HMODULE owner);

@@ -19,6 +19,7 @@ static struct {
     const V3MF_API *api;
     ScriptOwner caller;
     ScriptSwap swap;
+    ScriptFault fault;
     ScEngine engine;
     ScKeyword keys[SC_MAX_KEYS];
     volatile LONG count, features, running;
@@ -130,8 +131,10 @@ static int sc_dispatch(void *obj, const void *const *ctx, int trigger) {
         }
         sc.swap(previous);
         if (main) --sc.callback_depth;
-        if (fault && !InterlockedExchange(&k->disabled, 1))
+        if (fault && !InterlockedExchange(&k->disabled, 1)) {
+            if (sc.fault) sc.fault(k->owner, fault, trigger ? "script_trigger" : "script_effect");
             sc.api->log(V3MF_LOG_ERROR, "script", "%s disabled after callback exception 0x%08lx", k->name, fault);
+        }
         return value;
     }
     return 0;
@@ -270,13 +273,14 @@ const V3MF_Script *v3mf_script_service(void) {
     return sc.caller && sc.caller() ? &service : NULL;
 }
 
-void v3mf_script_start(const V3MF_API *api, ScriptOwner owner, ScriptSwap swap) {
+void v3mf_script_start(const V3MF_API *api, ScriptOwner owner, ScriptSwap swap, ScriptFault fault) {
     if (api->load_mode() == V3MF_MODE_OFFLINE_TESTKIT || !sc_layout(api)) {
         api->log(V3MF_LOG_WARN, "script", "unsupported build or Script Runner signature mismatch");
         return;
     }
     sc.api = api;
     sc.swap = swap;
+    sc.fault = fault;
     sc_bind(&sc.engine, (uint8_t *)api->image_base());
     sc.engine.entries[0][1 + 1] = (void *)sc_effect_create;
     sc.engine.entries[1][1 + 1] = (void *)sc_trigger_create;

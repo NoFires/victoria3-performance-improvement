@@ -89,12 +89,13 @@ static int                g_hook_ready = 0;
 static V3mfPatchRecord    g_patch_logs[V3MF_PATCH_MAX_LOGS];
 static v3mf_owner_swap_fn g_owner_swap = NULL;
 static v3mf_hook_fault_fn g_fault_cb = NULL;
+static int (*g_running)(HMODULE);
 
 /* Assembly thunk entrypoint defined at bottom of this file */
 extern void v3mf_safe_thunk(void);
 
 static int invoke_hook_cb_seh(HMODULE owner, v3mf_hook_fn fn, V3MF_HookCall *frame, const char *stage) {
-    if (!fn) return 0;
+    if (!fn || (g_running && !g_running(owner))) return 0;
     HMODULE prev = g_owner_swap ? g_owner_swap(owner) : NULL;
     uint32_t code = 0;
     int faulted = 0;
@@ -252,10 +253,12 @@ static int init_pages_locked(void) {
     return V3MF_OK;
 }
 
-int v3mf_hook_subsystem_init(v3mf_owner_swap_fn owner_swap, v3mf_hook_fault_fn fault_cb) {
+int v3mf_hook_subsystem_init(v3mf_owner_swap_fn owner_swap, v3mf_hook_fault_fn fault_cb,
+                              int (*running)(HMODULE)) {
     AcquireSRWLockExclusive(&g_hook_lock);
     g_owner_swap = owner_swap;
     g_fault_cb = fault_cb;
+    g_running = running;
     int rc = init_pages_locked();
     ReleaseSRWLockExclusive(&g_hook_lock);
     return rc;

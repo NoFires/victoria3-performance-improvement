@@ -15,6 +15,8 @@
  V3MF_CFG_ACTIVE: "Running"
  V3MF_CFG_FAULT: "Faulted"
  V3MF_CFG_DISABLED: "Disabled"
+ V3MF_CFG_UNTRUSTED: "Needs approval"
+ V3MF_CFG_QUARANTINED: "Quarantined"
  V3MF_CFG_SKIPPED: "Not loaded"
  V3MF_CFG_HINT: "Apply to save. Plugin loading changes take effect on restart."
  V3MF_CFG_WRITING: "Saving…"
