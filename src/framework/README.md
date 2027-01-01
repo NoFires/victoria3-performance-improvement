@@ -74,6 +74,19 @@ python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --plugin .local/mods/my_fi
 
 如果要随 Mod 分发，请按[安装插件](#安装插件)一节启用扫描。测试播放集开关前先移走全局副本，同一 ID 的全局插件优先。API 与测试示例见[插件开发者指南](docs/PLUGIN_DEVELOPER_GUIDE.md)。如需读取 V3P 已开放的统计，可参考[只读订阅示例](examples/03_hook_stats_c/hook_stats.c)，通过名称查找计数器，避免重复接管游戏入口。
 
+### 启用游戏生命周期事件
+
+需要在读档时清理缓存或记录保存耗时的插件，可以订阅框架内置的四个事件。此功能默认关闭，适用于 Steam Win64 `release/1.15.3`，独立版可单独使用。保持框架启用，在 `binaries\V3ModFramework\framework.ini` 中添加或更新以下配置，然后重启游戏。
+
+```ini
+[lifecycle]
+enabled=1
+```
+
+在框架源码目录执行 `python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --plugin examples/05_lifecycle_c --werror`。将生成的 `lifecycle_demo.dll` 放入标准包的 `binaries\V3Performance\plugins\` 或独立版的 `binaries\V3ModFramework\plugins\`。只放一份。
+
+单机读档后等一次自动保存，再正常退出。检查 `v3mf.log` 中的 `load and save observers active` 和 `[example.lifecycle]`。每次状态切换应有 `load_transition_begin` 和 `load_transition`，每次保存应有 `save_begin` 和 `save_end`，同一对记录的 `id` 相同。事件异步送到主线程，结束只反映引擎调用的返回情况。关闭时将 `enabled` 改为 `0` 并重启。详见[订阅与状态含义](docs/PLUGIN_DEVELOPER_GUIDE.md#游戏生命周期事件)。
+
 ### 启用游戏脚本扩展
 
 仅在单机使用可信插件时开启。在 `binaries\V3ModFramework\framework.ini` 中添加或更新下列配置，重启游戏生效。内置版和独立版都默认关闭。此开关与播放集扫描相互独立。

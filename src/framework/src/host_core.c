@@ -31,6 +31,7 @@
 #include "safe_hook.h"
 #include "hook_registry.h"
 #include "script.h"
+#include "lifecycle.h"
 
 #if !defined(V3MF_BUILD_VERSION_PROXY)
 #define V3MF_BUILD_VERSION_PROXY 0
@@ -926,8 +927,17 @@ static void host_emit_event(const char *event_name, void *data) {
     }
     ReleaseSRWLockShared(&g_event_lock);
 
+    const int lifecycle = v3mf_lifecycle_reserved(event_name);
     for (int i = 0; i < count; ++i) {
-        invoke_event_seh(snap[i].owner, snap[i].fn, event_name, data, snap[i].user);
+        if (!snap[i].fn) continue;
+        V3MF_LifecycleEvent copy;
+        if (lifecycle) copy = *(const V3MF_LifecycleEvent *)data;
+        if (invoke_event_seh(snap[i].owner, snap[i].fn, event_name,
+                             lifecycle ? (void *)&copy : data, snap[i].user)) {
+            /* This owner's registrations have just been rolled back. */
+            for (int j = i + 1; j < count; ++j)
+                if (snap[j].owner == snap[i].owner) snap[j].fn = NULL;
+        }
     }
 }
 
@@ -1437,13 +1447,15 @@ static int api_unsubscribe_hook(const void *target, v3mf_event_fn fn, void *user
 
 static int api_emit_event(const char *event_name, void *data) {
     if (!event_name || event_name[0] == '\0') return V3MF_EARG;
+    if (v3mf_lifecycle_reserved(event_name)) return V3MF_EPERM;
     host_emit_event(event_name, data);
     return V3MF_OK;
 }
 
 static int api_register_service(const char *service_name, const void *service_table) {
     if (!service_name || service_name[0] == '\0' || !service_table) return V3MF_EARG;
-    if (v3mf_ascii_ieq(service_name, V3MF_SCRIPT_SERVICE)) return V3MF_EPERM;
+    if (v3mf_ascii_ieq(service_name, V3MF_SCRIPT_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_LIFECYCLE_SERVICE)) return V3MF_EPERM;
     HMODULE owner = resolve_caller_owner(__builtin_return_address(0));
     if (owner) {
         AcquireSRWLockExclusive(&g_plugins_lock);
@@ -1516,6 +1528,7 @@ static int api_unregister_service(const char *service_name) {
 static const void *api_get_service(const char *service_name) {
     if (!service_name || service_name[0] == '\0') return NULL;
     if (v3mf_ascii_ieq(service_name, V3MF_SCRIPT_SERVICE)) return v3mf_script_service();
+    if (v3mf_ascii_ieq(service_name, V3MF_LIFECYCLE_SERVICE)) return v3mf_lifecycle_service();
     const void *tbl = NULL;
     AcquireSRWLockShared(&g_service_lock);
     for (int i = 0; i < V3MF_MAX_SERVICES; ++i) {
@@ -2393,6 +2406,7 @@ static void discover_and_load_plugins(void) {
 
 static void NTAPI hooked_rtl_exit_user_process(LONG status) {
     if (InterlockedCompareExchange(&g_exit_emitted, 1, 0) == 0) {
+        v3mf_lifecycle_stop();
         int32_t exit_code = (int32_t)status;
         host_emit_event(V3MF_EVENT_PROCESS_EXIT, &exit_code);
     }
@@ -2616,6 +2630,8 @@ static BOOL WINAPI host_init_once_cb(INIT_ONCE *once, PVOID param, PVOID *ctx) {
 
     /* Discover, validate, DAG-sort and load plugins (unless master switch [general] enabled = false) */
     if (v3mf_ini_get_bool(g_ini_text, g_ini_len, "general", "enabled", 1)) {
+        if (v3mf_ini_get_bool(g_ini_text, g_ini_len, "lifecycle", "enabled", 0))
+            v3mf_lifecycle_start(&g_api, host_emit_event);
         int scripting = v3mf_ini_get_bool(g_ini_text, g_ini_len, "script", "enabled", 0);
         if (scripting) v3mf_script_start(&g_api, script_caller, owner_swap_tls);
         discover_and_load_plugins();
@@ -2646,6 +2662,7 @@ V3MF_EXPORT int v3mf_host_init_sync(void) {
 static BOOL WINAPI hooked_peek_message_w(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax, UINT wRemoveMsg) {
     v3mf_host_init_sync();
     if (GetCurrentThreadId() == g_main_thread_id) {
+        v3mf_lifecycle_drain();
         drain_main_queue_and_frames();
     }
     if (g_orig_peek_message_w) {

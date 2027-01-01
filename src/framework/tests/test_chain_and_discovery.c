@@ -308,6 +308,14 @@ static int run_child_discovery(const char *host_dll) {
     const V3MF_API *api = get_api();
     EXPECT(api != NULL, "child: get_api non-null");
     if (api) {
+        EXPECT(!api->get_service(V3MF_LIFECYCLE_SERVICE) &&
+               api->register_service("V3MF.LIFECYCLE.V1", api) == V3MF_EPERM,
+               "child: cannot publish a fake host lifecycle service when disabled");
+        EXPECT(api->emit_event("LoAd_Transition_begin", NULL) == V3MF_EPERM &&
+               api->emit_event(V3MF_EVENT_LOAD_TRANSITION, NULL) == V3MF_EPERM &&
+               api->emit_event(V3MF_EVENT_SAVE_BEGIN, NULL) == V3MF_EPERM &&
+               api->emit_event(V3MF_EVENT_SAVE_END, NULL) == V3MF_EPERM,
+               "child: lifecycle events are host-only, including case variants");
         EXPECT(api->load_mode() == V3MF_MODE_CHAINED_PARTNER,
                "child: detected V3MF_MODE_CHAINED_PARTNER via binaries\\V3Performance\\chain_dll.txt");
         EXPECT(strcmp(api->game_version(), "release/1.15.3") == 0,

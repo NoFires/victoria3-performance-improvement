@@ -69,6 +69,43 @@ extern "C" {
 #define V3MF_EVENT_PROCESS_EXIT   "process_exit"   /* Emitted once when RtlExitUserProcess begins; data = const int32_t* exit_code */
 #define V3MF_EVENT_PLUGIN_FAULTED "plugin_faulted" /* Emitted when a plugin faults and is disabled; data = const V3MF_PluginFaultInfo* */
 
+/* Optional [lifecycle] enabled=1. The host queues snapshots from engine threads
+ * and delivers them on the main thread. Both edges may arrive on one frame.
+ * The load_transition event is the END of a state change, including menu/exit.
+ * The borrowed V3MF_LifecycleEvent is valid only for this callback. */
+#define V3MF_EVENT_LOAD_TRANSITION_BEGIN "load_transition_begin"
+#define V3MF_EVENT_LOAD_TRANSITION       "load_transition"
+#define V3MF_EVENT_SAVE_BEGIN            "save_begin"
+#define V3MF_EVENT_SAVE_END              "save_end"
+
+#define V3MF_LIFECYCLE_BEGIN      0u
+#define V3MF_LIFECYCLE_RETURNED   1u /* Engine call returned, not proof of success or disk durability. */
+#define V3MF_LIFECYCLE_UNWOUND    2u /* Original exception continues unwinding. */
+#define V3MF_LIFECYCLE_INCOMPLETE 3u /* Main-thread shutdown before the matching end was observed. */
+
+typedef struct V3MF_LifecycleEvent {
+    uint32_t struct_size;
+    uint32_t status;             /* V3MF_LIFECYCLE_* */
+    uint64_t sequence;           /* Ordered publication number within this process, starting at 1. */
+    uint64_t operation_id;       /* Sequence of the matching begin, including nested saves. */
+    uint64_t generation;         /* Advances at each observed transition begin. Saves retain their generation. */
+    uint64_t elapsed_us;         /* Engine call only, 0 on begin or incomplete. */
+    uint32_t source_thread_id;   /* Thread entering the engine call, not the delivery thread. */
+    uint32_t save_format;        /* Raw format byte for saves, UINT32_MAX for transitions. */
+    char from_state[48];         /* Empty for saves or unavailable labels. No file names or engine pointers. */
+    char to_state[48];
+} V3MF_LifecycleEvent;
+
+/* Optional read-only service. get_service returns NULL if capture is off or
+ * unavailable. Both queries are thread-safe and return process-local counts. */
+#define V3MF_LIFECYCLE_SERVICE "v3mf.lifecycle.v1"
+typedef struct V3MF_Lifecycle {
+    uint32_t struct_size;
+    uint32_t version;
+    uint64_t (*generation)(void);         /* Most recently delivered transition begin. */
+    uint64_t (*dropped_operations)(void); /* Pairs omitted because the queue was full. */
+} V3MF_Lifecycle;
+
 /* ---- Per-plugin resource quotas ---- */
 #define V3MF_HOOK_MAX_ARGS        16
 #define V3MF_HOOK_MAX_SUBSCRIBERS 8

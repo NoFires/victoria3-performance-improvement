@@ -163,6 +163,25 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
 
 排查时先看 `skip_reason` 和 `blocked_by`。预检缺少可用前置会返回 `missing_dependency`。若预检可加载，但上次启动因前置初始化失败而跳过，`last_reason` 为 `dependency_failed`，`last_blocked_by` 指向直接前置。测试时同时检查入口调用记录和模块是否已映射，避免在下游 DLL 初始化代码已经执行后才跳过入口。
 
+### 游戏生命周期事件
+
+按[启用说明](../README.md#启用游戏生命周期事件)配置后，在 `v3mf_plugin_load` 中检查 `V3MF_HAS(api, get_service)` 和 `V3MF_HAS(api, on_event)`，再用 `api->get_service(V3MF_LIFECYCLE_SERVICE)` 取得 `const V3MF_Lifecycle *`。检查指针、`struct_size` 和 `version == 1` 后再订阅。关闭开关、构建不匹配、入口冲突或使用离线测试宿主时，服务不可用。此时可像[完整 C 示例](../examples/05_lifecycle_c/lifecycle_demo.c)一样停用相关功能。服务名 `v3mf.lifecycle.v1` 和下表四个事件名由宿主保留，插件注册同名服务或主动发布这些事件会收到 `V3MF_EPERM`。
+
+| `api->on_event` 使用的常量 | 事件名 | 记录时机 |
+|---|---|---|
+| `V3MF_EVENT_LOAD_TRANSITION_BEGIN` | `load_transition_begin` | 进入状态切换任务。`generation` 加一。 |
+| `V3MF_EVENT_LOAD_TRANSITION` | `load_transition` | 离开同一任务，保留起始状态标签。 |
+| `V3MF_EVENT_SAVE_BEGIN` | `save_begin` | 进入 `SaveGameState`，记录调用时的代数和原始格式字节。 |
+| `V3MF_EVENT_SAVE_END` | `save_end` | 离开同一次保存调用。 |
+
+回调中把 `data` 视为 `const V3MF_LifecycleEvent *`，先检查非空和 `struct_size >= sizeof(V3MF_LifecycleEvent)`。每个订阅者收到独立副本，只在回调期间有效。需要异步处理时自行复制。没有游戏对象指针、路径或文件名。
+
+- **配对**。`sequence` 是进程内统一递增的发布序号。用 `operation_id` 匹配起止，值等于起始序号。嵌套或并发调用可能交错。`elapsed_us` 测量引擎调用耗时，开始和未完成记录为 0。
+- **状态**。`status` 取 `V3MF_LIFECYCLE_BEGIN`（0，进入）、`RETURNED`（1，正常返回）、`UNWOUND`（2，异常展开）、`INCOMPLETE`（3，正常关闭时已发出开始但未观察到结束），后三项共用 `V3MF_LIFECYCLE_` 前缀。正常返回不能证明世界已经可访问、保存已落盘或玩家没有取消。异常仍按引擎原有路径传播。
+- **代数**。`generation()` 返回最近一次已分发的切换开始代数。保存起止沿用保存开始时的值。新开与读档都可能是 `Empty` 到 `Game`，退出也可能是 `Game` 到 `Empty`。标签缺失时两字段为空。不要据此判定存档身份或菜单状态。`save_format` 对切换事件为 `UINT32_MAX`，保存时保留原始数值。
+- **线程**。`source_thread_id` 标识引擎调用线程。宿主在主线程轮询消息时按顺序投递，两条记录可能在同一轮到达。插件无法在回调里阻止操作。不要等待另一条事件或依赖开始回调来保证旧游戏指针仍有效。主线程正常退出时会在 `process_exit` 前尝试清空队列，强制结束和非主线程退出不保证尾部通知。
+- **积压**。队列为 64 次操作各预留起止两条记录。容量用尽时整对略过，游戏继续执行。`dropped_operations()` 返回累计略过的操作数，主线程也会记录告警。如果计数增加，清空依赖完整时间线的缓存，避免把缺失的切换当作仍在原战局。
+
 ### 游戏脚本扩展
 
 [脚本服务](../sdk/v3mf_script.h)使用 `v3mf.script.v1`。支持 Windows x64 Steam 版 1.15.3，默认关闭。单机测试时按[框架说明](../README.md#启用游戏脚本扩展)开启，并在插件的 `V3MF_PLUGIN_MANIFEST_EX` 能力字符串中写入 `"script"`。如果还需要 Hook，写入 `"hook script"`。普通模板只请求 `hook`。启用此项前复核已有插件的声明，`all` 和 `*` 也包含脚本权限。只给可信插件开启。不要发布依赖此服务的联机玩法。
