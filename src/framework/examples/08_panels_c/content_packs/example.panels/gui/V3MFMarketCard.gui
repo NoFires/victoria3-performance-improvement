@@ -1,0 +1,33 @@
+types V3MFMarketCardTypes {
+    type V3MFMarketCard = widget {
+        size = { 540 64 }
+        using = Window_Background_Popup
+
+        text_single = {
+            position = { 16 6 }
+            default_format = "#gold"
+            text = "V3MF_STATES_TITLE"
+        }
+        text_single = {
+            position = { 16 31 }
+            maximumsize = { 306 26 }
+            raw_text = "[V3MFPlayerState]"
+        }
+        button_primary = {
+            parentanchor = right|vcenter
+            position = { -124 0 }
+            size = { 90 38 }
+            text = "V3MF_NEXT_STATE"
+            enabled = "[V3MFHasState]"
+            onclick = "[V3MFCycleState]"
+        }
+        button_primary = {
+            parentanchor = right|vcenter
+            position = { -12 0 }
+            size = { 106 38 }
+            text = "V3MF_OPEN_STATE"
+            enabled = "[V3MFHasState]"
+            onclick = "[V3MFVisitState]"
+        }
+    }
+}

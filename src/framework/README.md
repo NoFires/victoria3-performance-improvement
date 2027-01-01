@@ -93,6 +93,25 @@ enabled=1
 
 若日志显示挂载成功却看不到面板，检查游戏的 `error.log` 和其他 Mod 是否也提供 `gui/frontend/frontend_main.gui`。内容包可能影响游戏校验和，建议单机使用。详见[原生 GUI 接口与本地化](docs/PLUGIN_DEVELOPER_GUIDE.md#原生-gui-接口与本地化)。
 
+### 启用游戏数据绑定和战局面板
+
+适用 Steam Win64 `release/1.15.3` 单机。仅取数时，在 `binaries\V3ModFramework\framework.ini` 增加 `[data]` 节并设 `enabled=1`，由插件清单声明 `data`。示例还需要 GUI 与内容包，三个开关默认均关闭。已有同名节时合并配置。
+
+```ini
+[data]
+enabled=1
+[gui]
+enabled=1
+[content]
+enabled=1
+```
+
+1. 在框架目录运行 `python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --plugin examples/08_panels_c --werror`，或使用配套示例包。将[示例目录](examples/08_panels_c/)中的 `panels_demo.dll` 和 `content_packs` 一起放入 `binaries\V3ModFramework\plugins\panels\`，只保留一份。无需设置 `packs`。
+2. 重启，加载有玩家国家和市场的单机存档。打开市场，在原版页签上方查看本国州名和基建，点“下一州”切换。点“查看该州”进入对应州，检查本国州数和市场商品种类，再点“本国市场”返回。查看外国市场或州时，卡片统计仍指向玩家。
+3. 宿主日志应有 `[example.panels] market=1 state=1`。单项为 0 时检查该面板的源文件、缓存和其他内容包。挂载成功但控件缺失时，检查播放集是否替换同名文件以及游戏 `error.log`。禁用 `example.panels` 后重启即可停用示例，勿分发 `generated` 缓存。
+
+[游戏数据接口](sdk/v3mf_data.h) · [战局面板接口](sdk/v3mf_gui.h) · [取数与刷新示例](docs/PLUGIN_DEVELOPER_GUIDE.md#游戏数据绑定和战局面板)
+
 ### 启用启动事件与内容包
 
 仅在 Steam Win64 `release/1.15.3` 上用可信内容做单机测试。保持框架启用。在 `binaries\V3ModFramework\framework.ini` 中添加或更新以下配置，重启生效。内置版和独立版默认都关闭。

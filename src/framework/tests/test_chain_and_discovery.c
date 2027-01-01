@@ -107,6 +107,7 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
 #else /* ---------------- Main test harness ---------------- */
 
 #include "v3mf_gui.h"
+#include "v3mf_data.h"
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -313,6 +314,9 @@ static int run_child_discovery(const char *host_dll) {
         EXPECT(!api->get_service(V3MF_LIFECYCLE_SERVICE) &&
                api->register_service("V3MF.LIFECYCLE.V1", api) == V3MF_EPERM,
                "child: cannot publish a fake host lifecycle service when disabled");
+        EXPECT(!v3mf_data_get(api) &&
+               api->register_service("V3MF.DATA.V1", api) == V3MF_EPERM,
+               "child: reserved data service cannot be spoofed");
         EXPECT(!v3mf_gui_get(api) &&
                api->register_service("V3MF.GUI.V1", api) == V3MF_EPERM,
                "child: reserved GUI service cannot be spoofed");

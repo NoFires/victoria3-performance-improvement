@@ -34,6 +34,7 @@
 #include "lifecycle.h"
 #include "startup.h"
 #include "gui.h"
+#include "data.h"
 
 #if !defined(V3MF_BUILD_VERSION_PROXY)
 #define V3MF_BUILD_VERSION_PROXY 0
@@ -57,7 +58,8 @@
 #define V3MF_CAP_SCRIPT (1u << 3)
 #define V3MF_CAP_CONTENT (1u << 4)
 #define V3MF_CAP_GUI    (1u << 5)
-#define V3MF_CAP_ALL    (V3MF_CAP_HOOK | V3MF_CAP_PATCH | V3MF_CAP_EXEC | V3MF_CAP_SCRIPT | V3MF_CAP_CONTENT | V3MF_CAP_GUI)
+#define V3MF_CAP_DATA   (1u << 6)
+#define V3MF_CAP_ALL    (V3MF_CAP_HOOK | V3MF_CAP_PATCH | V3MF_CAP_EXEC | V3MF_CAP_SCRIPT | V3MF_CAP_CONTENT | V3MF_CAP_GUI | V3MF_CAP_DATA)
 
 #define V3MF_PLUGIN_LOADED   1
 #define V3MF_PLUGIN_FAILED   2
@@ -411,6 +413,11 @@ static HMODULE active_caller(uint32_t capability) {
 }
 
 static HMODULE script_caller(void) { return active_caller(V3MF_CAP_SCRIPT); }
+static int data_access(int navigate) {
+    if (!active_caller(V3MF_CAP_DATA) || (navigate && (!active_caller(V3MF_CAP_GUI) || !v3mf_gui_service())))
+        return V3MF_EPERM;
+    return (!g_initialized || v3mf_gui_busy() || v3mf_script_busy()) ? V3MF_EBUSY : V3MF_OK;
+}
 static HMODULE gui_caller(void) { return active_caller(V3MF_CAP_GUI); }
 static HMODULE content_caller(void) { return active_caller(V3MF_CAP_CONTENT); }
 
@@ -604,6 +611,7 @@ static uint32_t parse_capabilities(const char *caps) {
         else if (v3mf_ascii_ieq(tok, "patch"))  mask |= V3MF_CAP_PATCH;
         else if (v3mf_ascii_ieq(tok, "exec"))   mask |= V3MF_CAP_EXEC;
         else if (v3mf_ascii_ieq(tok, "script")) mask |= V3MF_CAP_SCRIPT;
+        else if (v3mf_ascii_ieq(tok, "data")) mask |= V3MF_CAP_DATA;
         else if (v3mf_ascii_ieq(tok, "gui")) mask |= V3MF_CAP_GUI;
         else if (v3mf_ascii_ieq(tok, "content")) mask |= V3MF_CAP_CONTENT;
         else if (v3mf_ascii_ieq(tok, "all") || strcmp(tok, "*") == 0) mask |= V3MF_CAP_ALL;
@@ -1468,6 +1476,7 @@ static int api_emit_event(const char *event_name, void *data) {
 static int api_register_service(const char *service_name, const void *service_table) {
     if (!service_name || service_name[0] == '\0' || !service_table) return V3MF_EARG;
     if (v3mf_ascii_ieq(service_name, V3MF_SCRIPT_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_DATA_SERVICE) ||
         v3mf_ascii_ieq(service_name, V3MF_GUI_SERVICE) ||
         v3mf_ascii_ieq(service_name, V3MF_CONTENT_SERVICE) ||
         v3mf_ascii_ieq(service_name, V3MF_LIFECYCLE_SERVICE)) return V3MF_EPERM;
@@ -1542,6 +1551,7 @@ static int api_unregister_service(const char *service_name) {
 
 static const void *api_get_service(const char *service_name) {
     if (!service_name || service_name[0] == '\0') return NULL;
+    if (v3mf_ascii_ieq(service_name, V3MF_DATA_SERVICE)) return active_caller(V3MF_CAP_DATA) ? v3mf_data_service() : NULL;
     if (v3mf_ascii_ieq(service_name, V3MF_GUI_SERVICE)) return v3mf_gui_service();
     if (v3mf_ascii_ieq(service_name, V3MF_CONTENT_SERVICE)) return v3mf_content_service();
     if (v3mf_ascii_ieq(service_name, V3MF_SCRIPT_SERVICE)) return v3mf_script_service();
@@ -1791,7 +1801,7 @@ static void register_candidate(V3mfCandidate *cands, int *cand_count, int *order
     } else if (pj && pj->valid && pj->capabilities[0] != '\0') {
         c.capabilities = parse_capabilities(pj->capabilities);
     } else {
-        c.capabilities = V3MF_CAP_ALL & ~(V3MF_CAP_SCRIPT | V3MF_CAP_CONTENT | V3MF_CAP_GUI); /* explicit opt-in */
+        c.capabilities = V3MF_CAP_ALL & ~(V3MF_CAP_SCRIPT | V3MF_CAP_CONTENT | V3MF_CAP_GUI | V3MF_CAP_DATA); /* explicit opt-in */
     }
 
     if (pe.has_manifest && pe.dependencies[0] != '\0') {
@@ -2654,6 +2664,8 @@ static BOOL WINAPI host_init_once_cb(INIT_ONCE *once, PVOID param, PVOID *ctx) {
         v3mf_startup_init(&g_api, content_caller, g_ini_text, g_ini_len);
         if (v3mf_ini_get_bool(g_ini_text, g_ini_len, "gui", "enabled", 0))
             v3mf_gui_start(&g_api, gui_caller, owner_swap_tls, host_rollback_and_fault);
+        int data_enabled = v3mf_ini_get_bool(g_ini_text, g_ini_len, "data", "enabled", 0);
+        if (data_enabled) v3mf_data_start(&g_api, data_access);
         discover_and_load_plugins();
         v3mf_gui_publish();
         if (scripting) v3mf_script_publish();

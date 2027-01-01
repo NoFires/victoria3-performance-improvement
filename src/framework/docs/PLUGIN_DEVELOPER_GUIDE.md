@@ -213,6 +213,39 @@ content_packs/example.gui/
 
 **覆盖与回退**　主菜单入口只对已知的 1.15.3 原版主菜单生成副本，保存在框架目录 `generated/menu-<摘要>/`。同批已有内容包提供 `gui/frontend/frontend_main.gui`、菜单源文件不符或缓存不可校验时，跳过合成菜单。其他已挂载资源仍然有效。后加载的 DLC 或播放集 Mod 仍可覆盖菜单。不要发布生成的游戏文件，也不要把挂载成功当成控件已经显示的证据。开启插件后应实查语言、按钮和状态变化。
 
+### 游戏数据绑定和战局面板
+
+[开关与示例安装](../README.md#启用游戏数据绑定和战局面板) · [数据接口](../sdk/v3mf_data.h) · [示例代码](../examples/08_panels_c/panels_demo.c) · [控件和语言文件](../examples/08_panels_c/content_packs/example.panels/)
+
+**取数**　在插件清单声明 `data` 并开启 `[data] enabled=1`。加载时以 `v3mf_data_get(api)` 查询 `v3mf.data.v1`。服务缺失时可保留其他功能。`all` 和 `*` 包含此权限，未声明的旧插件与 V3NL 插件不自动获得。无需开启脚本服务或网络服务。仅在战局稳定、有玩家国家的单机主线程任务内调用。每次调用均复核当前插件身份，不能通过转交表指针借用权限。
+
+```c
+/* 在 on_frame 或 run_on_main 任务内按需执行，d 为已检查的 V3MF_Data 指针。 */
+char country[128], price[64];
+uint32_t count;
+if (!d->read("GetPlayer.GetNameNoFormatting", country, sizeof(country)) &&
+    !d->list_size(V3MF_DATA_MARKET_GOODS, &count) && count &&
+    !d->read_item(V3MF_DATA_MARKET_GOODS, 0, "Goods.GetMarketPrice|2", price, sizeof(price))) {
+    /* 在本次任务内复制所需字段。返回值是游戏格式化文本。 */
+}
+```
+
+| 入口 | 表达式或参数 | 注意事项 |
+|---|---|---|
+| `read` | `GetPlayer.GetGDP\|0`、`GetMetaPlayer.GetPlayedOrObservedCountry.GetTotalPopulation`、`[TimeKeeper.GetCurrentDate.GetString]` | 支持单条取值链，可选方括号和末尾精度 0 至 6。只接受上述三个根，后续段以 `Get`、`Is`、`Has` 或 `Calc` 开头。最多 10 段，每段最多 80 字节，去掉外层方括号后共 255 字节以内。禁止传参、拼接多条表达式和任意命令。 |
+| `list_size` 和 `read_item` | `V3MF_DATA_STATES` 对应 `State.GetID`、`State.GetNameNoFormatting`、`State.GetInfrastructure\|1` | 索引从 0 开始。每次重新取得玩家的州列表。切换国家、换档或延迟导航前需重新核对 ID。 |
+| 同上 | `V3MF_DATA_MARKET_GOODS` 对应 `Goods.GetKey`、`Goods.GetMarketPrice\|2` | 玩家的首个市场，按游戏供需差额排序。商品顺序会变化。`Goods.GetName` 可能含提示框标记，按键匹配应使用 `GetKey`。 |
+| `open_panel` | `V3MF_DATA_OPEN_MARKET, 0` 或 `V3MF_DATA_OPEN_STATE, row` | 还需 `gui` 权限和 GUI 服务。只允许两种界面导航。返回成功仅说明游戏接受调用，显示结果需另行核对。 |
+
+读取成功返回 `V3MF_OK`，输出为调用方持有的 UTF-8 字节串，可能含本地化、格式标记和舍入，不能当作模拟原值。失败会清空有效输出，`V3MF_DATA_ESIZE` 时扩大缓冲区重试。`V3MF_EARG` 表示入口参数或表达式不合规，`V3MF_ENOTFOUND` 表示行已越界。`V3MF_DATA_EPARSE` 或 `V3MF_DATA_ECONTEXT` 时核对游戏版本、函数和上下文，勿逐帧反复提交未知表达式。`V3MF_DATA_ESTATE` 应清缓存等候，`V3MF_DATA_EMP` 应停用，`V3MF_DATA_EFAULT` 表示本进程服务已关闭。越权或工作线程返回 `V3MF_EPERM`，GUI、脚本回调内或递归取数返回 `V3MF_EBUSY`。
+
+**战局内交互**　`v3mf.gui.v1` 在表尾增加三项，旧接口的偏移不变。需要新功能时使用 `v3mf_gui_panels_get(api)`，它会先判断宿主是否提供完整表尾。普通 GUI Mod 只使用文本绑定时也可这样查询。
+
+1. 用 `register_text` 注册 `void fn(char *out, size_t capacity, void *user)`。填入以 NUL 结尾的 UTF-8，容量 512 字节含结尾，窗口用 `raw_text = "[V3MFPlayerState]"` 读取。不要保存传入指针。将可翻译标签留在语言文件中。
+2. 声明 `gui content` 并开启对应服务。等 `vfs_ready` 且所有绑定均已发布，调用 `request_panels("example.panels", "V3MFMarketCard", "V3MFStateCard")`。只用一个面板时另一项传 `NULL`。两个类型都放在同一个内容包的 `gui/<类型名>.gui` 下。每个 ID 只能排一次，勿重复调用 `request_pack`。
+3. 在 `content_ready` 分别用 `panel_mounted(id, V3MF_GUI_PANEL_MARKET)` 和 `panel_mounted(id, V3MF_GUI_PANEL_STATE)` 查询。控件按申请顺序插在原版页签前，共用该面板的上下文。原版文件校验失败、锚点不唯一、同批内容包提供完整替换或缓存异常时，仅跳过相应目标的派生界面。后加载的 Mod 仍能覆盖。
+4. GUI 回调只读缓存或记录意图，例子在主线程收到显示请求后最多每 500 毫秒刷新一次。按钮动作在下一次 `on_frame` 再处理，打开州前复核行 ID。主线程任务也可由 `run_on_main` 调度。不要在频繁查询里遍历全部商品或将读取结果直接拼成可执行脚本。
+
 ### 启动事件与内容包
 
 [启动配置与示例](../README.md#启用启动事件与内容包)适用于独立和内置宿主。`[startup] enabled=1` 开启只读启动通知。`[content] enabled=1` 同时开启通知和挂载服务。两项均关闭时保留原有 `plugins_loaded`。无需开启 `[lifecycle]` 或扫描播放集。
