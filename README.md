@@ -35,9 +35,9 @@ Steam 版 `1.15.3` · Windows x64
 > - **画面防撕裂**：建议在游戏图形设置中开启 **垂直同步（VSync）**，避免五速与操作切换高帧率时出现画面撕裂。
 > - **双语 Steam 一键启动**：包内附带 `设置Steam一键启动.cmd` 与 `Setup_Steam_Launch.cmd`，可自动备份并配置或还原 Steam 启动项。
 
-**开发分支（尚未发布）**　五个官方性能插件随包提供，使用和第三方插件相同的公开 SDK。旧版需[手动升级](#升级与卸载)。下方实测数据来自标注的历史版本。
+**开发分支（尚未发布）**　五个内置性能插件随包提供，与第三方插件共用公共插件接口。旧版需[手动升级](#升级与卸载)。下方实测数据来自标注的历史版本。
 
-开发版中，`V3PERF_MOD_FRAMEWORK=0` 或 `framework.ini` 的 `[general] enabled=0` 仅禁用第三方原生插件。官方插件在 `[plugins]` 中[逐个启停](docs/TROUBLESHOOTING.md#开发版插件设置)，诊断按需开启。仅有官方插件或普通工坊 Mod 时隐藏[模组设置](src/framework/README.md#启用模组设置)。
+开发版中，`V3PERF_MOD_FRAMEWORK=0` 或 `framework.ini` 的 `[general] enabled=0` 仅禁用第三方原生插件。内置插件在 `[plugins]` 中[逐个启停](docs/TROUBLESHOOTING.md#开发版插件设置)，诊断按需开启。仅有内置插件或普通工坊 Mod 时隐藏[模组设置](src/framework/README.md#启用模组设置)。
 
 **首次安装请先看[安装指南](#安装与使用)**。如果 `binaries` 里已有 `version.dll`，请保留原件。安装后用 `V3Performance\Play.exe`（或运行一键启动脚本配置 Steam 直接启动）进入游戏。
 
@@ -175,7 +175,7 @@ Victoria 3\binaries\
 
 从 `v0.5.4` 自动升级后，请检查 `binaries\V3Performance\V3ModFramework.dll`。旧更新器只处理原有 9 个文件。缺少框架时，请按上面的[标准版步骤](#标准版)安装完整包，保留原有第三方组件。
 
-**从旧版切换到开发版**　标准包采用 `V3Performance-<版本>-win64-v3-1.15.3-sdk.zip`，与旧包的 `-1.15.3.zip` 区分，避免旧更新器只装部分文件。首次切换需手动完成，`*-author-sdk.zip` 供插件作者使用。
+**从旧版切换到开发版**　标准包采用 `V3Performance-<版本>-win64-v3-1.15.3-runtime.zip`，与旧包的 `-1.15.3.zip` 区分，避免旧更新器只装部分文件。首次切换需手动完成。
 
 1. 对照旧包和校验清单，只移出归属明确的旧文件，包括已停用的 `V3Performance.dll`、`V3Memory.dll` 和 `V3Scheduler.dll`。保留 `V3Performance\` 和 `V3ModFramework\` 里的用户配置、授权、第三方插件和备份。若仍有旧独立框架收据或链式入口指向旧宿主，先停止升级，避免重复加载宿主。
 2. 按[开发版目录](#标准版)复制同一构建的全部 20 个文件。遇到未确认的同名文件就停止。验证启动和用户配置前保留原件，失败时移出本次新增文件并还原备份。
@@ -332,14 +332,14 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 <details>
 <summary><b>查看开发版标准包文件清单（20 个文件，尚未发布）</b></summary>
 
-`version.dll` 或可选的 `plugins/V3PerformanceLoader.dll` 启动共享运行时 `V3TaskQueue.dll`，由它完成校验并启动宿主 `V3ModFramework.dll`，再由宿主加载启用的公开 SDK 插件。
+`version.dll` 或可选的 `plugins/V3PerformanceLoader.dll` 启动共享运行时 `V3TaskQueue.dll`，由它完成校验并启动宿主 `V3ModFramework.dll`，再由宿主加载已启用的插件。
 
 | 文件 | 作用 |
 |---|---|
 | `version.dll` | 转发 17 个系统版本查询导出。按游戏继承的激活标记或有效的一次性凭证加载优化模块 |
-| `V3Performance/Play.exe` | 核对游戏版本、入口、运行时、宿主及已启用官方插件的 DLL 和清单，按所选方式启动游戏 |
+| `V3Performance/Play.exe` | 核对游戏版本、入口、运行时、宿主及已启用内置插件的 DLL 和清单，按所选方式启动游戏 |
 | `V3Performance/V3TaskQueue.dll` | 共享运行时，负责游戏版本复核、任务队列和运行时校验 |
-| `V3Performance/V3ModFramework.dll` | 统一宿主，加载官方插件和已获授权的第三方原生插件 |
+| `V3Performance/V3ModFramework.dll` | 统一宿主，加载内置插件和已获授权的第三方原生插件 |
 | `V3Performance/plugins/<ID>/` | 五组 DLL 和清单，共 10 个文件，分别负责调度、内存、模拟、渲染和按需诊断 |
 | `V3Performance/content_packs/v3mf.settings/` | 模组设置界面、英文及简体中文文本，共 3 个文件 |
 | `V3Performance/设置Steam一键启动.cmd` | 中文入口：一键配置、查询或还原 Steam 启动项（需先关闭 Steam） |
@@ -378,10 +378,12 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 | 想修改的部分 | 源码入口 |
 | --- | --- |
 | 游戏引擎优化 | [src/performance/](src/performance/) 按模拟、内存、调度等功能划分。先看 [engine.cpp](src/performance/engine.cpp) 和[任务初始化](src/performance/scheduling/tasks.cpp) |
-| 原生 Mod 框架、插件 SDK 和示例 | [src/framework/](src/framework/README.md) |
+| 原生 Mod 框架、公共插件接口和示例 | [src/framework/](src/framework/README.md) |
 | `version.dll` 入口和第三方加载器转发 | [src/bootstrap/](src/bootstrap/) |
 | `Play.exe`、自动更新和 Steam 启动脚本 | [src/launcher/](src/launcher/) |
 | 多个组件共用的版本信息、日志和启动约定 | [src/shared/](src/shared/) |
+
+**开发插件**　[克隆仓库并编译示例](src/framework/README.md#从仓库使用公共插件接口)。头文件、模板和开发指南随源码维护，不单独发布开发包。
 
 根目录的 [build.ps1](build.ps1) 和 [deploy.ps1](deploy.ps1) 负责构建与部署。[scripts/](scripts/) 提供基准、对比和诊断工具，[tests/](tests/) 存放集成测试和脚本测试。原生模块的单测与源码放在一起。更多目录约定见[贡献指南](docs/CONTRIBUTING.md#目录职责)。
 

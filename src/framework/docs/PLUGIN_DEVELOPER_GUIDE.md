@@ -7,7 +7,7 @@
 ## 1. 开发环境与加载方式
 
 - **完整补丁**　在仓库根目录执行 `./build.ps1`。标准包在放行主线程前加载 `V3ModFramework.dll`，无需再用旧版 `chain_dll.txt` 挂接框架。
-- **单独开发**　在仓库的 `src/framework/` 或独立 SDK 根目录运行 [构建与示例命令](../README.md#构建与开发)。下文中的 `include/`、`sdk/` 和 `examples/` 均相对该目录。C 接口见 [v3mf.h](../include/v3mf.h)，C++20 封装见 [v3mf.hpp](../include/v3mf.hpp)。
+- **单独开发**　克隆仓库后，在 `src/framework/` 运行 [构建与示例命令](../README.md#构建与开发)。下文中的 `include/`、`sdk/` 和 `examples/` 均相对该目录。C 接口见 [v3mf.h](../include/v3mf.h)，C++20 封装见 [v3mf.hpp](../include/v3mf.hpp)。
 - **全局插件**　将编译好的插件安装到 `binaries\V3Performance\plugins\`，框架也会检查旧目录 `binaries\V3ModFramework\plugins\`。
 - **配置与日志**　通过 `api->framework_dir_utf8()` 取得实际目录。标准包新装使用 `binaries\V3Performance\`，已有 `binaries\V3ModFramework\` 时沿用旧目录。独立版和旧链式版默认使用旧目录。设置 `V3MF_FRAMEWORK_DIR` 时优先使用指定路径。插件自己的内容包放在 `api->plugin_dir_utf8()` 对应目录下。
 - **随 Mod 发布**　将 DLL 与清单放入 `<Mod>\native\`。内置框架仅在 `framework.ini` 的 `[discovery]` 节设置 `scan_enabled_mods=1` 后，才会依据 `content_load.json` 扫描已启用的 Mod。独立版与旧链式版默认开启该选项。
@@ -16,7 +16,7 @@
 
 ### 工程模板与调试
 
-[快速创建和编译](../README.md#创建-c-插件)适用于仓库和独立插件作者包。`new-mod` 支持 `--lang c` 和 `--lang cpp`，可加 `--with-paradox-mod` 生成普通 Mod 的元数据及中英文本地化。管理器 GUI 和命令行使用同一个生成器。插件 ID 会保留，目录名和 DLL 名中的点、短横线转为下划线。例如 `demo.economy` 的工程目录为 `demo_economy`。不同 ID 可能指向同名目录，生成器拒绝覆盖。
+[快速创建和编译](../README.md#创建-c-插件)从仓库的 `src/framework/` 目录开始。`new-mod` 支持 `--lang c` 和 `--lang cpp`，可加 `--with-paradox-mod` 生成普通 Mod 的元数据及中英文本地化。管理器 GUI 和命令行使用同一个生成器。插件 ID 会保留，目录名和 DLL 名中的点、短横线转为下划线。例如 `demo.economy` 的工程目录为 `demo_economy`。不同 ID 可能指向同名目录，生成器拒绝覆盖。
 
 | `--template` | 生成的功能 | 申请权限 | 实机还需开启的节 |
 |---|---|---|---|
@@ -30,11 +30,11 @@
 
 服务节均需 `enabled=1`。模板不代替玩家授权，也不自动安装。清单与原生源码同时声明权限，修改后重新编译并核对文件。未申请受控接口的 DLL 同样需要信任。`config` 模板的标签随普通 Mod 的本地化加载。只装 DLL 时可能显示原始键。
 
-**SDK 入口**　将 `include/` 和 `sdk/` 加入头文件搜索路径。引入 [v3mf_sdk.h](../sdk/v3mf_sdk.h) 即可使用 C11 接口、C++20 封装和七类服务的获取函数。`v3mf_sdk_services(api)` 返回通过可用性检查的服务表位掩码。服务表可见仍需逐次检查调用结果，特别是授权、战局状态和重入限制。`v3mf_sdk_is_main(api, GetCurrentThreadId())` 检查当前线程。`v3mf_result_name(rc)` 返回状态名称，日志应同时保留数值。v1 和 v2 中 `V3MF_EARG` 与 `V3MF_EFAIL` 共用 `-1`。
+**公共插件接口**　将 `include/` 和 `sdk/` 加入头文件搜索路径。引入 [v3mf_sdk.h](../sdk/v3mf_sdk.h) 即可使用 C11 接口、C++20 封装和七类服务的获取函数。`v3mf_sdk_services(api)` 返回通过可用性检查的服务表位掩码。服务表可见仍需逐次检查调用结果，特别是授权、战局状态和重入限制。`v3mf_sdk_is_main(api, GetCurrentThreadId())` 检查当前线程。`v3mf_result_name(rc)` 返回状态名称，日志应同时保留数值。v1 和 v2 中 `V3MF_EARG` 与 `V3MF_EFAIL` 共用 `-1`。
 
 **宿主版本**　宿主提供 API v2，基础模板只要求 v1。将 `api->api_version` 与清单中的 `min_api_version` 比较。需要 v2 才能工作的插件将最低版本设为 2，可降级的插件仍可填 1。对可选字段逐项检查 `V3MF_HAS`，详见[API 版本与启动阶段](#api-版本与启动阶段)。
 
-**CMake 工程**　默认 `--profile lite` 使用 Zig。`--profile heavy` 生成 CMake 工程，接口目标 [V3MF::SDK](../cmake/V3mfSdkConfig.cmake) 只提供公开头文件。设置 `V3MF_SDK` 为解压目录中包含 `include/`、`sdk/`、`cmake/` 的那一级。以下命令适用于已配置 UCRT64、Ninja、CMake 3.20 以上和 Python 3.11 以上的 Win64 终端。
+**CMake 工程**　默认 `--profile lite` 使用 Zig。`--profile heavy` 生成 CMake 工程，接口目标 [V3MF::SDK](../cmake/V3mfSdkConfig.cmake) 只提供公开头文件。设置 `V3MF_SDK` 为仓库内 `src/framework/` 的绝对路径。以下命令适用于已配置 UCRT64、Ninja、CMake 3.20 以上和 Python 3.11 以上的 Win64 终端。
 
 ```powershell
 $env:V3MF_SDK = (Get-Location).Path
@@ -49,7 +49,7 @@ python -B -X utf8 "$env:V3MF_SDK/tools/v3mf_build.py" --check-plugin .local/buil
 
 **成品检查**　`--check-plugin <工程目录>`（兼容 `--check-project`） 只读检查 `native/plugin.json` 和同目录 DLL，也支持直接指定清单所在目录。无需编译器。检查导入和导出、ID、版本、最低 API、游戏版本声明、权限、依赖上限、自依赖和 DLL 摘要。JSON 的 `ok` 为假时退出码为 1。用于有双份清单的开发工程。单 DLL 可用 `--check-pe` 检查。能否在目标安装启动还要结合实际构建、依赖和授权。
 
-**离线测试与断点**　`--test-plugin <工程目录>` 将 `native/` 源码和 `tests/` 下一个 `test_*.c` 或 `test_*.cpp` 入口链接成独立程序并运行，超时 45 秒。它会执行工程代码，只用于可信项目。`--prepare-debug <工程目录>` 只编译调试程序。使用 Zig 构建时，`.local/debug/` 下有 `test_plugin.exe` 和 PDB 符号，二者应保留在本机。设置 `V3MF_SDK` 为 SDK 根目录后，从该环境打开 VS Code，在安装 C/C++ 扩展的 Windows 环境中打开生成的工程目录，在 `v3mf_plugin_load` 处下断点并按 F5。调试入口不会启动游戏。
+**离线测试与断点**　`--test-plugin <工程目录>` 将 `native/` 源码和 `tests/` 下一个 `test_*.c` 或 `test_*.cpp` 入口链接成独立程序并运行，超时 45 秒。它会执行工程代码，只用于可信项目。`--prepare-debug <工程目录>` 只编译调试程序。使用 Zig 构建时，`.local/debug/` 下有 `test_plugin.exe` 和 PDB 符号，二者应保留在本机。设置 `V3MF_SDK` 为仓库内 `src/framework/` 的绝对路径后，从该环境打开 VS Code，在安装 C/C++ 扩展的 Windows 环境中打开生成的工程目录，在 `v3mf_plugin_load` 处下断点并按 F5。调试入口不会启动游戏。
 
 默认用 `v3mf_testkit_open_mock` 创建没有游戏和内置服务的环境。测试走到入口、启动事件、主线程调度和状态命令。可选服务缺失时记录提示并保留命令。要检查正常分支，在调用插件入口前用 `v3mf_testkit_provide(name, table)` 放入模拟表，用 `v3mf_testkit_emit` 派发宿主事件。用 `v3mf_testkit_step()` 排空任务并执行一次帧回调，最后用 `v3mf_testkit_withdraw(name)` 检查服务消失。测试代码和插件通过同一份 API 表交互，控制函数只在创建测试环境的翻译单元内调用。夹具按单线程、单插件设计，不模拟真实授权、引擎执行、Hook 安装或完整故障隔离。每次调度最多执行 1024 个任务，超出返回 `V3MF_EQUOTA`。
 
@@ -85,7 +85,7 @@ Win64 的 `V3MF_API` 保留 v1 到 `unsubscribe_hook` 的 352 字节前缀。v2 
 
 较早的 v2 宿主没有最后一项。使用前检查 `V3MF_HAS(api, get_service_from)`。离线 testkit 没有服务提供者信息，该槽位为空。
 
-官方插件使用[公开性能服务表](../sdk/v3mf_performance.h)。运行时校验游戏版本后，在早期加载前提供 `v3perf.boot.v1`。插件在 `v3mf_plugin_load` 读取启动参数，通过 `register_service` 注册只读服务表，所选功能位受 `requested` 限制。运行时按插件 ID 和服务名取表，核对表长与版本后应用策略。启动选择在重启后生效。采样时重新查询服务，撤销后不得继续使用旧指针。
+内置插件使用[公开性能服务表](../sdk/v3mf_performance.h)。运行时校验游戏版本后，在早期加载前提供 `v3perf.boot.v1`。插件在 `v3mf_plugin_load` 读取启动参数，通过 `register_service` 注册只读服务表，所选功能位受 `requested` 限制。运行时按插件 ID 和服务名取表，核对表长与版本后应用策略。启动选择在重启后生效。采样时重新查询服务，撤销后不得继续使用旧指针。
 
 内置引导优先提供 EXE 身份。缺失时，宿主首次查询任一身份字段会流式读取当前 EXE 并缓存结果。避免在高频回调中首次查询。离线 testkit 的摘要始终为空，`v3mf_testkit_open_exe` 提供实际文件大小，`v3mf_testkit_open_mock` 返回大小 0，两者均模拟主线程已绑定。
 
@@ -275,7 +275,7 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
 
 **最小接入**　在清单的能力列表中加入 `config`，经用户授权后用 `v3mf_config_get(api)` 查询 `v3mf.config.v1`。`all` 和 `*` 包含此权限。未声明的老插件和 V3NL 插件不自动获得权限。取不到服务时可沿用原默认值。
 
-宿主按启动时静态识别的第三方原生插件决定是否默认开启配置服务和菜单。仅有官方性能插件或普通工坊 Mod 时不挂载菜单。全部停用或加载失败时仍显示列表、原因和阻塞者，失败插件不能提供选项回调。`[config] menu=0` 可独立关闭菜单，`[config] enabled=0` 还会关闭配置服务。显式关闭 GUI 或内容服务也会隐藏菜单。配置服务不要求启用脚本或玩家数据服务。
+宿主按启动时静态识别的第三方原生插件决定是否默认开启配置服务和菜单。仅有内置性能插件或普通工坊 Mod 时不挂载菜单。全部停用或加载失败时仍显示列表、原因和阻塞者，失败插件不能提供选项回调。`[config] menu=0` 可独立关闭菜单，`[config] enabled=0` 还会关闭配置服务。显式关闭 GUI 或内容服务也会隐藏菜单。配置服务不要求启用脚本或玩家数据服务。
 
 ```c
 #include "v3mf_config.h"

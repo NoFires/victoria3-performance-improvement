@@ -2,7 +2,7 @@
 
 [简体中文](../ARCHITECTURE.md) | **English** · [Home](../../README.en.md)
 
-This guide covers the #33 development branch, its five public SDK plugins and startup sequence, built-in `V3ModFramework.dll` unified native mod host, silent auto-updater and bilingual Steam launcher wrapper, the original 27 feature bits and role-based optimizations, Project Alice-style SoA/SIMD additions, retired experiments, runtime diagnostics and offline tests. It targets Victoria 3 **1.15.3 on Steam for Windows x64**. See the [engine notes](ENGINE_RE_NOTES.md) for image checks and relative virtual addresses (RVAs), the [roadmap](ROADMAP_SPECS.md) for proposals, and the [contribution guide](CONTRIBUTING.md) for development requirements.
+This guide covers the #33 development branch, its five built-in performance plugins and startup sequence, built-in `V3ModFramework.dll` unified native mod host, silent auto-updater and bilingual Steam launcher wrapper, the original 27 feature bits and role-based optimizations, Project Alice-style SoA/SIMD additions, retired experiments, runtime diagnostics and offline tests. It targets Victoria 3 **1.15.3 on Steam for Windows x64**. See the [engine notes](ENGINE_RE_NOTES.md) for image checks and relative virtual addresses (RVAs), the [roadmap](ROADMAP_SPECS.md) for proposals, and the [contribution guide](CONTRIBUTING.md) for development requirements.
 
 Keep public, redacted architecture notes, research findings and plans in `docs/`. Keep private test saves, raw logs, intermediate builds and local toolchain settings in the Git-ignored `.local/` directory.
 
@@ -16,7 +16,7 @@ The standard package on this branch adds **20 files** under `<Victoria 3>\binari
 └── V3Performance\
     ├── Play.exe                      # Launcher, --steam-wrap wrapper and silent exit-time updater
     ├── V3TaskQueue.dll               # Shared runtime, V3Run, task queue and low-level execution
-    ├── V3ModFramework.dll            # Plugin host and public SDK services
+    ├── V3ModFramework.dll            # Plugin host and public plugin interfaces
     ├── plugins\
     │   ├── v3_scheduler\              # v3_scheduler.dll + plugin.json
     │   ├── v3_memory\                 # v3_memory.dll + plugin.json
@@ -29,7 +29,7 @@ The standard package on this branch adds **20 files** under `<Victoria 3>\binari
     └── setup_steam_launch.ps1        # Bilingual KeyValues VDF surgical editor (-Lang auto|zh|en)
 ```
 
-**First SDK upgrade.** Older updaters cannot install `-sdk.zip` archives. Close the game and launcher, verify the archive against its matching `SHA256SUMS.txt`, and back up the installation, configuration and third-party plugins. Follow the [manual installation guide](../../README.en.md) to install the complete package. Move the old `V3Performance.dll`, `V3Scheduler.dll` and `V3Memory.dll` out of the installation after verifying their ownership. Keep chain targets, user files and a rollback copy.
+**First upgrade to the plugin layout.** Older updaters cannot install `-runtime.zip` archives. Close the game and launcher, verify the archive against its matching `SHA256SUMS.txt`, and back up the installation, configuration and third-party plugins. Follow the [manual installation guide](../../README.en.md) to install the complete package. Move the old `V3Performance.dll`, `V3Scheduler.dll` and `V3Memory.dll` out of the installation after verifying their ownership. Keep chain targets, user files and a rollback copy.
 
 **Auto-updater and network isolation.** None of the game DLLs perform networking. Only `Play.exe` (`src/launcher/updater.{hpp,cpp}`) checks `https://api.github.com/repos/NoFires/victoria3-performance-improvement/releases/latest` silently in a background thread after launching the game (dynamic `winhttp.dll`/`bcrypt.dll`/`ws2_32.dll`, `<= 4 s` probe budget, zero blocking when offline). Proxy fallback checks environment variables, Windows IE/system proxy, direct connection, and `127.0.0.1:{7890,7897,10808,10809}` (`200 ms` TCP probe). It enforces `WINHTTP_OPTION_REDIRECT_POLICY_NEVER`, strict repo-scoped HTTPS allowlists, `1.15.3` asset matching, strict semver `remote > kPatchVersion`, `BCrypt` SHA-256 verification against `SHA256SUMS.txt`, and scalar RFC 1951 Inflate with zip-slip/wrap/ZIP64 checks. Once the game exits, it atomically replaces only the allowlisted release files (`Play.exe -> Play.exe.old` with full rollback on error). Files such as `version_orig.dll`, `chain_dll.txt`, and `update_config.txt` are never touched. Disable with `--no-update` (before `--`), `V3PERF_NO_UPDATE=1`, or `auto_update=off` in `V3Performance\update_config.txt`; `V3PERF_TEST_TRACE` skips checks automatically.
 
@@ -52,7 +52,7 @@ The single standard `dist/version.dll` now includes chain forwarding directly, r
 
 ```mermaid
 flowchart TD
-    A["Play.exe parses arguments and checks the game, entry, runtime, host and enabled official plugins"] --> B{"Launch route"}
+    A["Play.exe parses arguments and checks the game, entry, runtime, host and enabled built-in plugins"] --> B{"Launch route"}
     B -->|"No arguments or --steam alone"| T["Write a 900-second .launch_armed token"]
     B -->|"--steam with arguments"| F["Launch directly with arguments or cancel"]
     T -->|"Token written"| E["ShellExecuteW requests steam://rungameid/529340"]
@@ -75,7 +75,7 @@ flowchart TD
     J -->|"No inherited activation and invalid token"| I
     J -->|"Resolve activation and load the shared runtime"| K["V3TaskQueue.dll calls V3Run"]
     K -->|"Check the game build and requested mask, publish boot data"| L["V3ModFramework.dll"]
-    L -->|"Early initialization"| P["Enabled official SDK plugins register their services"]
+    L -->|"Early initialization"| P["Enabled built-in plugins register their services"]
     P -->|"Combine available policies and validate the effective mask"| Q["V3TaskQueue.dll prepares shared tasks and hooks"]
     Q -->|"Signal the startup event"| M["Sample activity, check alerts and record counters as configured"]
 ```
@@ -110,7 +110,7 @@ On activation the standard `version.dll` entry creates the manual-reset event `L
    A fresh install reads `V3Performance\framework.ini`. If the legacy data directory remains, check `V3ModFramework\framework.ini` first. The `V3MF_FRAMEWORK_DIR` override takes precedence in isolated tests.
 
 2. Set `v3_rendering=0` or `disabled=id1,id2` under `[plugins]` in the active configuration and restart to apply changes. Scheduling, memory, simulation and rendering default to enabled. Diagnostics default to enabled only when `V3PERF_TEST_TRACE` is set. Explicit disables take priority. `V3PERF_TASK_TEST` applies only during recording. Profiling bits require `V3_PROFILE`. Explicit masks suppress scheduling samples unless `mp_resync_guard` is selected and `V3PERF_TEST_SCHEDULER=1`.
-3. In the bundled host, `V3PERF_MOD_FRAMEWORK=0` or `[general] enabled=0` disables third-party loading. Official plugins still use the host. Recording skips third-party plugins by default. Set `V3PERF_MOD_FRAMEWORK=1` to opt in when allowed by configuration. Scanning enabled mods for `native\` requires `[discovery] scan_enabled_mods=1`. The settings menu stays hidden by default with only official plugins or ordinary Workshop content.
+3. In the bundled host, `V3PERF_MOD_FRAMEWORK=0` or `[general] enabled=0` disables third-party loading. Official plugins still use the host. Recording skips third-party plugins by default. Set `V3PERF_MOD_FRAMEWORK=1` to opt in when allowed by configuration. Scanning enabled mods for `native\` requires `[discovery] scan_enabled_mods=1`. The settings menu stays hidden by default with only built-in plugins or ordinary Workshop content.
 4. Verify the build, plugin identity and service availability before activation. If early host setup fails, the runtime logs `early_init_unavailable`, signals the waiting thread and stops initialization. Never call missing or incompatible services. Roll back the core batch if hook preparation fails. On session changes, hot join and resync, invalidate population, supply, trade, military GUI, pacing and memory state synchronously before notifying plugins. Consumers must check the session generation, discard stale references and query withdrawn services again before use.
 
 [`v3perf.game.v1`](../../src/framework/sdk/v3mf_services.h) exposes session, GUI and resource services. Use `session_gen()` to detect world changes. `is_singleplayer()` checks both multiplayer flags and does not establish that a world is ready. Call `invalidate_vfs_neg_cache()` after publishing resources to invalidate cached misses. Call `mark_gui_dirty()` after changing UI data to advance the refresh epoch without writing to widgets.

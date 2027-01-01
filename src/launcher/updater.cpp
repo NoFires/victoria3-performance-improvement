@@ -1306,7 +1306,7 @@ bool parse_release_metadata(std::string_view json,
     }
     if (out.tag_name.empty()) return false;
     const std::string expected_zip =
-        "V3Performance-" + out.tag_name + "-win64-v3-" + std::string(game_version) + "-sdk.zip";
+        "V3Performance-" + out.tag_name + "-win64-v3-" + std::string(game_version) + "-runtime.zip";
     for (const auto& a : assets) {
         if (a.name == expected_zip) {
             out.zip_name = a.name;

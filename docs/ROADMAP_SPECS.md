@@ -85,7 +85,7 @@
 
 ### 插件框架整合顺序
 
-以 V3MF 原生 API 和版本化服务实现所需能力。保留现有 V3NL 支持。用真实 Mod 验收，旧版 V3X 插件的入口、配置格式和 SDK 调用约定不列为交付要求。
+以 V3MF 原生 API 和版本化服务实现所需能力。保留现有 V3NL 支持。用真实 Mod 验收，旧版 V3X 插件的入口、配置格式和 接口调用约定不列为交付要求。
 
 **Win64 兼容性基线。** 对照 [V3X v6 头文件](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/include/v3x.h) 和当前工作树的 [V3MF v1 头文件](../src/framework/include/v3mf.h)，用同一 x64 编译器检查 `sizeof` 和 `offsetof`。两张 API 表分别有 36 和 43 个函数指针，占 296 和 352 字节。29 个同名函数的偏移均不同，`log` 分别在第 8 和 120 字节，`on_frame` 分别在第 96 和 248 字节。插件清单分别为 64 和 72 字节。仅改入口名称或强转 API 表都会调用错误函数。数值用于固定本次对照版本，新接口按各自结构长度判断。
 
@@ -116,7 +116,7 @@
 - **插件信任和诊断。** `dll_sha256` 核对随包清单。玩家授权另外绑定文件、来源、游戏构建和申请权限，`doctor` 的 `D013` 与 `D014` 分别列出待审核项和故障链。仍需评估作者签名与可信发布渠道。原生 DLL 和游戏共用进程，无法用框架权限隔离任意代码。
 - **游戏事件和早期注册。** V3MF 的 `[lifecycle]` 默认关闭。启用后由框架发布状态切换和保存起止事件，独立版不依赖性能模块。V3X 的 `fast_load` 和 `enhance` 仅作为功能参考。早期注册仍需单独核对主线程与引擎初始化顺序，避免所有插件都提前执行。
 - **内容、脚本与菜单。** [V3X 内容包](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/plugins/content_packs/content_packs.c)在游戏虚拟文件系统挂载目录。扫描 `native/` 只发现 DLL。V3MF 可[显式挂载内容包](../src/framework/README.md#启用启动事件与内容包)，已核对包间同名文件覆盖和关闭挂载后的重启行为。[原生 GUI 服务](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#原生-gui-接口与本地化)提供无参动作、布尔查询和多插件菜单控件。示例使用游戏本地化文件，已在单机主菜单[核实触发和状态回显](ENGINE_RE_NOTES.md#213-原生-gui-绑定与本地化)。V3MF 已支持[脚本调用及原生 Trigger、Effect 注册](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#游戏脚本扩展)，默认关闭，已在 1.15.3 单机[核实执行与回调](ENGINE_RE_NOTES.md#210-原生-effect-和-trigger)。V3X 的[脚本指南](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/docs/scripting.md)仅记录离线验证，[插件目录](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/docs/plugins.md)也未验证菜单按钮交互。V3MF 示例只改变插件内存中的状态。[模组设置](../src/framework/sdk/v3mf_config.h)已与管理器共用启停配置，变更后仍需重启，`reload` 只通知重读配置。
-- **作者工具。** 使用[插件作者 SDK](../src/framework/sdk/v3mf_sdk.h)和[工程模板](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#工程模板与调试)检查主线程、版本化服务、权限与脚本根作用域。已验证服务缺失、表过短、版本不符、注销后重新查询，以及内置宿主同时加载 14 个模板工程。[离线夹具](../src/framework/sdk/v3mf_testkit.h)可驱动入口、命令、主线程任务和事件。真实引擎状态、回调故障隔离和依赖传播仍须在宿主中验证。
+- **作者工具。** 使用[公共插件接口](../src/framework/sdk/v3mf_sdk.h)和[工程模板](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#工程模板与调试)检查主线程、版本化服务、权限与脚本根作用域。已验证服务缺失、表过短、版本不符、注销后重新查询，以及内置宿主同时加载 14 个模板工程。[离线夹具](../src/framework/sdk/v3mf_testkit.h)可驱动入口、命令、主线程任务和事件。真实引擎状态、回调故障隔离和依赖传播仍须在宿主中验证。
 
 ### 插件功能的去向
 

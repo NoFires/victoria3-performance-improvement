@@ -32,7 +32,7 @@ def make_release(folder, root, sums, *, previous_count=None):
         if previous_count < 10:
             members.remove('V3Performance/V3ModFramework.dll')
         assert len(members) == previous_count
-    lines = ['0' * 64 + ('  release.zip' if previous_count else '  release-sdk.zip')]
+    lines = ['0' * 64 + ('  release.zip' if previous_count else '  release-runtime.zip')]
     for item in members:
         name = item.replace('V3Performance/', root + '/')
         digest = put(folder / name, name.encode())

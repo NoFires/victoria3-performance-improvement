@@ -28,11 +28,11 @@ When using [built-in chain forwarding](../../README.en.md#chain-forwarding), fin
 
 - Compare `Hash` with the line for **that ZIP filename** in the checksum file, ignoring case. If they differ, stop and download the archive again. Each DLL has its own checksum in the same file.
 - **Released version `v0.5.7`.** The [standard package](../../README.en.md#standard-package) contains **10 files**. Check that `victoria3.exe`, `version.dll` and `V3Performance\` sit directly inside `binaries\`. Preserve any third-party `version.dll`.
-- **Development build (unreleased).** The **20-file** player package ends in `-1.15.3-sdk.zip`. Older updaters expect `-1.15.3.zip`, so [upgrade manually](../../README.en.md#upgrading-and-uninstalling) the first time. Keep settings, approvals, third-party plugins, user data and backups. Use the DLLs and manifests from one build.
+- **Development build (unreleased).** The **20-file** player package ends in `-1.15.3-runtime.zip`. Older updaters expect `-1.15.3.zip`, so [upgrade manually](../../README.en.md#upgrading-and-uninstalling) the first time. Keep settings, approvals, third-party plugins, user data and backups. Use the DLLs and manifests from one build.
 
 ## Development plugin settings
 
-`version.dll` or the optional `plugins\V3PerformanceLoader.dll` entry loads the shared runtime `V3TaskQueue.dll`. The runtime verifies the game build and starts `V3ModFramework.dll`. The host then loads the plugins through the public SDK. A `session_active` record confirms runtime startup. Check `v3mf.log` and `plugins.last.tsv` for the status of individual plugins.
+`version.dll` or the optional `plugins\V3PerformanceLoader.dll` entry loads the shared runtime `V3TaskQueue.dll`. The runtime verifies the game build and starts `V3ModFramework.dll`. The host then loads the plugins through the public plugin interfaces. A `session_active` record confirms runtime startup. Check `v3mf.log` and `plugins.last.tsv` for the status of individual plugins.
 
 Fresh installs read `framework.ini` from `binaries\V3Performance\`. Existing installs keep using `binaries\V3ModFramework\` if present. Close the game, merge the settings below and restart. Use `1` to enable a plugin or `0` to disable it. These are the normal startup defaults.
 
@@ -45,7 +45,7 @@ v3_rendering=1
 v3_diagnostics=0
 ```
 
-- **Disable third-party plugins.** Set `V3PERF_MOD_FRAMEWORK=0` or put `enabled=0` under `[general]`. The host and official plugins stay active. Control scheduling, memory, simulation, rendering and diagnostics individually using the IDs above. If an enabled plugin still fails to load, check the `disabled` list under `[plugins]` and review the log. Enable diagnostics only when needed.
+- **Disable third-party plugins.** Set `V3PERF_MOD_FRAMEWORK=0` or put `enabled=0` under `[general]`. The host and built-in plugins stay active. Control scheduling, memory, simulation, rendering and diagnostics individually using the IDs above. If an enabled plugin still fails to load, check the `disabled` list under `[plugins]` and review the log. Enable diagnostics only when needed.
 - **Missing or mismatched files.** For `plugin_manifest_missing` or `bundle_mismatch`, verify that `<ID>.dll` and `plugin.json` in `V3Performance\plugins\<ID>\` come from the same build. Repair the package while preserving user files and settings in each folder.
 - **Missing mod settings.** The menu appears when startup detects a third-party native plugin. Individually disabled or failed plugins still count. Official plugins and ordinary Workshop mods alone leave it hidden. Check whether third-party plugins are disabled globally, whether `[config] menu=0` is set and whether the GUI and both language files exist under `V3Performance\content_packs\v3mf.settings\`. Setting `V3MF_FRAMEWORK_DIR` overrides both configuration and menu resource locations.
 

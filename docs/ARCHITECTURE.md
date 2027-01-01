@@ -20,7 +20,7 @@
 └── V3Performance\
     ├── Play.exe                      # 防呆启动器、--steam-wrap 包装与退出后静默自动更新
     ├── V3TaskQueue.dll               # 共享执行运行库，含 V3Run、任务队列和公共底层实现
-    ├── V3ModFramework.dll            # 宿主，发现插件并提供公开 SDK 服务
+    ├── V3ModFramework.dll            # 宿主，发现插件并提供公共插件接口
     ├── plugins\
     │   ├── v3_scheduler\              # v3_scheduler.dll + plugin.json
     │   ├── v3_memory\                 # v3_memory.dll + plugin.json
@@ -33,7 +33,7 @@
     └── setup_steam_launch.ps1        # 双语 KeyValues VDF 精确修改脚本（-Lang auto|zh|en）
 ```
 
-**首次升级到 SDK 版**。旧更新器不支持 `-sdk.zip`，需要手动升级。退出游戏和启动器，核对同版 `SHA256SUMS.txt`，备份原安装、配置与第三方插件，按[安装指南](../README.md)换入完整新包。旧版 `V3Performance.dll`、`V3Scheduler.dll` 和 `V3Memory.dll` 不再随包分发。仅移走确认属于旧版的三个文件，避免与新插件混装。保留链式转发目标、用户文件和回滚副本。
+**首次升级到插件版布局**。旧更新器不支持 `-runtime.zip`，需要手动升级。退出游戏和启动器，核对同版 `SHA256SUMS.txt`，备份原安装、配置与第三方插件，按[安装指南](../README.md)换入完整新包。旧版 `V3Performance.dll`、`V3Scheduler.dll` 和 `V3Memory.dll` 不再随包分发。仅移走确认属于旧版的三个文件，避免与新插件混装。保留链式转发目标、用户文件和回滚副本。
 
 > **自动更新与联网隔离边界**：**游戏内全部 DLL 绝不联网**；仅 `Play.exe`（`src/launcher/updater.{hpp,cpp}`）在游戏进程成功拉起后于后台线程静默检查 `https://api.github.com/repos/NoFires/victoria3-performance-improvement/releases/latest`（动态加载 `winhttp.dll`/`bcrypt.dll`/`ws2_32.dll`，总探测预算 `<= 4 s`，离线零阻塞）。代理按「环境变量 → IE/系统代理 → 直连 → 本机 `127.0.0.1:{7890,7897,10808,10809}` `200 ms` TCP 探测」回退。强制 `WINHTTP_OPTION_REDIRECT_POLICY_NEVER`、严限官方 GitHub 域名/仓库路径、`1.15.3` 版本匹配、语义化版本严格大于 `kPatchVersion` 与 `BCrypt` SHA-256 核对 `SHA256SUMS.txt`；内建纯标量 RFC 1951 Inflate（防 zip-slip/32-bit 溢出/ZIP64 伪造），待游戏退出与句柄释放后仅按发行白名单更新（`Play.exe -> Play.exe.old` 下次启动清理，失败全量回滚，绝不触碰 `version_orig.dll`/`chain_dll.txt`/`update_config.txt`）。可通过 `--no-update`（须在 `--` 前）、`V3PERF_NO_UPDATE=1` 或 `V3Performance\update_config.txt` 写入 `auto_update=off` 关闭；`V3PERF_TEST_TRACE` 基准环境自动跳过。
 >
@@ -54,7 +54,7 @@
 
 ```mermaid
 flowchart TD
-    A["Play.exe 解析参数，核对游戏、入口、运行库、宿主和已启用的官方插件"] --> B{"启动方式"}
+    A["Play.exe 解析参数，核对游戏、入口、运行库、宿主和已启用的内置插件"] --> B{"启动方式"}
     B -->|"无参数或仅 --steam"| T["写入有效期 900 秒的 .launch_armed"]
     B -->|"--steam 另带参数"| F["保留参数直启或取消"]
     T -->|"写入成功"| E["ShellExecuteW 请求 steam://rungameid/529340"]
@@ -77,7 +77,7 @@ flowchart TD
     J -->|"凭证无效且无环境激活标记"| I
     J -->|"确认激活并加载共享运行库"| K["V3TaskQueue.dll::V3Run()"]
     K -->|"校验游戏版本和请求掩码，发布启动参数"| L["V3ModFramework.dll"]
-    L -->|"早期初始化"| P["五个官方 SDK 插件按开关注册服务"]
+    L -->|"早期初始化"| P["五个内置性能插件按开关注册服务"]
     P -->|"汇总可用策略并检查最终掩码"| Q["V3TaskQueue.dll 准备共享任务与挂钩"]
     Q -->|"通知启动等待方"| M["按需采样、检查告警、记录统计"]
 ```
@@ -94,7 +94,7 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 
 | 模块 | 核心源文件 | 职责与硬性约束 |
 |---|---|---|
-| `Play.exe` | `src/launcher/play.cpp`, `src/shared/play_launch.hpp` | 校验游戏版本，检查 `version.dll`、共享运行库、宿主、已启用的官方插件 DLL 和存在时的 `plugins\V3PerformanceLoader.dll` 的非空大小（`<= 64 MiB`）及 x64 PE 头，逐项检查官方插件清单非空，用 `CryptHashCertificate2` 计算 SHA-256，并以 `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)` 检查加载策略。遇到 Win32 `4551` / `0xC0E90002` 或 `577` 时给出双语提示。 |
+| `Play.exe` | `src/launcher/play.cpp`, `src/shared/play_launch.hpp` | 校验游戏版本，检查 `version.dll`、共享运行库、宿主、已启用的内置插件 DLL 和存在时的 `plugins\V3PerformanceLoader.dll` 的非空大小（`<= 64 MiB`）及 x64 PE 头，逐项检查内置插件清单非空，用 `CryptHashCertificate2` 计算 SHA-256，并以 `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)` 检查加载策略。遇到 Win32 `4551` / `0xC0E90002` 或 `577` 时给出双语提示。 |
 | `version.dll` | `src/bootstrap/version.cpp` | 转发 17 个系统导出到 `%SystemRoot%\System32\version.dll`（内置链式转发）。`DllMain` 只用栈缓冲检查激活标记、凭证及链式候选，无激活且无链式候选时直接返回。激活且非 `V3_PLUGIN_ENTRY` 时，在 `DllMain` 仅以原子指针替换 `GetCommandLineW` IAT（`0x456f7b8`），主线程于 Loader Lock 外先检查 `V3PERF_TEST_TRACE`、`V3PERF_AUTO_TASKTHREADS=0` 与原命令行是否已含 `-taskthreads`，未指定时再按混合核拓扑零竞态追加 `-taskthreads=<rec>`（只读校验凭证，不抢先删除；同构 CPU 不介入）。`StartPerformance` 在加载器锁之外消费 `.launch_armed` 并加载 `V3TaskQueue.dll`。 |
 | `V3TaskQueue.dll` | `src/performance/engine.cpp`、`scheduling/tasks.cpp`、`memory/task_objects.cpp` | `V3Run` 核验游戏大小与 SHA-256，协调宿主早期初始化、基本诊断、任务就绪事件和按秒巡检。合并后的运行库保留任务对象池、共用状态和高频执行代码。线程退出回调仍可能使用对象池，禁止提前卸载其所在模块。 |
 | `V3ModFramework.dll` | `src/framework/src/host_core.c`、`src/framework/include/v3mf.h` | 宿主在引导线程执行早期初始化，首次 `PeekMessageW` 绑定主线程后派发 `main_ready` 并加载其余插件。官方身份由内置清单核对安装路径、插件 ID、DLL 和清单摘要，保留 ID 的校验失败记为 `bundle_mismatch`。普通插件仍按依赖和授权加载，详见[发现与加载结果](../src/framework/README.md#检查插件加载结果)。 |
@@ -105,14 +105,14 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 | `v3_rendering` | `src/performance/plugins/v3_rendering.cpp` | 选择节流、GUI、地图与场景缓存策略。输入、选中项、命令或会话变化时须重新检查缓存有效性。 |
 | `v3_diagnostics` | `src/performance/plugins/v3_diagnostics.cpp` | 按构建选择诊断位，负责输出 `engine.csv`。计数、底层探针与 `V3FlushDiagnostics` 留在共享运行库。关闭此插件仍保留启动、崩溃和插件加载日志。 |
 
-### 官方插件的激活与失效边界
+### 内置插件的激活与失效边界
 
 1. 五个插件均通过公开的 `v3mf_plugin_load` 在早期阶段读取 [`v3perf.boot.v1`](../src/framework/sdk/v3mf_performance.h)，注册各自的只读服务表。宿主和运行库按服务版本与结构长度检查可用性。请求掩码给出上限，插件只选择自己负责的部分。实际模式由可用服务共同决定。完整默认组合的 27 位见第 2.1 节。 运行库将各服务的掩码取并集，再与原始请求取交集。结果为零或 `memory_only` 时跳过 `V3StartTasks`。
 
    新装从 `V3Performance\framework.ini` 读取开关。保留旧数据根时，先检查 `V3ModFramework\framework.ini`。隔离测试的 `V3MF_FRAMEWORK_DIR` 优先级最高。
 
 2. 在生效配置的 `[plugins]` 下设置 `v3_rendering=0` 等单项开关或 `disabled=id1,id2`，重启生效。调度、内存、模拟、渲染默认开启。`v3_diagnostics` 默认仅在设置 `V3PERF_TEST_TRACE` 后启用，显式禁用优先。`V3PERF_TASK_TEST` 仅在记录模式读取，诊断专用位仍要求 `V3_PROFILE`。显式测试模式默认不运行调度采样，包含 `mp_resync_guard` 且设置 `V3PERF_TEST_SCHEDULER=1` 才例外。
-3. 标准包中 `V3PERF_MOD_FRAMEWORK=0` 或 `[general] enabled=0` 关闭第三方插件加载，官方插件仍需宿主。记录模式默认跳过第三方，允许第三方时可用 `V3PERF_MOD_FRAMEWORK=1` 显式开启。仅 `[discovery] scan_enabled_mods=1` 时扫描播放集 MOD 的 `native\`。仅有官方插件或普通工坊内容时，默认隐藏模组设置。
+3. 标准包中 `V3PERF_MOD_FRAMEWORK=0` 或 `[general] enabled=0` 关闭第三方插件加载，内置插件仍需宿主。记录模式默认跳过第三方，允许第三方时可用 `V3PERF_MOD_FRAMEWORK=1` 显式开启。仅 `[discovery] scan_enabled_mods=1` 时扫描播放集 MOD 的 `native\`。仅有内置插件或普通工坊内容时，默认隐藏模组设置。
 4. 启动时先核对游戏版本、插件身份和服务。宿主早期初始化失败时记录 `early_init_unavailable`，通知等待方后结束本次启动流程。插件服务缺失或版本不符时不得调用缺失接口，核心挂钩准备失败须撤销整批。切换战局、热加入与重同步时，先同步失效人口、补给、贸易、军事界面、节流及内存回收状态，再通知插件。消费者核对会话代号，丢弃旧引用，服务撤销后重新查询。
 
 [`v3perf.game.v1`](../src/framework/sdk/v3mf_services.h) 提供会话、界面和资源失效接口。`session_gen()` 用于识别换档，`is_singleplayer()` 同时检查两个联机标记，不能据此推断战局已就绪。内容更新后调用 `invalidate_vfs_neg_cache()` 清除原先“文件不存在”的查询结果。界面数据变化后调用 `mark_gui_dirty()` 推进刷新代号，无需直接修改控件。

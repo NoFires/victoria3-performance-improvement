@@ -192,14 +192,14 @@ void test_urls_proxies_and_json() {
       "tag_name": "v0.5.4",
       "assets": [
         {"name": "V3Performance-v0.5.4-win64-v3-1.15.2.zip", "browser_download_url": "https:\/\/github.com\/NoFires\/victoria3-performance-improvement\/releases\/download\/v0.5.4\/wrong.zip"},
-        {"name": "V3Performance-v0.5.4-win64-v3-1.15.3-sdk.zip", "browser_download_url": "https:\/\/github.com\/NoFires\/victoria3-performance-improvement\/releases\/download\/v0.5.4\/V3Performance-v0.5.4-win64-v3-1.15.3-sdk.zip"},
+        {"name": "V3Performance-v0.5.4-win64-v3-1.15.3-runtime.zip", "browser_download_url": "https:\/\/github.com\/NoFires\/victoria3-performance-improvement\/releases\/download\/v0.5.4\/V3Performance-v0.5.4-win64-v3-1.15.3-runtime.zip"},
         {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.5.4/SHA256SUMS.txt"}
       ]
     })";
     up::ReleaseMetadata meta{};
     assert(up::parse_release_metadata(json, "1.15.3", meta));
     assert(meta.tag_name == "v0.5.4");
-    assert(meta.zip_name == "V3Performance-v0.5.4-win64-v3-1.15.3-sdk.zip");
+    assert(meta.zip_name == "V3Performance-v0.5.4-win64-v3-1.15.3-runtime.zip");
     // Old Play.exe selects only the exact legacy name and cannot install SDK packages.
     const std::string legacy = "V3Performance-" + meta.tag_name + "-win64-v3-1.15.3.zip";
     assert(json.find(legacy) == std::string::npos);

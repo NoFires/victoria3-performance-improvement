@@ -1,6 +1,6 @@
 # V3ModFramework — 技术架构与协同交接说明（Handoff Notes for NoFires）
 
-> **历史交接记录**　下文保留 v0.5.4 时期的独立框架、链式安装和测试数据。自 v0.5.5 起，仓库根目录的 `build.ps1` 统一构建标准包。下文的相对路径和命令均以 `src/framework/`（独立源码包的根目录）为基准。当前用法见[框架说明](README.md)。
+> **历史交接记录**　下文保留 v0.5.4 时期的独立框架、链式安装和测试数据。自 v0.5.5 起，仓库根目录的 `build.ps1` 统一构建标准包。下文的相对路径和命令均以 `src/framework/`为基准。当前用法见[框架说明](README.md)。
 
 本文档概述 `V3ModFramework`（针对《维多利亚 3》`1.15.3` Win64，参考 `Victoria3NativeLoader` 与 `v3x`，以 `V3Performance v0.5.4` 为共存基座）的核心底层契约、防冲突设计与复现验证命令。
 
@@ -8,7 +8,7 @@
 
 ## 1. 许可证与代码纯净度（Clean-Room Guarantee）
 
-- 全仓核心宿主（`src/`）、稳定 C11 ABI 与 C++20 封装（`include/`）、Header-Only SDK（`sdk/`）、构建与管理脚手架（`tools/`）、示例与测试套件（`examples/`、`tests/`）均为 **100% Clean-Room 独立编写，采用标准 MIT License**。
+- 全仓核心宿主（`src/`）、稳定 C11 ABI 与 C++20 封装（`include/`）、公共插件接口头文件（`sdk/`）、构建与管理脚手架（`tools/`）、示例与测试套件（`examples/`、`tests/`）均为 **100% Clean-Room 独立编写，采用标准 MIT License**。
 - 唯一的第三方代码为 `third_party/minhook`（上游原版 `TsudaKageyu/minhook`，BSD 2-Clause License，保留原始 `LICENSE.txt`）。
 - **零 GPL / 零 Apache-2.0 / 零外部传染条款**：你可以自由将本工程保留为独立 MIT 配套仓库、改名，或直接合并入你自己的许可证体系（包括 `MITNC-1.1`）。
 
@@ -32,7 +32,7 @@
 
 ---
 
-## 3. 核心宿主与 SDK 关键技术特性
+## 3. 核心宿主与公共插件接口
 
 - **W^X 永久 Trampoline 池与纯 SSE2 Win64 `v3mf_safe_thunk`（`src/safe_hook.c`）**：
   - 数据槽位页（`PAGE_READWRITE`）与 16 字节跳转存根页（生成后切 `PAGE_EXECUTE_READ`，满足 W^X）严格分离。
@@ -57,6 +57,6 @@
 # 首次在新机器上自动准备便携 Zig Clang 并执行全量 -Werror 构建、PE 导入/导出门禁与 5 套测试矩阵
 python tools/v3mf_build.py --bootstrap-zig --all --werror
 
-# 一键打包生成 release_out/ 下的 Runtime ZIP、Source+SDK ZIP 与 SHA256SUMS.txt
+# 一键打包生成 release_out/ 下的运行包与 SHA256SUMS.txt，公共插件接口随仓库源码维护
 python tools/make_release.py
 ```

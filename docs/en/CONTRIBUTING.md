@@ -20,7 +20,7 @@
 ## Project layout
 
 - The root holds the [English](../../README.en.md) and [Chinese](../../README.md) home pages, [build.ps1](../../build.ps1) and [deploy.ps1](../../deploy.ps1).
-- [src/](../../src/) separates [engine optimizations](../../src/performance/), the [native mod framework and SDK](../../src/framework/README.md), the [DLL entry point](../../src/bootstrap/), the [launcher and Steam scripts](../../src/launcher/) and [shared headers](../../src/shared/).
+- [src/](../../src/) separates [engine optimizations](../../src/performance/), the [native mod framework and public plugin interfaces](../../src/framework/README.md), the [DLL entry point](../../src/bootstrap/), the [launcher and Steam scripts](../../src/launcher/) and [shared headers](../../src/shared/).
 - [scripts/](../../scripts/) contains Python tools and helpers, including [benchmarking](../../scripts/benchmark.py) and [population extraction](../../scripts/extract_pops.py).
 - [tests/](../../tests/) holds Python tests and the [deployment test](../../tests/test_deploy.ps1).
 - [docs/](../) holds Chinese guides, results and release notes. English guides use the same filenames in [docs/en/](./).

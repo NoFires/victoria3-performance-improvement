@@ -1,4 +1,4 @@
-# 五个官方性能插件迁移清单
+# 五个内置性能插件迁移清单
 
 按 [融合 RFC §4.1](V3MF_V2_FUSION_RFC.md) 划分迁移责任。五个插件都使用 `v3mf_plugin_manifest` 和 `v3mf_plugin_load`，通过[公开性能服务](../src/framework/sdk/v3mf_performance.h)提交策略。每个目录包含同名 DLL 和 `plugin.json`，启动时核对两者的 SHA-256、安装位置和导出身份。只对随包核验通过且不申请额外权限的文件使用内置授权。故障隔离、启停与回滚沿用宿主规则。
 

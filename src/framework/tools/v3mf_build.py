@@ -55,7 +55,7 @@ HOST_REQUIRED_EXPORTS: tuple[str, ...] = (
 )
 
 # The standalone manager ships in the runtime package too. Both tools use its
-# PE reader and import rules so doctor and an unpacked SDK agree.
+# PE reader and import rules so doctor and the plugin build agree.
 if __package__:
     from . import v3mf_manager as mgr
 else:
@@ -623,7 +623,7 @@ def check_project(project: Path) -> dict[str, Any]:
         if int(pe.get("struct_size") or 0) < mgr.HOST_MANIFEST_SIZE:
             errors.append("缺少完整的 v3mf_plugin_manifest")
         if int(pe.get("min_api_version") or 0) > mgr.HOST_API_VERSION:
-            errors.append("min_api_version 高于当前 SDK")
+            errors.append("min_api_version 高于当前公共插件接口版本")
         optional = mgr._check_load_metadata(pe, meta, errors)
         if "require_build" in meta and meta["require_build"] != bool((pe.get("flags") or 0) & mgr.V3MF_FLAG_REQUIRE_BUILD):
             errors.append("require_build 与 DLL 导出清单不一致")

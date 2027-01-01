@@ -65,7 +65,7 @@ class ReleaseArchiveTest(unittest.TestCase):
     def test_standard_archive_and_updater_checksums(self):
         result = self.package()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.name, 'V3Performance-v0.5.6-win64-v3-1.15.3-sdk.zip')
+        self.assertEqual(self.name, 'V3Performance-v0.5.6-win64-v3-1.15.3-runtime.zip')
         self.assertEqual(len(MEMBERS), 20)
         output = self.root / 'release_out'
         self.assertFalse((output / 'V3Performance-v0.5.6-win64-v3-1.15.3.zip').exists())

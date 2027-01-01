@@ -32,9 +32,9 @@ Starting with `v0.5.5`, one installation of **V3 Performance** enables both engi
 > - **Anti-tearing reminder:** Enable **VSync** in Victoria 3 graphics settings to avoid screen tearing when frame rates ramp back up during Speed-5 interactions.
 > - **Bilingual Steam one-click setup:** Includes `Setup_Steam_Launch.cmd` and `设置Steam一键启动.cmd` to configure or restore Steam launch options with automatic backup.
 
-**Development branch (unreleased).** The five official performance plugins ship with the player package and use the same public SDK as third-party plugins. Older installations require a [manual upgrade](#upgrading-and-uninstalling). The benchmarks below refer to the versions shown.
+**Development branch (unreleased).** The five built-in performance plugins ship with the player package and use the same public plugin interfaces as third-party plugins. Older installations require a [manual upgrade](#upgrading-and-uninstalling). The benchmarks below refer to the versions shown.
 
-In development builds, `V3PERF_MOD_FRAMEWORK=0` or `enabled=0` under `[general]` in `framework.ini` disables third-party native plugins only. [Toggle individual official plugins](docs/en/TROUBLESHOOTING.md#development-plugin-settings) under `[plugins]`. Diagnostics are opt-in. Official plugins and ordinary Workshop mods alone leave the mod settings menu hidden.
+In development builds, `V3PERF_MOD_FRAMEWORK=0` or `enabled=0` under `[general]` in `framework.ini` disables third-party native plugins only. [Toggle individual built-in plugins](docs/en/TROUBLESHOOTING.md#development-plugin-settings) under `[plugins]`. Diagnostics are opt-in. Official plugins and ordinary Workshop mods alone leave the mod settings menu hidden.
 
 **Read the [installation guide](#installation) before copying files.** Keep any existing `version.dll` in `binaries` until you identify it. Launch the game with `V3Performance\Play.exe` (or configure Steam directly via the setup script).
 
@@ -116,7 +116,7 @@ The filename alone tells you nothing about plugin support. Check the component's
 
 **Development package (unreleased, 20 files).** Each plugin has its own DLL and `plugin.json`. The game already supplies `victoria3.exe`.
 
-The standard `version.dll` or optional `plugins\V3PerformanceLoader.dll` entry starts the shared runtime `V3TaskQueue.dll`. It verifies the game build and starts `V3ModFramework.dll`, which loads enabled plugins through the public SDK.
+The standard `version.dll` or optional `plugins\V3PerformanceLoader.dll` entry starts the shared runtime `V3TaskQueue.dll`. It verifies the game build and starts `V3ModFramework.dll`, which loads enabled plugins through the public plugin interfaces.
 
 ```text
 Victoria 3\binaries\
@@ -174,7 +174,7 @@ Exit the game and launcher. Back up the old package, logs, settings and user dat
 
 After an automatic update from `v0.5.4`, check for `binaries\V3Performance\V3ModFramework.dll`. The old updater handles only the original nine files. If the framework is missing, follow the [standard installation steps](#standard-package) for the complete ZIP and keep third-party components intact.
 
-**Moving to the development layout.** The standard player ZIP uses `V3Performance-<tag>-win64-v3-1.15.3-sdk.zip`. Older updaters expect `-1.15.3.zip` and cannot install the new layout completely. Upgrade manually the first time. The separate `*-author-sdk.zip` is for plugin developers.
+**Moving to the development layout.** The standard player ZIP uses `V3Performance-<tag>-win64-v3-1.15.3-runtime.zip`. Older updaters expect `-1.15.3.zip` and cannot install the new layout completely. Upgrade manually the first time.
 
 1. Compare the old installation with its archive and checksums. Move only verified package files out of the game folder, including the retired `V3Performance.dll`, `V3Memory.dll` and `V3Scheduler.dll`. Preserve settings, approvals, third-party plugins and backups in both `V3Performance\` and `V3ModFramework\`. Stop if a standalone or chained framework host is still installed to avoid loading two hosts.
 2. Copy all 20 files from a single build into the [development layout](#standard-package). Stop if an existing file has unknown ownership. Keep the originals until startup and settings are verified. If the upgrade fails, remove only the files added in this step and restore the backup.
@@ -308,10 +308,12 @@ For issues with plugin discovery or initialization, start with the [framework ho
 | Component | Source |
 | --- | --- |
 | Engine optimizations | [src/performance/](src/performance/) groups simulation, memory and scheduling code by feature. Start with [engine.cpp](src/performance/engine.cpp) and [task initialization](src/performance/scheduling/tasks.cpp) |
-| Native mod host, SDK and examples | [src/framework/](src/framework/README.md) |
+| Native mod host, public plugin interfaces and examples | [src/framework/](src/framework/README.md) |
 | `version.dll` entry point and third-party loader forwarding | [src/bootstrap/](src/bootstrap/) |
 | `Play.exe`, updater and Steam launch scripts | [src/launcher/](src/launcher/) |
 | Shared build IDs, logging and launch settings | [src/shared/](src/shared/) |
+
+**Plugin development.** [Clone the repository and build an example](src/framework/README.md#从仓库使用公共插件接口). Headers, templates and guides are maintained in the repository. There is no separate developer download.
 
 Run [build.ps1](build.ps1) and [deploy.ps1](deploy.ps1) from the repository root. [scripts/](scripts/) contains benchmark, comparison and diagnostic tools. [tests/](tests/) covers integration and script tests. Native unit tests live with their components. See the [contribution guide](docs/en/CONTRIBUTING.md#project-layout) for the full layout.
 

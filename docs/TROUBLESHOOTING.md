@@ -33,11 +33,11 @@
 
 - 将输出的 `Hash` 与校验文件中 **ZIP 文件名对应的一行** 比较，忽略大小写。若不一致，停止安装并重新下载。校验文件也列出了各个 DLL 的哈希值，切勿用 ZIP 的哈希值核对 DLL。
 - **已发布的 `v0.5.7`**　标准包共 **10 个文件**。`victoria3.exe`、`version.dll` 和 `V3Performance\` 应在同一目录。勿覆盖第三方 `version.dll`。详见[标准版](../README.md#标准版)。
-- **开发版（未发布）**　标准包共 **20 个文件**，文件名以 `-1.15.3-sdk.zip` 结尾。旧更新器只识别 `-1.15.3.zip`，首次切换要[手动升级](../README.md#升级与卸载)。保留旧配置、授权、第三方插件、用户数据及备份。不要混用不同构建的 DLL 和清单。
+- **开发版（未发布）**　标准包共 **20 个文件**，文件名以 `-1.15.3-runtime.zip` 结尾。旧更新器只识别 `-1.15.3.zip`，首次切换要[手动升级](../README.md#升级与卸载)。保留旧配置、授权、第三方插件、用户数据及备份。不要混用不同构建的 DLL 和清单。
 
 ## 开发版插件设置
 
-`version.dll` 或可选入口 `plugins\V3PerformanceLoader.dll` 加载共享运行时 `V3TaskQueue.dll`。运行时完成校验并启动宿主 `V3ModFramework.dll`，宿主再通过公开 SDK 加载插件。`session_active` 只确认运行时已启动，每个插件的结果请查 `v3mf.log` 和 `plugins.last.tsv`。
+`version.dll` 或可选入口 `plugins\V3PerformanceLoader.dll` 加载共享运行时 `V3TaskQueue.dll`。运行时完成校验并启动宿主 `V3ModFramework.dll`，宿主再通过公共插件接口加载插件。`session_active` 只确认运行时已启动，每个插件的结果请查 `v3mf.log` 和 `plugins.last.tsv`。
 
 新装默认在 `binaries\V3Performance\` 读取 `framework.ini`，已有 `binaries\V3ModFramework\` 时继续使用旧目录。退出游戏后合并以下设置，重启生效。`1` 启用，`0` 禁用，下面是普通启动的默认值。
 
@@ -50,9 +50,9 @@ v3_rendering=1
 v3_diagnostics=0
 ```
 
-- **停用第三方插件**　设置 `V3PERF_MOD_FRAMEWORK=0` 或在 `[general]` 下写 `enabled=0`。宿主和官方插件继续运行。要单独停用调度、内存、模拟、渲染或诊断，请修改上方对应 ID。若已设为 `1` 仍未加载，检查 `[plugins]` 的 `disabled` 列表和日志中的跳过原因。诊断按需开启。
+- **停用第三方插件**　设置 `V3PERF_MOD_FRAMEWORK=0` 或在 `[general]` 下写 `enabled=0`。宿主和内置插件继续运行。要单独停用调度、内存、模拟、渲染或诊断，请修改上方对应 ID。若已设为 `1` 仍未加载，检查 `[plugins]` 的 `disabled` 列表和日志中的跳过原因。诊断按需开启。
 - **缺少插件或清单**　出现 `plugin_manifest_missing` 或 `bundle_mismatch` 时，核对 `V3Performance\plugins\<ID>\` 下的 `<ID>.dll` 和 `plugin.json` 是否来自同一次构建。用同版完整包修复，保留各目录内的配置和用户文件。
-- **没有模组设置**　启动时识别到第三方原生插件才显示。逐个停用或加载失败的插件仍可触发入口。仅装官方插件或普通工坊 Mod 时隐藏。检查第三方插件总开关、`[config] menu=0` 和[菜单日志](../src/framework/README.md#启用模组设置)。菜单界面及中英文文本位于 `V3Performance\content_packs\v3mf.settings\`。显式设置 `V3MF_FRAMEWORK_DIR` 会同时改变配置和菜单资源的根目录。
+- **没有模组设置**　启动时识别到第三方原生插件才显示。逐个停用或加载失败的插件仍可触发入口。仅装内置插件或普通工坊 Mod 时隐藏。检查第三方插件总开关、`[config] menu=0` 和[菜单日志](../src/framework/README.md#启用模组设置)。菜单界面及中英文文本位于 `V3Performance\content_packs\v3mf.settings\`。显式设置 `V3MF_FRAMEWORK_DIR` 会同时改变配置和菜单资源的根目录。
 
 ## 自动更新、Steam 一键启动与画面防撕裂
 

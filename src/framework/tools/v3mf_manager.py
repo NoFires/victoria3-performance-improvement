@@ -2459,7 +2459,7 @@ cmake --build .local/build --config Release""" if profile == "heavy" else
     files["README_CN.md"] = f"""# {title}
 
 `{mod_id}` 使用{label}模板。申请的接口权限为 {', '.join(caps) or '无'}。{setup}。在游戏中加载 DLL 仍需单独审核授权。
-在 SDK 根目录设置 `$env:V3MF_SDK = (Get-Location).Path`，进入本工程目录后执行下列命令。
+在克隆仓库的 `src/framework/` 目录设置 `$env:V3MF_SDK = (Get-Location).Path`，进入本工程目录后执行下列命令。
 
 ```powershell
 {build_steps}

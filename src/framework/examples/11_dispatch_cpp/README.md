@@ -1,10 +1,10 @@
-# 示例 11 · 用公开 SDK 预览线路
+# 示例 11 · 用公共插件接口预览线路
 
 这个 C++20 Heavy 工程演示一个主菜单插件。点击「下一条线路」可依次预览 A、B、C 三个虚构站点间的线路和运量。启用「反转示例线路方向」后，再次点击即可看到反向线路。示例不读取战局、不修改存档，也不绘制地图或 ImGui 覆盖层。
 
 ## 独立构建
 
-在解压后的作者 SDK 根目录打开 PowerShell。使用 Win64 C++20 编译器、CMake 3.20 以上版本和 Python 3.11 以上版本。以下命令使用 UCRT64 GCC 和 Ninja。
+按[仓库接入步骤](../../README.md#从仓库使用公共插件接口)克隆源码，在 `src/framework/` 打开 PowerShell。使用 Win64 C++20 编译器、CMake 3.20 以上版本和 Python 3.11 以上版本。以下命令使用 UCRT64 GCC 和 Ninja。
 
 ```powershell
 $env:V3MF_SDK = (Get-Location).Path

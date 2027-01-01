@@ -1442,30 +1442,37 @@ class TestPluginDevelopment(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mgr.scaffold_new_mod("demo.invalid", out, author="a\nb")
 
-    def test_author_sdk_is_standalone(self):
+    def test_public_plugin_files_in_checkout(self):
         import re
+        for required in ("cmake/V3mfSdkConfig.cmake", "cmake/V3mfSdkManifest.cmake",
+                         "include/v3mf.h", "include/v3mf.hpp", "sdk/v3mf_sdk.h", "sdk/v3mf_testkit.h",
+                         "sdk/v3mf_services.h", "sdk/v3mf_performance.h", "examples/11_dispatch_cpp/native/plugin.json",
+                         "examples/11_dispatch_cpp/CMakeLists.txt", "tools/v3mf_build.py", "tools/v3mf_manager.py"):
+            self.assertTrue((ROOT / required).is_file(), required)
+        for name in ("README.md", "docs/PLUGIN_DEVELOPER_GUIDE.md", "examples/11_dispatch_cpp/README.md"):
+            doc = ROOT / name
+            for path in re.findall(r"\]\(([^)#\n]+)", doc.read_text("utf-8")):
+                if not path.startswith(("http://", "https://")):
+                    self.assertTrue((doc.parent / path).exists(), path)
+
+    @unittest.skipUnless((ROOT / "dist/v3mod_framework.dll").is_file(), "requires native build")
+    def test_release_contains_only_runtime_and_checksum(self):
         import zipfile
         from tools import make_release
         with tempfile.TemporaryDirectory() as td:
-            archive = Path(td) / "sdk.zip"
-            make_release.build_author_sdk_zip(ROOT, archive)
+            out = Path(td)
+            make_release.write_release(ROOT, out)
+            archive, = out.glob("*-runtime.zip")
+            sums = out / "SHA256SUMS.txt"
+            self.assertEqual(set(out.iterdir()), {archive, sums})
+            self.assertEqual(sums.read_text("utf-8"), f"{mgr._sha256_file(archive)}  {archive.name}\n")
             with zipfile.ZipFile(archive) as z:
                 self.assertIsNone(z.testzip())
-                for entry in z.namelist():
-                    self.assertNotIn(".local/", entry)
-                    self.assertNotIn(Path(entry).suffix.lower(), (".dll", ".exe", ".log", ".v3", ".pdb", ".lib"))
-                z.extractall(td)
-            sdk = Path(td) / "V3ModFramework"
-            for required in ("cmake/V3mfSdkConfig.cmake", "cmake/V3mfSdkManifest.cmake",
-                             "include/v3mf.hpp", "sdk/v3mf_sdk.h", "sdk/v3mf_testkit.h", "sdk/v3mf_services.h",
-                             "sdk/v3mf_performance.h",
-                             "examples/11_dispatch_cpp/native/plugin.json", "examples/11_dispatch_cpp/CMakeLists.txt",
-                             "tools/v3mf_build.py", "tools/v3mf_manager.py", "docs/PLUGIN_DEVELOPER_GUIDE.md"):
-                self.assertTrue((sdk / required).is_file(), required)
-            for doc in sdk.rglob("*.md"):
-                for path in re.findall(r"\]\(([^)#\n]+)", doc.read_text("utf-8")):
-                    if not path.startswith(("http://", "https://")):
-                        self.assertTrue((doc.parent / path).exists(), path)
+                self.assertIn("bin/version.dll", z.namelist())
+                self.assertIn("optional_examples/02_mod_with_dll_cpp/native/mod_companion.dll", z.namelist())
+                for name in z.namelist():
+                    self.assertFalse(name.startswith(("include/", "sdk/", "cmake/")), name)
+                    self.assertNotIn(Path(name).suffix.lower(), (".h", ".hpp", ".c", ".cpp", ".lib", ".pdb"))
 
     def test_heavy_project_uses_only_public_sdk(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1530,14 +1537,11 @@ class TestPluginDevelopment(unittest.TestCase):
 
     @unittest.skipUnless((ROOT / ".local/build_tests/test_devkit.exe").is_file(), "requires native build")
     def test_dispatch_example(self):
-        from tools import make_release, v3mf_build as build
+        from tools import v3mf_build as build
         with tempfile.TemporaryDirectory() as td:
-            archive = Path(td) / "sdk.zip"
-            make_release.build_author_sdk_zip(ROOT, archive)
-            shutil.unpack_archive(archive, td)
-            sdk = Path(td) / "V3ModFramework"
-            project = sdk / "examples/11_dispatch_cpp"
-            exe = build.test_plugin(sdk, build.detect_toolchain(ROOT), project, run=True, werror=True)
+            project = shutil.copytree(ROOT / "examples/11_dispatch_cpp", Path(td) / "dispatch",
+                                      ignore=shutil.ignore_patterns(".local", "*.dll", "dispatch.user.ini"))
+            exe = build.test_plugin(ROOT, build.detect_toolchain(ROOT), project, run=True, werror=True)
             self.assertTrue(exe.is_file())
 
     @unittest.skipUnless((ROOT / ".local/build_tests/test_devkit.exe").is_file(), "requires native build")

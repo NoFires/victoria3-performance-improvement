@@ -76,7 +76,7 @@ jobs:
         run: ./tests/test_deploy.ps1
 
   framework:
-    name: Framework and SDK
+    name: Framework and plugin interfaces
     needs: docs
     if: needs.docs.outputs.scope == 'all' || needs.docs.outputs.scope == 'framework'
     runs-on: windows-latest
@@ -184,7 +184,7 @@ jobs:
           }
           if ($tag -notmatch '^[A-Za-z0-9._-]+$') { throw "Invalid archive tag" }
           # Legacy updaters ignore nested plugins and would install a partial package.
-          $zipName = "V3Performance-$tag-win64-v3-1.15.3-sdk.zip"
+          $zipName = "V3Performance-$tag-win64-v3-1.15.3-runtime.zip"
           $py = @'
           import hashlib, json, pathlib, sys, zipfile
 
@@ -255,7 +255,7 @@ jobs:
           path: ${{ runner.temp }}/ccache
           key: ${{ steps.ccache.outputs.cache-primary-key }}
 
-  # Keep the existing required status even when the SDK runs on its own runner.
+  # Keep the existing required status even when the framework runs on its own runner.
   standard:
     name: ${{ needs.docs.outputs.scope == 'defer' && 'Covered by companion run' || 'Win64 (Standard)' }}
     needs: [docs, win64, framework]
@@ -267,12 +267,12 @@ jobs:
           SCOPE: ${{ needs.docs.outputs.scope }}
           DOCS: ${{ needs.docs.result }}
           NATIVE: ${{ needs.win64.result }}
-          SDK: ${{ needs.framework.result }}
+          FRAMEWORK: ${{ needs.framework.result }}
         run: |
           test "$DOCS" = success
-          case "$SCOPE:$NATIVE:$SDK" in
+          case "$SCOPE:$NATIVE:$FRAMEWORK" in
             all:success:success|framework:skipped:success|python:skipped:skipped|docs:skipped:skipped) exit 0 ;;
-            *) echo "::error::Unexpected build results $SCOPE:$NATIVE:$SDK"; exit 1 ;;
+            *) echo "::error::Unexpected build results $SCOPE:$NATIVE:$FRAMEWORK"; exit 1 ;;
           esac
 
   publish:
@@ -299,7 +299,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $zipName = "V3Performance-$tag-win64-v3-1.15.3-sdk.zip"
+          $zipName = "V3Performance-$tag-win64-v3-1.15.3-runtime.zip"
           $zipPath = "release_out/$zipName"
           $sumsPath = "release_out/SHA256SUMS.txt"
           $notesFile = "release_out/NOTES.md"

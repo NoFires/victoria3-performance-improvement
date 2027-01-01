@@ -25,7 +25,7 @@
 scan_enabled_mods=1
 ```
 
-此选项适用于播放集中所有已启用的 Mod。独立版和旧链式版默认开启扫描，可将值改为 `0` 关闭。框架日志位于 `v3mf.log`。内置版设置 `V3PERF_MOD_FRAMEWORK=0` 仅停用第三方插件。五个官方插件分别按 ID 开关，不触发模组设置菜单。
+此选项适用于播放集中所有已启用的 Mod。独立版和旧链式版默认开启扫描，可将值改为 `0` 关闭。框架日志位于 `v3mf.log`。内置版设置 `V3PERF_MOD_FRAMEWORK=0` 仅停用第三方插件。五个内置插件分别按 ID 开关，不触发模组设置菜单。
 
 性能包先构建五个插件 DLL，再用 `v3mf_build.py --host --bundled-plugins <dist/V3Performance/plugins>` 生成各自的 `plugin.json` 和配套宿主。宿主校验固定目录、ID、DLL 与清单文件的 SHA-256。即使只改了清单换行，也需重新构建配套宿主。独立构建省略此参数，不会按名称信任同名插件。
 
@@ -80,11 +80,23 @@ python -B -X utf8 tools/v3mf_manager.py doctor --game-dir "<游戏根目录>" --
 
 ### 单独开发框架或插件
 
-从仓库根目录执行 `Set-Location src/framework`。使用压缩包时，进入包含 `include/` 和 `tools/` 的 `V3ModFramework/`。以下命令均在此目录执行。
+#### 从仓库使用公共插件接口
 
-开发插件只需 Windows x64、Python 3.11+ 和 Zig。**插件作者包 `*-author-sdk.zip`** 只含开发接口、构建工具、管理器、指南和示例源码。直接从[创建 C++ 插件](#创建-c-插件)开始。首次可用 `--bootstrap-zig` 安装便携编译器。离线开发无需安装游戏，编译器须已就绪。
+开发者直接克隆仓库。头文件、构建工具、模板和示例随源码维护，不单独发布开发包。以下命令只检出框架目录，适合单独开发插件。下面使用 #33 的开发分支，后续开发请把分支名换成与目标运行包匹配的版本标签。
 
-完整源码包 `*-source-sdk.zip` 和仓库另含宿主与框架回归测试。用以下命令验证完整框架。发布前运行 `python -B -X utf8 tools/make_release.py` 可一并生成运行包、源码包、插件作者包和校验单。
+```powershell
+git clone --branch feat/v3mf-v2-platform --depth 1 --filter=blob:none --sparse https://github.com/NoFires/victoria3-performance-improvement.git
+Set-Location victoria3-performance-improvement
+git sparse-checkout set src/framework
+Set-Location src/framework
+$env:V3MF_SDK = (Get-Location).Path
+```
+
+以下命令均从 `src/framework/` 执行。已有工程可直接引用 `include/` 和 `sdk/`，CMake 工程继续使用 `V3MF::SDK`。开发者在自己的目录维护插件，只分发插件 DLL、`plugin.json` 和所需资源。
+
+开发插件需要 Windows x64 和 Python 3.11+。首次可用 `--bootstrap-zig` 安装便携编译器。从[创建 C++ 插件](#创建-c-插件)开始，或查看[线路预览示例](examples/11_dispatch_cpp/README.md)。离线开发无需启动游戏。
+
+以下命令验证完整框架。`python -B -X utf8 tools/make_release.py` 仅生成独立框架运行包和校验单。性能项目的玩家包仍由仓库根目录构建。
 
 ```powershell
 # 构建宿主与示例并运行测试，保留示例清单中的原有哈希
@@ -109,7 +121,7 @@ python -B -X utf8 tools/v3mf_build.py --test-plugin .local/mods/my_first_mod --w
 
 编译将 DLL 的 SHA-256 写入 `native/plugin.json`。`--check-plugin`（兼容 `--check-project`）静态核对成品与清单，输出 JSON。`--test-plugin` 在独立进程运行自己的测试与插件源码，只对可信工程使用。离线环境出现 `missing service=data/objects` 后显示 `PASS` 表示验证了服务缺失时的行为。要在单机战局读取玩家国家，还需开启 `[data] enabled=1` 并授权 `data`。
 
-[七种模板与断点调试](docs/PLUGIN_DEVELOPER_GUIDE.md#工程模板与调试) · [SDK 总头文件](sdk/v3mf_sdk.h) · [离线测试](sdk/v3mf_testkit.h)
+[七种模板与断点调试](docs/PLUGIN_DEVELOPER_GUIDE.md#工程模板与调试) · [公共插件接口头文件](sdk/v3mf_sdk.h) · [离线测试](sdk/v3mf_testkit.h)
 
 编译结果位于 `.local/mods/my_first_mod/native/`。要单独测试这个插件，把其中的 `my_first_mod.dll` 和 `plugin.json` 一起复制到 `binaries\V3Performance\plugins\my_first_mod\`，在管理器中[核对并授权](#授权与解除隔离)后重启游戏。打开 `v3mf.log`，查找包含插件 ID 的 `loaded plugin` 记录。
 
@@ -119,7 +131,7 @@ python -B -X utf8 tools/v3mf_build.py --test-plugin .local/mods/my_first_mod --w
 
 Steam Win64 `release/1.15.3` 的内置和独立宿主均支持。启动时识别到第三方原生插件，主菜单和战局内 Esc 菜单的右上角会自动显示“模组设置”，无需手动创建 INI。即使全部停用、待授权或加载失败，仍可查看原因和阻塞加载的前置插件。显示菜单不会授权或执行被禁用的 DLL。
 
-仅安装框架、官方性能插件或普通工坊 Mod 时不显示菜单。移除最后一个第三方原生插件后，下次启动自动隐藏，旧配置和缓存不会重新开启入口。普通 Mod 中按发现规则登记的原生组件仍算原生插件。
+仅安装框架、内置性能插件或普通工坊 Mod 时不显示菜单。移除最后一个第三方原生插件后，下次启动自动隐藏，旧配置和缓存不会重新开启入口。普通 Mod 中按发现规则登记的原生组件仍算原生插件。
 
 **资源位置**　标准包的菜单资源固定在 `binaries\V3Performance\content_packs\v3mf.settings\`，即使配置仍保存在旧目录。独立版和旧链式版使用框架配置目录下的 `content_packs\v3mf.settings\`。手动安装时复制整个[菜单资源目录](content_packs/v3mf.settings/)。指定 `V3MF_FRAMEWORK_DIR` 后，各版本都从该目录读取配置和菜单资源。`v3mf.settings` 由宿主管理，勿加入 `[content] packs`。
 
