@@ -99,6 +99,7 @@ def build_author_sdk_zip(repo: Path, out_zip: Path) -> None:
     """Portable plugin development kit. No host, toolchain, game or generated projects."""
     entries = [
         "LICENSE", "README.md", "一键打开管理器.cmd", "tools/v3mf_build.py",
+        "cmake/V3mfSdkConfig.cmake", "cmake/V3mfSdkManifest.cmake",
         "tools/v3mf_manager.py", "docs/PLUGIN_DEVELOPER_GUIDE.md", "tests/live_objects.c",
     ]
     for path in (repo / "content_packs/v3mf.settings").rglob("*"):

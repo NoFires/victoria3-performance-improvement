@@ -31,7 +31,22 @@
 
 **SDK 入口**　将 `include/` 和 `sdk/` 加入头文件搜索路径。引入 [v3mf_sdk.h](../sdk/v3mf_sdk.h) 即可使用 C11 接口、C++20 封装和七类服务的获取函数。`v3mf_sdk_services(api)` 返回通过可用性检查的服务表位掩码。服务表可见仍需逐次检查调用结果，特别是授权、战局状态和重入限制。`v3mf_sdk_is_main(api, GetCurrentThreadId())` 检查当前线程。`v3mf_result_name(rc)` 返回状态名称，日志应同时保留数值。v1 中 `V3MF_EARG` 与 `V3MF_EFAIL` 共用 `-1`。
 
-**成品检查**　`--check-project <工程目录>` 只读检查 `native/plugin.json` 和同目录 DLL，也支持直接指定清单所在目录。无需编译器。检查导入和导出、ID、版本、最低 API、游戏版本声明、权限、依赖上限、自依赖和 DLL 摘要。JSON 的 `ok` 为假时退出码为 1。用于有双份清单的开发工程。单 DLL 可用 `--check-pe` 检查。能否在目标安装启动还要结合实际构建、依赖和授权。
+**宿主版本**　模板只要求 API v1。读取字段前先用 `V3MF_HAS` 检查表长和函数指针，再检查最低版本。离线用例拒绝版本 0，并用版本号 2 搭配 v1 表验证已有入口。这个用例只覆盖旧插件接入更高版本宿主时的版本判断。当前宿主仍提供 v1，插件不能依赖计划中的 v2 字段。
+
+**CMake 工程**　默认 `--profile lite` 使用 Zig。`--profile heavy` 生成 CMake 工程，接口目标 [V3MF::SDK](../cmake/V3mfSdkConfig.cmake) 只提供公开头文件。设置 `V3MF_SDK` 为解压目录中包含 `include/`、`sdk/`、`cmake/` 的那一级。以下命令适用于已配置 UCRT64、Ninja、CMake 3.20 以上和 Python 3.11 以上的 Win64 终端。
+
+```powershell
+$env:V3MF_SDK = (Get-Location).Path
+python -B -X utf8 tools/v3mf_manager.py new-mod demo.bridge --out .local/mods --profile heavy --lang cpp --template service
+Set-Location .local/mods/demo_bridge
+cmake -G Ninja -S . -B .local/build -DCMAKE_BUILD_TYPE=Release
+cmake --build .local/build
+python -B -X utf8 "$env:V3MF_SDK/tools/v3mf_build.py" --check-plugin .local/build/plugin
+```
+
+构建会在 `.local/build/plugin/` 生成 DLL 和带摘要的清单，源清单保持原样。工程存在 `native/plugin.rc` 时启用资源编译。增删资源或切换工具链后用新的构建目录复验，避免误发上一次的文件。模板默认不创建图形设备，不附带 ImGui。`--test-plugin` 和 F5 仍使用 Zig 编译离线测试入口，外部库和新增源文件需配套测试。
+
+**成品检查**　`--check-plugin <工程目录>`（兼容 `--check-project`） 只读检查 `native/plugin.json` 和同目录 DLL，也支持直接指定清单所在目录。无需编译器。检查导入和导出、ID、版本、最低 API、游戏版本声明、权限、依赖上限、自依赖和 DLL 摘要。JSON 的 `ok` 为假时退出码为 1。用于有双份清单的开发工程。单 DLL 可用 `--check-pe` 检查。能否在目标安装启动还要结合实际构建、依赖和授权。
 
 **离线测试与断点**　`--test-plugin <工程目录>` 将 `native/` 源码和 `tests/` 下一个 `test_*.c` 或 `test_*.cpp` 入口链接成独立程序并运行，超时 45 秒。它会执行工程代码，只用于可信项目。`--prepare-debug <工程目录>` 只编译调试程序。使用 Zig 构建时，`.local/debug/` 下有 `test_plugin.exe` 和 PDB 符号，二者应保留在本机。设置 `V3MF_SDK` 为 SDK 根目录后，从该环境打开 VS Code，在安装 C/C++ 扩展的 Windows 环境中打开生成的工程目录，在 `v3mf_plugin_load` 处下断点并按 F5。调试入口不会启动游戏。
 
@@ -62,15 +77,18 @@ python -B -X utf8 tools/v3mf_manager.py debug-plugin my_first_mod --game-dir "<V
 
 ### 权限声明和故障处理
 
-导出的非空 `capabilities` 优先，否则读取 `plugin.json` 中的字符串或字符串数组。缺省、空数组和 `none` 均不申请受控接口。`all` 和 `*` 申请全部八项，未知名称会阻止加载。旧插件如需安装挂钩、修改内存或执行命令，请补上对应声明。仅记录日志、订阅事件、注册命令或读取开放的 V3P 统计时可用 `none`。V3NL 插件只审核执行资格。
+导出的非空 `capabilities` 优先，否则读取 `plugin.json` 中的字符串或字符串数组。缺省、空数组和 `none` 均不申请受控接口。`all` 和 `*` 只申请原有八项。未知名称或两份清单仅一方声明 `gfx` 会阻止加载。旧插件如需安装挂钩、修改内存或执行命令，请补上对应声明。仅记录日志、订阅事件、注册命令或读取开放的 V3P 统计时可用 `none`。V3NL 插件只审核执行资格。
 
 | 申请项 | 受控接口 |
 | --- | --- |
 | `hook`、`patch`、`exec` | 安装或撤销挂钩、写字节补丁、执行命令或捕获输出 |
 | `script`、`content`、`gui` | 游戏脚本、内容包、原生 GUI 绑定。带界面的内容包同时需要 `gui` 和 `content` |
 | `data`、`config` | 战局数据和本插件配置。导航到原版面板还需 `gui` |
+| `gfx` | 声明图形库依赖，必须在 DLL 静态清单和 `plugin.json` 中都明确写出，再由玩家单独授予 |
 
-玩家可以只授予部分权限。使用前检查服务指针和 `V3MF_EPERM`，可选功能缺失时禁用对应功能。核心条件不满足时入口返回非零值，宿主回滚注册并阻断下游，下次启动仍可重试。受控服务还要满足开关、线程、游戏版本和时机要求。保留事件由宿主发出，插件自定义事件请使用自己的命名空间。
+`gfx` 占第 8 位（`0x100`）。`content`、`gui` 和通配符都不会隐式申请它。旧的两位十六进制授权仍有效。图形库可能在进入插件入口前由系统加载，因此已申请 `gfx` 的插件缺少这一授权时不能映射。静态检查与管理器 `doctor` 的 D004 共用导入规则。只有双方都声明 `gfx` 时才允许 `d3d11.dll`、`dxgi.dll`、`d3dcompiler_47.dll` 和 `dwmapi.dll`。宿主和 `--check-pe` 裸 DLL 检查只使用基础白名单，动态编译器运行库始终禁用。静态导入检查无法约束插件自行加载库的行为。
+
+其他权限可以只授予一部分。使用前检查服务指针和 `V3MF_EPERM`，可选功能缺失时禁用对应功能。核心条件不满足时入口返回非零值，宿主回滚注册并阻断下游，下次启动仍可重试。受控服务还要满足开关、线程、游戏版本和时机要求。保留事件由宿主发出，插件自定义事件请使用自己的命名空间。
 
 宿主在入口、事件、命令及其输出接收、主线程任务、帧回调、安全挂钩、GUI 与脚本关键词等边界捕获可处理的结构化异常。故障 DLL 进入持久隔离，已经加载的必需依赖方沿依赖链停用。只有根故障需要手动解除隔离。服务表直调、独占挂钩内部、插件自建线程、已造成的内存破坏以及已挂载的内容不保证可回滚。请只在可丢弃的测试环境中验证异常处理。
 
@@ -217,7 +235,7 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
    ```c
    const MyBridgeVTable *bridge = (const MyBridgeVTable *)api->get_service("core.my_bridge.v1");
    ```
-   运行中必需前置发生回调故障时，宿主先停止派发给下游，再从依赖链末端逐个回滚框架资源。DLL 保持映射。表和函数指针由提供者维护。建议共用 C 头文件，表头依次声明 `uint32_t struct_size, version`。提供者故障后宿主会注销服务，后续查询可能返回 `NULL`，已经缓存的指针不会自动清空。用真实宿主测试插件间通信。用 `v3mf_service_checked(api, name, version, sizeof(Table))` 或 C++ 的 `v3mf::service<Table>(ctx, name, version)` 在使用前重新查询，再检查回调非空。离线测试可模拟服务的加入和撤销。
+   运行中必需前置发生回调故障时，宿主先停止派发给下游，再从依赖链末端逐个回滚框架资源。DLL 保持映射。表和函数指针由提供者维护。建议共用 C 头文件，新表头依次声明 `uint32_t struct_size, abi_version`，仍可读取第二个字段名为 `version` 的旧表。显式注销、初始化失败和异常回滚时，宿主先阻止新查询，在锁外按服务触发 `V3MF_EVENT_SERVICE_REMOVED`。回调读取 `const V3MF_ServiceRemoved *` 的 `name` 并清空本地缓存，事件返回后不再持有载荷。发生异常时再触发 `V3MF_EVENT_PLUGIN_FAULTED`，最后释放登记槽位。原始表指针没有引用计数，提供者要保证在途调用结束前表和代码仍然有效。用真实宿主测试插件间通信。用 `v3mf_service_checked(api, name, version, sizeof(Table))` 或 C++ 的 `v3mf::service<Table>(ctx, name, version)` 在使用前重新查询，再检查回调非空。离线测试可模拟服务的加入和撤销。
 
 ---
 

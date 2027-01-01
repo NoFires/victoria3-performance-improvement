@@ -43,7 +43,7 @@ static int exists_or_inaccessible(const wchar_t *path) {
 const char *v3mf_policy_check(V3mfPolicy *p, const wchar_t *dir, const char *source,
                               const char *id, const char *sha, const char *build) {
     p->granted = 0;
-    if (p->requested > 255) return "invalid_capabilities";
+    if (p->requested & ~V3MF_CAP_VALID) return "invalid_capabilities";
     if (!*id || strpbrk(id, "\t\r\n") || !*p->path_key || strlen(sha) != 64) return "trust_invalid";
     if (!build[0] || !strcmp(build, "00000000-00000000") || !strcmp(build, "00000000-0"))
         return "unknown_build";
@@ -67,7 +67,11 @@ const char *v3mf_policy_check(V3mfPolicy *p, const wchar_t *dir, const char *sou
         return "trust_invalid";
     /* Exactly one canonical record. No wildcards, trailing data or extra grant bits. */
     unsigned granted = 0;
-    for (DWORD i = size-3; i < size-1; ++i) {
+    /* %02x keeps legacy grants byte-for-byte. Bit 8 needs a third digit. */
+    DWORD start = size - 3;
+    if (start && record[start - 1] == '1') --start;
+    if (!start || record[start - 1] != '\t') return "trust_invalid";
+    for (DWORD i = start; i < size-1; ++i) {
         const char *hex = "0123456789abcdef";
         const char *digit = strchr(hex, record[i]);
         if (!digit) return "trust_invalid";
@@ -77,6 +81,8 @@ const char *v3mf_policy_check(V3mfPolicy *p, const wchar_t *dir, const char *sou
                      p->path_key, source, id, sha, build, (unsigned)p->requested, granted);
     if (n < 0 || (DWORD)n != size || memcmp(record, expected, size)) return "trust_changed";
     if ((granted & ~p->requested) != 0) return "trust_invalid";
+    /* A DLL can import graphics libraries before its entry point runs. */
+    if ((p->requested & V3MF_CAP_GFX) && !(granted & V3MF_CAP_GFX)) return "gfx_not_granted";
     p->granted = granted;
     return NULL;
 }

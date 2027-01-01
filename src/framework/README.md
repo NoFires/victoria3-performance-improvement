@@ -27,6 +27,8 @@ scan_enabled_mods=1
 
 ### 授权与解除隔离
 
+图形库权限 `gfx` 需要 DLL 和 `plugin.json` 共同声明，并由玩家显式授予。`all`、`*`、`content` 和 `gui` 都不包含这项权限。授权绑定文件路径，迁移目录后应重新核对插件来源和摘要，不能直接复制旧授权。
+
 1. 退出游戏，使用与宿主配套的 [管理器](tools/v3mf_manager.py) 打开“插件与播放集”。选择实际生效的副本，点击“权限与信任…”。核对来源、路径、版本、游戏构建和完整 SHA-256。请通过可信发布渠道独立确认文件。随包 `dll_sha256` 只能检查文件与清单是否一致。
 2. 只勾选需要的权限，点击“授权所选权限”。未勾选任何权限仍允许该 DLL 执行原生代码。权限仅约束 V3MF 接口，无法阻止 DLL 直接访问进程、文件或网络。来源不明时保留“待授权”。插件开关、启用播放集和打开服务都不会授予权限。
 3. 重启游戏。授权绑定到所选 DLL 的来源、路径、ID、SHA-256、申请权限集合与游戏 PE 构建。更新 DLL、改名、切换副本、变更权限或升级游戏后请重新核对。无法读取游戏构建时拒绝授权。标准包、独立版、链式版和 V3NL 插件均执行检查。
@@ -95,7 +97,7 @@ python -B -X utf8 tools/v3mf_build.py --check-project .local/mods/my_first_mod
 python -B -X utf8 tools/v3mf_build.py --test-plugin .local/mods/my_first_mod --werror
 ```
 
-编译将 DLL 的 SHA-256 写入 `native/plugin.json`。`--check-project` 静态核对成品与清单，输出 JSON。`--test-plugin` 在独立进程运行自己的测试与插件源码，只对可信工程使用。离线环境出现 `missing service=data/objects` 后显示 `PASS` 表示验证了服务缺失时的行为。要在单机战局读取玩家国家，还需开启 `[data] enabled=1` 并授权 `data`。
+编译将 DLL 的 SHA-256 写入 `native/plugin.json`。`--check-plugin`（兼容 `--check-project`）静态核对成品与清单，输出 JSON。`--test-plugin` 在独立进程运行自己的测试与插件源码，只对可信工程使用。离线环境出现 `missing service=data/objects` 后显示 `PASS` 表示验证了服务缺失时的行为。要在单机战局读取玩家国家，还需开启 `[data] enabled=1` 并授权 `data`。
 
 [七种模板与断点调试](docs/PLUGIN_DEVELOPER_GUIDE.md#工程模板与调试) · [SDK 总头文件](sdk/v3mf_sdk.h) · [离线测试](sdk/v3mf_testkit.h)
 

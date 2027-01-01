@@ -425,7 +425,7 @@ static inline int v3mf_testkit_emit(const char *name, void *data) {
 static inline int v3mf_tk_emit_ev_(const char *name, void *data) {
     static const char *const reserved[] = {
         V3MF_EVENT_PLUGINS_LOADED, V3MF_EVENT_PROCESS_EXIT, V3MF_EVENT_CONFIG_RELOAD,
-        V3MF_EVENT_PLUGIN_FAULTED, V3MF_EVENT_HOOK_SAMPLE, V3MF_EVENT_CONFIG_CHANGED,
+        V3MF_EVENT_PLUGIN_FAULTED, V3MF_EVENT_SERVICE_REMOVED, V3MF_EVENT_HOOK_SAMPLE, V3MF_EVENT_CONFIG_CHANGED,
         V3MF_EVENT_LOAD_TRANSITION_BEGIN, V3MF_EVENT_LOAD_TRANSITION, V3MF_EVENT_SAVE_BEGIN,
         V3MF_EVENT_SAVE_END, V3MF_EVENT_VFS_READY, V3MF_EVENT_CONTENT_READY, V3MF_EVENT_FIRST_FRAME
     };
@@ -444,8 +444,9 @@ static inline const void *v3mf_tk_get_svc_(const char *name) {
 
 static inline int v3mf_testkit_provide(const char *name, const void *table) {
     V3mfTestkitState_ *s = &g_v3mf_tk_;
-    if (!v3mf_tk_name_(name) || !table) return V3MF_EARG;
-    if (v3mf_tk_get_svc_(name)) return V3MF_EEXIST;
+    if (!v3mf_tk_name_(name) || strlen(name) >= 96 || !table) return V3MF_EARG;
+    for (int i = 0; i < s->services_registered; ++i)
+        if (!_stricmp(name, s->services[i].name)) return V3MF_EEXIST;
     if (s->services_registered >= V3MF_QUOTA_SERVICES) return V3MF_EQUOTA;
     V3mfTkService_ *p = &s->services[s->services_registered++];
     snprintf(p->name, sizeof(p->name), "%s", name);
@@ -459,6 +460,16 @@ static inline int v3mf_testkit_withdraw(const char *name) {
     for (int i = 0; i < s->services_registered; ++i) {
         V3mfTkService_ *p = &s->services[i];
         if (_stricmp(name, p->name)) continue;
+        if (!p->table || s->depth >= 8) return V3MF_EBUSY;
+        V3MF_ServiceRemoved event = {sizeof(event), {0}};
+        snprintf(event.name, sizeof(event.name), "%s", p->name);
+        p->table = NULL;
+        v3mf_testkit_emit(V3MF_EVENT_SERVICE_REMOVED, &event);
+        /* A nested withdrawal can shift the array. Re-find our reserved entry. */
+        for (i = 0; i < s->services_registered; ++i)
+            if (!_stricmp(name, s->services[i].name)) break;
+        if (i == s->services_registered) return V3MF_ENOTFOUND;
+        p = &s->services[i];
         memmove(p, p+1, (--s->services_registered - i) * sizeof(*p));
         return V3MF_OK;
     }

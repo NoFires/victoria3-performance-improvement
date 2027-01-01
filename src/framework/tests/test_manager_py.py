@@ -216,6 +216,8 @@ def _build_min_pe64_dll(
     manifest_id: str | None = None,
     manifest_version: str = "1.0.0",
     manifest_deps: str | None = None,
+    manifest_caps: str = "hook",
+    import_dll: str | None = None,
     manifest_min_api: int = 1,
     manifest_struct_size: int = 72,
     manifest_flags: int = 0,
@@ -241,6 +243,11 @@ def _build_min_pe64_dll(
     buf[sec_off:sec_off + 8] = b".rdata\x00\x00"
     # VirtualSize=0x1000, VA=0x1000, RawSize=0x600, RawPtr=0x200
     struct.pack_into("<IIII", buf, sec_off + 8, 0x1000, text_rva, 0x600, 0x200)
+
+    if import_dll:
+        struct.pack_into("<II", buf, opt_off + 120, text_rva + 0x500, 40)
+        struct.pack_into("<IIIII", buf, 0x700, 0, 0, 0, text_rva + 0x540, text_rva + 0x580)
+        buf[0x740:0x740 + len(import_dll)] = import_dll.encode("ascii")
 
     exp_names = list(exports or [])
     if manifest_id is not None and "v3mf_plugin_manifest" not in exp_names:
@@ -273,7 +280,7 @@ def _build_min_pe64_dll(
         desc_va = alloc_cstr("Synthetic test plugin")
         builds_va = alloc_cstr(manifest_builds) if manifest_struct_size >= 56 else (0x180001000 if manifest_builds else 0)
         deps_va = alloc_cstr(manifest_deps) if manifest_struct_size >= 64 else (0x180001000 if manifest_deps else 0)
-        caps_va = alloc_cstr("hook") if manifest_struct_size >= 72 else 0
+        caps_va = alloc_cstr(manifest_caps) if manifest_struct_size >= 72 else 0
         cursor = (cursor + 7) & ~7
         m_off = cursor
         struct.pack_into(
@@ -866,6 +873,27 @@ class TestPluginDiscovery(unittest.TestCase):
             self.assertEqual(mgr.launch_gui(), 0)
             error.assert_not_called()
 
+    def test_gfx_is_explicit_in_both_manifests_and_import_checks(self):
+        from tools import v3mf_build as build
+        for caps, expected in [("", 0), ([], 0), ("content", 16), ("all", 255), ("*", 255),
+                               ("gfx", 256), ("all,gfx", 511), (["GFX", "*"], 511)]:
+            self.assertEqual(mgr._cap_mask(caps, declaration=True), expected)
+        dll = self.primary / "demo.dll"
+        for binary, file, library, valid in [
+            ("gfx", ["gfx"], "D3D11.dll", True), ("all", ["gfx"], "dxgi.dll", False),
+            ("gfx", "content", "dxgi.dll", False), ("*", "*", "dwmapi.dll", False),
+            ("gfx", "gfx", "vcruntime140.dll", False), ("gfx", "gfx", "other.dll", False),
+        ]:
+            dll.write_bytes(_build_min_pe64_dll(exports=["v3mf_plugin_load"], manifest_id="demo.gfx",
+                                                 manifest_caps=binary, import_dll=library))
+            meta = {"id": "demo.gfx", "dll": dll.name, "dll_sha256": mgr._sha256_file(dll),
+                    "capabilities": file}
+            (self.primary / "plugin.json").write_text(json.dumps(meta))
+            self.assertEqual(build.check_project(self.primary)["ok"], valid, library)
+            self.assertTrue(build.check_pe_compliance(dll))  # bare DLL has no JSON grant
+            doctor = next(c for c in mgr.run_doctor(self.game)["checks"] if c["id"] == "D004")
+            self.assertEqual(doctor["status"] == "OK", valid, doctor)
+
     def test_grant_tracks_exact_source_build_and_permissions(self):
         dll = self.primary / "x.dll"
         dll.write_bytes(_build_min_pe64_dll(exports=["v3mf_plugin_load"]))
@@ -976,7 +1004,7 @@ class TestPluginDiscovery(unittest.TestCase):
         meta.write_text(original)
         self.assertEqual(start("fail"), independent | {"aM"})
         self.assertIsNone(rows()["a"]["quarantine"])
-        self.assertEqual(start("fault"), independent | {"aM", "a+", "aE", "bM", "b+", "cM", "c+"})
+        self.assertEqual(start("fault"), independent | {"aM", "a+", "aE", "bM", "b+", "cM", "c+", "dR"})
         state = rows()
         self.assertEqual(state["a"]["last_state"], "FAULTED")
         self.assertEqual(state["a"]["quarantine"], {"stage": "event_handler", "code": "e0012345"})
@@ -1013,6 +1041,22 @@ class TestPluginDiscovery(unittest.TestCase):
         meta.write_text(original.replace(sha, hashlib.sha256(dll.read_bytes()).hexdigest()))
         self.assertEqual(start(), independent)
         self.assertEqual(rows()["a"]["last_reason"], "trust_changed")
+
+        subprocess.run([*tc.cc_cmd, "-std=c11", "-shared", "-O2", "-DTEST_GFX",
+                        "-I", str(ROOT / "include"), str(ROOT / "tests/policy_fixture.c"),
+                        "-o", str(dll), "-lkernel32"], env=tc.env, check=True)
+        sha = mgr._sha256_file(dll)
+        for caps in (["exec", "gfx"], "exec,gfx"):
+            meta.write_text(json.dumps({**json.loads(original), "dll_sha256": sha, "capabilities": caps}))
+            decide("a", caps="exec,gfx")
+            self.assertTrue(grant.read_bytes().endswith(b"\t104\t104\n"))
+            self.assertEqual(start(), healthy)
+            grant.write_bytes(grant.read_bytes()[:-4] + b"04\n")
+            self.assertEqual(start(), independent)
+            self.assertEqual(rows()["a"]["last_reason"], "gfx_not_granted")
+        meta.write_text(json.dumps({**json.loads(original), "dll_sha256": sha, "capabilities": "all"}))
+        self.assertEqual(start(), independent)
+        self.assertEqual(rows()["a"]["last_reason"], "invalid_capabilities")
 
     @unittest.skipUnless((ROOT / ".local/build_tests/test_chain_and_discovery.exe").is_file(),
                          "requires native test harness built by v3mf_build.py --all")
@@ -1104,13 +1148,27 @@ class TestPluginDevelopment(unittest.TestCase):
                     self.assertNotIn(Path(entry).suffix.lower(), (".dll", ".exe", ".log", ".v3", ".pdb", ".lib"))
                 z.extractall(td)
             sdk = Path(td) / "V3ModFramework"
-            for required in ("include/v3mf.hpp", "sdk/v3mf_sdk.h", "sdk/v3mf_testkit.h",
+            for required in ("cmake/V3mfSdkConfig.cmake", "cmake/V3mfSdkManifest.cmake",
+                             "include/v3mf.hpp", "sdk/v3mf_sdk.h", "sdk/v3mf_testkit.h",
                              "tools/v3mf_build.py", "tools/v3mf_manager.py", "docs/PLUGIN_DEVELOPER_GUIDE.md"):
                 self.assertTrue((sdk / required).is_file(), required)
             for doc in sdk.rglob("*.md"):
                 for path in re.findall(r"\]\(([^)#\n]+)", doc.read_text("utf-8")):
                     if not path.startswith(("http://", "https://")):
                         self.assertTrue((doc.parent / path).exists(), path)
+
+    def test_heavy_project_uses_only_public_sdk(self):
+        with tempfile.TemporaryDirectory() as td:
+            for lang in ("c", "cpp"):
+                r = mgr.scaffold_new_mod(f"demo.{lang}", Path(td), lang=lang, profile="heavy")
+                project = Path(r["mod_root"])
+                cmake = (project / "CMakeLists.txt").read_text("utf-8")
+                self.assertIn("V3MF::SDK", cmake)
+                self.assertIn("--check-plugin", cmake)
+                self.assertIn(f"native/demo_{lang}.{lang}", cmake)
+                self.assertIn(".local/build/plugin", (project / "README_CN.md").read_text("utf-8"))
+            with self.assertRaises(ValueError):
+                mgr.scaffold_new_mod("bad.profile", Path(td), profile="other")
 
     def test_static_diagnostics(self):
         from tools import v3mf_build as build

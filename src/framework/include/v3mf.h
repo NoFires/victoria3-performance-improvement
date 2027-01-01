@@ -67,6 +67,7 @@ extern "C" {
 #define V3MF_EVENT_PLUGINS_LOADED "plugins_loaded" /* Emitted once on main thread after all plugins finish v3mf_plugin_load */
 #define V3MF_EVENT_CONFIG_RELOAD  "config_reload"  /* Emitted on main thread via `reload [id]` command; data = const char* id or NULL */
 #define V3MF_EVENT_PROCESS_EXIT   "process_exit"   /* Emitted once when RtlExitUserProcess begins; data = const int32_t* exit_code */
+#define V3MF_EVENT_SERVICE_REMOVED "v3mf.service_removed" /* data = const V3MF_ServiceRemoved* */
 #define V3MF_EVENT_PLUGIN_FAULTED "plugin_faulted" /* Emitted when a plugin faults and is disabled; data = const V3MF_PluginFaultInfo* */
 
 /* Optional startup observations, emitted once on the host thread before its
@@ -220,7 +221,9 @@ typedef struct V3MF_PluginManifest {
     const char *description;     /* Short one-line summary */
     const char *game_builds;     /* ';'-separated build filters, e.g. "release/1.15.3;release/1.15*" or "*" */
     const char *dependencies;    /* ';'/','-separated required plugin IDs loaded before this plugin, or NULL */
-    const char *capabilities;    /* "hook patch exec script content gui data config" subset, NULL falls back to JSON or no privileges */
+    /* hook patch exec script content gui data config. NULL falls back to JSON
+     * or no privileges. gfx always needs both declarations and explicit consent. */
+    const char *capabilities;
 } V3MF_PluginManifest;
 
 #define V3MF_PLUGIN_MANIFEST_EX(id_, ver_, author_, desc_, builds_, deps_, caps_, flags_, min_api_) \
@@ -264,6 +267,13 @@ typedef struct V3MF_HookInfo {
     char counter[48];          /* Empty for exclusive entries without telemetry. */
 } V3MF_HookInfo;
 typedef void (*v3mf_enum_hook_fn)(const V3MF_HookInfo *info, void *user);
+
+/* A borrowed service table is no longer available. Copy the name if needed.
+ * The provider and its storage must outlive any outstanding calls. */
+typedef struct V3MF_ServiceRemoved {
+    uint32_t struct_size;
+    char name[96];
+} V3MF_ServiceRemoved;
 
 /* Payload of V3MF_EVENT_PLUGIN_FAULTED */
 typedef struct V3MF_PluginFaultInfo {

@@ -49,49 +49,16 @@ HOST_REQUIRED_EXPORTS: tuple[str, ...] = (
     "v3mf_host_init_sync",
 )
 
-# 明确禁止出现的非系统运行时依赖 DLL（小写）
-FORBIDDEN_RUNTIME_DLLS: frozenset[str] = frozenset({
-    "libgcc_s_seh-1.dll",
-    "libgcc_s_dw2-1.dll",
-    "libgcc_s_sjlj-1.dll",
-    "libstdc++-6.dll",
-    "libwinpthread-1.dll",
-    "libc++.dll",
-    "libunwind.dll",
-    "vcruntime140.dll",
-    "vcruntime140_1.dll",
-    "msvcp140.dll",
-})
+# The standalone manager ships in the runtime package too. Both tools use its
+# PE reader and import rules so doctor and an unpacked SDK agree.
+if __package__:
+    from . import v3mf_manager as mgr
+else:
+    import v3mf_manager as mgr
 
-# 允许的 Windows 系统导入 DLL 白名单（小写）
-ALLOWED_SYSTEM_DLLS: frozenset[str] = frozenset({
-    "kernel32.dll",
-    "kernelbase.dll",
-    "user32.dll",
-    "gdi32.dll",
-    "advapi32.dll",
-    "shell32.dll",
-    "shlwapi.dll",
-    "ntdll.dll",
-    "msvcrt.dll",
-    "ucrtbase.dll",
-    "ole32.dll",
-    "oleaut32.dll",
-    "psapi.dll",
-    "version.dll",
-    "ws2_32.dll",
-    "winmm.dll",
-    "bcrypt.dll",
-    "crypt32.dll",
-    "comdlg32.dll",
-    "comctl32.dll",
-    "imm32.dll",
-    "dbghelp.dll",
-    "setupapi.dll",
-    "userenv.dll",
-    "rpcrt4.dll",
-    "secur32.dll",
-})
+FORBIDDEN_RUNTIME_DLLS = mgr.FORBIDDEN_RUNTIME_DLLS
+BASE_ALLOWED_SYSTEM_DLLS = mgr.BASE_ALLOWED_SYSTEM_DLLS
+CAPABILITY_SYSTEM_DLLS = mgr.CAPABILITY_SYSTEM_DLLS
 
 
 def _repo_root() -> Path:
@@ -122,131 +89,8 @@ def _is_safe_rel_path(rel_path: str) -> bool:
     return True
 
 
-def _is_allowed_system_dll(name: str) -> bool:
-    low = name.strip().lower()
-    if low in FORBIDDEN_RUNTIME_DLLS:
-        return False
-    if low in ALLOWED_SYSTEM_DLLS:
-        return True
-    if low.startswith("api-ms-win-crt-") and low.endswith(".dll"):
-        return True
-    if low.startswith("api-ms-win-core-") and low.endswith(".dll"):
-        return True
-    if low.startswith("ext-ms-win-") and low.endswith(".dll"):
-        return True
-    return False
-
-
-# ---------------------------------------------------------------------------
-# 纯 Python PE64 解析器（导出表 / 导入表）
-# ---------------------------------------------------------------------------
-
-def _rva_to_offset(rva: int, sections: list[tuple[int, int, int, int]], data_len: int) -> int | None:
-    for va, vsize, raw_ptr, raw_size in sections:
-        span = max(vsize, raw_size)
-        if va <= rva < va + span:
-            delta = rva - va
-            if delta < raw_size and raw_ptr + delta < data_len:
-                return raw_ptr + delta
-            return None
-    return None
-
-
-def _read_cstr(data: bytes, offset: int, max_len: int = 512) -> str:
-    if offset < 0 or offset >= len(data):
-        return ""
-    end = data.find(b"\x00", offset, min(len(data), offset + max_len))
-    if end == -1:
-        end = min(len(data), offset + max_len)
-    return data[offset:end].decode("utf-8", errors="replace")
-
-
 def inspect_pe(pe_path: Path) -> dict[str, Any]:
-    """解析 PE64 文件的导出符号名与导入 DLL 名（零第三方依赖）。"""
-    data = pe_path.read_bytes()
-    data_len = len(data)
-    if data_len < 0x100:
-        raise ValueError(f"PE 文件过小: {pe_path}")
-    if data[0:2] != b"MZ":
-        raise ValueError(f"缺少 MZ 头: {pe_path}")
-
-    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
-    if e_lfanew < 0x40 or e_lfanew + 24 > data_len:
-        raise ValueError(f"无效 e_lfanew: {pe_path}")
-    if data[e_lfanew:e_lfanew + 4] != b"PE\x00\x00":
-        raise ValueError(f"缺少 PE 签名: {pe_path}")
-
-    file_hdr_off = e_lfanew + 4
-    machine, num_sections, time_date_stamp, _, _, size_opt_hdr, _ = struct.unpack_from(
-        "<HHIIIHH", data, file_hdr_off
-    )
-    opt_off = file_hdr_off + 20
-    if opt_off + size_opt_hdr > data_len:
-        raise ValueError(f"OptionalHeader 越界: {pe_path}")
-
-    magic = struct.unpack_from("<H", data, opt_off)[0]
-    if magic != 0x20B:
-        raise ValueError(f"仅支持 PE32+ (64位)，当前 Magic=0x{magic:x}: {pe_path}")
-
-    size_of_image = struct.unpack_from("<I", data, opt_off + 56)[0]
-    num_rva_and_sizes = struct.unpack_from("<I", data, opt_off + 108)[0]
-    data_dirs_off = opt_off + 112
-
-    sec_off = opt_off + size_opt_hdr
-    sections: list[tuple[int, int, int, int]] = []
-    for i in range(num_sections):
-        entry = sec_off + i * 40
-        if entry + 40 > data_len:
-            break
-        vsize, va, raw_size, raw_ptr = struct.unpack_from("<IIII", data, entry + 8)
-        sections.append((va, vsize, raw_ptr, raw_size))
-
-    exports: list[str] = []
-    if num_rva_and_sizes >= 1 and data_dirs_off + 8 <= data_len:
-        exp_rva, exp_size = struct.unpack_from("<II", data, data_dirs_off)
-        if exp_rva != 0 and exp_size >= 40:
-            exp_off = _rva_to_offset(exp_rva, sections, data_len)
-            if exp_off is not None and exp_off + 40 <= data_len:
-                num_names = struct.unpack_from("<I", data, exp_off + 24)[0]
-                addr_names_rva = struct.unpack_from("<I", data, exp_off + 32)[0]
-                names_off = _rva_to_offset(addr_names_rva, sections, data_len)
-                if names_off is not None:
-                    for i in range(min(num_names, 65536)):
-                        if names_off + (i + 1) * 4 > data_len:
-                            break
-                        name_rva = struct.unpack_from("<I", data, names_off + i * 4)[0]
-                        name_off = _rva_to_offset(name_rva, sections, data_len)
-                        if name_off is not None:
-                            exports.append(_read_cstr(data, name_off, 256))
-
-    imports: list[str] = []
-    if num_rva_and_sizes >= 2 and data_dirs_off + 16 <= data_len:
-        imp_rva, imp_size = struct.unpack_from("<II", data, data_dirs_off + 8)
-        if imp_rva != 0 and imp_size >= 20:
-            imp_off = _rva_to_offset(imp_rva, sections, data_len)
-            if imp_off is not None:
-                idx = 0
-                while imp_off + (idx + 1) * 20 <= data_len and idx < 4096:
-                    orig_ft, _, _, name_rva, ft = struct.unpack_from(
-                        "<IIIII", data, imp_off + idx * 20
-                    )
-                    if orig_ft == 0 and name_rva == 0 and ft == 0:
-                        break
-                    name_off = _rva_to_offset(name_rva, sections, data_len)
-                    if name_off is not None:
-                        dll_name = _read_cstr(data, name_off, 256)
-                        if dll_name:
-                            imports.append(dll_name)
-                    idx += 1
-
-    return {
-        "machine": machine,
-        "time_date_stamp": time_date_stamp,
-        "size_of_image": size_of_image,
-        "build_id": f"{time_date_stamp:08x}-{size_of_image:x}",
-        "exports": exports,
-        "imports": imports,
-    }
+    return mgr.parse_pe_summary(pe_path)
 
 
 def check_pe_compliance(
@@ -255,21 +99,15 @@ def check_pe_compliance(
     is_host: bool = False,
     expect_version_proxy: bool = False,
     strict_imports: bool = True,
+    metadata: dict[str, Any] | None = None,
 ) -> list[str]:
     """检查 DLL 是否符合零额外运行时依赖与导出表契约。返回错误列表（空列表表示通过）。"""
     errors: list[str] = []
     info = inspect_pe(dll_path)
     exports_set = set(info["exports"])
-    imports = info["imports"]
-
-    bad_forbidden = [d for d in imports if d.lower() in FORBIDDEN_RUNTIME_DLLS]
-    if bad_forbidden:
-        errors.append(f"检测到禁止的非系统运行时 DLL 依赖: {', '.join(bad_forbidden)}")
-
-    if strict_imports:
-        non_sys = [d for d in imports if not _is_allowed_system_dll(d)]
-        if non_sys:
-            errors.append(f"检测到非 Windows 系统白名单 DLL 依赖: {', '.join(non_sys)}")
+    if info["machine"] != 0x8664:
+        errors.append("需要 PE32+ x64")
+    errors.extend(mgr.check_imports(info, None if is_host else metadata, strict=strict_imports))
 
     if is_host:
         missing_host = [name for name in HOST_REQUIRED_EXPORTS if name not in exports_set]
@@ -697,11 +535,6 @@ def test_plugin(repo_root: Path, tc: Toolchain, project: Path, *, run: bool,
 
 def check_project(project: Path) -> dict[str, Any]:
     """Static checks only. Read the DLL with the same parser used for discovery."""
-    if __package__:
-        from . import v3mf_manager as mgr
-    else:
-        import v3mf_manager as mgr
-
     errors: list[str] = []
     report: dict[str, Any] = {"ok": False, "mode": "static", "errors": errors}
     try:
@@ -720,8 +553,8 @@ def check_project(project: Path) -> dict[str, Any]:
         dll = (native / filename).resolve()
         if dll.parent != native.resolve() or not dll.is_file():
             raise ValueError("找不到同目录的目标 DLL，请先编译")
-        errors.extend(check_pe_compliance(dll, is_host=False, strict_imports=True))
         info = mgr.parse_pe_summary(dll, plugin=True)
+        errors.extend(mgr.check_imports(info, meta))
         pe = info.get("manifest") or {}
         if "v3mf_plugin_load" not in info["exports"]:
             errors.append("缺少 v3mf_plugin_load")
@@ -783,7 +616,8 @@ def compile_plugin_target(
         built = Path(tmp) / out_dll.name
         cmd = _plugin_command(repo_root, tc, sources, built, debug=False, werror=werror)
         _run_compiler(cmd, tc.env, f"插件 {out_dll.name}")
-        errors = check_pe_compliance(built, is_host=False, strict_imports=strict_imports)
+        meta = json.loads(pj.read_text(encoding="utf-8-sig")) if pj else None
+        errors = check_pe_compliance(built, strict_imports=strict_imports, metadata=meta)
         if errors:
             detail = "\n  - ".join(errors)
             raise RuntimeError(f"插件 PE 合规检查失败 ({out_dll.name}):\n  - {detail}")
@@ -913,7 +747,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--plugin", type=str, default=None, help="编译指定插件目录或源文件，并更新 plugin.json SHA-256")
     parser.add_argument("--tests", action="store_true", help="编译并运行 tests/test_*.c 与 tests/test_manager_py.py")
     actions = parser.add_mutually_exclusive_group()
-    actions.add_argument("--check-project", type=Path, help="静态核对 plugin.json 和 DLL，输出 JSON，不执行插件")
+    actions.add_argument("--check-project", "--check-plugin", type=Path, help="静态核对 plugin.json 和 DLL，输出 JSON，不执行插件")
     actions.add_argument("--test-plugin", type=Path, help="编译并运行可信工程的离线测试入口")
     actions.add_argument("--prepare-debug", type=Path, help="仅编译离线调试程序和符号")
     parser.add_argument("--game-exe", type=Path, help="配合 --test-plugin 只读映射游戏文件")

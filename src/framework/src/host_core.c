@@ -646,6 +646,7 @@ static uint32_t parse_capabilities(const char *caps) {
         else if (v3mf_ascii_ieq(tok, "config")) mask |= V3MF_CAP_CONFIG;
         else if (v3mf_ascii_ieq(tok, "data")) mask |= V3MF_CAP_DATA;
         else if (v3mf_ascii_ieq(tok, "gui")) mask |= V3MF_CAP_GUI;
+        else if (v3mf_ascii_ieq(tok, "gfx")) mask |= V3MF_CAP_GFX;
         else if (v3mf_ascii_ieq(tok, "content")) mask |= V3MF_CAP_CONTENT;
         else if (v3mf_ascii_ieq(tok, "all") || strcmp(tok, "*") == 0) mask |= V3MF_CAP_ALL;
         else return UINT32_MAX;
@@ -1010,16 +1011,20 @@ static void host_emit_selected(HMODULE target, const char *event_name, void *dat
     }
     ReleaseSRWLockShared(&g_event_lock);
 
+    const int removed = v3mf_ascii_ieq(event_name, V3MF_EVENT_SERVICE_REMOVED);
     const int lifecycle = v3mf_lifecycle_reserved(event_name);
     const int startup = v3mf_startup_reserved(event_name);
     for (int i = 0; i < count; ++i) {
         if (!snap[i].fn) continue;
         V3MF_LifecycleEvent copy;
         V3MF_StartupEvent phase;
+        V3MF_ServiceRemoved service;
+        if (removed) service = *(const V3MF_ServiceRemoved *)data;
         if (startup) phase = *(const V3MF_StartupEvent *)data;
         if (lifecycle) copy = *(const V3MF_LifecycleEvent *)data;
         if (invoke_event_seh(snap[i].owner, snap[i].fn, event_name,
-                             lifecycle ? (void *)&copy : startup ? (void *)&phase : data, snap[i].user)) {
+                             lifecycle ? (void *)&copy : startup ? (void *)&phase :
+                             removed ? (void *)&service : data, snap[i].user)) {
             /* This owner's registrations have just been rolled back. */
             for (int j = i + 1; j < count; ++j)
                 if (snap[j].owner == snap[i].owner) snap[j].fn = NULL;
@@ -1034,7 +1039,40 @@ static void config_changed(HMODULE owner) {
     host_emit_selected(owner, V3MF_EVENT_CONFIG_CHANGED, NULL);
 }
 
-static void unregister_all_host_resources_for_owner(HMODULE owner) {
+/* Keep names reserved through both notifications. A NULL table in an occupied
+ * slot blocks new queries and nested removal, including a fault inside a listener.
+ * Service tables are borrowed, not owned or freed by the registry. */
+typedef struct {
+    V3mfServiceEntry *slots[V3MF_MAX_SERVICES];
+    unsigned count;
+} ServiceRetirements;
+
+static void retire_owner_services(HMODULE owner, ServiceRetirements *batch) {
+    AcquireSRWLockExclusive(&g_service_lock);
+    for (int i = 0; i < V3MF_MAX_SERVICES; ++i) {
+        V3mfServiceEntry *s = &g_services[i];
+        if (s->in_use && s->table && s->owner == owner) {
+            s->table = NULL;
+            batch->slots[batch->count++] = s;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_service_lock);
+}
+
+static void finish_retirements(ServiceRetirements *batch, V3MF_PluginFaultInfo *fault) {
+    for (unsigned i = 0; i < batch->count; ++i) {
+        V3MF_ServiceRemoved event = {sizeof(event), {0}};
+        memcpy(event.name, batch->slots[i]->name, sizeof(event.name));
+        host_emit_event(V3MF_EVENT_SERVICE_REMOVED, &event);
+    }
+    if (fault) host_emit_event(V3MF_EVENT_PLUGIN_FAULTED, fault);
+    AcquireSRWLockExclusive(&g_service_lock);
+    for (unsigned i = 0; i < batch->count; ++i)
+        memset(batch->slots[i], 0, sizeof(*batch->slots[i]));
+    ReleaseSRWLockExclusive(&g_service_lock);
+}
+
+static void unregister_all_host_resources_for_owner(HMODULE owner, ServiceRetirements *batch) {
     if (!owner) return;
     v3mf_startup_cancel(owner);
     v3mf_script_disable(owner);
@@ -1076,13 +1114,7 @@ static void unregister_all_host_resources_for_owner(HMODULE owner) {
     }
     ReleaseSRWLockExclusive(&g_event_lock);
 
-    AcquireSRWLockExclusive(&g_service_lock);
-    for (int i = 0; i < V3MF_MAX_SERVICES; ++i) {
-        if (g_services[i].in_use && g_services[i].owner == owner) {
-            memset(&g_services[i], 0, sizeof(g_services[i]));
-        }
-    }
-    ReleaseSRWLockExclusive(&g_service_lock);
+    retire_owner_services(owner, batch);
 
     AcquireSRWLockExclusive(&g_plugins_lock);
     V3mfPluginSlot *slot = find_plugin_by_module_locked(owner);
@@ -1132,13 +1164,14 @@ static void host_rollback_and_fault(HMODULE owner, uint32_t exc_code, const char
     if (slot && !v3mf_policy_fault(g_framework_dir_w, slot->path_key, slot->sha256,
                                    stage ? stage : "unknown", exc_code))
         api_log(V3MF_LOG_ERROR, "guard", "cannot persist quarantine for '%s'", pid);
+    ServiceRetirements batch = {0};
     while (count > 1) {
         HMODULE dependent = failed[--count]->module;
         v3mf_hook_rollback_owner(dependent);
-        unregister_all_host_resources_for_owner(dependent);
+        unregister_all_host_resources_for_owner(dependent, &batch);
     }
     v3mf_hook_rollback_owner(owner);
-    unregister_all_host_resources_for_owner(owner);
+    unregister_all_host_resources_for_owner(owner, &batch);
     if (slot && g_initialized) write_plugin_report();
 
     V3MF_PluginFaultInfo info;
@@ -1147,7 +1180,7 @@ static void host_rollback_and_fault(HMODULE owner, uint32_t exc_code, const char
     info.plugin_id = pid;
     info.module_handle = (void *)owner;
     info.stage = stage ? stage : "unknown";
-    host_emit_event(V3MF_EVENT_PLUGIN_FAULTED, &info);
+    finish_retirements(&batch, &info);
 }
 
 /* Sample existing counters only when requested. No plugin executes inside a
@@ -1595,6 +1628,7 @@ static int api_emit_event(const char *event_name, void *data) {
         v3mf_ascii_ieq(event_name, V3MF_EVENT_PROCESS_EXIT) ||
         v3mf_ascii_ieq(event_name, V3MF_EVENT_CONFIG_RELOAD) ||
         v3mf_ascii_ieq(event_name, V3MF_EVENT_PLUGIN_FAULTED) ||
+        v3mf_ascii_ieq(event_name, V3MF_EVENT_SERVICE_REMOVED) ||
         v3mf_ascii_ieq(event_name, V3MF_EVENT_HOOK_SAMPLE) ||
         v3mf_lifecycle_reserved(event_name) || v3mf_startup_reserved(event_name) ||
         v3mf_ascii_ieq(event_name, V3MF_EVENT_CONFIG_CHANGED)) return V3MF_EPERM;
@@ -1604,6 +1638,7 @@ static int api_emit_event(const char *event_name, void *data) {
 
 static int api_register_service(const char *service_name, const void *service_table) {
     if (!service_name || service_name[0] == '\0' || !service_table) return V3MF_EARG;
+    if (strlen(service_name) >= sizeof(g_services[0].name)) return V3MF_EARG;
     if (v3mf_ascii_ieq(service_name, V3MF_SCRIPT_SERVICE) ||
         v3mf_ascii_ieq(service_name, V3MF_CONFIG_SERVICE) ||
         v3mf_ascii_ieq(service_name, V3MF_DATA_SERVICE) ||
@@ -1667,8 +1702,14 @@ static int api_unregister_service(const char *service_name) {
                 ReleaseSRWLockExclusive(&g_service_lock);
                 return V3MF_EPERM;
             }
-            memset(&g_services[i], 0, sizeof(g_services[i]));
+            if (!g_services[i].table) {
+                ReleaseSRWLockExclusive(&g_service_lock);
+                return V3MF_EBUSY;
+            }
+            g_services[i].table = NULL;
+            ServiceRetirements batch = {{&g_services[i]}, 1};
             ReleaseSRWLockExclusive(&g_service_lock);
+            finish_retirements(&batch, NULL);
             if (owner) {
                 AcquireSRWLockExclusive(&g_plugins_lock);
                 V3mfPluginSlot *ps = find_plugin_by_module_locked(owner);
@@ -1940,9 +1981,14 @@ static void register_candidate(V3mfCandidate *cands, int *cand_count, int *order
     snprintf(c.description, sizeof(c.description), "%s", pe.description);
     snprintf(c.game_builds, sizeof(c.game_builds), "%s", pe.game_builds);
     v3mf_policy_key(&c.policy, c.dll_path_w);
-    const char *caps = pe.has_manifest && pe.capabilities[0] ? pe.capabilities :
-                       pj && pj->valid ? pj->capabilities : NULL;
-    c.policy.requested = pe.has_v3mf_load ? parse_capabilities(caps) : 0;
+    if (pe.has_v3mf_load) {
+        uint32_t binary_caps = parse_capabilities(pe.has_manifest ? pe.capabilities : NULL);
+        uint32_t file_caps = parse_capabilities(pj && pj->valid ? pj->capabilities : NULL);
+        c.policy.requested = pe.has_manifest && pe.capabilities[0] ? binary_caps : file_caps;
+        if (binary_caps == UINT32_MAX || file_caps == UINT32_MAX ||
+            ((binary_caps ^ file_caps) & V3MF_CAP_GFX))
+            c.policy.requested = UINT32_MAX;
+    }
 
     if (pe.has_manifest && pe.dependencies[0] != '\0') {
         parse_dep_list_str(&c.deps, pe.dependencies);
@@ -2221,7 +2267,9 @@ static int finish_plugin_init(HMODULE mod, int success) {
     ReleaseSRWLockExclusive(&g_plugins_lock);
     if (!loaded) {
         v3mf_hook_rollback_owner(mod);
-        unregister_all_host_resources_for_owner(mod);
+        ServiceRetirements batch = {0};
+        unregister_all_host_resources_for_owner(mod, &batch);
+        finish_retirements(&batch, NULL);
     }
     return loaded;
 }

@@ -123,6 +123,97 @@ def _read_cstr(data: bytes, offset: int | None, max_len: int = 512) -> str | Non
     return data[offset:end].decode("utf-8", errors="replace")
 
 
+# 明确禁止出现的非系统运行时依赖 DLL（小写）
+FORBIDDEN_RUNTIME_DLLS: frozenset[str] = frozenset({
+    "libgcc_s_seh-1.dll",
+    "libgcc_s_dw2-1.dll",
+    "libgcc_s_sjlj-1.dll",
+    "libstdc++-6.dll",
+    "libwinpthread-1.dll",
+    "libc++.dll",
+    "libunwind.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "msvcp140.dll",
+})
+
+# 允许的 Windows 系统导入 DLL 白名单（小写）
+BASE_ALLOWED_SYSTEM_DLLS: frozenset[str] = frozenset({
+    "kernel32.dll",
+    "kernelbase.dll",
+    "user32.dll",
+    "gdi32.dll",
+    "advapi32.dll",
+    "shell32.dll",
+    "shlwapi.dll",
+    "ntdll.dll",
+    "msvcrt.dll",
+    "ucrtbase.dll",
+    "ole32.dll",
+    "oleaut32.dll",
+    "psapi.dll",
+    "version.dll",
+    "ws2_32.dll",
+    "winmm.dll",
+    "bcrypt.dll",
+    "crypt32.dll",
+    "comdlg32.dll",
+    "comctl32.dll",
+    "imm32.dll",
+    "dbghelp.dll",
+    "setupapi.dll",
+    "userenv.dll",
+    "rpcrt4.dll",
+    "secur32.dll",
+})
+
+
+CAPABILITY_SYSTEM_DLLS = {
+    "gfx": frozenset({"d3d11.dll", "dxgi.dll", "d3dcompiler_47.dll", "dwmapi.dll"}),
+}
+
+
+def _is_allowed_system_dll(name: str) -> bool:
+    low = name.strip().lower()
+    if low in FORBIDDEN_RUNTIME_DLLS:
+        return False
+    if low in BASE_ALLOWED_SYSTEM_DLLS:
+        return True
+    if low.startswith("api-ms-win-crt-") and low.endswith(".dll"):
+        return True
+    if low.startswith("api-ms-win-core-") and low.endswith(".dll"):
+        return True
+    if low.startswith("ext-ms-win-") and low.endswith(".dll"):
+        return True
+    return False
+
+
+def check_imports(info: dict[str, Any], meta: dict[str, Any] | None, *, strict: bool = True) -> list[str]:
+    """The host and a bare DLL have no author-supplied graphics grants."""
+    errors = []
+    extra: set[str] = set()
+    if isinstance(meta, dict) and "v3mf_plugin_load" in info["exports"]:
+        try:
+            native = _cap_names(_cap_mask((info.get("manifest") or {}).get("capabilities") or "", declaration=True))
+            file = _cap_names(_cap_mask(meta.get("capabilities", ""), declaration=True))
+            for cap, libs in CAPABILITY_SYSTEM_DLLS.items():
+                if (cap in native) != (cap in file):
+                    errors.append(f"{cap} 需要 DLL 和 plugin.json 同时声明")
+                elif cap in native:
+                    extra.update(libs)
+        except ValueError as exc:
+            errors.append(str(exc))
+    for name in info["imports"]:
+        low = name.lower()
+        if low in FORBIDDEN_RUNTIME_DLLS:
+            errors.append(f"禁止的动态运行库 {name}")
+        elif any(low in libs for libs in CAPABILITY_SYSTEM_DLLS.values()) and low not in extra:
+            errors.append(f"未同时声明 gfx 的图形导入 {name}")
+        elif strict and low not in extra and not _is_allowed_system_dll(name):
+            errors.append(f"不在系统白名单内的 DLL {name}")
+    return errors
+
+
 def parse_pe_summary(pe_path: Path, *, plugin: bool = False) -> dict[str, Any]:
     """解析 PE64 的 Build ID、导出列表与可选的 v3mf_plugin_manifest。"""
     if plugin and pe_path.stat().st_size > 128 * 1024 * 1024:
@@ -165,6 +256,27 @@ def parse_pe_summary(pe_path: Path, *, plugin: bool = False) -> dict[str, Any]:
             break
         vsize, va, raw_size, raw_ptr = struct.unpack_from("<IIII", data, entry + 8)
         sections.append((va, vsize, raw_ptr, raw_size))
+
+    imports: list[str] = []
+    if num_rva_and_sizes >= 2 and data_dirs_off + 16 <= sec_off:
+        rva, size = struct.unpack_from("<II", data, data_dirs_off + 8)
+        if rva:
+            start = _rva_to_offset(rva, sections, data_len)
+            if start is None or size < 20:
+                raise ValueError("无效 PE 导入表")
+            for index in range(min(size // 20, 4096)):
+                off = start + index * 20
+                if off + 20 > data_len:
+                    raise ValueError("PE 导入表被截断")
+                fields = struct.unpack_from("<IIIII", data, off)
+                if not any(fields):
+                    break
+                dll = _read_cstr(data, _rva_to_offset(fields[3], sections, data_len), 256)
+                if not dll:
+                    raise ValueError("无效的 PE 导入名称")
+                imports.append(dll)
+            else:
+                raise ValueError("PE 导入表缺少结束项")
 
     exports: dict[str, int] = {}
     if num_rva_and_sizes >= 1 and data_dirs_off + 8 <= data_len:
@@ -259,6 +371,8 @@ def parse_pe_summary(pe_path: Path, *, plugin: bool = False) -> dict[str, Any]:
         "time_date_stamp": time_date_stamp,
         "size_of_image": size_of_image,
         "build_id": f"{time_date_stamp:08x}-{size_of_image:x}",
+        "machine": machine,
+        "imports": imports,
         "exports": list(exports.keys()),
         "manifest": manifest,
     }
@@ -925,6 +1039,7 @@ _REASONS = {
     "untrusted": "等待玩家授权", "trust_changed": "文件、来源、构建或权限有变，需重新审核",
     "trust_invalid": "授权记录无效", "unknown_build": "无法确认游戏构建",
     "quarantined": "已隔离", "guard_unavailable": "无法建立启动保护",
+    "gfx_not_granted": "图形权限未授予",
     "invalid_capabilities": "权限声明无效", "trusted": "已授权",
 }
 
@@ -1009,6 +1124,7 @@ _CAPS = {
     "hook": "安装或移除函数挂钩", "patch": "写入内存补丁", "exec": "执行框架命令",
     "script": "调用游戏脚本和注册关键词", "content": "申请挂载内容包",
     "gui": "注册界面动作和文本", "data": "读取战局数据", "config": "读写本插件的配置",
+    "gfx": "使用图形系统库",
 }
 
 
@@ -1024,7 +1140,7 @@ def _cap_mask(raw: Any, *, declaration: bool = False) -> int:
     if not tokens or tokens - known:
         raise ValueError("请指定权限名称或 none，授权时不能使用通配符")
     if tokens & {"all", "*"}:
-        return 255
+        tokens.update(set(_CAPS) - {"gfx"})
     return sum(1 << i for i, name in enumerate(_CAPS) if name in tokens)
 
 
@@ -1041,6 +1157,7 @@ def _inspect_plugin_candidate(
     meta = pj_meta if isinstance(pj_meta, dict) else {}
     pe_manifest: dict[str, Any] | None = None
     pe_exports: list[str] = []
+    import_errors: list[str] = []
     pe_error: str | None = None
     actual_sha = ""
     try:
@@ -1048,6 +1165,7 @@ def _inspect_plugin_candidate(
         actual_sha = pe_summary["sha256"]
         pe_manifest = pe_summary.get("manifest")
         pe_exports = list(pe_summary.get("exports") or [])
+        import_errors = check_imports(pe_summary, meta)
     except (OSError, ValueError, struct.error) as exc:
         pe_error = str(exc)
         warnings.append(f"无法解析 PE {dll.name}: {exc}")
@@ -1069,8 +1187,14 @@ def _inspect_plugin_candidate(
     has_v3nl_init = "V3NL_PluginInit" in pe_exports
     file_disabled = dll.name.lower().endswith(".dll.disabled")
     try:
-        raw = manifest.get("capabilities") or meta.get("capabilities", "")
-        requested = _cap_names(_cap_mask(raw, declaration=True)) if has_v3mf_load else []
+        requested = []
+        if has_v3mf_load:
+            raw = manifest.get("capabilities") or ""
+            binary_caps = _cap_names(_cap_mask(raw, declaration=True))
+            file_caps = _cap_names(_cap_mask(meta.get("capabilities", ""), declaration=True))
+            if ("gfx" in binary_caps) != ("gfx" in file_caps):
+                raise ValueError("gfx 需要两份清单同时声明")
+            requested = binary_caps if raw else file_caps
     except ValueError:
         requested = None
 
@@ -1117,6 +1241,7 @@ def _inspect_plugin_candidate(
         "min_api_version": min_api,
         "manifest_flags": flags,
         "pe_error": pe_error,
+        "import_errors": import_errors,
         "disk_present": True,
         "runtime_loaded": None,
         "runtime_status": "disk_only",
@@ -1214,13 +1339,16 @@ def _load_policy(fw_dir: Path, p: dict[str, Any], build: str | None) -> str:
         return "untrusted"
     except OSError:
         return "trust_invalid"
-    if len(record) >= 512 or b"\0" in record or not re.fullmatch(rb"[0-9a-f]{2}\n", record[-3:]):
+    prefix, _, field = record.rpartition(b"\t")
+    if len(record) >= 512 or b"\0" in record or not re.fullmatch(rb"1?[0-9a-f]{2}\n", field):
         return "trust_invalid"
-    if record[:-3] != _grant_prefix(p):
+    if prefix + b"\t" != _grant_prefix(p):
         return "trust_changed"
-    granted = int(record[-3:-1], 16)
+    granted = int(field, 16)
     if granted & ~_cap_mask(p["requested_capabilities"]):
         return "trust_invalid"
+    if "gfx" in p["requested_capabilities"] and "gfx" not in _cap_names(granted):
+        return "gfx_not_granted"
     p.update(authorized=True, granted_capabilities=_cap_names(granted))
     return "trusted"
 
@@ -1228,6 +1356,8 @@ def _load_policy(fw_dir: Path, p: dict[str, Any], build: str | None) -> str:
 def _write_grant(fw_dir: Path, p: dict[str, Any], mask: int) -> None:
     if mask & ~_cap_mask(p["requested_capabilities"]):
         raise ValueError("不能授予插件未申请的权限")
+    if "gfx" in p["requested_capabilities"] and "gfx" not in _cap_names(mask):
+        raise ValueError("图形插件在映射前需要显式授予 gfx")
     allow, _, _ = _policy_files(fw_dir, p)
     allow.parent.mkdir(parents=True, exist_ok=True)
     data = _grant_prefix(p) + f"{mask:02x}\n".encode()
@@ -1606,6 +1736,10 @@ def run_doctor(
             manifest_problems.append(f"{p['id']}: PE error")
         elif p["disabled_reason"] == "missing_entrypoint":
             manifest_problems.append(f"{p['id']}: missing v3mf_plugin_load / V3NL_PluginInit entrypoint")
+        for problem in p["import_errors"]:
+            manifest_problems.append(f"{p['id']}: {problem}")
+        if p["requested_capabilities"] is None:
+            manifest_problems.append(f"{p['id']}: invalid capabilities or inconsistent gfx declarations")
         if not p["sha256_ok"]:
             manifest_problems.append(f"{p['id']}: sha256 mismatch")
         if p["min_api_version"] > HOST_API_VERSION:
@@ -1907,7 +2041,7 @@ static int unavailable(const char *name) {
 #define TAG "{mod_id}"
 #define STATUS "{command}"
 V3MF_PLUGIN_MANIFEST_EX(TAG, "1.0.0", {literal(author)}, {literal(title)},
-                        "{build}", NULL, "{' '.join(caps) or 'none'}", {flags}, V3MF_API_VERSION);
+                        "{build}", NULL, "{' '.join(caps) or 'none'}", {flags}, 1u);
 
 static const V3MF_API *host;
 static void status(const char *args, void *user) {{
@@ -1917,7 +2051,7 @@ static void status(const char *args, void *user) {{
 {declarations}
 V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {{
     if (!V3MF_HAS(api, log) || !V3MF_HAS(api, print) || !V3MF_HAS(api, register_command) ||
-        !V3MF_HAS(api, on_event) || api->api_version != V3MF_API_VERSION) return V3MF_EARG;
+        !V3MF_HAS(api, on_event) || api->api_version < 1u) return V3MF_EARG;
     host = api;
     {log}
     int rc = api->register_command(STATUS, "Plugin status", status, NULL);
@@ -1936,7 +2070,7 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {{
 #include "v3mf_sdk.h"
 #define DEMO_SERVICE "{mod_id}.v1"
 typedef struct DemoService {{
-    uint32_t struct_size, version;
+    uint32_t struct_size, abi_version;
     int (*answer)(void);
 }} DemoService;
 static inline const DemoService *demo_service(const V3MF_API *api) {{
@@ -1946,6 +2080,10 @@ static inline const DemoService *demo_service(const V3MF_API *api) {{
         test_include = f'#include "{stem}_api.h"\n'
         extra_test = """    const DemoService *s = demo_service(api);
     if (!s || !s->answer || s->answer() != 42) return 1;
+#ifdef __cplusplus
+    if (v3mf::service<DemoService>(v3mf::Context(api, "test"), DEMO_SERVICE, 1) != s) return 1;
+    if (v3mf::service<DemoService>(v3mf::Context(api, "test"), DEMO_SERVICE, 2)) return 1;
+#endif
     if (api->unregister_service(DEMO_SERVICE) || demo_service(api)) return 1;
 """
     if kind == "gui":
@@ -1990,7 +2128,11 @@ static void capture(const char *text, void *user) {{
 int main(void) {{
     const V3MF_API *api = v3mf_testkit_open_env(0);
     if (!api) return 1;
-    int rc = v3mf_plugin_load(api);
+    V3MF_API compatible = *api;
+    compatible.api_version = 0u;
+    if (v3mf_plugin_load(&compatible) != V3MF_EARG) return 1;
+    compatible.api_version = 2u;
+    int rc = v3mf_plugin_load(&compatible);
     if (rc) {{
         fprintf(stderr, "load rc=%d %s\\n", rc, v3mf_result_name(rc));
         return 1;
@@ -2006,6 +2148,44 @@ int main(void) {{
     return files
 
 
+def _cmake_project(stem: str, lang: str) -> str:
+    return """cmake_minimum_required(VERSION 3.20)
+project(v3mf_plugin LANGUAGES @LANG@)
+if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "Select a Win64 toolchain")
+endif()
+find_package(V3mfSdk CONFIG REQUIRED HINTS "$ENV{V3MF_SDK}/cmake")
+find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+add_library(plugin SHARED native/@STEM@.@EXT@)
+target_link_libraries(plugin PRIVATE V3MF::SDK)
+target_compile_features(plugin PRIVATE @STD@)
+set_target_properties(plugin PROPERTIES PREFIX "" OUTPUT_NAME "@STEM@"
+    RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/plugin>")
+if(MSVC)
+    set_property(TARGET plugin PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    target_compile_options(plugin PRIVATE /utf-8)
+elseif(MINGW)
+    target_link_options(plugin PRIVATE -static -static-libgcc -static-libstdc++)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/native/plugin.rc")
+    enable_language(RC)
+    target_sources(plugin PRIVATE native/plugin.rc)
+endif()
+if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/native/content_packs")
+    add_custom_target(content ALL COMMAND "${CMAKE_COMMAND}" -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/content_packs" "$<TARGET_FILE_DIR:plugin>/content_packs" VERBATIM)
+endif()
+add_custom_target(check_plugin ALL
+    COMMAND "${CMAKE_COMMAND}" "-DDLL=$<TARGET_FILE:plugin>"
+            "-DMANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/native/plugin.json"
+            -P "${V3mfSdk_DIR}/V3mfSdkManifest.cmake"
+    COMMAND "${Python3_EXECUTABLE}" -B -X utf8 "${V3mfSdk_DIR}/../tools/v3mf_build.py"
+            --check-plugin "$<TARGET_FILE_DIR:plugin>"
+    DEPENDS plugin VERBATIM)
+""".replace("@STEM@", stem).replace("@EXT@", lang).replace(
+        "@LANG@", "CXX" if lang == "cpp" else "C").replace("@STD@", "cxx_std_20" if lang == "cpp" else "c_std_11")
+
+
 def scaffold_new_mod(
     mod_id: str,
     out_dir: Path,
@@ -2015,12 +2195,15 @@ def scaffold_new_mod(
     author: str = "ModAuthor",
     display_name: str | None = None,
     template: str = "basic",
+    profile: str = "lite",
 ) -> dict[str, Any]:
     mod_id = mod_id.strip().lower()
     if not MOD_ID_RE.fullmatch(mod_id) or mod_id.endswith("."):
         raise ValueError("插件 ID 须为 2 至 64 位字母、数字、点、下划线或短横线，首位为字母或数字，末尾不能是点")
     if lang not in ("c", "cpp") or template not in _TEMPLATES:
         raise ValueError("未知的插件语言或工程模板")
+    if profile not in ("lite", "heavy"):
+        raise ValueError("未知编译档位")
     stem = re.sub(r"[.-]", "_", mod_id)
     if re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", stem):
         raise ValueError("请避开 Windows 保留文件名")
@@ -2044,6 +2227,17 @@ def scaffold_new_mod(
         tasks.append({"label": "V3MF " + name, "type": "process", "command": "python",
                       "args": ["-B", "-X", "utf8", "${env:V3MF_SDK}/tools/v3mf_build.py",
                                action, "${workspaceFolder}", "--werror"], "problemMatcher": []})
+    if profile == "heavy":
+        files["CMakeLists.txt"] = _cmake_project(stem, lang)
+        tasks[:2] = [
+            {"label": "V3MF Configure", "type": "process", "command": "cmake",
+             "args": ["-S", ".", "-B", ".local/build", "-DCMAKE_BUILD_TYPE=Release"]},
+            {"label": "V3MF Build", "type": "process", "command": "cmake", "dependsOn": "V3MF Configure",
+             "args": ["--build", ".local/build", "--config", "Release"]},
+            {"label": "V3MF Check", "type": "process", "command": "python",
+             "args": ["-B", "-X", "utf8", "${env:V3MF_SDK}/tools/v3mf_build.py", "--check-plugin",
+                      ".local/build/plugin"]},
+        ]
     files[".vscode/tasks.json"] = json.dumps({"version": "2.0.0", "tasks": tasks}, indent=2) + "\n"
     files[".vscode/launch.json"] = json.dumps({"version": "0.2.0", "configurations": [{
         "type": "cppvsdbg", "request": "launch", "name": "V3MF offline", "preLaunchTask": "V3MF Debug",
@@ -2055,19 +2249,23 @@ def scaffold_new_mod(
     }]}, indent=2) + "\n"
     files[".gitignore"] = ".local/\n*.dll\n*.pdb\n*.obj\n*.lib\n*.exp\n"
     setup = "、".join(f"`[{x}] enabled=1`" for x in sections) or "无需额外服务"
+    build_steps = ("""cmake -S . -B .local/build -DCMAKE_BUILD_TYPE=Release
+cmake --build .local/build --config Release""" if profile == "heavy" else
+                   """python -B -X utf8 "$env:V3MF_SDK/tools/v3mf_build.py" --plugin . --werror""")
+    package = ".local/build/plugin" if profile == "heavy" else "native"
     files["README_CN.md"] = f"""# {title}
 
 `{mod_id}` 使用{label}模板。申请的接口权限为 {', '.join(caps) or '无'}。{setup}。在游戏中加载 DLL 仍需单独审核授权。
 在 SDK 根目录设置 `$env:V3MF_SDK = (Get-Location).Path`，进入本工程目录后执行下列命令。
 
 ```powershell
-python -B -X utf8 "$env:V3MF_SDK/tools/v3mf_build.py" --plugin . --werror
-python -B -X utf8 "$env:V3MF_SDK/tools/v3mf_build.py" --check-project .
+{build_steps}
+python -B -X utf8 "$env:V3MF_SDK/tools/v3mf_build.py" --check-plugin {package}
 python -B -X utf8 "$env:V3MF_SDK/tools/v3mf_build.py" --test-plugin . --werror
 ```
 
 仅对可信源码运行测试。离线测试会执行本工程的入口和状态命令，不启动游戏。可在测试入口中注册模拟服务。
-VS Code 继承 `V3MF_SDK` 后，安装 C/C++ 扩展，用 F5 调试离线入口。发布时带上 `native/` 下的 DLL、plugin.json 和相关内容包，省略测试与调试产物。更新 DLL 后重新审核。
+VS Code 继承 `V3MF_SDK` 后，安装 C/C++ 扩展，用 F5 调试离线入口。发布时带上 `{package}/` 下的 DLL、plugin.json 和相关内容包，省略测试与调试产物。更新 DLL 后重新审核。
 """
     parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=parent) as staging:
@@ -2077,7 +2275,7 @@ VS Code 继承 `V3MF_SDK` 后，安装 C/C++ 扩展，用 F5 调试离线入口�
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8-sig" if rel.endswith(".yml") else "utf-8", newline="\n")
         project.rename(root)
-    return {"ok": True, "mod_id": mod_id, "mod_root": str(root), "lang": lang, "template": template,
+    return {"ok": True, "mod_id": mod_id, "profile": profile, "mod_root": str(root), "lang": lang, "template": template,
             "capabilities": list(caps), "services": list(sections), "with_paradox_mod": with_paradox_mod,
             "created_files": [str(root / name) for name in files]}
 
@@ -2827,6 +3025,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("mod_id", nargs="?", default=None, type=str)
     p_new.add_argument("--id", dest="mod_id_opt", type=str, default=None)
     p_new.add_argument("--out", type=str, required=True)
+    p_new.add_argument("--profile", choices=["lite", "heavy"], default="lite")
     p_new.add_argument("--lang", choices=["c", "cpp"], default="c")
     p_new.add_argument("--with-paradox-mod", action="store_true")
     p_new.add_argument("--template", choices=list(_TEMPLATES), default="basic")
@@ -2921,6 +3120,7 @@ def main(argv: list[str] | None = None) -> int:
                 Path(args.out),
                 lang=args.lang,
                 template=args.template,
+                profile=args.profile,
                 with_paradox_mod=bool(args.with_paradox_mod),
                 author=args.author,
                 display_name=args.name,

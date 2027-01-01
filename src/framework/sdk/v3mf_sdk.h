@@ -14,7 +14,7 @@ extern "C" {
 #endif
 
 /* For cooperating services whose first two fields are uint32_t struct_size,
- * version, in that order. Re-query before use. A provider can be disabled.
+ * abi_version (legacy: version), in that order. Re-query before use. A provider can be disabled.
  * This verifies the prefix, not function signatures or non-null callbacks. */
 static inline const void *v3mf_service_checked(const V3MF_API *api, const char *name,
                                                uint32_t version, size_t required) {
@@ -102,7 +102,12 @@ static inline const char *v3mf_result_name(int rc) {
 namespace v3mf {
 template <typename Table>
 [[nodiscard]] inline const Table *service(const Context &ctx, const char *name, uint32_t version) noexcept {
-    static_assert(offsetof(Table, struct_size) == 0 && offsetof(Table, version) == 4);
+    static_assert(offsetof(Table, struct_size) == 0);
+    if constexpr (requires { &Table::abi_version; }) {
+        static_assert(offsetof(Table, abi_version) == 4);
+    } else {
+        static_assert(offsetof(Table, version) == 4);
+    }
     return static_cast<const Table *>(v3mf_service_checked(ctx.raw(), name, version, sizeof(Table)));
 }
 }

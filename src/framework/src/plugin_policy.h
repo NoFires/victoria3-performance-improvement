@@ -5,6 +5,10 @@
 #include <windows.h>
 #include <stdint.h>
 
+/* 'all' still means the original eight capabilities. Graphics is opt-in. */
+#define V3MF_CAP_GFX (1u << 8)
+#define V3MF_CAP_VALID (0xffu | V3MF_CAP_GFX)
+
 typedef struct {
     char path_key[65];
     uint32_t requested;
