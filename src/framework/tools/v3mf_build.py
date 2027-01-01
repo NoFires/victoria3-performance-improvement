@@ -725,7 +725,7 @@ def run_tests(repo_root: Path, tc: Toolchain, werror: bool = False) -> bool:
     py_test = tests_dir / "test_manager_py.py"
     if py_test.is_file():
         print(f"[运行] {py_test.name}")
-        proc = subprocess.run([sys.executable, str(py_test)], cwd=str(repo_root), check=False)
+        proc = subprocess.run([sys.executable, "-B", "-X", "utf8", str(py_test)], cwd=str(repo_root), check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"Python 单元测试失败: {py_test.name} (退出码={proc.returncode})")
         print(f"[通过] {py_test.name}")
