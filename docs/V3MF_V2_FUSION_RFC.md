@@ -1,58 +1,32 @@
-# V3ModFramework v2 融合演进与宿主架构改进规划（RFC）
+# V3ModFramework v2 — 通用原生 MOD 框架与性能优化一体化（RFC）
 
-> [#33](https://github.com/NoFires/victoria3-performance-improvement/pull/33) 统一跟踪 `feat/v3mf-v2-platform` 分支的开发与验收。分支已纳入 il0-0li 的 [#32](https://github.com/NoFires/victoria3-performance-improvement/pull/32) 全部八笔提交（截至 `23507cf`），当前 API 仍为 v1。下文保留的源码行号和扫描计数以 `main` 的 `1b66b9f` 为准。现有行为见 [架构说明](ARCHITECTURE.md) 和 [插件开发指南](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md)。
+[草稿 #33](https://github.com/NoFires/victoria3-performance-improvement/pull/33) 维护开发清单和合并进度。本文约定接口、启动顺序、迁移边界和验收方法。**第 1 至 5 节描述目标设计**，已有功能以 [架构说明](ARCHITECTURE.md) 和 [插件开发指南](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md) 为准。
 
-## 联合开发清单
+开发基线为 `7f91d57`，已保留 il0-0li 在 [#32](https://github.com/NoFires/victoria3-performance-improvement/pull/32) 的八笔原始提交。现有 API 仍为 v1，两套 MinHook 共享入口登记表但分别启停，游戏内设置默认关闭。原有行号和扫描计数基于 `main` 的 `1b66b9f`，查找实现时优先按函数名定位。
 
-勾选表示实现已进入开发分支。实机验证范围见 [#32 的对照记录](https://github.com/NoFires/victoria3-performance-improvement/pull/32) 和 [测试结果](RESULTS.md)。合入主线前仍须按第 5 节验收。
+## 1. 交付边界
 
-- [x] `af1c133` 统一宿主和管理器的插件发现规则，映射前复查必需依赖，记录实际加载结果和阻塞者。
-- [x] `1f9820c` 共享 Hook 入口登记表，检查重叠写入，提供查询、枚举和只读计数订阅。两套 MinHook 各自启停和回滚。
-- [x] `69f55df` 提供单机脚本调用与原生 Trigger、Effect 注册。
-- [x] `17be1f1` 在主线程分发状态切换和保存的起止事件。保存调用返回不代表写盘成功。
-- [x] `14f87fc` 提供启动事件与目录内容包挂载，区分申请和实际挂载结果。
-- [x] `0e27203` 提供原生 GUI 动作、布尔值、文本绑定及双语示例。
-- [x] `5494ae8` 提供玩家、日期、州、商品数据读取及战局面板示例。
-- [x] `23507cf` 提供配置 SDK、主菜单和暂停菜单设置，插件启停与管理器共用 `[plugins]`。
-- [ ] **宿主与 ABI**（§2.1–2.2）完成两阶段启动、v1 兼容扩展、能力解析、软依赖、服务撤销与日志轮转。
-- [ ] **桥接与工具链**（§2.3–2.4）完成会话、GUI、游戏服务和异步事件，补齐 Lite / Heavy 构建、诊断和打包。
-- [ ] **性能模块**（§4）在现有登记表上完善回滚和模块注册，收敛联机判定、配置与日志。
-- [ ] **物流与公共服务**（§3）接入 Pre-VFS、DXGI、GUI 变量和地图叠加层，保留两套界面及可编辑资源。估值桥等物流 V1 验收后再评估。
-- [ ] **目录迁移** 按 [迁移方案](https://github.com/NoFires/victoria3-performance-improvement/pull/33#issuecomment-8283376515) 先兼容读取旧目录，验证配置、插件、用户资源和回滚后再分版本处理旧目录与更名。
+| 组件 | 职责 | 验收边界 |
+|---|---|---|
+| 引导与宿主 | `version.dll` 只承担必要的转发、启动屏障和引导。框架处理身份校验、插件发现、依赖、权限、主线程队列、服务、Hook 和故障回滚。 | 保留现有安装方式、Play 和 Steam 启动体验。引导层不执行具体优化。 |
+| 官方性能插件 | V3Performance 与框架永久一体分发，默认启用现有正式优化。允许按子系统保留独立 DLL。 | **全部使用公开 SDK 和标准插件入口**。同一能力对官方和第三方使用同一接口、版本、权限及回滚规则。禁止官方专用接口和绕过宿主的并行初始化路径。 |
+| 第三方原生插件 | 支持全局安装及随播放集加载的原生组件，独立安装、升级、启停和卸载。 | 第三方插件全部停用时，官方优化仍可用。框架只管理 V3MF 原生组件，普通工坊 MOD 的内容和播放集由游戏官方机制管理。 |
+| Freight | 物流项目独立开发、独立发布，负责玩法、经济计算和资源。框架提供通用服务并与物流项目联合验证。 | 标准包不捆绑 Freight。完整接入及 [#26](https://github.com/NoFires/victoria3-performance-improvement/issues/26) 跨倍速验收均属本期要求。 |
 
-## 1. 战略目标与边界
+保持原版玩法规则、AI 决策、随机数顺序、存档兼容性和画面质量。高频路径避免新增锁、堆分配和重复服务查询。公共接口缺失时先补齐 SDK、文档与测试，再迁移调用方。第 4 节的全部模块和第 5 节的联合验收完成后，#33 才可进入主线审查。
 
-- **永久一体分发**：`V3Performance` 与 `V3ModFramework` 作为同一宿主体系绑定分发，避免独立代理链式抢占、双份 MinHook 和多套安装回滚逻辑长期割裂。
-- **薄内核 + 按需惰性官方服务（V3MF v2）**：内核仅负责插件发现、依赖排序、权限校验、主线程队列、安全挂钩账本、日志与故障隔离；VFS、图形/UI、GUI 变量桥、地图叠加层等高成本能力一律做成**官方惰性标准服务**——无插件订阅时零挂钩、纯性能玩家零图形与热路径开销。
-- **旗舰插件与完整 UI 保留**：物流 MOD（`plugins/v3_freight/`）作为首个验证该体系的复杂插件（Heavy 档位），**完整保留其原版物流面板与 ImGui 调试诊断 UI（绝不移除或阉割）**，并将可复用的 Pre-VFS、DXGI/ImGui、地图箭头池等能力沉淀回通用框架服务，供其他 Native DLL 插件复用。
-  - 通过 `plugin_dir_utf8()` 定位 [可编辑资源](https://github.com/NoFires/victoria3-performance-improvement/pull/33#issuecomment-8283257205)。迁移时保留 `assets/`、`native-gui/`、`.defaults/`、`data/`、配置与状态文件。验证用户修改在升级、重新打包和回滚后均可恢复。
-- **开发阶段与红线**：
-  - 不改变原版玩法规则、不破坏存档兼容性、不显著降低画面质量；
-  - 物流第一版（V1）验收完成前保持第二版冻结：`freight.shadow_valuation.v1`（`#26` 估值只读桥）仅作 V1 验收后的纯只读遥测规划，不作为 V3MF v2 前置依赖，不切交易价、不改写原生评分/排序/RNG。
+## 2. 宿主、API 与工具链
 
-## 2. Phase 0：宿主内核、桥接服务与 SDK 工具链需求
+### 2.1 两阶段启动与线程归属
 
-### 2.1 两阶段安全启动（Pre-VFS 屏障）
+[引导入口](../src/bootstrap/version.cpp) 使用 `GetCommandLineW` IAT 和 `Local\V3PerfTasksReady_<pid>` 放行主线程，等待上限为 5000 ms。[现有引擎](../src/performance/engine.cpp) 先执行 `V3StartTasks` 并放行，再调用 `maybe_load_mod_framework()`。直接从工作线程调用旧的 `v3mf_host_init_sync()` 会错误绑定主线程，不能用来实现早期加载。
 
-**现状问题（基于 `1b66b9f`）**：
+1. **早期阶段**。在 `signal_tasks_ready_event()` 之前加载宿主、传递 EXE 身份、准备公共服务并调用 `v3mf_host_init_early_sync()`。此时 `g_main_thread_id = 0`，`is_early_init_phase() == 1`。完成静态发现、授权和依赖排序，只加载声明 `V3MF_FLAG_EARLY_INIT` 且必需前置已就绪的插件。官方早期优化与 Pre-VFS 注册遵循同一规则。单插件早期初始化以低于 50 ms 为目标，不创建 D3D11 设备或窗口，不派发 `plugins_loaded`。
+2. **主线程阶段**。首次主线程 `hooked_peek_message_w` 原子绑定线程 ID，结束早期阶段，加载其余插件。GUI、配置和脚本注册完成后只派发一次 `plugins_loaded`。按 [启动事件](../src/framework/src/startup.c) 的窗口检查依次处理 `vfs_ready`、`content_ready` 和 `first_frame`，再分发主线程任务。错过窗口时跳过挂载并报告结果。首次轮询不代表 GUI 已就绪。
 
-1. `src/bootstrap/version.cpp:48-54,427-495,625-635` 已通过 `GetCommandLineW` IAT 屏障与 `Local\V3PerfTasksReady_<pid>`（超时 `5000 ms`，`:445`）在主线程极早期暂停 `victoria3.exe`，早于 `MountData` / `PreEnumerateAssets` 资产枚举。
-2. 但 `src/performance/engine.cpp:142-152` 先执行 `signal_tasks_ready_event()`（`:150` 放行主线程），随后才调用 `maybe_load_mod_framework()`（`:152`）。
-3. `src/framework/src/host_core.c` 将插件发现与加载延后到首次主线程 `PeekMessageW`；且现行同步入口在 `:2331` 无条件把 `g_main_thread_id` 设为调用线程 ID。若直接从 `V3Run` 工作线程调用旧版 `v3mf_host_init_sync()`，会把工作线程锁死为“主线程”，导致真实主线程的 `on_frame`、`run_on_main`、`reload` 永久失活。
+两阶段共享发现结果、必需依赖状态和入口登记表。缺少必需前置时不得映射，已失败的插件不得在第二阶段重试。覆盖超时、重入、重复加载、缺失早期导出和旧独立代理路径。所有退出路径都应释放启动等待。旧宿主沿用兼容入口，缺少早期屏障时不得承诺 Pre-VFS 可用。
 
-**目标改造**：
-
-- `src/performance/engine.cpp:149-152`：将 `maybe_load_mod_framework()` 提前到 `signal_tasks_ready_event()` 之前，按顺序完成身份透传、宿主服务注册、`v3mf_host_init_early_sync()` 后立即放行主线程；若加载到旧版宿主缺少新导出，则静默降级至现有行为。
-- `src/framework/src/host_core.c` 拆分为两阶段初始化：
-  - **Phase 1（`v3mf_host_init_early_sync()`，工作线程可安全调用）**：完成目录/日志/MinHook/钩子子系统初始化与插件静态发现，设置 `g_load_mode = V3MF_MODE_BUNDLED_HOST` 与 `is_early_init_phase() == 1`，**严禁写入 `g_main_thread_id`（必须保持 `0`）**，仅加载 manifest 声明 `V3MF_FLAG_EARLY_INIT` 的插件，不派发 `V3MF_EVENT_PLUGINS_LOADED`。
-  - **Phase 2（首次主线程 `hooked_peek_message_w`）**：原子绑定 `g_main_thread_id = GetCurrentThreadId()`，置 `is_early_init_phase() == 0`，加载其余常规插件（未经历 Phase 1 的独立宿主保持全量原路径兼容），随后在主线程派发 `V3MF_EVENT_PLUGINS_LOADED` 并开始排空主线程队列与帧回调。
-- **插件侧早期约束**：声明 `V3MF_FLAG_EARLY_INIT` 的插件在 `v3mf_plugin_load` 中仅允许执行极轻量 Pre-VFS 挂钩注册（目标 `< 50 ms`），严禁在 `5000 ms` 屏障内创建 D3D11 设备或窗口；重型初始化推迟至 `V3MF_EVENT_PLUGINS_LOADED` 或首个主线程 `on_frame`。
-- **独立宿主边界**：standalone `version.dll` 代理模式（`proxy_version.c`）目前无 `GetCommandLineW` pre-`main` 屏障；如需在无 `V3Performance` 场景下保障 Pre-VFS 挂载，须单独补齐同款屏障或在文档中明确依赖关系。
-
-**与现有启动流程衔接**
-
-- 两阶段共用一次发现结果和依赖状态。早期插件缺少已成功加载的必需前置时，不得提前映射。验证普通插件和早期插件各初始化一次，失败依赖不会被第二阶段重新加载。
-- 主线程完成 GUI、配置及脚本注册后派发一次 `plugins_loaded`。保留 [启动事件](../src/framework/src/startup.c) 的顺序和窗口检查。错过窗口时跳过挂载，仍报告结果。覆盖屏障超时与首次 `PeekMessageW` 重入。
+状态切换与保存事件按 `operation_id` 配对、按 `sequence` 排序。验证新开、读档、同进程换档、手动与自动保存、取消、返回菜单和退出。保存函数返回仅表示调用结束。每次换档清理旧会话的缓存、引用和待处理通知。
 
 ### 2.2 `V3MF_API v2` 内核修复与加固
 
@@ -67,7 +41,9 @@
 | 日志缓冲与大小轮转 | `src/framework/src/host_core.c:324,2397` | 将无轮转的 `CREATE_ALWAYS` 无缓冲 `v3mf.log` 改为缓冲写入 + `4 MiB` 大小轮转（`v3mf.prev.log`）；warn/error/init/exit 路径立即刷盘。 |
 | 宿主侧加载模式与 EXE 哈希兜底 | `src/framework/src/host_core.c:152,2359`、`pe_inspect.c` | 区分内置宿主模式 `V3MF_MODE_BUNDLED_HOST`（不再误报 `V3MF_MODE_REMOTE_INJECTED`）；若未收到 `v3mf_set_exe_identity`，按需复用 `pe_inspect.c` 纯标量 FIPS 180-4 实现流式计算并缓存 EXE SHA-256（零新增系统 DLL 依赖）。 |
 
-**新增 4 个宿主导出签名（均须支持在 Phase 2 `PeekMessageW` 前安全调用）**：
+清单解析、依赖排序和诊断在宿主、SDK 工具与管理器间保持一致。映射前检查游戏版本、API、插件版本、文件身份、授权与必需前置的实际结果。记录失败原因和直接阻塞者。撤销服务时先禁止新查询，锁外通知消费者，待在途使用结束后回收。隔离插件回调异常，避免异常传播到游戏。
+
+**宿主引导接口草案**（仅供引导与宿主内部协作，插件统一通过公开 SDK 调用）
 
 ```c
 V3MF_EXPORT int v3mf_set_exe_identity(uint64_t file_size, const char *sha256_hex64);
@@ -76,76 +52,150 @@ V3MF_EXPORT int v3mf_post_host_event_main(const char *event_name, const void *pa
 V3MF_EXPORT int v3mf_host_init_early_sync(void);
 ```
 
-- `v3mf_post_host_event_main` **严禁同步触发插件回调**：仅将有界载荷拷入主线程队列，由 `PeekMessageW` 排空时派发，保证在 `noexcept` 与析构路径调用零死锁。
+- 宿主可在主线程绑定前登记公共服务。官方插件与第三方插件都通过 `V3MF_API` 的 `register_service`、`get_service` 和 `unregister_service` 发布、查询和撤销服务。
+- `v3mf_post_host_event_main` 将有界载荷复制到队列，禁止在析构、`noexcept` 或工作线程路径同步回调插件。验证队列满、重入、跨会话失效和退出处理。
 - 内置事件名新增：`V3MF_EVENT_SESSION_RESET "v3mf.session_reset"` 与 `V3MF_EVENT_SERVICE_REMOVED "v3mf.service_removed"`。
 
-### 2.3 宿主只读无锁桥接服务（`sdk/v3mf_services.h`）
+### 2.3 公开服务 ABI 与会话重置
 
-> 路径说明：`gui_update_fast.{hpp,cpp}` 实际位于 `src/performance/gui/`，不在 `src/performance/economy/`。
+在 `sdk/v3mf_services.h` 声明版本化服务表，包含 `struct_size` 和 `abi_version = 1u`。使用 C11 POD，明确线程、数据所有权、失效条件和降级路径。禁止跨 DLL 传递 STL 对象、抛异常或释放另一模块分配的堆内存。服务查询在注册或状态变化时进行，失效时清理缓存指针。
 
-- **`V3TaskQueue.dll` 解耦约束**：不让 `V3TaskQueue.dll` 直接 `#include "v3mf.h"`；由 `src/performance/scheduling/tasks.cpp` 导出纯 POD 查询函数 `V3QueryGameBridge(V3PerfGameBridgeV1 *out)`，再由 `src/performance/engine.cpp` 组装静态持久 C11 服务表经 `v3mf_register_host_service` 注册。
-- **三个 Phase 0 服务表（全部带 `struct_size` + `abi_version = 1u`，纯 C11 POD、零 STL、零异常、零跨 DLL 堆释放）**：
-  - `v3perf.session.v1`：`session_gen`、`mp_role`（`[base + 0x5c9d578]`）、`mp_flag_alt`（`[base + 0x5c9d6d0]`）、`is_singleplayer`（双校验 `0x5c9d578 == 0 && 0x5c9d6d0 == 0`，未绑定基址返回 `0` fail-closed）。
-  - `v3perf.gui.v1`：`src/performance/gui/gui_update_fast.{hpp,cpp}` 新增原子计数器 `g_external_gui_epoch` 纳入 `GuiUpdateCache::matches()` 比对，暴露 `mark_gui_dirty()` 与 `gui_dirty_epoch()`，不改动引擎内部 `dirty_150` 位，未调用时零静置开销。
-  - `v3perf.game.v1`：聚合上述会话/联机/GUI 脏标记接口，并暴露 `src/performance/memory/vfs_neg_cache.{hpp,cpp}` 的线程安全 `invalidate_vfs_neg_cache()`（供未来松散文件或 VFS 插件调用）。
-- **异步会话重置事件**：`src/performance/scheduling/session_reset.{hpp,cpp}` 暴露无锁原子 `set_listener(void (*fn)(uint64_t gen, uint8_t reason) noexcept)`（保留既有 6 处内部直调）。`reset_all_caches` 运行于 `noexcept` 及析构路径，**严禁同步调 `emit_event`**；监听器仅将 `V3SessionResetEventV1` 交给 `v3mf_post_host_event_main("v3mf.session_reset", ...)` 异步派发。
+- `v3perf.session.v1`：`session_gen`、`mp_role`（`[base + 0x5c9d578]`）、`mp_flag_alt`（`[base + 0x5c9d6d0]`）、`is_singleplayer`（双校验 `0x5c9d578 == 0 && 0x5c9d6d0 == 0`，未绑定基址返回 `0` fail-closed）。
+- `v3perf.gui.v1`：`src/performance/gui/gui_update_fast.{hpp,cpp}` 新增原子计数器 `g_external_gui_epoch` 纳入 `GuiUpdateCache::matches()` 比对，暴露 `mark_gui_dirty()` 与 `gui_dirty_epoch()`，不改动引擎内部 `dirty_150` 位，未调用时零静置开销。
+- `v3perf.game.v1`：聚合上述会话/联机/GUI 脏标记接口，并暴露 `src/performance/memory/vfs_neg_cache.{hpp,cpp}` 的线程安全 `invalidate_vfs_neg_cache()`（供未来松散文件或 VFS 插件调用）。
 
-### 2.4 双档位 SDK、PE 门禁与工具链升级
+[会话重置](../src/performance/scheduling/session_reset.cpp) 在本模块同步完成必要清理，以会话代号阻止旧数据继续生效。跨插件通知使用公开事件 `v3mf.session_reset` 和 `V3SessionResetEventV1` 副本，由宿主在主线程分发。不得要求插件链接私有桥接导出，或依靠下一帧回调保证当前 tick 的正确性。
+
+### 2.4 SDK、PE 检查与打包
 
 - **双编译档位（Lite + Heavy）**：
-  - **Lite 档位**：保留 `src/framework/tools/v3mf_build.py` + `--bootstrap-zig`（C11 / `-fno-exceptions -fno-rtti` C++20）供轻插件零成本秒编。
-  - **Heavy 档位**：不强塞进单命令无异常管线；新增 `src/framework/cmake/V3mfSdkConfig.cmake`（header-only `INTERFACE` 目标 `V3MF::SDK`），配合 MSYS2 GCC/MSVC + `windres` + ImGui/D3D11 模板支撑复杂插件。
+  - **Lite 档位**：保留 `src/framework/tools/v3mf_build.py` + `--bootstrap-zig`（C11 / `-fno-exceptions -fno-rtti` C++20）用于轻量插件构建。
+  - **Heavy 档位**：新增 `src/framework/cmake/V3mfSdkConfig.cmake`（header-only `INTERFACE` 目标 `V3MF::SDK`），配合 MSYS2 GCC/MSVC + `windres` + ImGui/D3D11 模板支撑复杂插件。
 - **`v3mf_build.py` 能力门控 PE 校验**：
   - 分层白名单：`FORBIDDEN_RUNTIME_DLLS`（永远无条件封禁 `libgcc`/`libstdc++`/`libwinpthread`/`vcruntime140`/`msvcp140` 等 动态运行库）、`BASE_ALLOWED_SYSTEM_DLLS`（宿主始终仅限基础白名单）、`CAPABILITY_SYSTEM_DLLS`（新增 `"gfx": {"d3d11.dll", "dxgi.dll", "d3dcompiler_47.dll", "dwmapi.dll"}`，仅当 `plugin.json` 与静态 manifest 同时声明 `gfx` 时放行）。
   - 新增 `--check-plugin <dir>` 子命令：统一验证任意编译器产出的 PE32+ x64、导出入口、`plugin.json` schema、`dll_sha256` 一致性与能力门控导入匹配。
 - **`v3mf_manager.py` 诊断与脚手架**：
   - `doctor D004` 复用能力门控导入校验、JSON 数组 `capabilities`、`min_api_version <= 2` 与 `V3MF_FLAG_EARLY_INIT`。
   - `doctor D002`/`D003` 覆盖 5 类老用户遗留代理与抢占风险：`binaries\v3mod_framework.dll` 抢占内置 `V3Performance\V3ModFramework.dll`、`V3Performance\chain_dll.txt` 自定义 `-ChainName`、`V3ModFramework\chain_dll.txt`、`version_orig.dll`、`.chain-install` / `plugins\V3PerformanceLoader.dll` 与 `V3ModFramework\plugins\` 旧重名残留。
-  - `new-mod` 扩展 `--profile lite|heavy`；后续可增补 `install-plugin` / `uninstall-plugin` / `update-plugin` / `migrate-legacy`（`Play.exe` 与 `updater.cpp` 维持 10 文件严格白名单，绝不覆盖/删除 `V3Performance\plugins\`）。
-- **打包与构建时间戳缺口**：
-  - `src/framework/tools/make_release.py` 将 `sdk/v3mf_services.h`、`sdk/v3mf_shadow_valuation_v1.h`、`cmake/V3mfSdkConfig.cmake` 纳入 `source-sdk.zip`。
+  - `new-mod` 增加 `--profile lite|heavy`。构建、安装、更新和卸载共用发行文件清单，只管理有明确归属的文件。当前十项白名单随正式包布局同步更新，不得整目录覆盖用户插件。
+- **SDK 分发**。在 `source-sdk.zip` 中纳入公共头文件、`sdk/v3mf_services.h`、`cmake/V3mfSdkConfig.cmake`、示例和接口文档。使用发布包在独立目录构建官方插件和第三方示例，检查是否依赖未公开的宿主头文件或导出。
   - `build.ps1` 的 `$fwFiles` 已覆盖 `sdk/*.h` 和 `*.inc`，需补齐 `*.hpp` 并验证单改 `v3mf.hpp` 能触发 Ninja 重建。
-- **单测补齐建议**：扩展 [SDK 兼容测试](../src/framework/tests/test_sdk_compat.c) 和 [管理器测试](../src/framework/tests/test_manager_py.py)，新增 `tests/test_services_abi.c`，覆盖两阶段主线程绑定、`capabilities` 数组与 `gfx` 授权、软排序、512 槽、服务撤销顺序、异步事件及 `doctor` 新检项。
+- 扩展 [SDK 兼容测试](../src/framework/tests/test_sdk_compat.c) 和 [管理器测试](../src/framework/tests/test_manager_py.py)，新增 `tests/test_services_abi.c`，覆盖两阶段主线程绑定、`capabilities` 数组与 `gfx` 授权、软排序、512 槽、服务撤销顺序、异步事件及 `doctor` 新检项。
 
-## 3. Phase 2：官方惰性标准服务规划
+## 3. 公共服务与第三方插件
 
-以下服务按插件声明或首次请求惰性激活，目标是零订阅时零挂钩、零帧开销。沿用 `v3mf.content.v1` 的目录挂载和 `v3mf.gui.v1` 的动作与文本绑定。Pre-VFS 与现有目录挂载共用内容包去重规则，GUI 变量复用已有绑定，避免同一资源重复挂载或同名动作重复注册。
+### 3.1 按需加载
+
+服务按插件声明或首次请求启用，未使用的扩展不得安装额外 Hook、分配渲染资源或持续轮询。扩展现有 `v3mf.content.v1` 和 `v3mf.gui.v1` 时保持目录挂载、动作、布尔值和文本接口兼容。早期与常规挂载共用去重规则。
 
 | 服务名 | 职责范围 | 关键设计约束 |
 |---|---|---|
-| `v3mf.vfs.v1` | Pre-VFS 内存虚拟文件挂载、资产覆盖与 `vfs_neg_cache` 联动失效 | 依赖 Phase 0 两阶段启动；只对显式声明 `V3MF_FLAG_EARLY_INIT` 的插件开放早期注册。 |
+| `v3mf.vfs.v1` | Pre-VFS 内存虚拟文件挂载、资产覆盖与 `vfs_neg_cache` 联动失效 | 依赖第 2.1 节的启动屏障，只对显式声明 `V3MF_FLAG_EARLY_INIT` 的插件开放早期注册。 |
 | `v3mf.gfx.v1` | 共享 DXGI `Present`/`Present1`/`ResizeBuffers`、设备丢失/重建恢复、热键路由与 C-ABI ImGui 调试诊断 UI 宿主 | 统一接管多插件 UI 共存，消除各插件独立抢占 SwapChain vtable 与设备恢复竞态；完整支持插件保留原版面板与 ImGui 调试 UI。 |
 | `v3mf.gui_vars.v1` | 原生 GUI 变量桥接、脏标记（对接 `v3perf.gui.v1`）与面板数据绑定 | 静态节流期间零轮询开销；写操作触发 `mark_gui_dirty()` 即刻失效静置缓存。 |
 | `v3mf.map_overlay.v1` | 共享 `8,192` `CArrow` 渲染槽池、路径与箭头批次绘制抽象 | 将高频箭头渲染与 `RetiredArrowSlots` 生命周期收口到单一渲染服务，避免多地图插件互踩槽位。 |
-| `freight.shadow_valuation.v1`（**V1 验收后**） | `#26` 投资估值只读无锁 C-ABI 桥接（`sdk/v3mf_shadow_valuation_v1.h`） | **无锁固定槽池契约**：仅暴露 `acquire_latest(expected_session_gen)` 与 `release(handle)`（删除跨 DLL `lookup` 函数指针，改用纯 `static inline` 二分查找 `v3_shadow_val_lookup_inline`）；槽位永不 `delete`、`noexcept`/零锁/零堆分配/不调 owner-attributed API；携带 `session_gen`、`native_world_ptr`、`game_hour`、`V3_SHADOW_FLAG_READ_ONLY` 恒置 `1`；收到 `plugin_faulted` 立即清零消费者指针；联机禁读；并补特征校验脚本对 `0x5c9d578` 的校验。 |
+| 任务与内存 | 主线程任务、可复用的并行任务与内存统计 | 明确任务完成、取消和内存释放责任，保留原有提交和随机数顺序。 |
+| 数据与脚本 | 玩家、日期、国家、市场、州、商品，原生 Trigger、Effect 及脚本调用 | 复用现有数据副本、回调隔离和单机限制。对权限、线程、阶段、签名不符分别验证回退。 |
+| 配置与诊断 | 配置项、设置页、变更通知、运行统计、Hook 查询、故障报告 | 管理器和游戏共用配置，区分草稿、已保存值和生效值。日志与导出报告脱敏。 |
 
-**Hook 分流硬约束（供迁移与新插件遵守）**：
+### 3.2 模组设置的显示条件
 
+当前 [配置服务](../src/framework/src/config.c) 在插件发现前决定是否注册菜单。目标流程先通过静态发现确定已安装的第三方原生插件，再在 GUI 注册窗口内准备菜单。判断依据是**安装清单**，不能只统计加载成功的 DLL。不要为了显示菜单执行未经授权或已禁用的插件。
+
+| 启动时的安装情况 | 主菜单与战局 Esc 菜单 | 验证要点 |
+|---|---|---|
+| 只有框架和官方性能插件，或另有普通工坊 MOD | 隐藏 | 不挂载 `v3mf.settings`，不注册菜单专用 GUI、轮询或额外图形 Hook。 |
+| 已安装 Freight 或任一第三方原生插件 | 显示 | 无需手动修改 INI。提供官方性能设置、插件列表、依赖状态和插件注册的设置页。 |
+| 第三方原生插件全部禁用 | 仍显示 | 可重新启用，重启后生效。禁用插件不得映射。 |
+| 有已识别的第三方原生插件加载失败 | 仍显示 | 展示失败原因与阻塞者，不调用失败插件的设置回调。 |
+| 最后一个第三方原生插件已卸载 | 下次启动隐藏 | 旧快照、配置和缓存不得误触发菜单。 |
+
+仅识别普通 MOD 中按发现规则登记的 V3MF 原生组件，不接管官方 MOD 或播放集开关。菜单与管理器共用 `[plugins]`。验证自定义页面、即时和重启生效、保存、取消、重置、外部编辑冲突、多语言与不同缩放。允许因 GUI 冲突独立关闭菜单，保留配置 API 和其余插件。菜单本身不依赖 ImGui、DXGI 或地图箭头服务。
+
+### 3.3 Freight 完整接入
+
+Freight 使用标准插件入口和公开 SDK 接入早期资源挂载、图形、地图、原生 GUI、配置、会话、Hook 登记与回滚。保留原版风格物流面板、ImGui 调试与诊断界面、线路及箭头渲染、现有物流计算和玩法。验证旧安装迁移、独立升级、禁用重启及独立卸载。
+
+使用 `plugin_dir_utf8()` 定位 [可编辑资源](https://github.com/NoFires/victoria3-performance-improvement/pull/33#issuecomment-8283257205)。保留 `assets/`、`native-gui/`、`.defaults/`、`data/`、编辑说明、配置、状态与日志。按默认基线区分用户修改，验证覆盖、内容寻址打包、Pre-VFS 挂载和回滚后修改仍在。
+
+**后续研究**。物流 V1 验收前冻结物流 V2 玩法。只读估值桥另行评估，不阻塞 #33，也不替代第 5 节的跨倍速验收。
+
+| 服务名 | 职责范围 | 关键设计约束 |
+|---|---|---|
+| `freight.shadow_valuation.v1`（**V1 验收后**） | 投资估值只读无锁 C-ABI 桥接（`sdk/v3mf_shadow_valuation_v1.h`） | **无锁固定槽池契约**：仅暴露 `acquire_latest(expected_session_gen)` 与 `release(handle)`（删除跨 DLL `lookup` 函数指针，改用纯 `static inline` 二分查找 `v3_shadow_val_lookup_inline`）；槽位永不 `delete`、`noexcept`/零锁/零堆分配/不调 owner-attributed API；携带 `session_gen`、`native_world_ptr`、`game_hour`、`V3_SHADOW_FLAG_READ_ONLY` 恒置 `1`；收到 `plugin_faulted` 立即清零消费者指针；联机禁读；并补特征校验脚本对 `0x5c9d578` 的校验。 |
+
+## 4. 官方插件与安装迁移
+
+### 4.1 全部性能模块使用公开 SDK
+
+每个子系统在插件清单声明身份、能力、依赖和初始化阶段，通过标准入口 `v3mf_plugin_load` 初始化。逐项核对原有特性位、启用条件、失败回退、联机限制、统计和测试。迁移前后用相同输入对照，验证通过后移除重复执行的旧路径。原本关闭的实验功能保持关闭。
+
+| 迁移范围 | 重点核对 |
+|---|---|
+| CPU 调度、任务队列、并行与等待 | 处理器拓扑、线程推荐、任务批次、同步及早期启动时序。 |
+| 内存、文件与存档 | 分配器、回收、低内存策略、资源缓存、存档读写与回退。 |
+| AI、寻路、军事与海军 | 决策结果、原有调用顺序及第三方插件兼容性。 |
+| 经济与人口 | 市场、价格、贸易、投资、建筑、人口、就业、迁移及并行提交的确定性。 |
+| 地图、渲染与 GUI | 地图标记、场景、图形资源、静置缓存、军事界面与恢复刷新。 |
+| 联机与性能诊断 | 会话清理、联机回退、计时、统计、错误和崩溃记录。 |
+
+**Hook 路径选择**
+
+- 安装前校验入口或调用点的机器码签名。核心挂钩准备失败时回滚整批核心优化。可选插件或服务失败时仅撤销其持有的资源，不影响无关模块。撤销失败时保留入口归属，阻止下一次写入。
 - `hook_safe` 每次调用涉及全局 `g_hook_lock` SRWLOCK、856 B 栈帧与 SEH 开销（且 `skip_original=1` 会跳过 `post` 回调），仅适用于低频/启动/UI 共享路径（如 `Present`/`ResizeBuffers`/`DestroyNativeWorld`/`MountData`/`PreEnumerateAssets`）。
 - 多线程极高频热路径（如 `AccessScopeEnd`、经济更新批处理、逐箭头渲染）必须使用 `hook_raw`（16 B RX stub、零锁零栈帧），且 `out_orig` 必须直接指向静态持久化指针槽（禁止写局部栈变量后再拷贝）；detour 内自保异常不跨引擎边界抛出。
 
-## 4. 性能优化模块自身面向未来迁入 Mod 框架的架构改进清单
+**迁移时需核对的现有调用点**
 
-以下耦合点均在 `src/performance/` 中经 `1b66b9f` 源码核实，建议按模块渐进解耦并最终纳入统一宿主框架治理：
-
-1. **双 MinHook 实例与全局批量使能（最高优先级）**
+1. **双 MinHook 实例与全局批量使能**
    - `src/performance/scheduling/tasks.cpp:373` 独立调用 `MH_Initialize()`、`:705` 调用 `MH_EnableHook(MH_ALL_HOOKS)`，且同文件存在 **24 处** `MH_Uninitialize()`；全 `src/performance/` 共 **177 处 `MH_CreateHook(`（88 个文件）**。
    - #32 已通过 [链接包装](../src/performance/scheduling/task_hooks.cpp) 和 [共享登记表](../src/framework/src/hook_registry.c) 协调两套 MinHook。后续在此基础上统一回滚，保留按模块撤销的边界。用 [双 DLL 用例](../tests/hook_service.cpp) 验证两种加载顺序、并发争用、重叠范围、撤销与只读订阅。
-2. **`V3StartTasks` 集中硬编码与撞址治理**
+2. **`V3StartTasks` 集中硬编码与入口冲突**
    - `src/performance/scheduling/tasks.cpp:337-728` 串行硬编码全部模块 `prepare()`，包括 `:715` 脱离 MinHook 回滚的 `gfx_driver_opt` IAT hook 与 `:719` `infra_sync_fix`。
-   - 需演进为声明式模块注册与统一 `PrologueGuard` 撞址表；同时明确治理 `V3_PROFILE` 构建下 `0x036AF950` 与外部插件的挂钩冲突（玩家模式不冲突）。
+   - 需演进为声明式模块注册与统一 `PrologueGuard` 冲突检查；同时明确治理 `V3_PROFILE` 构建下 `0x036AF950` 与外部插件的挂钩冲突（玩家模式不冲突）。
 3. **联机判定地址大面积散落**
    - 硬编码双地址 `0x5c9d578` / `0x5c9d6d0` 在 `src/performance/` 中出现 **108 处（65 个文件）**。
-   - 应收敛至单一 `v3perf.game.v1` / 内部联机查询助手，并在自动化验证脚本中纳入地址特征核对，减少跨版本升级漏改风险。
+   - 应收敛至单一 公开的 `v3perf.game.v1`，并在自动化验证脚本中纳入地址特征核对，减少跨版本升级漏改风险。
 4. **环境变量配置分散与日志割裂**
    - `GetEnvironmentVariable*` 在 `src/performance/` 中出现 **80 处（52 个文件）**，缺乏集中式类型化 INI 配置注册与 `config_reload` 监听。
    - `src/performance/engine.cpp`（`:61,73,77,107,118,124,133,146`）与 `tasks.cpp` 共 **9 处（2 个文件）** 独立写入 `v3perf_error.log`，与 `host_core.c:2394` 的 `v3mf.log` 分离，需逐步统一到带轮转的宿主日志通道。
-5. **内部服务边界过窄与 `#26` 估值服务化**
+5. **会话与缓存失效**
    - `src/shared/build_id.hpp:22-103` 在 `engine.cpp:102` 独立用 `CryptHashCertificate2` 计算 EXE SHA-256；`engine.cpp:20-24` 仅从 `V3TaskQueue.dll` 导入 5 个导出（`tasks.cpp:337,730,747,776,1291`），无会话/GUI/VFS/联机桥接。
    - `src/performance/scheduling/session_reset.cpp:11-16,37-42` 硬编码直调 6 个内部命名空间（`pop_set_fast`、`supply_astar_fast`、`state_trades_fast`、`gui_cache`、`pace`、`mi_worker_collect`），`gui/gui_update_fast.cpp:113-120` 仅读引擎 `gui_ctx+0x448+0x150`，`memory/vfs_neg_cache.hpp:393-394` 仅暴露 `prepare()`/`summary()`。
-   - `eval_goods`、`invest_eval_fast` 与估值诊断仍封装在 `V3TaskQueue.dll` 内部，待物流第一版验收后再以只读 C-ABI 契约对外协同。
+   - 第 2.3 节的公开服务提供跨插件能力。核对服务缺失、版本不符、提供方故障以及同进程换档，不允许插件保留旧会话引用。
+
+### 4.2 本期统一目录并清理旧安装
+
+目标主目录为 `binaries\V3Performance\`。框架、官方插件与第三方原生插件统一使用该目录，最终目录更名另行安排。下面为目标布局，官方插件按子系统组织，Freight 仅在用户另行安装时出现。
+
+```text
+binaries/
+├── version.dll
+└── V3Performance/
+    ├── Play.exe
+    ├── V3ModFramework.dll
+    ├── framework.ini
+    ├── logs/
+    ├── content_packs/
+    └── plugins/
+        ├── <官方性能插件>/
+        └── v3_freight/
+```
+
+| 旧位置（相对 `binaries\`） | 本期处理 |
+|---|---|
+| `V3ModFramework\` | 迁移配置、插件、内容包、日志和用户文件，完整校验后删除旧目录。 |
+| `freight\` | 迁移至 `V3Performance\plugins\v3_freight\`，核对第 3.3 节的全部资源和状态，完整校验后删除旧目录。 |
+| `plugins\` | 仅迁移确认属于本项目的文件。旧插件入口 `V3PerformanceLoader.dll` 需先验证替代启动路径。保留其他文件，目录为空才删除。 |
+| 其他第三方目录、游戏原生目录 | 保持原样。 |
+
+1. 游戏退出后识别旧代理、链式、独立及插件入口，记录文件归属、目标位置和可恢复的备份。新旧目录同名异内容时保留双方，未解决冲突前不清理旧目录。
+2. 先复制，再逐项核对完整性、配置生效位置、启动入口和插件去重。迁移失败或发现未迁妥的用户文件时保留原件并回滚，禁止覆盖用户修改。
+3. 校验通过后在本期完成表中清理。验证中断后恢复、重复升级、回滚及独立卸载。安装器、自动更新器、管理器和卸载器必须使用一致的路径与文件归属规则。
 
 ## 5. 后续实施验证基线
+
+### 5.1 离线验收
 
 在 #33 下按批次验证。禁止在游戏运行时部署。每批记录对应提交、验证范围和未覆盖项。
 
@@ -157,4 +207,25 @@ V3MF_EXPORT int v3mf_host_init_early_sync(void);
    正式版运行 `python -B -m unittest tests.chain`，另运行 `python -B -m unittest`、`./tests/test_deploy.ps1`、`python -B -m tests.regressions`。
 4. 文档与链接校验：
    `python -B scripts/check_docs.py`
-5. 默认配置按 [贡献指南](CONTRIBUTING.md) 做 120 天对照，要求 `same_simulation=true` 且错误增减均为空。单独验证存档双向读取、菜单交互和同场景画面。未经真实双端零 OOS 验证的模拟快路径须在联机时回退原版。
+
+补测公开 SDK 单独构建、API v1 截断表、新旧插件共存、双 DLL 加载顺序、故障撤销、目录冲突及第 3.2 节的各类安装组合。对照 [贡献指南](CONTRIBUTING.md) 更新玩家安装指南和开发者文档。
+
+### 5.2 联合实机验收
+
+记录固定的游戏版本、存档、种子、播放集、插件版本、实际加载模块、优化开关、线程和渲染配置。分组测量，避免把插件玩法差异计入优化回归。
+
+| 组合 | 用途 |
+|---|---|
+| 原版游戏 | 建立性能、模拟和错误基线。 |
+| 迁移前正式版 V3Performance | 固定迁移前的优化组合和性能基线。 |
+| 新框架与官方性能插件 | 验证迁移后相同路径的正确性与整局耗时，复测 [跨模块 Hook 开销](BENCHMARKING.md#跨模块-hook-对照)。 |
+| 上一组另装全部禁用的第三方原生插件 | 单独测量发现与菜单开销，确认禁用插件没有执行。 |
+| 新框架与 Freight，测试时关闭官方优化 | 建立相同玩法下的物流对照组，核对面板、资源与计费。 |
+| 新框架、官方性能插件与 Freight | 对照上一组验证完整联用，核对实际命中的优化和回退。 |
+
+- **默认配置**。固定输入，预热后执行标准 120 天五速对照，要求 `same_simulation=true` 且 `added_errors`、`removed_errors` 均为 `{}`。比较迁移前后整局耗时与 CPU 周期，排查显著回退。基准模式应能独立控制第三方插件，避免原有跳过宿主的分支连带关闭官方优化。
+- **物流兼容**。按 [#26](https://github.com/NoFires/victoria3-performance-improvement/issues/26) 比较一速、三速、五速、途中切速和反复暂停。用 [跨倍速对照](BENCHMARKING.md) 的 `scripts/compare.py --multi-speed` 按游戏日期与 tick 对齐，另核对结算次数、州与商品价格、运力买单、AI 投资评分、选择和随机数序列。重复采集或预估不得重复结算。保留原有五速验收。
+- **存档和界面**。同一游戏与 MOD 组合下启停优化双向读档并继续游戏。核对同场景画面、主菜单与 Esc 菜单、中英文、真实鼠标、不同缩放、其他 UI MOD、两个物流界面及切换存档后的刷新。
+- **联机**。未经真实双端零 OOS 验证的模拟快路径须在联机时回退原版。核对进入、退出和重连后的状态，单机或离线结果不能代替双端验证。
+
+全部官方性能模块、Freight 接入、菜单、目录迁移与清理、兼容性验证和文档均完成后，方可将草稿转为主线审查。
