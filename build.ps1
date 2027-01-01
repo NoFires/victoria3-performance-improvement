@@ -286,6 +286,8 @@ Copy-Item -LiteralPath "$out\V3ModFramework.dll" -Destination "$hookTest\V3ModFr
 Push-Location -LiteralPath $hookTest
 try {
     foreach ($order in 'task-first', 'host-first') {
+        & $pyCmd.Source -B -X utf8 "$PSScriptRoot/src/framework/tests/fixture_grants.py" observer
+        if ($LASTEXITCODE -ne 0) { throw "Observer test grant failed" }
         & .\check.exe $order
         if ($LASTEXITCODE -ne 0) { throw "Hook service test failed ($order)" }
     }

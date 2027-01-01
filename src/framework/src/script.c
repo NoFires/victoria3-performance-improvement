@@ -19,6 +19,7 @@ static struct {
     const V3MF_API *api;
     ScriptOwner caller;
     ScriptSwap swap;
+    ScriptFault fault;
     ScEngine engine;
     ScKeyword keys[SC_MAX_KEYS];
     volatile LONG count, features, running;
@@ -130,8 +131,10 @@ static int sc_dispatch(void *obj, const void *const *ctx, int trigger) {
         }
         sc.swap(previous);
         if (main) --sc.callback_depth;
-        if (fault && !InterlockedExchange(&k->disabled, 1))
+        if (fault && !InterlockedExchange(&k->disabled, 1)) {
+            if (sc.fault) sc.fault(k->owner, fault, trigger ? "script_trigger" : "script_effect");
             sc.api->log(V3MF_LOG_ERROR, "script", "%s disabled after callback exception 0x%08lx", k->name, fault);
+        }
         return value;
     }
     return 0;
@@ -209,7 +212,7 @@ static int sc_complete(const char *text, size_t len) {
     return !quoted && braces == 0;
 }
 
-static int sc_run(const char *text, int *result, char *err, size_t n) {
+static int sc_run(const V3MF_ScriptScope *selected, const char *text, int *result, char *err, size_t n) {
     if (!sc_main_thread()) return V3MF_SCRIPT_ETHREAD;
     if (!sc.caller()) return V3MF_EPERM;
     if (!(sc_features() & V3MF_SCRIPT_RUNTIME)) return V3MF_SCRIPT_EOFF;
@@ -228,6 +231,7 @@ static int sc_run(const char *text, int *result, char *err, size_t n) {
     DWORD code = 0;
     __try {
         rc = sc_country(&sc.engine, &root);
+        if (!rc && selected) root = *selected;
         if (!rc) rc = sc_enter(&sc.engine, &record);
         if (!rc) {
             held = 1;
@@ -245,21 +249,30 @@ static int sc_run(const char *text, int *result, char *err, size_t n) {
     return rc;
 }
 
-static int sc_text(const char *text, int *result, int trigger, char *err, size_t n) {
+static int sc_text(const V3MF_ScriptScope *selected, const char *text, int *result, int trigger,
+                   char *err, size_t n) {
     if (err && n) *err = 0;
     int value = 0;
-    int rc = trigger && !result ? V3MF_EARG : sc_run(text, trigger ? &value : NULL, err, n);
+    int rc = trigger && !result ? V3MF_EARG : sc_run(selected, text, trigger ? &value : NULL, err, n);
     if (result) *result = rc ? 0 : value;
     if (rc && err && n && !*err) snprintf(err, n, "%s", sc_reason(rc));
     return rc;
 }
 
 static int sc_run_effect(const char *text, char *err, size_t n) {
-    return sc_text(text, NULL, 0, err, n);
+    return sc_text(NULL, text, NULL, 0, err, n);
 }
 
 static int sc_eval_trigger(const char *text, int *result, char *err, size_t n) {
-    return sc_text(text, result, 1, err, n);
+    return sc_text(NULL, text, result, 1, err, n);
+}
+
+int v3mf_script_at(const V3MF_ScriptScope *scope, const char *text, int *result, char *err, size_t n) {
+    if (result) *result = 0;
+    if (err && n) *err = 0;
+    if (!scope) return V3MF_EARG;
+    if (!sc.api || !sc.caller) return V3MF_SCRIPT_EOFF;
+    return sc_text(scope, text, result, result != NULL, err, n);
 }
 
 const V3MF_Script *v3mf_script_service(void) {
@@ -270,13 +283,14 @@ const V3MF_Script *v3mf_script_service(void) {
     return sc.caller && sc.caller() ? &service : NULL;
 }
 
-void v3mf_script_start(const V3MF_API *api, ScriptOwner owner, ScriptSwap swap) {
+void v3mf_script_start(const V3MF_API *api, ScriptOwner owner, ScriptSwap swap, ScriptFault fault) {
     if (api->load_mode() == V3MF_MODE_OFFLINE_TESTKIT || !sc_layout(api)) {
         api->log(V3MF_LOG_WARN, "script", "unsupported build or Script Runner signature mismatch");
         return;
     }
     sc.api = api;
     sc.swap = swap;
+    sc.fault = fault;
     sc_bind(&sc.engine, (uint8_t *)api->image_base());
     sc.engine.entries[0][1 + 1] = (void *)sc_effect_create;
     sc.engine.entries[1][1 + 1] = (void *)sc_trigger_create;

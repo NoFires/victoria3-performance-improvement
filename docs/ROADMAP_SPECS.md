@@ -92,9 +92,9 @@
 | 顺序 | 交付内容 | 验收依据 |
 |---|---|---|
 | 1. 游戏生命周期与启动顺序 | 已提供[状态切换与保存事件](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#游戏生命周期事件)和[启动通知](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#启动事件与内容包)。宿主首次轮询可用于调度，不能据此判断 GUI 已就绪。 | 已验证单机新开、读档、自动保存和退出。继续核对返回菜单、同进程再读档、手动保存和取消路径。 |
-| 2. 内容包、脚本与原生 GUI | 已验证[内容包脚本调用原生 Trigger](../src/framework/examples/06_content_c/content_demo.c)、[主菜单双向交互](../src/framework/examples/07_gui_c/gui_demo.c)和[市场与州面板接入](../src/framework/examples/08_panels_c/panels_demo.c)。[游戏数据绑定](../src/framework/sdk/v3mf_data.h)已覆盖玩家字段、日期、州和市场商品。 | 已核对中英文显示、按钮触发、多个插件共存和禁用重启。战局内已验证动态文本和原版面板往返。后续检查换档、不同 UI 缩放、真实鼠标操作和播放集完整覆写冲突。 |
-| 3. 插件信任与诊断 | 复用管理器和启动记录，提供文件授权、撤销、未知构建处理、崩溃定位和自检报告。 | 验证未授权和已变更文件在映射前被拦截，故障报告能定位插件及受影响的依赖链。 |
-| 4. 玩家和作者工具 | [游戏内模组设置](../src/framework/README.md#启用模组设置)已提供自动布局、插件自定义页和重启开关。继续验证缺译回退、命令补全和 SDK 示例。 | 核对菜单与管理器的启停结果、外部修改冲突、插件故障及禁用重启。保留已有翻译，菜单加载失败时回退原版。 |
+| 2. 内容包、脚本与原生 GUI | 已验证[内容包脚本调用原生 Trigger](../src/framework/examples/06_content_c/content_demo.c)、[主菜单双向交互](../src/framework/examples/07_gui_c/gui_demo.c)和[市场与州面板接入](../src/framework/examples/08_panels_c/panels_demo.c)。[游戏数据绑定](../src/framework/sdk/v3mf_data.h)已覆盖玩家字段、日期、州和市场商品。[对象服务](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#游戏对象和显式脚本作用域)支持七类对象取值及指定脚本根作用域。 | 已核对中英文显示、按钮触发、多个插件共存和禁用重启。战局内已验证动态文本、原版面板往返和七类根作用域的 Trigger、Effect 回调。后续检查换档、不同 UI 缩放、真实鼠标操作和播放集完整覆写冲突。 |
+| 3. 插件信任与诊断 | [逐文件授权](../src/framework/README.md#授权与解除隔离)支持按权限授予和撤销。宿主在加载前复核，异常后隔离根故障并停止下游。 | 子进程已验证未授权、替换文件、权限收窄、异常链、启动中断和恢复。继续实机核对游戏升级后的重新授权及菜单提示。 |
+| 4. 玩家和作者工具 | [游戏内模组设置](../src/framework/README.md#启用模组设置)已提供自动布局、插件自定义页和重启开关。[作者工具](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#工程模板与调试)已提供 7 种 C11/C++20 模板、离线调试、静态检查和启动诊断。 | 已核对 14 个生成工程的编译、入口和实机加载。继续核对菜单与管理器启停、缺译回退、命令补全和外部修改冲突。 |
 
 ### 原生 Mod 加载器的能力缺口
 
@@ -113,10 +113,10 @@
 
 **与 V3X 对照时区分宿主和可选插件。**
 
-- **插件信任和诊断。** V3MF 可比对 `plugin.json` 中的 `dll_sha256`，只能确认文件与随包清单一致，无法确认玩家是否信任这份 DLL。参考 [V3X 加载前检查](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/src/core.c)的签名清单和用户按哈希授权机制，在加载前显示来源、版本和权限，验证未授权、文件变更和撤销授权。结合 `doctor` 的做法提供脱敏报告和处理建议。原生 DLL 与游戏同进程，权限声明和回滚无法隔离任意代码。
+- **插件信任和诊断。** `dll_sha256` 核对随包清单。玩家授权另外绑定文件、来源、游戏构建和申请权限，`doctor` 的 `D013` 与 `D014` 分别列出待审核项和故障链。仍需评估作者签名与可信发布渠道。原生 DLL 和游戏共用进程，无法用框架权限隔离任意代码。
 - **游戏事件和早期注册。** V3MF 的 `[lifecycle]` 默认关闭。启用后由框架发布状态切换和保存起止事件，独立版不依赖性能模块。V3X 的 `fast_load` 和 `enhance` 仅作为功能参考。早期注册仍需单独核对主线程与引擎初始化顺序，避免所有插件都提前执行。
 - **内容、脚本与菜单。** [V3X 内容包](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/plugins/content_packs/content_packs.c)在游戏虚拟文件系统挂载目录。扫描 `native/` 只发现 DLL。V3MF 可[显式挂载内容包](../src/framework/README.md#启用启动事件与内容包)，已核对包间同名文件覆盖和关闭挂载后的重启行为。[原生 GUI 服务](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#原生-gui-接口与本地化)提供无参动作、布尔查询和多插件菜单控件。示例使用游戏本地化文件，已在单机主菜单[核实触发和状态回显](ENGINE_RE_NOTES.md#213-原生-gui-绑定与本地化)。V3MF 已支持[脚本调用及原生 Trigger、Effect 注册](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#游戏脚本扩展)，默认关闭，已在 1.15.3 单机[核实执行与回调](ENGINE_RE_NOTES.md#210-原生-effect-和-trigger)。V3X 的[脚本指南](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/docs/scripting.md)仅记录离线验证，[插件目录](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/docs/plugins.md)也未验证菜单按钮交互。V3MF 示例只改变插件内存中的状态。[模组设置](../src/framework/sdk/v3mf_config.h)已与管理器共用启停配置，变更后仍需重启，`reload` 只通知重读配置。
-- **作者工具。** V3MF 已有 C/C++ 工程模板和测试工具。可参考 [V3X SDK](https://github.com/kleeedolinux/v3x/tree/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/sdk)补充游戏上下文检查、脚本接口和示例，明确能在哪个线程、哪个阶段调用。先用[跨插件服务](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md)验证提供者缺失、版本不符和故障后重新查询的行为，避免调用失效的服务指针。
+- **作者工具。** 使用[插件作者 SDK](../src/framework/sdk/v3mf_sdk.h)和[工程模板](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#工程模板与调试)检查主线程、版本化服务、权限与脚本根作用域。已验证服务缺失、表过短、版本不符、注销后重新查询，以及内置宿主同时加载 14 个模板工程。[离线夹具](../src/framework/sdk/v3mf_testkit.h)可驱动入口、命令、主线程任务和事件。真实引擎状态、回调故障隔离和依赖传播仍须在宿主中验证。
 
 ### 插件功能的去向
 

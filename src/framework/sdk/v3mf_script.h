@@ -14,6 +14,12 @@ extern "C" {
 #define V3MF_SCRIPT_MAX_TEXT 32768u
 #define V3MF_SCRIPT_MAX_NAME 63u
 #define V3MF_SCRIPT_COUNTRY 5u
+#define V3MF_SCRIPT_BUILDING 8u
+#define V3MF_SCRIPT_CHARACTER 11u
+#define V3MF_SCRIPT_INTEREST_GROUP 44u
+#define V3MF_SCRIPT_MARKET 51u
+#define V3MF_SCRIPT_POP 63u
+#define V3MF_SCRIPT_STATE 76u
 
 /* In addition to the V3MF_E* codes. A false trigger is V3MF_OK with result=0. */
 #define V3MF_SCRIPT_ETHREAD (-20)
@@ -28,6 +34,9 @@ extern "C" {
 #define V3MF_SCRIPT_REGISTERING 2u /* accepts keywords during plugin loading */
 #define V3MF_SCRIPT_REGISTERED  4u /* at least one keyword published */
 
+/* Value passed to a keyword. Object scopes retain all 32 bits of the game
+ * reference, including the generation. Zero is a valid ID. For explicit
+ * roots, resolve a fresh reference through v3mf_objects.h on the main thread. */
 typedef struct V3MF_ScriptScope {
     uint16_t type;
     uint16_t reserved[3];

@@ -139,13 +139,14 @@
 
 > 排查上述 `SHADOW=1` 熔断问题时，在退出日志或诊断摘要中检查对应模块的 `tripped` 非零、`shadow_mismatches` 或 `diff`/`diff_mask`（如 `ai_a39_fast` 输出 `tripped=%u%u diff=0x%x`）；先单独关闭对应 `V3PERF_*_FAST=0` 复测确认恢复，再反馈脱敏日志。
 
-## 原生 Mod 框架双目录发现与 `doctor` 诊断（`D001..D012`）
+## 原生 Mod 框架发现与 `doctor` 诊断（`D001..D014`）
 
 内置统一宿主 `V3Performance\V3ModFramework.dll`（可通过 `V3PERF_MOD_FRAMEWORK=0` 关闭，基准 `record` 模式自动跳过）按以下固定优先级扫描（最大目录深度 `1`，插件 ID 不区分大小写）：
 
 1. `binaries\V3Performance\plugins\`（**最高优先级**，同名覆盖旧目录）
-2. `binaries\V3ModFramework\plugins\`（兼容旧手动安装目录）
-3. `<userdir>\content_load.json` 中已启用 Mod 的 `<mod>\native\*.dll`（仅在 `binaries\V3ModFramework\framework.ini` 的 `[discovery]` 显式配置 `scan_enabled_mods=1` 时启用；同级后加载覆盖先加载，低于全局 `plugins/`）
+2. `V3MF_FRAMEWORK_DIR\plugins\`（显式设置框架目录时）
+3. `binaries\V3ModFramework\plugins\`（兼容旧手动安装目录）
+4. `<userdir>\content_load.json` 中已启用 Mod 的 `<mod>\native\*.dll`（仅在 `binaries\V3ModFramework\framework.ini` 的 `[discovery]` 显式配置 `scan_enabled_mods=1` 时启用；同级后加载覆盖先加载，低于全局 `plugins/`）
 
 使用离线只读巡检工具核查布局、清单哈希、依赖 DAG 与日志状态（不启动游戏、不改文件）：
 
@@ -162,11 +163,15 @@ python -B src\framework\tools\v3mf_manager.py doctor --game-dir "<Victoria 3 目
 | `D005` | `plugin_inventory` | 明确标注 **`disk_only`**（统计启用/禁用/被覆盖与 `v3nl_compat` 数量；实际加载结果须看 `v3perf_error.log` 或控制台）。 |
 | `D006` | `plugin_dependencies` | 检出缺失依赖或循环依赖（修复后重跑）。 |
 | `D007` | `ini_syntax` | 检查 `framework.ini` 语法问题及对应 DLL 已移除的残留 `[plugins]` 条目。 |
-| `D008` | `crash_guard` | 若存在 `.crash_guard`，提示上次启动曾发生疑似插件崩溃隔离。 |
+| `D008` | `crash_guard` | 旧版 `.crash_guard` 由宿主按 ID 跳过一次，管理器只读。 |
 | `D009` | `v3perf_logs` | 汇总 `V3Performance\v3perf_error.log` 状态（自动脱敏）。 |
 | `D010` | `oos_dumps` | 检查 `<userdir>\oos\` 是否存在联机失步转储。 |
 | `D011` | `host_resources` | 检查游戏所在盘剩余空间（空间过低会影响自动存档与更新）。 |
 | `D012` | `disk_vs_runtime` | 提示游戏是否正在运行，并重申上述插件状态仅为磁盘静态结果。 |
+| `D013` | `plugin_trust` | `untrusted` 表示未授权。`trust_changed` 或 `trust_invalid` 时复核文件来源、版本、权限和当前游戏构建。`unknown_build` 时检查游戏目录和可执行文件。 |
+| `D014` | `plugin_quarantine` | 从依赖链右端查找故障插件。对照 `plugins.last.tsv` 和 `v3mf.log` 中的阶段和异常码。`startup` 也可能来自加载期间强制结束进程。 |
+
+退出游戏后，在[权限与信任](../src/framework/README.md#授权与解除隔离)中处理授权或解除隔离。先处理根故障，再检查 `D006`。重新启用插件不会清除隔离。若 `last_reason` 为 `guard_unavailable`，检查框架目录的 `trust\` 是否可写、路径是否过长以及有无其他实例正在加载插件。`FAILED / init` 代表入口主动返回错误，检查所需服务和实际授权即可，无需解除隔离。
 
 用 `-TaskTiming` 诊断摘要核对实际效果。`[low_mem_gfx]` 的 `active=1` 只表示进入低内存模式，`tex_applied=1` 才表示补丁覆盖过参数，`tex_stream_late=1` 表示渲染后端已创建，错过了挂钩时机，`tex_share_hits`/`tex_share_bytes`/`tex_share_full` 反映纹理去重状况。另可核对 `[shader_reflect_mini]`（`replaced`/`unexpected`）、`[font_map_ro]`（`mapped`/`fallbacks`/`sharing_denied`）、`[load_crash_guard]`（`hook`/`guarded`）、`[building_eval_fast]`（`calls`/`shadow_mismatches`）、`[stream_save]`（`saves_streamed`）以及 `[multicore_boost]` 的默认值 `park_hook=0 spin_us=0`。Release 不输出上述摘要。
 

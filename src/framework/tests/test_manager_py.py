@@ -32,6 +32,14 @@ if str(ROOT) not in sys.path:
 from tools import v3mf_manager as mgr
 
 
+def _approve_fixtures(game, user=None):
+    """Explicitly authorize the selected test DLLs without skipping host policy."""
+    for p in mgr.list_plugins(game, user)["plugins"]:
+        if "order_index" in p and "reason" not in p:
+            mgr.plugin_decision(game, p["id"], "trust-plugin", p["sha256"], user_dir=user,
+                                allow=",".join(p["requested_capabilities"]) or "none")
+
+
 class TestV3MFManagerReal(unittest.TestCase):
     def test_is_safe_rel_path(self) -> None:
         self.assertTrue(mgr.is_safe_rel_path("hello_tick.dll"))
@@ -175,6 +183,8 @@ class TestV3MFManagerReal(unittest.TestCase):
             # CI builds examples with --no-update-manifest. Bind only this sandbox to its DLL.
             manifest["dll_sha256"] = hashlib.sha256(Path(dll).read_bytes()).hexdigest()
             plugin_json.write_text(json.dumps(manifest), encoding="utf-8")
+            shutil.copy2(sys.executable, game_dir / "binaries/victoria3.exe")
+            _approve_fixtures(game_dir)
             listing1 = mgr.list_plugins(game_dir)
             self.assertEqual(len(listing1["plugins"]), 1)
             self.assertTrue(listing1["plugins"][0]["enabled"])
@@ -192,7 +202,7 @@ class TestV3MFManagerReal(unittest.TestCase):
             scaf = mgr.scaffold_new_mod("author.demo_scaf", out_scaf, lang="cpp", with_paradox_mod=True)
             self.assertTrue(scaf["ok"])
             manifest = Path(scaf["mod_root"]) / "native" / "plugin.json"
-            self.assertEqual(json.loads(manifest.read_text(encoding="utf-8"))["capabilities"], ["hook"])
+            self.assertEqual(json.loads(manifest.read_text(encoding="utf-8"))["capabilities"], [])
             for file in Path(scaf["mod_root"]).rglob("*.cpp"):
                 self.assertNotIn('"hook script"', file.read_text(encoding="utf-8"))
             yml_files = list(Path(scaf["mod_root"]).rglob("*.yml"))
@@ -206,6 +216,8 @@ def _build_min_pe64_dll(
     manifest_id: str | None = None,
     manifest_version: str = "1.0.0",
     manifest_deps: str | None = None,
+    manifest_caps: str = "hook",
+    import_dll: str | None = None,
     manifest_min_api: int = 1,
     manifest_struct_size: int = 72,
     manifest_flags: int = 0,
@@ -231,6 +243,11 @@ def _build_min_pe64_dll(
     buf[sec_off:sec_off + 8] = b".rdata\x00\x00"
     # VirtualSize=0x1000, VA=0x1000, RawSize=0x600, RawPtr=0x200
     struct.pack_into("<IIII", buf, sec_off + 8, 0x1000, text_rva, 0x600, 0x200)
+
+    if import_dll:
+        struct.pack_into("<II", buf, opt_off + 120, text_rva + 0x500, 40)
+        struct.pack_into("<IIIII", buf, 0x700, 0, 0, 0, text_rva + 0x540, text_rva + 0x580)
+        buf[0x740:0x740 + len(import_dll)] = import_dll.encode("ascii")
 
     exp_names = list(exports or [])
     if manifest_id is not None and "v3mf_plugin_manifest" not in exp_names:
@@ -263,7 +280,7 @@ def _build_min_pe64_dll(
         desc_va = alloc_cstr("Synthetic test plugin")
         builds_va = alloc_cstr(manifest_builds) if manifest_struct_size >= 56 else (0x180001000 if manifest_builds else 0)
         deps_va = alloc_cstr(manifest_deps) if manifest_struct_size >= 64 else (0x180001000 if manifest_deps else 0)
-        caps_va = alloc_cstr("hook") if manifest_struct_size >= 72 else 0
+        caps_va = alloc_cstr(manifest_caps) if manifest_struct_size >= 72 else 0
         cursor = (cursor + 7) & ~7
         m_off = cursor
         struct.pack_into(
@@ -379,6 +396,7 @@ class TestV3MFHostParityAndDoctor(unittest.TestCase):
             (primary / "hello_bad.dll").write_bytes(
                 _build_min_pe64_dll(exports=[], manifest_id="demo.hello", manifest_version="9.9.9")
             )
+            _approve_fixtures(game)
             listing = mgr.list_plugins(game)
             active_hello = [p for p in listing["plugins"] if p["id"] == "demo.hello" and p["enabled"]]
             bad_hello = [p for p in listing["plugins"] if p["id"] == "demo.hello" and not p["enabled"]]
@@ -453,6 +471,7 @@ class TestV3MFHostParityAndDoctor(unittest.TestCase):
             fw_dir.mkdir(parents=True, exist_ok=True)
             (fw_dir / "framework.ini").write_text("[plugins]\nlegacy = 0\n", encoding="utf-8")
 
+            _approve_fixtures(game, user_dir)
             listing = mgr.list_plugins(game, user_dir=user_dir)
             by_id = {p["id"]: p for p in listing["plugins"]}
             self.assertEqual(by_id["mod.shared"]["version"], "1.5.0")
@@ -504,6 +523,7 @@ class TestV3MFHostParityAndDoctor(unittest.TestCase):
             plugins = fw / "plugins"
             plugins.mkdir(parents=True)
             (plugins / "demo.dll").write_bytes(_build_min_pe64_dll(exports=["V3NL_PluginInit"]))
+            _approve_fixtures(game)
             ini = fw / "framework.ini"
             for value, enabled in (
                 ("off ; note", False), ("'no' # note", False), ('"0"', False),
@@ -537,6 +557,7 @@ class TestV3MFHostParityAndDoctor(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(mgr.list_plugins(game)["plugins"][0]["disabled_reason"], "ini_disabled_list")
+            _approve_fixtures(game)
             result = mgr.toggle_plugin(game, "demo", enable=True)
             self.assertEqual(result["disabled_list"], "left,right")
             self.assertEqual(mgr.list_plugins(game)["load_order"], ["demo"])
@@ -582,6 +603,7 @@ class TestV3MFHostParityAndDoctor(unittest.TestCase):
             (legacy / "valid.dll").write_bytes(
                 _build_min_pe64_dll(exports=["v3mf_plugin_load"], manifest_id="legacy.v0")
             )
+            _approve_fixtures(game)
             listing = mgr.list_plugins(game)
             self.assertEqual(listing["load_order"], ["legacy.v0"])
             self.assertEqual(listing["overridden"], [])
@@ -630,6 +652,7 @@ class TestV3MFHostParityAndDoctor(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            _approve_fixtures(game, user_dir)
             report = mgr.run_doctor(game, user_dir=user_dir)
             by_id = {c["id"]: c for c in report["checks"]}
             self.assertEqual(by_id["D003"]["status"], "WARN")       # foreign proxy dxgi.dll
@@ -654,7 +677,9 @@ class TestV3MFHostParityAndDoctor(unittest.TestCase):
                 with mock.patch.object(mgr.Path, "home", return_value=fake_home):
                     redacted_report = mgr.run_doctor(game, user_dir=user_dir)
                 self.assertNotIn(str(fake_home), json.dumps(redacted_report, ensure_ascii=False))
-                self.assertIn("%USERPROFILE%", json.dumps(redacted_report, ensure_ascii=False))
+                self.assertNotIn("dll_path", json.dumps(redacted_report))
+                with mock.patch.object(mgr.Path, "home", return_value=fake_home):
+                    self.assertIn("%USERPROFILE%", mgr._redact_text(str(game)))
                 # Verify D004 flags missing_entrypoint and legacy struct_size < 72.
                 (primary / "no_entry.dll").write_bytes(_build_min_pe64_dll(exports=[], manifest_id="demo.no_entry"))
                 (primary / "legacy48.dll").write_bytes(
@@ -681,6 +706,7 @@ class TestPluginDiscovery(unittest.TestCase):
         self.hello = ROOT / "examples" / "01_hello_tick_c" / "hello_tick.dll"
         for folder in (self.legacy, self.primary, self.user):
             folder.mkdir(parents=True)
+        shutil.copy2(sys.executable, self.bin / "victoria3.exe")
         self.host = self.primary.parent / "V3ModFramework.dll"
         shutil.copy2(ROOT / "dist" / "v3mod_framework.dll", self.host)
         env = mock.patch.dict(os.environ, V3MF_USER_DIR=str(self.user), V3MF_FRAMEWORK_DIR="",
@@ -721,6 +747,7 @@ class TestPluginDiscovery(unittest.TestCase):
         listing = mgr.list_plugins(self.game)
         self.assertFalse(listing["plugins"][0]["enabled"])
         self.assertEqual(listing["load_order"], [])
+        _approve_fixtures(self.game)
         mgr.toggle_plugin(self.game, "Example.Hello_Tick", True)
         self.assertEqual(mgr.list_plugins(self.game)["load_order"], ["example.hello_tick"])
         self.assertEqual(mgr._get_ini_key(self.ini, "plugins", "disabled"), "ex.one")
@@ -751,6 +778,7 @@ class TestPluginDiscovery(unittest.TestCase):
         (self.primary / "plugin.json").write_text(json.dumps({
             "dll": "child/named.dll", "dependencies": ["Miss", "MISS"],
         }), encoding="utf-8")
+        _approve_fixtures(self.game)
         data = mgr.list_plugins(self.game)
         self.assertEqual(data["plugins"][0]["dependencies"], ["Miss"])
         self.assertEqual(data["load_order"], [])
@@ -763,6 +791,7 @@ class TestPluginDiscovery(unittest.TestCase):
         hook = self.primary / "stats.dll"
         shutil.copy2(ROOT / "examples/03_hook_stats_c/hook_stats.dll", hook)
         shutil.copy2(self.hello, self.primary / "hello.dll")
+        _approve_fixtures(self.game)
         data = mgr.list_plugins(self.game)
         self.assertEqual(data["load_order"], ["example.hello_tick"])
         self.assertTrue(any(p["skip_reason"] == "build" for p in data["plugins"]))
@@ -785,6 +814,249 @@ class TestPluginDiscovery(unittest.TestCase):
         order, issues = mgr.toposort_plugins(plugins)
         self.assertEqual(order, ["a", "Z", "q"])
         self.assertTrue(any("循环" in msg for msg in issues))
+
+    def test_trust_dialog_requires_confirmation_and_separates_actions(self):
+        try:
+            import tkinter as tk
+            from tkinter import messagebox, ttk
+        except ImportError:
+            self.skipTest("this Python distribution does not include Tk")
+        shutil.copy2(self.hello, self.primary / "hello.dll")
+
+        def widgets(parent):
+            for item in parent.winfo_children():
+                yield item
+                yield from widgets(item)
+
+        def button(parent, label):
+            return next(w for w in widgets(parent) if isinstance(w, ttk.Button) and w["text"] == label)
+
+        def inspect():
+            return mgr.list_plugins(self.game)["plugins"][0]
+
+        def exercise(root):
+            root.withdraw()
+            self.addCleanup(root.destroy)
+            table = next(w for w in widgets(root) if isinstance(w, ttk.Treeview))
+
+            def review():
+                table.selection_set(table.get_children()[0])
+                button(root, "权限与信任…").invoke()
+                return next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+
+            dialog = review()
+            choice = next(w for w in widgets(dialog) if isinstance(w, ttk.Checkbutton))
+            self.assertFalse(choice.instate(["selected"]))
+            self.assertTrue(button(dialog, "解除隔离").instate(["disabled"]))
+            choice.invoke()
+            with mock.patch.object(messagebox, "askyesno", return_value=False) as prompt:
+                button(dialog, "授权所选权限").invoke()
+                self.assertEqual(prompt.call_args.kwargs["default"], "no")
+            self.assertFalse(inspect()["authorized"])
+            with mock.patch.object(messagebox, "askyesno", return_value=True):
+                button(dialog, "授权所选权限").invoke()
+                p = inspect()
+                self.assertEqual(p["granted_capabilities"], ["hook"])
+                _, fault, _ = mgr._policy_files(self.fw, p)
+                fault.write_bytes(b"command_handler\te0000001\n")
+                button(root, "刷新").invoke()
+                button(review(), "撤销授权").invoke()
+                self.assertTrue(fault.exists())
+                self.assertFalse(inspect()["authorized"])
+                button(review(), "解除隔离").invoke()
+                self.assertIsNone(inspect()["quarantine"])
+                self.assertFalse(inspect()["authorized"])
+
+        with mock.patch.object(mgr, "find_game_dir", return_value=self.game), \
+             mock.patch.object(tk.Tk, "mainloop", exercise), \
+             mock.patch.object(messagebox, "showerror") as error:
+            self.assertEqual(mgr.launch_gui(), 0)
+            error.assert_not_called()
+
+    def test_gfx_is_explicit_in_both_manifests_and_import_checks(self):
+        from tools import v3mf_build as build
+        for caps, expected in [("", 0), ([], 0), ("content", 16), ("all", 255), ("*", 255),
+                               ("gfx", 256), ("all,gfx", 511), (["GFX", "*"], 511)]:
+            self.assertEqual(mgr._cap_mask(caps, declaration=True), expected)
+        dll = self.primary / "demo.dll"
+        for binary, file, library, valid in [
+            ("gfx", ["gfx"], "D3D11.dll", True), ("all", ["gfx"], "dxgi.dll", False),
+            ("gfx", "content", "dxgi.dll", False), ("*", "*", "dwmapi.dll", False),
+            ("gfx", "gfx", "vcruntime140.dll", False), ("gfx", "gfx", "other.dll", False),
+        ]:
+            dll.write_bytes(_build_min_pe64_dll(exports=["v3mf_plugin_load"], manifest_id="demo.gfx",
+                                                 manifest_caps=binary, import_dll=library))
+            meta = {"id": "demo.gfx", "dll": dll.name, "dll_sha256": mgr._sha256_file(dll),
+                    "capabilities": file}
+            (self.primary / "plugin.json").write_text(json.dumps(meta))
+            self.assertEqual(build.check_project(self.primary)["ok"], valid, library)
+            self.assertTrue(build.check_pe_compliance(dll))  # bare DLL has no JSON grant
+            doctor = next(c for c in mgr.run_doctor(self.game)["checks"] if c["id"] == "D004")
+            self.assertEqual(doctor["status"] == "OK", valid, doctor)
+
+    def test_grant_tracks_exact_source_build_and_permissions(self):
+        dll = self.primary / "x.dll"
+        dll.write_bytes(_build_min_pe64_dll(exports=["v3mf_plugin_load"]))
+        meta = self.primary / "plugin.json"
+
+        def request(caps):
+            meta.write_text(json.dumps({"id": "test.x", "dll": dll.name, "capabilities": caps}), encoding="utf-8")
+            return mgr.list_plugins(self.game)["plugins"][0]
+
+        p = request(["patch", "exec"])
+        self.assertEqual(p["requested_capabilities"], ["patch", "exec"])
+        self.assertEqual(p["trust"], "untrusted")
+        self.assertFalse((self.fw / "trust").exists())
+        for caps in ("", "all", "*", "data", "patch,unknown"):
+            with self.assertRaises(ValueError):
+                mgr.plugin_decision(self.game, p["id"], "trust-plugin", p["sha256"], allow=caps)
+        with self.assertRaises(ValueError):
+            mgr.plugin_decision(self.game, p["id"], "trust-plugin", "0" * 64, allow="exec")
+        mgr.plugin_decision(self.game, p["id"], "trust-plugin", p["sha256"], allow="exec")
+        self.assertEqual(request("exec patch")["granted_capabilities"], ["exec"])
+        self.assertEqual(request(["exec"])["trust"], "trust_changed")
+        with self.assertRaises(ValueError):
+            mgr.plugin_decision(self.game, p["id"], "trust-plugin", p["sha256"], allow="exec", reviewed=p)
+        for bad in ("unknown", "none,patch", [2], None):
+            self.assertEqual(request(bad)["trust"], "invalid_capabilities")
+        grant, _, _ = mgr._policy_files(self.fw, p)
+        record = grant.read_bytes()
+        for bad in (b"", record[:-1], record * 2, record[:-3] + b"ff\n", b"\0" + record, b"X" * 513):
+            grant.write_bytes(bad)
+            self.assertFalse(request("exec patch")["authorized"])
+        grant.write_bytes(record)
+        exe = self.bin / "victoria3.exe"
+        exe.unlink()
+        self.assertEqual(request("exec patch")["trust"], "unknown_build")
+        with self.assertRaises(ValueError):
+            mgr.plugin_decision(self.game, p["id"], "trust-plugin", p["sha256"], allow="exec")
+        exe.write_bytes(_build_min_pe64_dll(exports=[]))
+        self.assertEqual(request("exec patch")["trust"], "trust_changed")
+        shutil.copy2(sys.executable, exe)
+        self.assertTrue(request("exec patch")["authorized"])
+        dll.rename(self.legacy / dll.name)
+        meta.rename(self.legacy / meta.name)
+        self.assertEqual(mgr.list_plugins(self.game)["plugins"][0]["trust"], "untrusted")
+
+    @unittest.skipUnless((ROOT / ".local/build_tests/test_chain_and_discovery.exe").is_file(),
+                         "requires native test harness built by v3mf_build.py --all")
+    def test_policy_in_disposable_children(self):
+        from tools import v3mf_build
+        child = self.bin / "child.exe"
+        shutil.copy2(ROOT / ".local/build_tests/test_chain_and_discovery.exe", child)
+        shutil.copy2(child, self.bin / "victoria3.exe")
+        (self.game / "caligula_branch.txt").write_text("release/1.15.3\n", encoding="utf-8")
+        (self.primary.parent / "chain_dll.txt").write_text("v3mod_framework.dll\n", encoding="utf-8")
+        fixture = self.game / "fixture.dll"
+        tc = v3mf_build.detect_toolchain(ROOT)
+        subprocess.run([*tc.cc_cmd, "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-O2",
+                        "-I", str(ROOT / "include"), str(ROOT / "tests/policy_fixture.c"),
+                        "-o", str(fixture), "-lkernel32"], env=tc.env, check=True)
+        sha = hashlib.sha256(fixture.read_bytes()).hexdigest()
+        for letter, dep in zip("abcd", ("", "a", "b", "")):
+            folder = self.primary / letter
+            folder.mkdir()
+            shutil.copy2(fixture, folder / f"{letter}.dll")
+            (folder / "plugin.json").write_text(json.dumps({
+                "id": "test." + letter, "dll": f"{letter}.dll", "dll_sha256": sha,
+                "capabilities": ["exec", "patch"], "dependencies": ["test." + dep] if dep else [],
+            }), encoding="utf-8")
+
+        def decide(letter, action="trust-plugin", caps="exec"):
+            args = [action, "test." + letter, "--game-dir", str(self.game), "--sha256", sha]
+            if action == "trust-plugin":
+                args.extend(["--allow", caps])
+            with mock.patch("sys.stdout"):
+                self.assertEqual(mgr.main(args), 0)
+
+        def start(mode="ok"):
+            trace = self.bin / "policy_trace.txt"
+            trace.unlink(missing_ok=True)
+            env = dict(os.environ, V3MF_HOST_DLL=r"V3Performance\V3ModFramework.dll", V3MF_CONSOLE="0",
+                       V3MF_TEST_POLICY=mode)
+            proc = subprocess.run([str(child), "--child-discovery"], cwd=self.bin, env=env,
+                                  capture_output=True, timeout=15)
+            self.assertEqual(proc.returncode, 73 if mode == "exit" else 0, proc.stderr + proc.stdout)
+            return set(trace.read_text().splitlines()) if trace.exists() else set()
+
+        def rows():
+            return {p["id"][-1]: p for p in mgr.list_plugins(self.game)["plugins"]}
+
+        def check(name):
+            return next(c for c in mgr.run_doctor(self.game)["checks"] if c["id"] == name)
+
+        self.assertEqual(start(), set())  # even DllMain must not run
+        self.assertEqual(rows()["a"]["last_reason"], "untrusted")
+        self.assertEqual(check("D013")["status"], "WARN")
+        for letter in "abcd":
+            decide(letter, caps="none" if letter == "d" else "exec")
+        self.assertEqual(check("D013")["status"], "OK")
+        independent = {"dM", "d-", "dE", "dQ", "dF"}
+        healthy = independent | {x + step for x in "abc" for step in "M+EQF"}
+        self.assertEqual(start(), healthy)
+        meta = self.primary / "a/plugin.json"
+        original = meta.read_text()
+        for caps, reason in [(["exec"], "trust_changed"), (["x"], "invalid_capabilities")]:
+            meta.write_text(json.dumps({**json.loads(original), "capabilities": caps}))
+            self.assertEqual(start(), independent)
+            self.assertEqual(rows()["a"]["last_reason"], reason)
+            self.assertEqual(rows()["a"]["skip_reason"], reason)
+        meta.write_text(original)
+        self.assertEqual(start("fail"), independent | {"aM"})
+        self.assertIsNone(rows()["a"]["quarantine"])
+        self.assertEqual(start("fault"), independent | {"aM", "a+", "aE", "bM", "b+", "cM", "c+", "dR"})
+        state = rows()
+        self.assertEqual(state["a"]["last_state"], "FAULTED")
+        self.assertEqual(state["a"]["quarantine"], {"stage": "event_handler", "code": "e0012345"})
+        self.assertEqual(state["b"]["last_blocked_by"], "test.a")
+        self.assertEqual(state["c"]["last_blocked_by"], "test.b")
+        self.assertIn("test.c -> test.b -> test.a", check("D014")["message"])
+        mgr.toggle_plugin(self.game, "test.a", True)
+        decide("a")
+        self.assertEqual(start(), independent)
+        self.assertEqual(rows()["a"]["last_reason"], "quarantined")
+        decide("a", "revoke-plugin")
+        decide("a", "clear-quarantine")
+        self.assertEqual(start(), independent)
+        self.assertEqual(rows()["a"]["last_reason"], "untrusted")
+        decide("a")
+        self.assertEqual(start(), healthy)
+        self.assertEqual(start("capture"), independent | {"aM", "a+"})
+        self.assertEqual(rows()["a"]["quarantine"], {"stage": "command_capture", "code": "e0012346"})
+        decide("a", "clear-quarantine")
+        self.assertIn("aM", start("exit"))
+        self.assertEqual(rows()["a"]["quarantine"], {"stage": "startup"})
+        self.assertEqual(start(), independent)
+        decide("a", "clear-quarantine")
+        self.assertEqual(start(), healthy)
+        grant, _, _ = mgr._policy_files(self.fw, rows()["a"])
+        record = grant.read_bytes()
+        for bad in (record[:-3] + b"ff\n", record * 2):
+            grant.write_bytes(bad)
+            self.assertEqual(start(), independent)
+            self.assertFalse(rows()["a"]["authorized"])
+        grant.write_bytes(record)
+        dll = self.primary / "a/a.dll"
+        dll.write_bytes(dll.read_bytes() + b"changed")
+        meta.write_text(original.replace(sha, hashlib.sha256(dll.read_bytes()).hexdigest()))
+        self.assertEqual(start(), independent)
+        self.assertEqual(rows()["a"]["last_reason"], "trust_changed")
+
+        subprocess.run([*tc.cc_cmd, "-std=c11", "-shared", "-O2", "-DTEST_GFX",
+                        "-I", str(ROOT / "include"), str(ROOT / "tests/policy_fixture.c"),
+                        "-o", str(dll), "-lkernel32"], env=tc.env, check=True)
+        sha = mgr._sha256_file(dll)
+        for caps in (["exec", "gfx"], "exec,gfx"):
+            meta.write_text(json.dumps({**json.loads(original), "dll_sha256": sha, "capabilities": caps}))
+            decide("a", caps="exec,gfx")
+            self.assertTrue(grant.read_bytes().endswith(b"\t104\t104\n"))
+            self.assertEqual(start(), healthy)
+            grant.write_bytes(grant.read_bytes()[:-4] + b"04\n")
+            self.assertEqual(start(), independent)
+            self.assertEqual(rows()["a"]["last_reason"], "gfx_not_granted")
+        meta.write_text(json.dumps({**json.loads(original), "dll_sha256": sha, "capabilities": "all"}))
+        self.assertEqual(start(), independent)
+        self.assertEqual(rows()["a"]["last_reason"], "invalid_capabilities")
 
     @unittest.skipUnless((ROOT / ".local/build_tests/test_chain_and_discovery.exe").is_file(),
                          "requires native test harness built by v3mf_build.py --all")
@@ -810,6 +1082,8 @@ class TestPluginDiscovery(unittest.TestCase):
             env = dict(os.environ, V3MF_HOST_DLL=r"V3Performance\V3ModFramework.dll", V3MF_CONSOLE="0")
             subprocess.run([str(child), "--child-discovery"], cwd=self.bin, env=env, check=True, timeout=15)
 
+        shutil.copy2(child, self.bin / "victoria3.exe")
+        _approve_fixtures(self.game)
         plan = mgr.list_plugins(self.game)
         self.assertEqual(set(plan["load_order"]), {"example.hello_tick", "example.hook_stats", "example.script"})
         self.assertTrue(all(p["last_state"] is None for p in plan["plugins"]))
@@ -829,6 +1103,147 @@ class TestPluginDiscovery(unittest.TestCase):
         self.ini.write_text("[general]\nenabled = false\n", encoding="utf-8")
         start()
         self.assertTrue(all(p["last_state"] is None for p in mgr.list_plugins(self.game)["plugins"]))
+
+
+class TestPluginDevelopment(unittest.TestCase):
+    def test_scaffold_is_non_destructive_and_portable(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            for kind, (_, caps, _) in mgr._TEMPLATES.items():
+                for lang in ("c", "cpp"):
+                    name = f"test.{kind}-{lang}"
+                    info = mgr.scaffold_new_mod(name, out, template=kind, lang=lang,
+                                                display_name='Test "quoted" 中文', with_paradox_mod=True)
+                    root = Path(info["mod_root"])
+                    manifest = root / "native/plugin.json"
+                    self.assertEqual(json.loads(manifest.read_text("utf-8"))["capabilities"], list(caps))
+                    self.assertTrue((root / "tests" / f"test_{root.name}.{lang}").is_file())
+                    self.assertTrue(all(p.read_bytes().startswith(b"\xef\xbb\xbf") for p in root.rglob("*.yml")))
+                    for path in root.rglob("*"):
+                        if path.is_file():
+                            self.assertNotIn(str(out), path.read_text("utf-8-sig"))
+                            if path.suffix == ".json":
+                                json.loads(path.read_text("utf-8"))
+                    manifest.write_bytes(b"my work")
+                    with self.assertRaises(FileExistsError):
+                        mgr.scaffold_new_mod(name.replace(".", "_"), out)
+                    self.assertEqual(manifest.read_bytes(), b"my work")
+            for name in ("../x", "nul", "foo."):
+                with self.assertRaises(ValueError):
+                    mgr.scaffold_new_mod(name, out)
+            with self.assertRaises(ValueError):
+                mgr.scaffold_new_mod("demo.invalid", out, author="a\nb")
+
+    def test_author_sdk_is_standalone(self):
+        import re
+        import zipfile
+        from tools import make_release
+        with tempfile.TemporaryDirectory() as td:
+            archive = Path(td) / "sdk.zip"
+            make_release.build_author_sdk_zip(ROOT, archive)
+            with zipfile.ZipFile(archive) as z:
+                self.assertIsNone(z.testzip())
+                for entry in z.namelist():
+                    self.assertNotIn(".local/", entry)
+                    self.assertNotIn(Path(entry).suffix.lower(), (".dll", ".exe", ".log", ".v3", ".pdb", ".lib"))
+                z.extractall(td)
+            sdk = Path(td) / "V3ModFramework"
+            for required in ("cmake/V3mfSdkConfig.cmake", "cmake/V3mfSdkManifest.cmake",
+                             "include/v3mf.hpp", "sdk/v3mf_sdk.h", "sdk/v3mf_testkit.h",
+                             "tools/v3mf_build.py", "tools/v3mf_manager.py", "docs/PLUGIN_DEVELOPER_GUIDE.md"):
+                self.assertTrue((sdk / required).is_file(), required)
+            for doc in sdk.rglob("*.md"):
+                for path in re.findall(r"\]\(([^)#\n]+)", doc.read_text("utf-8")):
+                    if not path.startswith(("http://", "https://")):
+                        self.assertTrue((doc.parent / path).exists(), path)
+
+    def test_heavy_project_uses_only_public_sdk(self):
+        with tempfile.TemporaryDirectory() as td:
+            for lang in ("c", "cpp"):
+                r = mgr.scaffold_new_mod(f"demo.{lang}", Path(td), lang=lang, profile="heavy")
+                project = Path(r["mod_root"])
+                cmake = (project / "CMakeLists.txt").read_text("utf-8")
+                self.assertIn("V3MF::SDK", cmake)
+                self.assertIn("--check-plugin", cmake)
+                self.assertIn(f"native/demo_{lang}.{lang}", cmake)
+                self.assertIn(".local/build/plugin", (project / "README_CN.md").read_text("utf-8"))
+            with self.assertRaises(ValueError):
+                mgr.scaffold_new_mod("bad.profile", Path(td), profile="other")
+
+    def test_static_diagnostics(self):
+        from tools import v3mf_build as build
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)
+            manifest = path / "plugin.json"
+            dll = path / "demo.dll"
+            dll.write_bytes(_build_min_pe64_dll(exports=["v3mf_plugin_load"], manifest_id="demo.mod"))
+            meta = {"id": "demo.mod", "dll": dll.name, "dll_sha256": mgr._sha256_file(dll), "capabilities": ["hook"]}
+            def check(**changes):
+                manifest.write_text(json.dumps({**meta, **changes}), encoding="utf-8")
+                with mock.patch.object(subprocess, "run", side_effect=AssertionError("executed code")):
+                    return build.check_project(path)
+            report = check()
+            self.assertTrue(report["ok"], report["errors"])
+            self.assertTrue(check(game_builds=["*"], min_api_version=1)["ok"])
+            for field, value in (("dll", "../demo.dll"), ("id", "wrong.id"),
+                                 ("min_api_version", 2), ("game_builds", ["9.0"]), ("require_build", True),
+                                 ("dll_sha256", ""), ("dependencies", ["demo.mod"]),
+                                 ("capabilities", ["unknown"]), ("capabilities", ["config"])):
+                self.assertFalse(check(**{field: value})["ok"], field)
+            dll.write_bytes(b"not a DLL")
+            self.assertFalse(check()["ok"])
+
+    def test_debug_plugin_matches_the_selected_copy(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, V3MF_FRAMEWORK_DIR=""):
+            game = Path(td)
+            fw = game / "binaries/V3ModFramework"
+            primary = game / "binaries/V3Performance/plugins"
+            primary.mkdir(parents=True)
+            (fw / "plugins").mkdir(parents=True)
+            (fw / "framework.ini").write_text("[discovery]\nscan_enabled_mods=0\n")
+            (fw / "v3mf.log").write_text("[demo.id] first\n[demo.id2] other\n[demo.id] last\n")
+            dll = primary / "demo.dll"
+            dll.write_bytes(_build_min_pe64_dll(exports=["v3mf_plugin_load"], manifest_id="demo.id"))
+            stale = fw / "plugins/stale.dll"
+            stale.write_bytes(dll.read_bytes() + b"old")
+            report = mgr.debug_plugin(game, "DEMO.ID", dll=stale)
+            self.assertNotIn("recent_by_id", report)
+            self.assertFalse(report["selected"]["matches_build"])
+            self.assertEqual(report["copies"][1]["state"], "shadowed")
+            report = mgr.debug_plugin(game, "demo.id", dll=dll, log_lines=1)
+            self.assertEqual(report["recent_by_id"], ["[demo.id] last"])
+            self.assertTrue(report["selected"]["matches_build"])
+            self.assertIsNone(report["selected"]["last_state"])
+            self.assertFalse(report["switches"]["data"])
+            with self.assertRaises(ValueError):
+                mgr.debug_plugin(game, "demo.id", log_lines=101)
+
+    @unittest.skipUnless((ROOT / ".local/build_tests/test_devkit.exe").is_file(), "requires native build")
+    def test_generated_plugin_entry(self):
+        from tools import v3mf_build as build
+        tc = build.detect_toolchain(ROOT)
+        with tempfile.TemporaryDirectory() as td:
+            for lang, template in (("c", "script"), ("cpp", "service")):
+                project = mgr.scaffold_new_mod("dev." + lang, Path(td) / "中文 工程", lang=lang,
+                                               template=template, author='A "quoted"')
+                root = Path(project["mod_root"])
+                build.compile_plugin_target(ROOT, tc, root, werror=True)
+                report = build.check_project(root)
+                self.assertTrue(report["ok"], report)
+                self.assertEqual(set(report["capabilities"]), set(project["capabilities"]))
+                exe = build.test_plugin(ROOT, tc, root, run=True, werror=True)
+                self.assertTrue(exe.is_file())
+                if lang == "c":
+                    # Exercise a UTF-16 game path without copying or launching a game.
+                    image = root / "演示 程序" / "binaries" / "victoria3.exe"
+                    image.parent.mkdir(parents=True)
+                    shutil.copy2(sys.executable, image)
+                    (image.parents[1] / "caligula_branch.txt").write_text("release/example")
+                    env = dict(tc.env, V3MF_TEST_EXE=str(image))
+                    output = subprocess.check_output([str(exe)], env=env, timeout=10)
+                    self.assertIn(mgr.parse_pe_build_id_fast(image).encode(), output)
+                if tc.kind.startswith("py_zig"):
+                    self.assertTrue(exe.with_suffix(".pdb").is_file())
 
 
 if __name__ == "__main__":

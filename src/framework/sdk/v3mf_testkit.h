@@ -22,10 +22,18 @@
 #include <string.h>
 #include "../include/v3mf.h"
 #include "v3mf_anchor.h"
+#include "v3mf_sdk.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* The fixture is single-threaded. It keeps copies of names and borrows
+ * callbacks, service tables and user data until removed or closed. */
+typedef struct { v3mf_frame_fn fn; void *user; } V3mfTkFrame_;
+typedef struct { char name[128]; v3mf_event_fn fn; void *user; } V3mfTkEvent_;
+typedef struct { char name[128], help[256]; v3mf_command_fn fn; void *user; } V3mfTkCommand_;
+typedef struct { char name[128]; const void *table; } V3mfTkService_;
 
 typedef struct V3mfTestkitState_ {
     uint8_t *mapped_image;
@@ -39,6 +47,14 @@ typedef struct V3mfTestkitState_ {
     int      frames_registered;
     int      services_registered;
     int      quiet;
+    uint32_t main_tid;
+    int pending, stepping, executing, depth;
+    V3mfTkFrame_ frames[V3MF_QUOTA_FRAMES], tasks[V3MF_QUOTA_FRAMES];
+    V3mfTkEvent_ events[V3MF_QUOTA_EVENTS];
+    V3mfTkCommand_ commands[V3MF_QUOTA_COMMANDS];
+    V3mfTkService_ services[V3MF_QUOTA_SERVICES];
+    v3mf_capture_fn sink;
+    void *sink_user;
     V3MF_API api;
 } V3mfTestkitState_;
 
@@ -50,7 +66,7 @@ static inline uintptr_t v3mf_tk_base_(void) { return (uintptr_t)g_v3mf_tk_.mappe
 static inline size_t v3mf_tk_size_(void) { return g_v3mf_tk_.image_size; }
 static inline const char *v3mf_tk_game_ver_(void) { return g_v3mf_tk_.game_version; }
 static inline const char *v3mf_tk_build_id_(void) { return g_v3mf_tk_.build_id; }
-static inline uint32_t v3mf_tk_main_tid_(void) { return (uint32_t)GetCurrentThreadId(); }
+static inline uint32_t v3mf_tk_main_tid_(void) { return g_v3mf_tk_.main_tid; }
 static inline const char *v3mf_tk_dir_(void) { return g_v3mf_tk_.game_dir; }
 static inline const wchar_t *v3mf_tk_wdir_(void) { return L".\\"; }
 static inline int v3mf_tk_log_level_(const char *tag) { (void)tag; return V3MF_LOG_DEBUG; }
@@ -90,12 +106,15 @@ static inline void v3mf_tk_log_(int level, const char *tag, const char *fmt, ...
 }
 
 static inline int v3mf_tk_print_(const char *fmt, ...) {
-    if (g_v3mf_tk_.quiet) return 0;
+    if (!fmt) return V3MF_EARG;
+    char buf[2048];
     va_list ap;
     va_start(ap, fmt);
-    int n = vfprintf(stdout, fmt, ap);
-    fprintf(stdout, "\n");
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    if (n < 0) return V3MF_EFAIL;
+    if (g_v3mf_tk_.sink) g_v3mf_tk_.sink(buf, g_v3mf_tk_.sink_user);
+    else if (!g_v3mf_tk_.quiet) puts(buf);
     return n;
 }
 
@@ -249,25 +268,231 @@ static inline int v3mf_tk_hook_raw_(void *t, void *d, void **o) {
 }
 static inline int v3mf_tk_unhook_(void *t) { return t ? V3MF_OK : V3MF_EARG; }
 static inline int v3mf_tk_patch_(void *a, const void *d, size_t n) { return (a && d && n > 0) ? V3MF_OK : V3MF_EARG; }
-static inline int v3mf_tk_on_frame_(v3mf_frame_fn f, void *u) { (void)u; if (!f) return V3MF_EARG; g_v3mf_tk_.frames_registered++; return V3MF_OK; }
-static inline int v3mf_tk_off_frame_(v3mf_frame_fn f, void *u) { (void)u; return f ? V3MF_OK : V3MF_EARG; }
-static inline int v3mf_tk_run_main_(v3mf_frame_fn f, void *u) { (void)u; return f ? V3MF_OK : V3MF_EARG; }
-static inline int v3mf_tk_reg_cmd_(const char *n, const char *h, v3mf_command_fn f, void *u) {
-    (void)h; (void)u;
-    if (!n || !f) return V3MF_EARG;
-    g_v3mf_tk_.commands_registered++;
+static inline int v3mf_tk_name_(const char *name) {
+    return name && *name && strlen(name) < 128;
+}
+
+static inline int v3mf_tk_on_frame_(v3mf_frame_fn fn, void *user) {
+    V3mfTestkitState_ *s = &g_v3mf_tk_;
+    if (!fn) return V3MF_EARG;
+    if (s->frames_registered >= V3MF_QUOTA_FRAMES) return V3MF_EQUOTA;
+    V3mfTkFrame_ entry = {fn, user};
+    s->frames[s->frames_registered++] = entry;
     return V3MF_OK;
 }
-static inline int v3mf_tk_unreg_cmd_(const char *n) { return n ? V3MF_OK : V3MF_EARG; }
-static inline int v3mf_tk_enum_cmd_(v3mf_enum_cmd_fn f, void *u) { (void)u; return f ? 0 : V3MF_EARG; }
-static inline int v3mf_tk_exec_cmd_(const char *l) { return l ? V3MF_OK : V3MF_EARG; }
-static inline int v3mf_tk_exec_cap_(const char *l, v3mf_capture_fn s, void *u) { (void)s; (void)u; return l ? V3MF_OK : V3MF_EARG; }
-static inline int v3mf_tk_on_ev_(const char *n, v3mf_event_fn f, void *u) { (void)u; if (!n || !f) return V3MF_EARG; g_v3mf_tk_.events_subscribed++; return V3MF_OK; }
-static inline int v3mf_tk_off_ev_(const char *n, v3mf_event_fn f, void *u) { (void)u; return (n && f) ? V3MF_OK : V3MF_EARG; }
-static inline int v3mf_tk_emit_ev_(const char *n, void *d) { (void)d; return n ? 0 : V3MF_EARG; }
-static inline int v3mf_tk_reg_svc_(const char *n, const void *t) { if (!n || !t) return V3MF_EARG; g_v3mf_tk_.services_registered++; return V3MF_OK; }
-static inline int v3mf_tk_unreg_svc_(const char *n) { return n ? V3MF_OK : V3MF_EARG; }
-static inline const void *v3mf_tk_get_svc_(const char *n) { (void)n; return NULL; }
+
+static inline int v3mf_tk_off_frame_(v3mf_frame_fn fn, void *user) {
+    V3mfTestkitState_ *s = &g_v3mf_tk_;
+    if (!fn) return V3MF_EARG;
+    for (int i = 0; i < s->frames_registered; ++i) {
+        V3mfTkFrame_ *p = &s->frames[i];
+        if (fn != p->fn || user != p->user) continue;
+        memmove(p, p+1, (--s->frames_registered - i) * sizeof(*p));
+        return V3MF_OK;
+    }
+    return V3MF_ENOTFOUND;
+}
+
+static inline int v3mf_tk_run_main_(v3mf_frame_fn fn, void *user) {
+    V3mfTestkitState_ *s = &g_v3mf_tk_;
+    if (!fn) return V3MF_EARG;
+    if (s->pending >= V3MF_QUOTA_FRAMES) return V3MF_EQUOTA;
+    V3mfTkFrame_ entry = {fn, user};
+    s->tasks[s->pending++] = entry;
+    return V3MF_OK;
+}
+
+/* Like the host, drain tasks before snapshotting frame subscriptions. Put
+ * a bound on a self-rescheduling fixture so a test cannot hang the pump. */
+static inline int v3mf_testkit_step(void) {
+    V3mfTestkitState_ *s = &g_v3mf_tk_;
+    if (!s->main_tid || GetCurrentThreadId() != s->main_tid) return V3MF_EPERM;
+    if (s->stepping) return V3MF_EBUSY;
+    s->stepping = 1;
+    int budget = 1024;
+    while (s->pending) {
+        if (!budget--) { s->stepping = 0; return V3MF_EQUOTA; }
+        V3mfTkFrame_ job = s->tasks[0];
+        memmove(s->tasks, s->tasks + 1, --s->pending * sizeof(job));
+        job.fn(job.user);
+    }
+    V3mfTkFrame_ copy[V3MF_QUOTA_FRAMES];
+    int count = s->frames_registered;
+    memcpy(copy, s->frames, count * sizeof(*copy));
+    for (int i = 0; i < count; ++i) copy[i].fn(copy[i].user);
+    s->stepping = 0;
+    return V3MF_OK;
+}
+
+static inline int v3mf_tk_reg_cmd_(const char *name, const char *help, v3mf_command_fn fn, void *user) {
+    V3mfTestkitState_ *s = &g_v3mf_tk_;
+    if (!v3mf_tk_name_(name) || !fn) return V3MF_EARG;
+    for (int i = 0; i < s->commands_registered; ++i)
+        if (!_stricmp(s->commands[i].name, name)) return V3MF_EEXIST;
+    if (s->commands_registered >= V3MF_QUOTA_COMMANDS) return V3MF_EQUOTA;
+    V3mfTkCommand_ *cmd = &s->commands[s->commands_registered++];
+    snprintf(cmd->name, sizeof(cmd->name), "%s", name);
+    snprintf(cmd->help, sizeof(cmd->help), "%s", help ? help : "");
+    cmd->fn = fn;
+    cmd->user = user;
+    return V3MF_OK;
+}
+
+static inline int v3mf_tk_unreg_cmd_(const char *name) {
+    V3mfTestkitState_ *s = &g_v3mf_tk_;
+    if (!v3mf_tk_name_(name)) return V3MF_EARG;
+    for (int i = 0; i < s->commands_registered; ++i) {
+        V3mfTkCommand_ *p = &s->commands[i];
+        if (_stricmp(name, p->name)) continue;
+        memmove(p, p+1, (--s->commands_registered - i) * sizeof(*p));
+        return V3MF_OK;
+    }
+    return V3MF_ENOTFOUND;
+}
+
+static inline int v3mf_tk_enum_cmd_(v3mf_enum_cmd_fn fn, void *user) {
+    if (!fn) return V3MF_EARG;
+    V3mfTkCommand_ copy[V3MF_QUOTA_COMMANDS];
+    int count = g_v3mf_tk_.commands_registered;
+    memcpy(copy, g_v3mf_tk_.commands, count * sizeof(*copy));
+    for (int i = 0; i < count; ++i) fn(copy[i].name, copy[i].help, "testkit", user);
+    return V3MF_OK;
+}
+
+static inline int v3mf_tk_exec_cap_(const char *line, v3mf_capture_fn sink, void *user) {
+    V3mfTestkitState_ *s = &g_v3mf_tk_;
+    if (!line) return V3MF_EARG;
+    if (s->executing) return V3MF_EBUSY;
+    line += strspn(line, " \t");
+    size_t len = strcspn(line, " \t");
+    if (!len) return V3MF_OK;
+    for (int i = 0; i < s->commands_registered; ++i) {
+        const V3mfTkCommand_ *p = &s->commands[i];
+        if (strlen(p->name) != len || _strnicmp(p->name, line, len)) continue;
+        s->executing = 1;
+        s->sink = sink;
+        s->sink_user = user;
+        const char *args = line + len;
+        p->fn(args + strspn(args, " \t"), p->user);
+        s->sink = NULL;
+        s->sink_user = NULL;
+        s->executing = 0;
+        return V3MF_OK;
+    }
+    return V3MF_ENOTFOUND;
+}
+static inline int v3mf_tk_exec_cmd_(const char *line) {
+    return v3mf_tk_exec_cap_(line, NULL, NULL);
+}
+
+static inline int v3mf_tk_on_ev_(const char *name, v3mf_event_fn fn, void *user) {
+    V3mfTestkitState_ *s = &g_v3mf_tk_;
+    if (!v3mf_tk_name_(name) || !fn) return V3MF_EARG;
+    if (s->events_subscribed >= V3MF_QUOTA_EVENTS) return V3MF_EQUOTA;
+    V3mfTkEvent_ *p = &s->events[s->events_subscribed++];
+    snprintf(p->name, sizeof(p->name), "%s", name);
+    p->fn = fn;
+    p->user = user;
+    return V3MF_OK;
+}
+
+static inline int v3mf_tk_off_ev_(const char *name, v3mf_event_fn fn, void *user) {
+    V3mfTestkitState_ *s = &g_v3mf_tk_;
+    if (!v3mf_tk_name_(name) || !fn) return V3MF_EARG;
+    for (int i = 0; i < s->events_subscribed; ++i) {
+        V3mfTkEvent_ *p = &s->events[i];
+        if (_stricmp(name, p->name) || fn != p->fn || user != p->user) continue;
+        memmove(p, p+1, (--s->events_subscribed - i) * sizeof(*p));
+        return V3MF_OK;
+    }
+    return V3MF_ENOTFOUND;
+}
+
+static inline int v3mf_testkit_emit(const char *name, void *data) {
+    V3mfTestkitState_ *s = &g_v3mf_tk_;
+    if (!v3mf_tk_name_(name)) return V3MF_EARG;
+    if (s->depth >= 8) return V3MF_EBUSY;
+    V3mfTkEvent_ copy[V3MF_QUOTA_EVENTS];
+    int count = s->events_subscribed;
+    memcpy(copy, s->events, count * sizeof(*copy));
+    ++s->depth;
+    for (int i = 0; i < count; ++i)
+        if (!_stricmp(name, copy[i].name)) copy[i].fn(name, data, copy[i].user);
+    --s->depth;
+    return V3MF_OK;
+}
+
+static inline int v3mf_tk_emit_ev_(const char *name, void *data) {
+    static const char *const reserved[] = {
+        V3MF_EVENT_PLUGINS_LOADED, V3MF_EVENT_PROCESS_EXIT, V3MF_EVENT_CONFIG_RELOAD,
+        V3MF_EVENT_PLUGIN_FAULTED, V3MF_EVENT_SERVICE_REMOVED, V3MF_EVENT_HOOK_SAMPLE, V3MF_EVENT_CONFIG_CHANGED,
+        V3MF_EVENT_LOAD_TRANSITION_BEGIN, V3MF_EVENT_LOAD_TRANSITION, V3MF_EVENT_SAVE_BEGIN,
+        V3MF_EVENT_SAVE_END, V3MF_EVENT_VFS_READY, V3MF_EVENT_CONTENT_READY, V3MF_EVENT_FIRST_FRAME
+    };
+    if (!v3mf_tk_name_(name)) return V3MF_EARG;
+    for (size_t i = 0; i < sizeof(reserved)/sizeof(*reserved); ++i)
+        if (!_stricmp(name, reserved[i])) return V3MF_EPERM;
+    return v3mf_testkit_emit(name, data);
+}
+
+static inline const void *v3mf_tk_get_svc_(const char *name) {
+    if (!v3mf_tk_name_(name)) return NULL;
+    for (int i = 0; i < g_v3mf_tk_.services_registered; ++i)
+        if (!_stricmp(name, g_v3mf_tk_.services[i].name)) return g_v3mf_tk_.services[i].table;
+    return NULL;
+}
+
+static inline int v3mf_testkit_provide(const char *name, const void *table) {
+    V3mfTestkitState_ *s = &g_v3mf_tk_;
+    if (!v3mf_tk_name_(name) || strlen(name) >= 96 || !table) return V3MF_EARG;
+    for (int i = 0; i < s->services_registered; ++i)
+        if (!_stricmp(name, s->services[i].name)) return V3MF_EEXIST;
+    if (s->services_registered >= V3MF_QUOTA_SERVICES) return V3MF_EQUOTA;
+    V3mfTkService_ *p = &s->services[s->services_registered++];
+    snprintf(p->name, sizeof(p->name), "%s", name);
+    p->table = table;
+    return V3MF_OK;
+}
+
+static inline int v3mf_testkit_withdraw(const char *name) {
+    V3mfTestkitState_ *s = &g_v3mf_tk_;
+    if (!v3mf_tk_name_(name)) return V3MF_EARG;
+    for (int i = 0; i < s->services_registered; ++i) {
+        V3mfTkService_ *p = &s->services[i];
+        if (_stricmp(name, p->name)) continue;
+        if (!p->table || s->depth >= 8) return V3MF_EBUSY;
+        V3MF_ServiceRemoved event = {sizeof(event), {0}};
+        snprintf(event.name, sizeof(event.name), "%s", p->name);
+        p->table = NULL;
+        v3mf_testkit_emit(V3MF_EVENT_SERVICE_REMOVED, &event);
+        /* A nested withdrawal can shift the array. Re-find our reserved entry. */
+        for (i = 0; i < s->services_registered; ++i)
+            if (!_stricmp(name, s->services[i].name)) break;
+        if (i == s->services_registered) return V3MF_ENOTFOUND;
+        p = &s->services[i];
+        memmove(p, p+1, (--s->services_registered - i) * sizeof(*p));
+        return V3MF_OK;
+    }
+    return V3MF_ENOTFOUND;
+}
+
+static inline int v3mf_tk_builtin_(const char *name) {
+    static const char *const reserved[] = {
+        V3MF_LIFECYCLE_SERVICE, V3MF_GUI_SERVICE, V3MF_CONTENT_SERVICE, V3MF_CONFIG_SERVICE,
+        V3MF_DATA_SERVICE, V3MF_OBJECTS_SERVICE, V3MF_SCRIPT_SERVICE
+    };
+    if (!name) return 0;
+    for (size_t i = 0; i < sizeof(reserved)/sizeof(*reserved); ++i)
+        if (!_stricmp(name, reserved[i])) return 1;
+    return 0;
+}
+
+static inline int v3mf_tk_reg_svc_(const char *name, const void *table) {
+    return v3mf_tk_builtin_(name) ? V3MF_EPERM : v3mf_testkit_provide(name, table);
+}
+static inline int v3mf_tk_unreg_svc_(const char *name) {
+    return v3mf_tk_builtin_(name) ? V3MF_EPERM : v3mf_testkit_withdraw(name);
+}
 
 static inline void v3mf_testkit_close(void) {
     if (g_v3mf_tk_.mapped_image) {
@@ -275,6 +500,63 @@ static inline void v3mf_testkit_close(void) {
         g_v3mf_tk_.mapped_image = NULL;
     }
     memset(&g_v3mf_tk_, 0, sizeof(g_v3mf_tk_));
+}
+
+static inline const V3MF_API *v3mf_tk_init_(void) {
+    g_v3mf_tk_.main_tid = (uint32_t)GetCurrentThreadId();
+    V3MF_API *a = &g_v3mf_tk_.api;
+    a->api_version         = V3MF_API_VERSION;
+    a->struct_size         = (uint32_t)sizeof(V3MF_API);
+    a->loader_version      = v3mf_tk_loader_ver_;
+    a->load_mode           = v3mf_tk_load_mode_;
+    a->image_base          = v3mf_tk_base_;
+    a->image_size          = v3mf_tk_size_;
+    a->game_version        = v3mf_tk_game_ver_;
+    a->game_build_id       = v3mf_tk_build_id_;
+    a->build_matches       = v3mf_tk_build_matches_;
+    a->main_thread_id      = v3mf_tk_main_tid_;
+    a->game_dir_utf8       = v3mf_tk_dir_;
+    a->framework_dir_utf8  = v3mf_tk_dir_;
+    a->user_dir_utf8       = v3mf_tk_dir_;
+    a->plugin_dir_utf8     = v3mf_tk_dir_;
+    a->game_dir_w          = v3mf_tk_wdir_;
+    a->framework_dir_w     = v3mf_tk_wdir_;
+    a->log                 = v3mf_tk_log_;
+    a->log_level           = v3mf_tk_log_level_;
+    a->print               = v3mf_tk_print_;
+    a->register_command    = v3mf_tk_reg_cmd_;
+    a->unregister_command  = v3mf_tk_unreg_cmd_;
+    a->enum_commands       = v3mf_tk_enum_cmd_;
+    a->exec_command        = v3mf_tk_exec_cmd_;
+    a->exec_capture        = v3mf_tk_exec_cap_;
+    a->pattern_scan        = v3mf_tk_pattern_scan_;
+    a->find_string         = v3mf_tk_find_string_;
+    a->find_xref           = v3mf_tk_find_xref_;
+    a->function_start      = v3mf_tk_function_start_;
+    a->hook_safe           = v3mf_tk_hook_safe_;
+    a->hook_raw            = v3mf_tk_hook_raw_;
+    a->unhook              = v3mf_tk_unhook_;
+    a->patch_bytes         = v3mf_tk_patch_;
+    a->on_frame            = v3mf_tk_on_frame_;
+    a->off_frame           = v3mf_tk_off_frame_;
+    a->run_on_main         = v3mf_tk_run_main_;
+    a->on_event            = v3mf_tk_on_ev_;
+    a->off_event           = v3mf_tk_off_ev_;
+    a->emit_event          = v3mf_tk_emit_ev_;
+    a->register_service    = v3mf_tk_reg_svc_;
+    a->unregister_service  = v3mf_tk_unreg_svc_;
+    a->get_service         = v3mf_tk_get_svc_;
+    return a;
+}
+
+/* No game files required. Identity strings are deliberately synthetic. */
+static inline const V3MF_API *v3mf_testkit_open_mock(int quiet) {
+    v3mf_testkit_close();
+    g_v3mf_tk_.quiet = quiet;
+    strcpy(g_v3mf_tk_.game_version, "offline");
+    strcpy(g_v3mf_tk_.build_id, "offline");
+    strcpy(g_v3mf_tk_.game_dir, "./");
+    return v3mf_tk_init_();
 }
 
 /*
@@ -358,7 +640,10 @@ static inline const V3MF_API *v3mf_testkit_open_exe(const char *exe_path_utf8, i
     free(raw);
 
     DWORD old_prot = 0;
-    VirtualProtect(mapped, img_sz, PAGE_READONLY, &old_prot);
+    if (!VirtualProtect(mapped, img_sz, PAGE_READONLY, &old_prot)) {
+        VirtualFree(mapped, 0, MEM_RELEASE);
+        return NULL;
+    }
 
     g_v3mf_tk_.mapped_image = mapped;
     g_v3mf_tk_.image_size = img_sz;
@@ -373,7 +658,8 @@ static inline const V3MF_API *v3mf_testkit_open_exe(const char *exe_path_utf8, i
         last_sep[1] = '\0';
         char branch_path[1152];
         snprintf(branch_path, sizeof(branch_path), "%s..\\caligula_branch.txt", g_v3mf_tk_.game_dir);
-        FILE *bf = fopen(branch_path, "rb");
+        FILE *bf = MultiByteToWideChar(CP_UTF8, 0, branch_path, -1, wpath, 2048)
+            ? _wfopen(wpath, L"rb") : NULL;
         if (bf) {
             size_t bn = fread(g_v3mf_tk_.game_version, 1, sizeof(g_v3mf_tk_.game_version) - 1, bf);
             fclose(bf);
@@ -386,49 +672,19 @@ static inline const V3MF_API *v3mf_testkit_open_exe(const char *exe_path_utf8, i
         }
     }
 
-    V3MF_API *a = &g_v3mf_tk_.api;
-    a->api_version         = V3MF_API_VERSION;
-    a->struct_size         = (uint32_t)sizeof(V3MF_API);
-    a->loader_version      = v3mf_tk_loader_ver_;
-    a->load_mode           = v3mf_tk_load_mode_;
-    a->image_base          = v3mf_tk_base_;
-    a->image_size          = v3mf_tk_size_;
-    a->game_version        = v3mf_tk_game_ver_;
-    a->game_build_id       = v3mf_tk_build_id_;
-    a->build_matches       = v3mf_tk_build_matches_;
-    a->main_thread_id      = v3mf_tk_main_tid_;
-    a->game_dir_utf8       = v3mf_tk_dir_;
-    a->framework_dir_utf8  = v3mf_tk_dir_;
-    a->user_dir_utf8       = v3mf_tk_dir_;
-    a->plugin_dir_utf8     = v3mf_tk_dir_;
-    a->game_dir_w          = v3mf_tk_wdir_;
-    a->framework_dir_w     = v3mf_tk_wdir_;
-    a->log                 = v3mf_tk_log_;
-    a->log_level           = v3mf_tk_log_level_;
-    a->print               = v3mf_tk_print_;
-    a->register_command    = v3mf_tk_reg_cmd_;
-    a->unregister_command  = v3mf_tk_unreg_cmd_;
-    a->enum_commands       = v3mf_tk_enum_cmd_;
-    a->exec_command        = v3mf_tk_exec_cmd_;
-    a->exec_capture        = v3mf_tk_exec_cap_;
-    a->pattern_scan        = v3mf_tk_pattern_scan_;
-    a->find_string         = v3mf_tk_find_string_;
-    a->find_xref           = v3mf_tk_find_xref_;
-    a->function_start      = v3mf_tk_function_start_;
-    a->hook_safe           = v3mf_tk_hook_safe_;
-    a->hook_raw            = v3mf_tk_hook_raw_;
-    a->unhook              = v3mf_tk_unhook_;
-    a->patch_bytes         = v3mf_tk_patch_;
-    a->on_frame            = v3mf_tk_on_frame_;
-    a->off_frame           = v3mf_tk_off_frame_;
-    a->run_on_main         = v3mf_tk_run_main_;
-    a->on_event            = v3mf_tk_on_ev_;
-    a->off_event           = v3mf_tk_off_ev_;
-    a->emit_event          = v3mf_tk_emit_ev_;
-    a->register_service    = v3mf_tk_reg_svc_;
-    a->unregister_service  = v3mf_tk_unreg_svc_;
-    a->get_service         = v3mf_tk_get_svc_;
-    return a;
+    return v3mf_tk_init_();
+}
+
+/* Use a wide environment variable even when the process ANSI code page is
+ * different from the language used by the game's installation path. */
+static inline const V3MF_API *v3mf_testkit_open_env(int quiet) {
+    wchar_t wide[2048];
+    char path[8192];
+    DWORD length = GetEnvironmentVariableW(L"V3MF_TEST_EXE", wide, 2048);
+    if (!length) return v3mf_testkit_open_mock(quiet);
+    if (length >= 2048 || !WideCharToMultiByte(CP_UTF8, 0, wide, -1, path, sizeof(path), NULL, NULL))
+        return NULL;
+    return v3mf_testkit_open_exe(path, quiet);
 }
 
 #ifdef __cplusplus

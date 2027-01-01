@@ -77,14 +77,16 @@ static int db_layout(const V3MF_API *api) {
     return 1;
 }
 
-static int db_game(void) {
+static int db_game(uint32_t *player) {
     if (*(volatile uint8_t *)(db.image + DB_ROLE)) return V3MF_DATA_EMP;
     if (!*(volatile uint8_t *)(db.image + DB_READY) || !*(void *volatile *)(db.image + DB_FACTORY))
         return V3MF_DATA_ESTATE;
     uint8_t *app = *(uint8_t *volatile *)(db.image + DB_APP);
     if (!app || *(volatile uint64_t *)(app + 0x588) != 0x600000004ull) return V3MF_DATA_ESTATE;
     uint8_t *logic = *(uint8_t *volatile *)(app + 0x608);
-    return !logic || *(volatile uint32_t *)(logic + 0xf8) == UINT32_MAX ? V3MF_DATA_ESTATE : V3MF_OK;
+    if (!logic) return V3MF_DATA_ESTATE;
+    *player = *(volatile uint32_t *)(logic + 0xf8);
+    return *player == UINT32_MAX ? V3MF_DATA_ESTATE : V3MF_OK;
 }
 
 static int db_word(const char *s, size_t n, const char *word) {
@@ -93,7 +95,7 @@ static int db_word(const char *s, size_t n, const char *word) {
 
 /* A single getter chain only. No nested expressions, arguments, commands,
  * free-form localization markup or implicit conversion of a scalar to a list. */
-static int db_expression(const char *expr, uint32_t list, char *out) {
+static int db_chain(const char *expr, uint32_t list, const char *root, char *out) {
     if (!expr) return 0;
     size_t len = strnlen(expr, V3MF_DATA_MAX_EXPR + 3);
     if (len >= 2 && *expr == '[' && expr[len-1] == ']') { ++expr; len -= 2; }
@@ -112,7 +114,8 @@ static int db_expression(const char *expr, uint32_t list, char *out) {
         size_t n = i - begin;
         if (!n || n > 80 || ++parts > 10) return 0;
         if (parts == 1) {
-            if (list == V3MF_DATA_STATES) { if (!db_word(name, n, "State")) return 0; }
+            if (root) { if (!db_word(name, n, root)) return 0; }
+            else if (list == V3MF_DATA_STATES) { if (!db_word(name, n, "State")) return 0; }
             else if (list == V3MF_DATA_MARKET_GOODS) { if (!db_word(name, n, "Goods")) return 0; }
             else if (list || !(db_word(name, n, "GetPlayer") || db_word(name, n, "GetMetaPlayer") ||
                                db_word(name, n, "TimeKeeper"))) return 0;
@@ -128,6 +131,10 @@ static int db_expression(const char *expr, uint32_t list, char *out) {
     out[len+1] = ']';
     out[len+2] = 0;
     return 1;
+}
+
+static int db_expression(const char *expr, uint32_t list, char *out) {
+    return db_chain(expr, list, NULL, out);
 }
 
 static int db_context(DbStatement *s, DbContext *row, DbArray *ctx) {
@@ -179,6 +186,34 @@ static int db_read_field(const char *text, DbContext *row, DbArray *scratch, cha
     }
     db_drop_segments(&parts);
     return rc;
+}
+
+/* Script types and PdxData type IDs are separate namespaces. Obtain the
+ * latter from a host-selected, single-context getter, never from user text.
+ * The requested getter must independently pass db_context with that ID. */
+int v3mf_data_read_object(void *object, const char *root, const char *anchor,
+                          const char *expression, char *out, size_t capacity) {
+    char text[V3MF_DATA_MAX_EXPR + 3];
+    if (!object || !root || !anchor || !out || !capacity || !db_chain(expression, 0, root, text))
+        return V3MF_EARG;
+    DbArray parts = {0};
+    DbView input = {anchor, (int)strlen(anchor), 1};
+    DbContext context = {.object=object, .readonly=1};
+    int valid = 0;
+    db.init_array(&parts);
+    if (db.parse(&input, &parts, NULL, 0, NULL) && parts.count == 1 && parts.items) {
+        const DbSegment *part = parts.items;
+        const DbArray *req = (const DbArray *)(part->stmt.bytes + 0xb8);
+        if (req->count == 1 && req->items) {
+            context.type = *(const int *)req->items;
+            valid = 1;
+        }
+    }
+    db_drop_segments(&parts);
+    if (!valid) return V3MF_DATA_ECONTEXT;
+    _Alignas(16) uint8_t slots[DB_SLOTS * 40] = {0};
+    DbArray scratch = {slots, DB_SLOTS, DB_SLOTS, NULL};
+    return db_read_field(text, &context, &scratch, out, capacity);
 }
 
 static const char *db_model(uint32_t list) {
@@ -253,6 +288,8 @@ typedef struct {
     char *out;
     size_t cap;
     uint32_t *count;
+    DataVisit visit;
+    void *request;
 } DbRequest;
 
 static int db_run(const DbRequest *q, const char *text) {
@@ -298,19 +335,21 @@ static int db_call_impl(const DbRequest *q, const char *localization) {
     if (rc) return rc;
     char text[V3MF_DATA_MAX_EXPR + 3];
     if (localization) snprintf(text, sizeof(text), "[Localize('%s')]", localization);
-    else if (!q->count && !q->panel && (!q->out || !q->cap || !db_expression(q->expr, q->list, text))) return V3MF_EARG;
+    else if (!q->visit && !q->count && !q->panel &&
+             (!q->out || !q->cap || !db_expression(q->expr, q->list, text))) return V3MF_EARG;
     db.busy = 1;
     _Alignas(16) uint8_t scope[128] = {0};
     volatile int entered = 0;
     DWORD fault = 0;
+    uint32_t player = UINT32_MAX;
     __try {
         if (localization) {
             if (!*(void *volatile *)(db.image + DB_FACTORY)) rc = V3MF_DATA_ESTATE;
-        } else rc = db_game();
+        } else rc = db_game(&player);
         if (!rc) {
             db.enter(scope, 1, 0, "V3MF");
             entered = 1;
-            rc = db_run(q, text);
+            rc = q->visit ? q->visit(q->request, player) : db_run(q, text);
         }
     } __except (fault = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         rc = V3MF_DATA_EFAULT;
@@ -330,6 +369,11 @@ static int db_call_impl(const DbRequest *q, const char *localization) {
 }
 
 static int db_call(const DbRequest *q) { return db_call_impl(q, NULL); }
+
+int v3mf_data_visit(DataVisit visit, void *request) {
+    if (!visit || !db.api || !db.permitted) return V3MF_EPERM;
+    return db_call(&(DbRequest){.visit=visit,.request=request});
+}
 
 int v3mf_localize_key(const char *key, char *out, size_t cap) {
     if (!db.api || !out || !cap || !key || !key[0] || strnlen(key, 96) == 96 ||

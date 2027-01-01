@@ -11,7 +11,55 @@
 - **全局插件**　将编译好的插件安装到 `binaries\V3Performance\plugins\`，框架也会检查旧目录 `binaries\V3ModFramework\plugins\`。
 - **随 Mod 发布**　将 DLL 与清单放入 `<Mod>\native\`。内置框架仅在 `binaries\V3ModFramework\framework.ini` 的 `[discovery]` 节设置 `scan_enabled_mods=1` 后，才会依据 `content_load.json` 扫描已启用的 Mod。独立版与旧链式版默认开启该选项。
 
-框架读取插件的 `v3mf_plugin_manifest` 和 `plugin.json`，按依赖关系排列加载顺序，并兼容导出 `V3NL_PluginInit` 的旧插件。完整示例见 [C 插件](../examples/01_hello_tick_c/) 和 [C++ 插件与 Paradox Mod](../examples/02_mod_with_dll_cpp/)。
+首次安装或更新 DLL 后请先[核对并授权](../README.md#授权与解除隔离)，包括下文所有示例。框架读取插件的 `v3mf_plugin_manifest` 和 `plugin.json`，按依赖关系排列加载顺序，并兼容导出 `V3NL_PluginInit` 的旧插件。完整示例见 [C 插件](../examples/01_hello_tick_c/) 和 [C++ 插件与 Paradox Mod](../examples/02_mod_with_dll_cpp/)。
+
+### 工程模板与调试
+
+[快速创建和编译](../README.md#创建-c-插件)适用于仓库和独立插件作者包。`new-mod` 支持 `--lang c` 和 `--lang cpp`，可加 `--with-paradox-mod` 生成普通 Mod 的元数据及中英文本地化。管理器 GUI 和命令行使用同一个生成器。插件 ID 会保留，目录名和 DLL 名中的点、短横线转为下划线。例如 `demo.economy` 的工程目录为 `demo_economy`。不同 ID 可能指向同名目录，生成器拒绝覆盖。
+
+| `--template` | 生成的功能 | 申请权限 | 实机还需开启的节 |
+|---|---|---|---|
+| `basic`（默认） | 注册状态命令，记录服务可用情况 | 无 | 无 |
+| `lifecycle` | 订阅 `save_end`，读取保存状态和战局代数 | 无 | `lifecycle` |
+| `objects` | 在主线程读取一次玩家国家 | `data` | `data` |
+| `script` | 注册原生 Trigger，以玩家首州为根求值 | `data script` | `data`、`script` |
+| `config` | 定义布尔设置，监听即时修改 | `config` | `config`，显示菜单另按[配置指南](#插件配置与自定义页面)设置 |
+| `gui` | 在主菜单放置本地化按钮，点击写日志 | `gui content` | `gui`、`content`，连同 `native/content_packs` 一起安装 |
+| `service` | 发布带版本和大小的服务表，生成客户端头文件 | 无 | 无 |
+
+服务节均需 `enabled=1`。模板不代替玩家授权，也不自动安装。清单与原生源码同时声明权限，修改后重新编译并核对文件。未申请受控接口的 DLL 同样需要信任。`config` 模板的标签随普通 Mod 的本地化加载。只装 DLL 时可能显示原始键。
+
+**SDK 入口**　将 `include/` 和 `sdk/` 加入头文件搜索路径。引入 [v3mf_sdk.h](../sdk/v3mf_sdk.h) 即可使用 C11 接口、C++20 封装和七类服务的获取函数。`v3mf_sdk_services(api)` 返回通过可用性检查的服务表位掩码。服务表可见仍需逐次检查调用结果，特别是授权、战局状态和重入限制。`v3mf_sdk_is_main(api, GetCurrentThreadId())` 检查当前线程。`v3mf_result_name(rc)` 返回状态名称，日志应同时保留数值。v1 中 `V3MF_EARG` 与 `V3MF_EFAIL` 共用 `-1`。
+
+**宿主版本**　模板只要求 API v1。读取字段前先用 `V3MF_HAS` 检查表长和函数指针，再检查最低版本。离线用例拒绝版本 0，并用版本号 2 搭配 v1 表验证已有入口。这个用例只覆盖旧插件接入更高版本宿主时的版本判断。当前宿主仍提供 v1，插件不能依赖计划中的 v2 字段。
+
+**CMake 工程**　默认 `--profile lite` 使用 Zig。`--profile heavy` 生成 CMake 工程，接口目标 [V3MF::SDK](../cmake/V3mfSdkConfig.cmake) 只提供公开头文件。设置 `V3MF_SDK` 为解压目录中包含 `include/`、`sdk/`、`cmake/` 的那一级。以下命令适用于已配置 UCRT64、Ninja、CMake 3.20 以上和 Python 3.11 以上的 Win64 终端。
+
+```powershell
+$env:V3MF_SDK = (Get-Location).Path
+python -B -X utf8 tools/v3mf_manager.py new-mod demo.bridge --out .local/mods --profile heavy --lang cpp --template service
+Set-Location .local/mods/demo_bridge
+cmake -G Ninja -S . -B .local/build -DCMAKE_BUILD_TYPE=Release
+cmake --build .local/build
+python -B -X utf8 "$env:V3MF_SDK/tools/v3mf_build.py" --check-plugin .local/build/plugin
+```
+
+构建会在 `.local/build/plugin/` 生成 DLL 和带摘要的清单，源清单保持原样。工程存在 `native/plugin.rc` 时启用资源编译。增删资源或切换工具链后用新的构建目录复验，避免误发上一次的文件。模板默认不创建图形设备，不附带 ImGui。`--test-plugin` 和 F5 仍使用 Zig 编译离线测试入口，外部库和新增源文件需配套测试。
+
+**成品检查**　`--check-plugin <工程目录>`（兼容 `--check-project`） 只读检查 `native/plugin.json` 和同目录 DLL，也支持直接指定清单所在目录。无需编译器。检查导入和导出、ID、版本、最低 API、游戏版本声明、权限、依赖上限、自依赖和 DLL 摘要。JSON 的 `ok` 为假时退出码为 1。用于有双份清单的开发工程。单 DLL 可用 `--check-pe` 检查。能否在目标安装启动还要结合实际构建、依赖和授权。
+
+**离线测试与断点**　`--test-plugin <工程目录>` 将 `native/` 源码和 `tests/` 下一个 `test_*.c` 或 `test_*.cpp` 入口链接成独立程序并运行，超时 45 秒。它会执行工程代码，只用于可信项目。`--prepare-debug <工程目录>` 只编译调试程序。使用 Zig 构建时，`.local/debug/` 下有 `test_plugin.exe` 和 PDB 符号，二者应保留在本机。设置 `V3MF_SDK` 为 SDK 根目录后，从该环境打开 VS Code，在安装 C/C++ 扩展的 Windows 环境中打开生成的工程目录，在 `v3mf_plugin_load` 处下断点并按 F5。调试入口不会启动游戏。
+
+默认用 `v3mf_testkit_open_mock` 创建没有游戏和内置服务的环境。测试走到入口、启动事件、主线程调度和状态命令。可选服务缺失时记录提示并保留命令。要检查正常分支，在调用插件入口前用 `v3mf_testkit_provide(name, table)` 放入模拟表，用 `v3mf_testkit_emit` 派发宿主事件。用 `v3mf_testkit_step()` 排空任务并执行一次帧回调，最后用 `v3mf_testkit_withdraw(name)` 检查服务消失。测试代码和插件通过同一份 API 表交互，控制函数只在创建测试环境的翻译单元内调用。夹具按单线程、单插件设计，不模拟真实授权、引擎执行、Hook 安装或完整故障隔离。每次调度最多执行 1024 个任务，超出返回 `V3MF_EQUOTA`。
+
+```powershell
+# 仅在有游戏文件时使用。映射 PE 并运行插件测试，不运行游戏。
+python -B -X utf8 tools/v3mf_build.py --test-plugin .local/mods/my_first_mod --game-exe "<Victoria 3>\binaries\victoria3.exe"
+# 在测试安装中按插件 ID 比对磁盘文件和启动记录。未安装时不执行此项。
+python -B -X utf8 tools/v3mf_manager.py debug-plugin my_first_mod --game-dir "<Victoria 3>" --dll .local/mods/my_first_mod/native/my_first_mod.dll
+```
+
+`debug-plugin` 只读核对同名副本、选中来源、构建摘要、权限差额、关闭的服务、依赖阻塞和最近一次匹配此文件的启动记录。`matches_build=false` 时先核对安装位置，`last_state=null` 表示缺少匹配记录。历史 `LOADED` 不能证明当前进程仍在使用这个文件。需要时追加 `--user-dir` 和 `--log-lines 10`。日志只查末尾 256 KiB，按 ID 返回至多 100 行，可能包含旧版消息或私人数据。请勿提交原始日志。
 
 ### 扩展插件、服务还是宿主
 
@@ -25,7 +73,26 @@
 
 标准包的加载顺序见 `src/performance/engine.cpp`。性能模块先准备，随后加载宿主 DLL，宿主通常在首次拦截到 `PeekMessageW` 时初始化插件。要观察更早的启动阶段，可在已有性能模块中记录有界的只读数据，待宿主就绪后再提供查询。V3MF 和 V3TaskQueue 使用同一份入口登记表。设置了 `V3PERF_TEST_TRACE` 时内置宿主默认跳过，需在游戏子进程环境中同时指定 `V3PERF_MOD_FRAMEWORK=1`。标准基准会清除父进程的 `V3PERF_*` 变量。
 
-插件清单要与二进制一致。宿主的最低 API 版本和强制构建匹配取自 DLL 导出的清单。需要限制版本时用 `V3MF_PLUGIN_MANIFEST_EX` 并设置 `V3MF_FLAG_REQUIRE_BUILD`。当前宿主读取 JSON 时仅识别字符串形式的 `capabilities`，示例 JSON 使用数组，因此应在导出清单中显式声明能力。未读到能力声明时保留原有 Hook、补丁和命令权限，不授予脚本、GUI 或内容包申请权限。只加载可信 DLL。用 `--no-update-manifest` 测试构建后，分发前再用 `--plugin` 重新生成匹配的 `dll_sha256`。
+插件清单要与二进制一致。宿主的最低 API 版本和强制构建匹配取自 DLL 导出的清单。需要限制版本时用 `V3MF_PLUGIN_MANIFEST_EX` 并设置 `V3MF_FLAG_REQUIRE_BUILD`。用 `--no-update-manifest` 测试构建后，分发前再用 `--plugin` 重新生成匹配的 `dll_sha256`。
+
+### 权限声明和故障处理
+
+导出的非空 `capabilities` 优先，否则读取 `plugin.json` 中的字符串或字符串数组。缺省、空数组和 `none` 均不申请受控接口。`all` 和 `*` 只申请原有八项。未知名称或两份清单仅一方声明 `gfx` 会阻止加载。旧插件如需安装挂钩、修改内存或执行命令，请补上对应声明。仅记录日志、订阅事件、注册命令或读取开放的 V3P 统计时可用 `none`。V3NL 插件只审核执行资格。
+
+| 申请项 | 受控接口 |
+| --- | --- |
+| `hook`、`patch`、`exec` | 安装或撤销挂钩、写字节补丁、执行命令或捕获输出 |
+| `script`、`content`、`gui` | 游戏脚本、内容包、原生 GUI 绑定。带界面的内容包同时需要 `gui` 和 `content` |
+| `data`、`config` | 战局数据和本插件配置。导航到原版面板还需 `gui` |
+| `gfx` | 声明图形库依赖，必须在 DLL 静态清单和 `plugin.json` 中都明确写出，再由玩家单独授予 |
+
+`gfx` 占第 8 位（`0x100`）。`content`、`gui` 和通配符都不会隐式申请它。旧的两位十六进制授权仍有效。图形库可能在进入插件入口前由系统加载，因此已申请 `gfx` 的插件缺少这一授权时不能映射。静态检查与管理器 `doctor` 的 D004 共用导入规则。只有双方都声明 `gfx` 时才允许 `d3d11.dll`、`dxgi.dll`、`d3dcompiler_47.dll` 和 `dwmapi.dll`。宿主和 `--check-pe` 裸 DLL 检查只使用基础白名单，动态编译器运行库始终禁用。静态导入检查无法约束插件自行加载库的行为。
+
+其他权限可以只授予一部分。使用前检查服务指针和 `V3MF_EPERM`，可选功能缺失时禁用对应功能。核心条件不满足时入口返回非零值，宿主回滚注册并阻断下游，下次启动仍可重试。受控服务还要满足开关、线程、游戏版本和时机要求。保留事件由宿主发出，插件自定义事件请使用自己的命名空间。
+
+宿主在入口、事件、命令及其输出接收、主线程任务、帧回调、安全挂钩、GUI 与脚本关键词等边界捕获可处理的结构化异常。故障 DLL 进入持久隔离，已经加载的必需依赖方沿依赖链停用。只有根故障需要手动解除隔离。服务表直调、独占挂钩内部、插件自建线程、已造成的内存破坏以及已挂载的内容不保证可回滚。请只在可丢弃的测试环境中验证异常处理。
+
+运行 `python -B -X utf8 tools/v3mf_build.py --all --werror --no-update-manifest`。其中 [管理器集成测试](../tests/test_manager_py.py) 在子进程中核对 `DllMain` 是否执行、授权收窄、文件替换、回调抛错、初始化中断和恢复。验证依赖时应同时保留一个无关插件，确认它仍可收取事件并执行队列任务。
 
 ### 读取 V3P 统计
 
@@ -146,7 +213,7 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
 2. **优先使用 `api->hook_safe` 而非手写 `hook_raw`**：
    - 手写 Detour 一旦猜错引擎函数的参数个数（比如把 6 参数函数写成 4 参数），会直接破坏栈上传参导致几分钟后莫名闪退；
    - `hook_safe` 转发 16 个整数参数槽（`RCX, RDX, R8, R9` 和 12 个栈槽）及浮点参数（`XMM0..XMM3`）。同一目标最多允许 8 个订阅者。修改参数或跳过原函数会影响其他订阅者。
-3. **坚持 Fail-Closed（宁可不生效，绝不盲猜地址）**：不要把 `exe + 0x123456` 硬编码写死在插件里。使用 `V3mfAnchor` 先验证字符串、XREF 与函数头特征字节；一旦游戏更新导致匹配失败，返回非 `0`，宿主会回滚经框架安装的挂钩和补丁，撤销命令、帧回调、事件及服务注册，并在 `v3mf.log` 中记录原因。已入队的 `run_on_main` 任务和插件自建线程不在上述清理范围内。
+3. **坚持 Fail-Closed（宁可不生效，绝不盲猜地址）**：不要把 `exe + 0x123456` 硬编码写死在插件里。使用 `V3mfAnchor` 先验证字符串、XREF 与函数头特征字节；一旦游戏更新导致匹配失败，返回非 `0`，宿主会回滚经框架安装的挂钩和补丁，撤销命令、帧回调、事件及服务注册，并在 `v3mf.log` 中记录原因。宿主还会移除尚未执行的 `run_on_main` 任务。插件自建线程和正在执行的代码需自行管理。
 4. **注意线程边界**：
    - 宿主记录首次初始化的线程为主线程。在该线程的首次 `PeekMessageW` 轮询先处理可选启动事件。每轮再依次分发生命周期事件、处理 `run_on_main` 队列、调用 `on_frame`。一次回调对应一次消息轮询，不能据此计算渲染帧率或游戏 tick 数。投递时需检查返回值，保持 `user` 的生命周期直到任务执行结束。
    - `emit_event` 在发送线程同步调用订阅者，传入的 `data` 没有自动复制。异步处理前自行复制需要的字段，避免持有引擎锁时分发事件。
@@ -168,7 +235,7 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
    ```c
    const MyBridgeVTable *bridge = (const MyBridgeVTable *)api->get_service("core.my_bridge.v1");
    ```
-   前置检查发生在启动阶段。已完成加载的插件不会因后续回调故障而自动卸载。表和函数指针由提供者维护。建议共用 C 头文件，表头声明版本和字节数。提供者故障后宿主会注销服务，后续查询可能返回 `NULL`，已经缓存的指针不会自动清空。用真实宿主测试插件间通信。`v3mf_testkit.h` 的 `get_service` 固定返回 `NULL`，适合验证缺失分支。
+   运行中必需前置发生回调故障时，宿主先停止派发给下游，再从依赖链末端逐个回滚框架资源。DLL 保持映射。表和函数指针由提供者维护。建议共用 C 头文件，新表头依次声明 `uint32_t struct_size, abi_version`，仍可读取第二个字段名为 `version` 的旧表。显式注销、初始化失败和异常回滚时，宿主先阻止新查询，在锁外按服务触发 `V3MF_EVENT_SERVICE_REMOVED`。回调读取 `const V3MF_ServiceRemoved *` 的 `name` 并清空本地缓存，事件返回后不再持有载荷。发生异常时再触发 `V3MF_EVENT_PLUGIN_FAULTED`，最后释放登记槽位。原始表指针没有引用计数，提供者要保证在途调用结束前表和代码仍然有效。用真实宿主测试插件间通信。用 `v3mf_service_checked(api, name, version, sizeof(Table))` 或 C++ 的 `v3mf::service<Table>(ctx, name, version)` 在使用前重新查询，再检查回调非空。离线测试可模拟服务的加入和撤销。
 
 ---
 
@@ -176,7 +243,7 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
 
 宿主扫描插件根目录及一层子目录。`plugin.json` 的 `dll` 可明确指定安全的相对路径，只有被点名的文件使用这份清单。未指定时，清单用于同目录的 DLL。导出清单的 ID 优先，其次为 JSON 的 ID，最后由文件名派生。同一 ID 只保留一个候选，选定后若初始化失败，不会改用低优先级副本。详见[发现规则和管理器输出](../README.md#检查插件加载结果)。
 
-排查时先看 `skip_reason` 和 `blocked_by`。预检缺少可用前置会返回 `missing_dependency`。若预检可加载，但上次启动因前置初始化失败而跳过，`last_reason` 为 `dependency_failed`，`last_blocked_by` 指向直接前置。测试时同时检查入口调用记录和模块是否已映射，避免在下游 DLL 初始化代码已经执行后才跳过入口。
+排查时先看 `skip_reason` 和 `blocked_by`。预检缺少可用前置会返回 `missing_dependency`。上次运行因前置初始化失败或回调故障而停用时，`last_reason` 为 `dependency_failed`，`last_blocked_by` 指向直接前置。测试时同时检查入口调用记录和模块是否已映射，避免在下游 DLL 初始化代码已经执行后才跳过入口。
 
 ### 插件配置与自定义页面
 
@@ -296,6 +363,41 @@ if (!d->read("GetPlayer.GetNameNoFormatting", country, sizeof(country)) &&
 3. 在 `content_ready` 分别用 `panel_mounted(id, V3MF_GUI_PANEL_MARKET)` 和 `panel_mounted(id, V3MF_GUI_PANEL_STATE)` 查询。控件按申请顺序插在原版页签前，共用该面板的上下文。原版文件校验失败、锚点不唯一、同批内容包提供完整替换或缓存异常时，仅跳过相应目标的派生界面。后加载的 Mod 仍能覆盖。
 4. GUI 回调只读缓存或记录意图，例子在主线程收到显示请求后最多每 500 毫秒刷新一次。按钮动作在下一次 `on_frame` 再处理，打开州前复核行 ID。主线程任务也可由 `run_on_main` 调度。不要在频繁查询里遍历全部商品或将读取结果直接拼成可执行脚本。
 
+### 游戏对象和显式脚本作用域
+
+[对象接口](../sdk/v3mf_objects.h)由独立服务 `v3mf.objects.v1` 提供，沿用 `[data]` 开关和 `data` 权限。加载时用 `v3mf_objects_get(api)` 查询。未授权、旧宿主、服务关闭或游戏构建校验失败时可返回 `NULL`。不需要改动 `V3MF_API`、`V3MF_Data` 或 `V3MF_Script` 的表布局。[示例的安装和授权](../README.md#读取游戏对象和指定脚本作用域) · [完整 C 示例](../examples/10_objects_c/objects_demo.c)
+
+在有玩家国家的单机战局中，从主线程的 `on_frame`、`run_on_main` 任务、事件或命令回调访问。只在本次回调内使用 `V3MF_ObjectRef`。插件可以缓存服务表和复制出来的文本，不能跨帧、跨插件或跨嵌套回调转交引用。GUI 和脚本回调内只记录意图，等下一次主线程任务重新选取对象。
+
+```c
+/* o 是已检查的 const V3MF_Objects *。按国家列表取州，按州归属反查。 */
+V3MF_ObjectRef country, state, owner;
+uint32_t count;
+char name[256];
+if (!o->player(&country) && !o->state_count(&country, &count) && count &&
+    !o->state_at(&country, 0, &state) && !o->state_owner(&state, &owner) &&
+    owner.scope.id == country.scope.id &&
+    !o->read(&state, "State.GetNameNoFormatting", name, sizeof(name))) {
+    /* name 已复制到本地。此处也可将 &state 传给 o->eval_trigger。 */
+}
+```
+
+| 对象 | `V3MF_SCRIPT_` 常量后缀 | 作用域类型值 | 验证过的 `read` 表达式 |
+|---|---|---:|---|
+| 国家 | `COUNTRY` | 5 | `Country.GetNameNoFormatting` |
+| 州 | `STATE` | 76 | `State.GetNameNoFormatting` |
+| 建筑 | `BUILDING` | 8 | `Building.GetNameNoFormatting` |
+| 市场 | `MARKET` | 51 | `Market.GetNameNoFormatting` |
+| 人物 | `CHARACTER` | 11 | `Character.GetFullName` |
+| 利益集团 | `INTEREST_GROUP` | 44 | `InterestGroup.GetNameNoFormatting` |
+| 人口群体 | `POP` | 63 | `Pop.GetNameNoIcon` |
+
+- `next(type, &cursor, &ref)` 从 `uint32_t cursor = 0` 开始，按该类对象的数据库顺序跳过空槽。`V3MF_ENOTFOUND` 表示结束。游标和 `state_at` 的从零起算的行号都可能变化。按需限制每次查询量，尤其不要每帧遍历全部人口。
+- `resolve(&scope, &ref)` 在当前战局中按类型和完整 ID 查找。`scope.reserved` 必须清零。有效 ID 含高 8 位代数，`0` 有效，`UINT32_MAX` 无效。类型未知、保留位非零或 ID 超范围返回 `V3MF_EARG`，没有匹配对象返回 `V3MF_ENOTFOUND`。从脚本回调复制的类型和 ID 只能作为同一战局的查询条件，换档或返回菜单必须清空。不同战局可能复用相同 ID。
+- `read` 的首段必须与对象匹配，后续段沿用[数据表达式限制](#游戏数据绑定和战局面板)。返回本地化 UTF-8 文本，人物和人口等名称可包含提示框标记。对象引用过期、槽位已复用或州与所属国不再匹配时，相关操作可返回 `V3MF_OBJECT_ESTALE`（`-36`）。丢弃引用并从当前战局重新查询。
+- `eval_trigger(&ref, text, &result, error, capacity)` 和 `run_effect(&ref, text, error, capacity)` 另需 `[script] enabled=1` 和 `script` 权限。选定对象作为解析和执行时的 `ROOT`。失败直接返回错误，不会改用玩家国家。先检查返回码，`V3MF_OK` 且 `result == 0` 才表示条件为假。仅使用适用于目标作用域的脚本。Effect 可以改变战局，框架无法撤销已经执行的写入。
+- 权限不足或缺少有效的主线程回调时返回 `V3MF_EPERM`。对象检查沿用 `V3MF_DATA_*` 和重入保护，进入脚本执行后沿用 `V3MF_SCRIPT_*`。加载中应等候，联机时应停止调用。脚本错误缓冲区可能为空，务必检查数值返回码。
+
 ### 启动事件与内容包
 
 [启动配置与示例](../README.md#启用启动事件与内容包)适用于独立和内置宿主。`[startup] enabled=1` 开启只读启动通知。`[content] enabled=1` 同时开启通知和挂载服务。两项均关闭时保留原有 `plugins_loaded`。无需开启 `[lifecycle]` 或扫描播放集。
@@ -336,14 +438,14 @@ if (!d->read("GetPlayer.GetNameNoFormatting", country, sizeof(country)) &&
 
 ### 游戏脚本扩展
 
-[脚本服务](../sdk/v3mf_script.h)使用 `v3mf.script.v1`。支持 Windows x64 Steam 版 1.15.3，默认关闭。单机测试时按[框架说明](../README.md#启用游戏脚本扩展)开启，并在插件的 `V3MF_PLUGIN_MANIFEST_EX` 能力字符串中写入 `"script"`。如果还需要 Hook，写入 `"hook script"`。普通模板只请求 `hook`。启用此项前复核已有插件的声明，`all` 和 `*` 也包含脚本权限。只给可信插件开启。不要发布依赖此服务的联机玩法。
+[脚本服务](../sdk/v3mf_script.h)使用 `v3mf.script.v1`。支持 Windows x64 Steam 版 1.15.3，默认关闭。单机测试时按[框架说明](../README.md#启用游戏脚本扩展)开启，并在插件的 `V3MF_PLUGIN_MANIFEST_EX` 能力字符串中写入 `"script"`。如果还需要 Hook，写入 `"hook script"`。默认基础模板不申请受控接口权限。启用此项前复核已有插件的声明，`all` 和 `*` 也包含脚本权限。只给可信插件开启。不要发布依赖此服务的联机玩法。
 
 [完整 C 示例](../examples/04_script_c/script_demo.c)同时演示注册和调用。C++ 也可以直接包含 `v3mf_script.h`。宿主继续使用 V3MF API v1，无需更换插件入口。
 
 1. 在 `v3mf_plugin_load` 里调用 `v3mf_script_get(api)`。宿主较旧、未启用、版本或机器码不符、调用方未获授权时返回 `NULL`。表指针不能把权限转给其他插件。宿主只接受带插件归属的调用，插件自己创建的线程要通过 `run_on_main` 投递。
 2. 在加载时用 `register_trigger` 和 `register_effect` 登记名字、回调和用户数据。名字匹配 `v3mf_[a-z0-9_]+`，最长 63 字节。两类共用名字空间，每个插件最多 32 个，宿主本轮最多接收 128 个。函数必须位于调用插件自身。返回 `V3MF_OK` 代表已排队。所有插件初始化结束后宿主才向游戏注册，在 `plugins_loaded` 或首帧用 `is_registered(name)` 逐项确认。初始化失败的插件不会发布关键词。
 3. 游戏脚本可直接使用这些名字。值由引擎按字符串读取。`trigger` 返回非零表示条件成立，`effect` 回调没有返回值。`scope` 是本次回调的作用域类型和标识，`value` 是本次调用借用的 UTF-8 文本。需要保留时复制内容，不缓存游戏指针。回调可能运行在模拟工作线程，保持 Trigger 只读，不阻塞、不做磁盘 I/O、不递归调用执行器。插件失效时已发布的关键词留到进程退出，Effect 不再执行，Trigger 返回假。单个关键词回调异常会停用该关键词。
-4. 需要从原生代码调用游戏脚本时，用 `eval_trigger_text` 求值或 `run_effect_text` 执行。只在主线程、稳定的单机战局内调用，根作用域为当前玩家国家。文本最长 32,768 字节。服务不会自动执行 Mod 文件，也不负责挂载内容包。普通 Mod 仍由游戏启动器加载，`native/` 放 DLL。
+4. 需要从原生代码调用游戏脚本时，用 `eval_trigger_text` 求值或 `run_effect_text` 执行。只在主线程、稳定的单机战局内调用，这两个入口仍以当前玩家国家为根。要指定其他对象，使用[对象服务](#游戏对象和显式脚本作用域)。文本最长 32,768 字节。服务不会自动执行 Mod 文件，也不负责挂载内容包。普通 Mod 仍由游戏启动器加载，`native/` 放 DLL。
 
 ```txt
 if = {

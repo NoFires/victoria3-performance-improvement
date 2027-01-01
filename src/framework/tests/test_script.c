@@ -12,6 +12,13 @@ static V3MF_API host;
 static uint8_t *image;
 static DWORD main_id;
 static HMODULE active;
+static int reported;
+static V3MF_ScriptScope expected = {.type=V3MF_SCRIPT_COUNTRY, .id=27};
+static void report_fault(HMODULE plugin, uint32_t code, const char *stage) {
+    assert(plugin == GetModuleHandleW(NULL) && code == 0xe0012346);
+    assert(!strcmp(stage, "script_trigger"));
+    ++reported;
+}
 static uint32_t next_id;
 static int num_entries, deletes, top_frees, string_frees, calls, throws, inject;
 static ScEntry entries[SC_MAX_KEYS];
@@ -71,7 +78,7 @@ static void *create(ScEntry *entry) {
     return &test_obj;
 }
 static void *parse(int trigger, const ScString *text, uint32_t type) {
-    assert(type==5 && text->length==strlen(sc_chars(text)));
+    assert(type==expected.type && text->length==strlen(sc_chars(text)));
     assert(*(DWORD *)(image+SC_RNG+16) == GetCurrentThreadId());
     assert(*(void **)(image+SC_RNG_RECORD));
     if (inject) RaiseException(0xe0012345, 0, 0, NULL);
@@ -97,12 +104,18 @@ static void *parse_trigger(ScParsedTrigger *out, const ScString *text, uint32_t 
 }
 static void *execute(void *obj, void *top, const V3MF_ScriptScope *root, ScInitializer *init) {
     assert(*(void **)obj==&test_obj && init->self==init && init->vt[2]);
+    uint64_t type;
+    memcpy(&type, (const uint8_t *)obj + sizeof(void *), sizeof(type));
+    assert(type==expected.type && root->type==expected.type);
     const void *ctx=root;
     ((void (*)(void *, const void *const *))test_obj.vt[22])(&test_obj, &ctx);
     return top;
 }
 static uint8_t evaluate(void *obj, const V3MF_ScriptScope *root, ScInitializer *init) {
     assert(*(void **)obj==&test_obj && init->self==init);
+    uint16_t type;
+    memcpy(&type, (const uint8_t *)obj + sizeof(void *), sizeof(type));
+    assert(type==expected.type && root->type==expected.type);
     const void *ctx=root;
     return ((uint8_t (*)(void *, const void *const *))test_obj.vt[24])(&test_obj, &ctx);
 }
@@ -110,7 +123,7 @@ static void free_top(void *top) { assert(top); ++top_frees; }
 static void free_string(ScString *s) { assert(s); ++string_frees; }
 
 static void note(const V3MF_ScriptScope *scope, const char *value, void *user) {
-    assert(scope->type==5 && scope->id==27 && !strcmp(value, "ok") && user==app);
+    assert(!memcmp(scope,&expected,sizeof(expected)) && !strcmp(value, "ok") && user==app);
     assert(sc_run_effect("x",NULL,0)==V3MF_EBUSY);
     ++calls;
 }
@@ -138,7 +151,7 @@ int main(void) {
     if (exe && *exe) {
         const V3MF_API *offline = v3mf_testkit_open_exe(exe, 1);
         assert(offline && sc_layout(offline));
-        v3mf_script_start(offline,owner,swap);
+        v3mf_script_start(offline,owner,swap,NULL);
         assert(!v3mf_script_service());
         v3mf_testkit_close();
         puts("[script] 1.15.3 real image: signatures and vtables verified");
@@ -158,10 +171,10 @@ int main(void) {
         image[sc_checks[i].offset] ^= 1;
     }
     image[SC_EFFECT_TABLE + 22*8] ^= 1;
-    v3mf_script_start(&host,owner,swap);
+    v3mf_script_start(&host,owner,swap,report_fault);
     assert(!v3mf_script_get(&host));
     image[SC_EFFECT_TABLE + 22*8] ^= 1;
-    v3mf_script_start(&host,owner,swap);
+    v3mf_script_start(&host,owner,swap,report_fault);
     mock_methods();
     const V3MF_Script *s=v3mf_script_get(&host);
     assert(s && (s->features()&V3MF_SCRIPT_REGISTERING));
@@ -224,11 +237,21 @@ int main(void) {
     assert(s->run_effect_text("hello",err,1)==0 && !err[0]);
     assert(s->eval_trigger_text("long string of script text",&v,NULL,0)==0 && v==1);
     assert(calls==2 && top_frees==1 && string_frees==3 && deletes==2 && !*tid && !*slot);
+    expected=(V3MF_ScriptScope){.type=V3MF_SCRIPT_STATE,.id=0x01000005};
+    assert(v3mf_script_at(NULL,"x",&v,NULL,0)==V3MF_EARG && !v);
+    image[SC_ROLE]=1;
+    assert(v3mf_script_at(&expected,"x",&v,NULL,0)==V3MF_SCRIPT_EMP && !v);
+    image[SC_ROLE]=0;
+    assert(v3mf_script_at(&expected,"x",&v,NULL,0)==0 && v);
+    assert(v3mf_script_at(&expected,"x",NULL,NULL,0)==0);
+    assert(calls==4 && top_frees==2 && deletes==4 && !*tid && !*slot);
+    expected=(V3MF_ScriptScope){.type=V3MF_SCRIPT_COUNTRY,.id=27};
     throws=1;
     assert(s->eval_trigger_text("x",&v,NULL,0)==0 && !v && !s->is_registered("v3mf_test"));
-    assert(s->eval_trigger_text("x",&v,NULL,0)==0 && !v && calls==3 && active==plugin);
+    assert(s->eval_trigger_text("x",&v,NULL,0)==0 && !v && calls==5 && active==plugin);
+    assert(reported == 1);
     v3mf_script_disable(plugin);
-    assert(!s->is_registered("v3mf_note") && s->run_effect_text("x",NULL,0)==0 && calls==3);
+    assert(!s->is_registered("v3mf_note") && s->run_effect_text("x",NULL,0)==0 && calls==5);
     inject=1;
     assert(s->run_effect_text("x",NULL,0)==V3MF_SCRIPT_EFAULT && !*tid && !*slot);
     assert(s->run_effect_text("x",NULL,0)==V3MF_SCRIPT_EOFF);

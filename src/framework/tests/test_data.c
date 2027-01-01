@@ -47,6 +47,9 @@ static void test_expression(void) {
     assert(db_expression("[TimeKeeper.GetCurrentDate.GetString]", 0, out));
     assert(db_expression("GetMetaPlayer.GetPlayedOrObservedCountry.GetGDP|0", 0, out));
     assert(db_expression("State.GetNameNoFormatting", V3MF_DATA_STATES, out));
+    assert(db_chain("State.GetNameNoFormatting", 0, "State", out));
+    assert(!db_chain("Country.GetNameNoFormatting", 0, "State", out));
+    assert(!db_chain("State.SetPopulation", 0, "State", out));
     assert(db_expression("Goods.GetMarketPrice|2", V3MF_DATA_MARKET_GOODS, out));
     assert(!db_expression("State.GetID", V3MF_DATA_MARKET_GOODS, out));
     const char *bad[] = {NULL, "", "GetPlayer", "GetPlayer.GetGDP|7", "GetPlayer.GetGDP|",
