@@ -30,6 +30,7 @@
 #include "proxy_version.h"
 #include "safe_hook.h"
 #include "hook_registry.h"
+#include "script.h"
 
 #if !defined(V3MF_BUILD_VERSION_PROXY)
 #define V3MF_BUILD_VERSION_PROXY 0
@@ -390,6 +391,21 @@ static int caller_has_cap(HMODULE owner, uint32_t cap_bit) {
     ReleaseSRWLockShared(&g_plugins_lock);
     return allowed;
 }
+
+/* Only an active, attributed plugin callback may use privileged services.
+ * A cached table, arbitrary worker thread or legacy DLL cannot grant permission. */
+static HMODULE active_caller(uint32_t capability) {
+    HMODULE owner = resolve_caller_owner(NULL);
+    if (!owner) return NULL;
+    AcquireSRWLockShared(&g_plugins_lock);
+    V3mfPluginSlot *slot = find_plugin_by_module_locked(owner);
+    int ok = slot && !slot->is_v3nl && (slot->state == V3MF_PLUGIN_LOADING || slot->state == V3MF_PLUGIN_LOADED) &&
+             (slot->capabilities & capability);
+    ReleaseSRWLockShared(&g_plugins_lock);
+    return ok ? owner : NULL;
+}
+
+static HMODULE script_caller(void) { return active_caller(V3MF_CAP_SCRIPT); }
 
 static void owner_id_str(HMODULE owner, char *out, size_t cap) {
     if (!out || cap == 0) return;
@@ -917,6 +933,7 @@ static void host_emit_event(const char *event_name, void *data) {
 
 static void unregister_all_host_resources_for_owner(HMODULE owner) {
     if (!owner) return;
+    v3mf_script_disable(owner);
 
     AcquireSRWLockExclusive(&g_cmd_lock);
     for (int i = 0; i < V3MF_MAX_CMDS; ++i) {
@@ -1426,6 +1443,7 @@ static int api_emit_event(const char *event_name, void *data) {
 
 static int api_register_service(const char *service_name, const void *service_table) {
     if (!service_name || service_name[0] == '\0' || !service_table) return V3MF_EARG;
+    if (v3mf_ascii_ieq(service_name, V3MF_SCRIPT_SERVICE)) return V3MF_EPERM;
     HMODULE owner = resolve_caller_owner(__builtin_return_address(0));
     if (owner) {
         AcquireSRWLockExclusive(&g_plugins_lock);
@@ -1497,6 +1515,7 @@ static int api_unregister_service(const char *service_name) {
 
 static const void *api_get_service(const char *service_name) {
     if (!service_name || service_name[0] == '\0') return NULL;
+    if (v3mf_ascii_ieq(service_name, V3MF_SCRIPT_SERVICE)) return v3mf_script_service();
     const void *tbl = NULL;
     AcquireSRWLockShared(&g_service_lock);
     for (int i = 0; i < V3MF_MAX_SERVICES; ++i) {
@@ -1742,7 +1761,7 @@ static void register_candidate(V3mfCandidate *cands, int *cand_count, int *order
     } else if (pj && pj->valid && pj->capabilities[0] != '\0') {
         c.capabilities = parse_capabilities(pj->capabilities);
     } else {
-        c.capabilities = V3MF_CAP_ALL;
+        c.capabilities = V3MF_CAP_ALL & ~(V3MF_CAP_SCRIPT); /* explicit opt-in */
     }
 
     if (pe.has_manifest && pe.dependencies[0] != '\0') {
@@ -2597,7 +2616,10 @@ static BOOL WINAPI host_init_once_cb(INIT_ONCE *once, PVOID param, PVOID *ctx) {
 
     /* Discover, validate, DAG-sort and load plugins (unless master switch [general] enabled = false) */
     if (v3mf_ini_get_bool(g_ini_text, g_ini_len, "general", "enabled", 1)) {
+        int scripting = v3mf_ini_get_bool(g_ini_text, g_ini_len, "script", "enabled", 0);
+        if (scripting) v3mf_script_start(&g_api, script_caller, owner_swap_tls);
         discover_and_load_plugins();
+        if (scripting) v3mf_script_publish();
     } else {
         api_log(V3MF_LOG_INFO, "host", "plugin loading disabled by framework.ini [general] enabled = false");
     }

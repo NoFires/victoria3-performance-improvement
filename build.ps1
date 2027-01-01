@@ -70,7 +70,7 @@ rule resources
 '@)
 # The framework host is independent of the performance DLLs.
 $fw = 'src/framework'
-$fwFiles = Get-ChildItem "$fw/src", "$fw/include", "$fw/sdk", "$fw/third_party/minhook" -Recurse -File -Include *.c,*.h,*.def |
+$fwFiles = Get-ChildItem "$fw/src", "$fw/include", "$fw/sdk", "$fw/third_party/minhook" -Recurse -File -Include *.c,*.h,*.inc,*.def |
     ForEach-Object { $_.FullName.Substring($PSScriptRoot.Length + 1).Replace('\', '/').Replace(' ', '$ ') }
 # A removed source disappears from Ninja's input list. Include the list itself in the stamp.
 Write-BuildStamp framework "$fwFiles $env:PYTHONPATH"

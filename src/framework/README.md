@@ -74,6 +74,17 @@ python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --plugin .local/mods/my_fi
 
 如果要随 Mod 分发，请按[安装插件](#安装插件)一节启用扫描。测试播放集开关前先移走全局副本，同一 ID 的全局插件优先。API 与测试示例见[插件开发者指南](docs/PLUGIN_DEVELOPER_GUIDE.md)。如需读取 V3P 已开放的统计，可参考[只读订阅示例](examples/03_hook_stats_c/hook_stats.c)，通过名称查找计数器，避免重复接管游戏入口。
 
+### 启用游戏脚本扩展
+
+仅在单机使用可信插件时开启。在 `binaries\V3ModFramework\framework.ini` 中添加或更新下列配置，重启游戏生效。内置版和独立版都默认关闭。此开关与播放集扫描相互独立。
+
+```ini
+[script]
+enabled=1
+```
+
+可在 `src/framework/` 下运行 `python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --plugin examples/04_script_c --werror`。把编译出的 `script_demo.dll` 放到 `binaries\V3Performance\plugins\`。进入单机战局并选定国家，检查 `v3mf.log` 中的两条 `registered`、`scope=5`、`value=ready` 和 `trigger=1 rc=0`。示例只记录一次结果，不修改战局。测试后移走示例 DLL，将 `enabled` 改为 `0` 并重启。插件作者参阅[游戏脚本扩展](docs/PLUGIN_DEVELOPER_GUIDE.md#游戏脚本扩展)。
+
 ## 源码目录
 
 ```text

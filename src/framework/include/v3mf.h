@@ -152,7 +152,7 @@ typedef struct V3MF_PluginManifest {
     const char *description;     /* Short one-line summary */
     const char *game_builds;     /* ';'-separated build filters, e.g. "release/1.15.3;release/1.15*" or "*" */
     const char *dependencies;    /* ';'/','-separated required plugin IDs loaded before this plugin, or NULL */
-    const char *capabilities;    /* Space/comma-separated subset of "hook patch exec script", or NULL (= all) */
+    const char *capabilities;    /* "hook patch exec script" subset, NULL retains hook/patch/exec */
 } V3MF_PluginManifest;
 
 #define V3MF_PLUGIN_MANIFEST_EX(id_, ver_, author_, desc_, builds_, deps_, caps_, flags_, min_api_) \

@@ -786,6 +786,50 @@ class TestPluginDiscovery(unittest.TestCase):
         self.assertEqual(order, ["a", "Z", "q"])
         self.assertTrue(any("循环" in msg for msg in issues))
 
+    @unittest.skipUnless((ROOT / ".local/build_tests/test_chain_and_discovery.exe").is_file(),
+                         "requires native test harness built by v3mf_build.py --all")
+    def test_compare_offline_and_real_startup(self):
+        # 复用原生子进程，不在管理器进程中加载任何插件。脚本关闭时示例会在入口返回错误。
+        child = self.bin / "child.exe"
+        shutil.copy2(ROOT / ".local/build_tests/test_chain_and_discovery.exe", child)
+        (self.game / "caligula_branch.txt").write_text("release/1.15.3\n", encoding="utf-8")
+        (self.primary.parent / "chain_dll.txt").write_text("v3mod_framework.dll\n", encoding="utf-8")
+        (self.user / "content_load.json").write_text('{"enabledMods":["mod1", "mod2"]}', encoding="utf-8")
+        for mod in ("mod1", "mod2"):
+            directory = self.user / mod / "native"
+            directory.mkdir(parents=True)
+            shutil.copy2(ROOT / "examples/04_script_c/script_demo.dll", directory / "script.dll")
+        shutil.copy2(self.hello, self.primary / "hello.dll")
+        shutil.copy2(self.hello, self.legacy / "ignored.dll")
+        self.primary.joinpath("plugin.json").write_text(
+            '{"dll":"hello.dll","dependencies":["EXAMPLE.script"]}', encoding="utf-8")
+        shutil.copy2(ROOT / "examples/03_hook_stats_c/hook_stats.dll", self.primary / "independent.dll")
+        self.ini.write_text("[discovery]\nscan_enabled_mods = true\n", encoding="utf-8")
+
+        def start():
+            env = dict(os.environ, V3MF_HOST_DLL=r"V3Performance\V3ModFramework.dll", V3MF_CONSOLE="0")
+            subprocess.run([str(child), "--child-discovery"], cwd=self.bin, env=env, check=True, timeout=15)
+
+        plan = mgr.list_plugins(self.game)
+        self.assertEqual(set(plan["load_order"]), {"example.hello_tick", "example.hook_stats", "example.script"})
+        self.assertTrue(all(p["last_state"] is None for p in plan["plugins"]))
+        start()
+        rows = {p["id"]: p for p in mgr.list_plugins(self.game)["plugins"]}
+        self.assertEqual(rows["example.script"]["last_state"], "FAILED")
+        self.assertEqual(rows["example.hello_tick"]["last_state"], "SKIPPED")
+        self.assertEqual(rows["example.hello_tick"]["last_blocked_by"], "EXAMPLE.script")
+        self.assertEqual(rows["example.hook_stats"]["last_state"], "LOADED")
+        self.assertNotIn(str(self.game), (self.fw / "plugins.last.tsv").read_text(encoding="utf-8"))
+        (self.user / "content_load.json").write_text('{"enabledMods":["mod1"]}', encoding="utf-8")
+        with (self.primary / "independent.dll").open("ab") as dll:
+            dll.write(b"replaced")
+        rows = {p["id"]: p for p in mgr.list_plugins(self.game)["plugins"]}
+        self.assertIsNone(rows["example.script"]["last_state"])
+        self.assertIsNone(rows["example.hook_stats"]["last_state"])
+        self.ini.write_text("[general]\nenabled = false\n", encoding="utf-8")
+        start()
+        self.assertTrue(all(p["last_state"] is None for p in mgr.list_plugins(self.game)["plugins"]))
+
 
 if __name__ == "__main__":
     unittest.main()

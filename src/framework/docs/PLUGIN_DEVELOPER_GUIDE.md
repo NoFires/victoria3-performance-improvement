@@ -163,6 +163,36 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
 
 排查时先看 `skip_reason` 和 `blocked_by`。预检缺少可用前置会返回 `missing_dependency`。若预检可加载，但上次启动因前置初始化失败而跳过，`last_reason` 为 `dependency_failed`，`last_blocked_by` 指向直接前置。测试时同时检查入口调用记录和模块是否已映射，避免在下游 DLL 初始化代码已经执行后才跳过入口。
 
+### 游戏脚本扩展
+
+[脚本服务](../sdk/v3mf_script.h)使用 `v3mf.script.v1`。支持 Windows x64 Steam 版 1.15.3，默认关闭。单机测试时按[框架说明](../README.md#启用游戏脚本扩展)开启，并在插件的 `V3MF_PLUGIN_MANIFEST_EX` 能力字符串中写入 `"script"`。如果还需要 Hook，写入 `"hook script"`。普通模板只请求 `hook`。启用此项前复核已有插件的声明，`all` 和 `*` 也包含脚本权限。只给可信插件开启。不要发布依赖此服务的联机玩法。
+
+[完整 C 示例](../examples/04_script_c/script_demo.c)同时演示注册和调用。C++ 也可以直接包含 `v3mf_script.h`。宿主继续使用 V3MF API v1，无需更换插件入口。
+
+1. 在 `v3mf_plugin_load` 里调用 `v3mf_script_get(api)`。宿主较旧、未启用、版本或机器码不符、调用方未获授权时返回 `NULL`。表指针不能把权限转给其他插件。宿主只接受带插件归属的调用，插件自己创建的线程要通过 `run_on_main` 投递。
+2. 在加载时用 `register_trigger` 和 `register_effect` 登记名字、回调和用户数据。名字匹配 `v3mf_[a-z0-9_]+`，最长 63 字节。两类共用名字空间，每个插件最多 32 个，宿主本轮最多接收 128 个。函数必须位于调用插件自身。返回 `V3MF_OK` 代表已排队。所有插件初始化结束后宿主才向游戏注册，在 `plugins_loaded` 或首帧用 `is_registered(name)` 逐项确认。初始化失败的插件不会发布关键词。
+3. 游戏脚本可直接使用这些名字。值由引擎按字符串读取。`trigger` 返回非零表示条件成立，`effect` 回调没有返回值。`scope` 是本次回调的作用域类型和标识，`value` 是本次调用借用的 UTF-8 文本。需要保留时复制内容，不缓存游戏指针。回调可能运行在模拟工作线程，保持 Trigger 只读，不阻塞、不做磁盘 I/O、不递归调用执行器。插件失效时已发布的关键词留到进程退出，Effect 不再执行，Trigger 返回假。单个关键词回调异常会停用该关键词。
+4. 需要从原生代码调用游戏脚本时，用 `eval_trigger_text` 求值或 `run_effect_text` 执行。只在主线程、稳定的单机战局内调用，根作用域为当前玩家国家。文本最长 32,768 字节。服务不会自动执行 Mod 文件，也不负责挂载内容包。普通 Mod 仍由游戏启动器加载，`native/` 放 DLL。
+
+```txt
+if = {
+    limit = { v3mf_example_country = yes }
+    v3mf_example_note = ready
+}
+```
+
+| 返回值 | 调用方处理 |
+|---|---|
+| `V3MF_OK` | Trigger 另读 `result` 的 0 或 1。Effect 表示执行器已返回，检查预期行为和游戏 `error.log`。实测未知 Effect 可能只写入游戏日志。 |
+| `V3MF_EARG`、`V3MF_EEXIST`、`V3MF_EQUOTA` | 检查参数、关键词长度、重复名称和配额。 |
+| `V3MF_SCRIPT_ELATE` | 已错过注册窗口。改在宿主启动时注册并重启，勿重跑引擎初始化。 |
+| `V3MF_SCRIPT_ESTATE`、`V3MF_EBUSY` | 当前没有稳定的玩家国家，或执行器、随机数作用域正忙。推迟到后续帧，避免循环等待。 |
+| `V3MF_SCRIPT_ETHREAD`、`V3MF_EPERM`、`V3MF_SCRIPT_EMP` | 检查主线程、插件权限和联机状态。联机直接停用。 |
+| `V3MF_SCRIPT_EPARSE` | 检查错误缓冲区、引号和花括号。不要把解析失败当成条件为假。 |
+| `V3MF_SCRIPT_EFAULT`、`V3MF_SCRIPT_EOFF` | 本次执行器故障或已停用。查看 `v3mf.log`，重启前不要继续调用。 |
+
+**验证。** [离线测试](../tests/test_script.c)检查登记、同名拒绝、未授权访问、作用域、回调异常与清理。设置 `V3MF_VIC3_EXE` 后还会只读映射本机游戏并检查入口签名与虚表。离线测试不执行游戏代码。实机用[示例](../examples/04_script_c/script_demo.c)确认触发器结果、Effect 回调和日志。会修改游戏状态的插件必须单独验证存档与模拟结果，框架不能撤销已经执行的游戏效果。
+
 ## 5. 离线检查游戏文件
 
 运行框架测试前，可将 `V3MF_VIC3_EXE` 指向本机安装的 `victoria3.exe`。未设置时，测试套件会跳过游戏文件检查。离线校验能验证指定版本的文件与插件定位条件，游戏运行时的行为仍需单独测试。

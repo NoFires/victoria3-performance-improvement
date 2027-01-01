@@ -443,6 +443,40 @@ foreach ($year in 1894, 1902) {
 
 ---
 
+### 2.9 V3X 在 1.15.3 上的离线定位
+
+对照 [V3X 6ef7f52](https://github.com/kleeedolinux/v3x/tree/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad) 与 V3P `900c5d5`。下表为只读检查第 1 节所列原版文件的结果，PE 构建号为 `6b0d428d-612f000`。下表均为 **1.15.3 的候选 RVA**。通过只表示该脚本检查的特征成立。未加载第三方 DLL，未验证运行时 ABI、调用时机、线程归属、插件兼容性或收益。
+
+在 V3X 根目录，隔离 Python 环境安装 `pefile`、`capstone` 5.x。以 `python -B tools/re_load_anchors.py "<Victoria 3>\binaries\victoria3.exe"` 为例，替换下表脚本名即可复核。后三个模拟脚本共用索引，令 `RE_SIM_CACHE` 指向本地临时目录下全新的文件，同一映像可复用。不要载入外部提供的 pickle 缓存。
+
+| V3X 的 `tools/` 脚本 | 离线结果 | 对 V3P 的影响 |
+|---|---|---|
+| `re_load_anchors.py` | 9 项通过。状态切换 `0x3e11e30`，数据库加载/报告 `0x3dee060` / `0x3dee3c0`，模型批次/单项 `0x3b0b240` / `0x2343640`，校验开始/输入 `0x37a15e0` / `0x37a1ab0`，加载界面轮询 `0x3e05300`，任务领取 `0x3e20ff0` | 最后一项与 [search](../src/performance/profiling/search.cpp) 的诊断挂钩重合。加载计时不需要启用 `worker_spin`。模型单项通过虚表间接跳转，不能把相邻函数的字节当成它的函数体。 |
+| `re_map_check.py`、`re_stream_check.py` | 两项脚本通过。纹理创建/获取 `0x3c813e0` / `0x3c819b0`，Reserve `0x84bef0`，流送初始化/启动 `0x3c66280` / `0x3c878a0` | `map_cache` 即使在测量模式也要挂 Reserve。[save_capacity](../src/performance/memory/save_capacity.cpp) 的 `compact_save` 默认已占用。若需统计，在原回调识别纹理返回点 `0x3c815f4`，与存档的 `0x3de2ef4`、`0x9c5e00` 分开，原函数只调用一次。 |
+| `re_threads_check.py`、`re_mem_check.py` | 两项脚本通过。线程池构造 `0x3e1f7d0`，工作线程入口 `0x3e1ff00`，mimalloc 选项表 `0x5436bb0` | [线程池重配](../src/performance/scheduling/multicore_boost.cpp)按配置占用构造入口，默认关闭。[内存参数](../src/performance/memory/options.cpp)已管理同一张表，避免两个写入者。 |
+| `re_vfs_resolve.py`、`re_hist_check.py`、`re_log_check.py` | 三项脚本通过。VFS 初始化 `0x3e3ea90`、挂载 `0x3e25e30`、刷新 `0x3e3d950`。趋势清空函数 `0xcc2ce0` 有 6 个国家和 5 个州级目标调用点。日志分发 `0x43fde70` | 只定位。另查首次挂载时机、历史数据落盘和报错计数。 |
+| `re_aipar_check.py`、`re_tickpar_check.py`、`re_simopt_check.py` | 分别有 34、12、1 项断言失败。前两者包含固定的 1.15.1 地址和依赖这些地址的后续检查。第三项未找到日志条目（Journal Entry）逐国阶段候选 | 失败数不能换算为失效函数数。重新定位的分派 `0x147fa50`、双组拆分 `0x147f100`、RunTask `0x1480100` 和调用点 `0x1486d68` 已见于 V3P。优先复用 [stages](../src/performance/profiling/stages.cpp)、[dependency_join](../src/performance/scheduling/dependency_join.cpp) 和 [timing_hooks](../src/performance/profiling/timing_hooks.hpp)，逐国阶段保持关闭。 |
+
+**独立交叉检查**
+
+- 限帧。按 `plugins/frame_pacer/fp_resolve.c` 查 `gamestatetick.cpp:262` 对应的完整字符串，唯一交叉引用 `0x147bc95` 所属函数 `0x147bb50` 的 29 字节前缀匹配。默认 [pace](../src/performance/scheduling/pace.cpp) 已挂此构造函数，不能再由插件安装原始挂钩。
+- 目录查询。仅调用 `tools/re_modload_vfs.py` 的 `resolve_dir_archiver(exe)`，再按 `plugins/mod_loader/mod_loader.c` 核对 DIR 表的 `openRead` 跳板 `0x3e2a940`、`stat` 前缀 `0x3e2ab80` 和 `openArchive` 的错误写入模式。三者匹配。仍需验证返回值、错误状态与搜索顺序。
+- 令牌查询。在 `.text` 中分别匹配 `plugins/fast_lookup/fast_lookup.c` 的 `TOK_PAT`、`IND_PAT`，各命中一次，分别在 `0x3e44d90`、`0x3e4ae80`。两处引用同一注册表指针 `0x5c72830` 和默认字符串 `0x545b9a0`，缩进函数 `+0x137` 读取虚表槽 `+0x38`。[OOS 快路径](../src/performance/memory/oos_checksum_fast.hpp)只依赖令牌上限等已核实字段，不能据此认定字符串指针也能跨读档缓存。
+
+---
+
+### 2.10 原生 Effect 和 Trigger
+
+仅适用于第 1 节的 1.15.3 构建。[脚本服务](../src/framework/src/script.c)默认关闭，启用方法与返回码见[开发指南](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#游戏脚本扩展)。参考 [V3X 的脚本研究](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/docs/re/script.md)，按本机 1.15.3 的调用关系与对象布局重新定位。[27 处签名](../src/framework/src/script_sites.inc)各比对 24 字节，另查四张表的槽数和关键指针。任一项不符，宿主不提供此服务，普通插件仍可运行。
+
+- **注册窗口。** `debug_log` 的两个原生初始化函数为 `0x5dd250` 和 `0x5ea390`。实测内置版首次加载插件时令牌表 `0x5c72830` 已建立，战局未就绪，应用尚未建立或阶段对为零。宿主在插件加载后、`plugins_loaded` 之前再次检查此条件。用 `0x3e44470` 获取令牌，`0x4400340` 分配 24 字节条目，分别调 `0x3579480` 和 `0x35b9890` 注册。无需再次执行 CRT 初始化或改写原游戏虚表。错过窗口只保留运行时接口。
+- **条目和对象。** 按[引擎适配层](../src/framework/src/script_engine.h)复制原始 RTTI 和虚表。条目表 `0x4aa2200`、`0x4aa1b68` 的槽 1 创建对象。对象表 `0x4aa9378` 槽 22 执行 Effect，`0x4a9f348` 槽 24 求值 Trigger。令牌在 `+8`，字符串分别在 `+0x40` 和 `+0x38`。保留游戏的解析、赋值和析构实现，只让自有条目创建的对象使用修改后的副本。回调被禁用后保留宿主内的表和名称，避免游戏引用失效内存。
+- **执行上下文。** 沿用 [live_logic](../src/performance/gui/live_logic.hpp) 的战局就绪与阶段检查，`[base + 0x5c9d578]` 必须为零。每次从应用 `+0x608` 的逻辑对象读取 `+0xf8` 玩家国家 ID，排除 `0xffffffff`。只在主线程尝试取得空闲的随机数作用域，核对 `0x5439e60 + 0x10` 的线程号与 `0x5439e80` 的记录指针，退出时只释放本次持有的值。脚本异常会关闭本次进程内的执行器，不能保证回滚游戏已执行的操作。
+- **调用顺序。** Effect 从 `0x2e1d4a9`、`0x2e1d591` 跟到解析 `0x2e19ff0`、执行 `0x2e1a670`，最后析构顶层作用域 `0x6ab7d0` 和效果对象槽 0。Trigger 从 `0x2e1d23d`、`0x2e1d37a` 跟到 `0x2e1fd70`、`0x2e20a40`，布尔结果在 `AL`，析构槽为 2。解析器返回的错误字符串交给 `0x67f9d0` 释放。
+- **实机核对。** 在隔离的单机进程中用原生 `always = yes/no` 和自定义关键词分别验证真假，再做直接调用、条件为真和为假的 Effect。预期 4 次自定义 Trigger 回调、2 次 Effect 回调，作用域类型为 5。单独跑错误输入，检查未知 Trigger、缺失右花括号返回 `V3MF_SCRIPT_EPARSE`，下一次合法输入成功。未知 Effect 可能只在游戏日志报错。实测在同一 1836 年单机输入上，关闭服务与启用只读回调的两组均完成 3 月 1 日起 120 日窗口，481 个时间点齐全，7 月 1 日存档的模拟摘要相同，错误增减均为零。两组交换自动存档后都推进到 7 月 4 日，开启服务的一侧再次收到示例回调。该结论仅适用于这个只读示例组合，未覆盖联机或会修改玩法的插件。
+
+---
+
 ## 3. 已核实陷阱与排除路线（Pitfalls & Ruled-Out Routes）
 
 1. **mimalloc 超大块双重取整（`0x4404A20` / `0x4408FA0`）**：
