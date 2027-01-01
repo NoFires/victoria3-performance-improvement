@@ -195,6 +195,8 @@ python -B scripts/check_docs.py
 - **代码**按 [CI 工作流](../.github/workflows/release.yml) 和[常用命令](#常用命令)运行自动发现的 Python 单测及部署测试。改动原生代码时验证诊断版和正式版，每次构建后立即运行 `python -B -m unittest tests.bootstrap`。
 - **所有提交**：更新相关文档或测试，排除 `.local/`、`dist/`、构建产物、临时存档和个人路径。
 
+推送到 `feat/v3mf-v2-platform` 会执行完整 CI，不打包、不发布。向该开发分支或 `main` 提交 PR 时，工作流按改动范围选择检查。已有写权限的协作者可直接推送开发分支，其他贡献者可从 fork 向该分支提交 PR。
+
 PR 始终检查文档和版本信息。只改 Markdown 时到此结束。其余改动仅涉及 Python 时加跑脚本和部署测试。修改 `tests/bootstrap.py`、`tests/chain.py`、原生源码、工作流或其他文件时，还会并行验证 Win64 标准版与诊断版（标准版矩阵跑 `tests.bootstrap` 与 `tests.chain`）。改名时同时检查新旧路径。同一 PR 推送新提交会取消旧检查。PR 不打包，只有 `v*` 版本标签可触发发布单一标准 ZIP。
 
 本项目源码采用 **MIT + No Capture License（MITNC-1.1，`LicenseRef-MITNC-1.1`）**，详见 [LICENSE](../LICENSE)。提交贡献即表示同意您的代码按该项目许可条款发布；`third_party/minhook` 维持原有 BSD-2-Clause 许可不变。
