@@ -20,9 +20,8 @@ import argparse
 import ctypes
 from ctypes import wintypes
 from datetime import datetime, timezone
-from fnmatch import fnmatchcase
 import hashlib
-import heapq
+from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
@@ -124,8 +123,10 @@ def _read_cstr(data: bytes, offset: int | None, max_len: int = 512) -> str | Non
     return data[offset:end].decode("utf-8", errors="replace")
 
 
-def parse_pe_summary(pe_path: Path) -> dict[str, Any]:
+def parse_pe_summary(pe_path: Path, *, plugin: bool = False) -> dict[str, Any]:
     """解析 PE64 的 Build ID、导出列表与可选的 v3mf_plugin_manifest。"""
+    if plugin and pe_path.stat().st_size > 128 * 1024 * 1024:
+        raise ValueError("DLL 超出宿主大小上限")
     data = pe_path.read_bytes()
     data_len = len(data)
     if data_len < 0x100 or data[0:2] != b"MZ":
@@ -136,9 +137,11 @@ def parse_pe_summary(pe_path: Path) -> dict[str, Any]:
         raise ValueError(f"无效 PE 头: {pe_path}")
 
     file_hdr_off = e_lfanew + 4
-    _, num_sections, time_date_stamp, _, _, size_opt_hdr, _ = struct.unpack_from(
+    machine, num_sections, time_date_stamp, _, _, size_opt_hdr, flags = struct.unpack_from(
         "<HHIIIHH", data, file_hdr_off
     )
+    if plugin and (machine != 0x8664 or not flags & 0x2000 or not 1 <= num_sections <= 96):
+        raise ValueError("无效的 Windows x64 DLL")
     opt_off = file_hdr_off + 20
     if opt_off + size_opt_hdr > data_len:
         raise ValueError(f"OptionalHeader 越界: {pe_path}")
@@ -153,6 +156,8 @@ def parse_pe_summary(pe_path: Path) -> dict[str, Any]:
     data_dirs_off = opt_off + 112
 
     sec_off = opt_off + size_opt_hdr
+    if plugin and sec_off + num_sections * 40 > data_len:
+        raise ValueError("PE 节表被截断")
     sections: list[tuple[int, int, int, int]] = []
     for i in range(num_sections):
         entry = sec_off + i * 40
@@ -187,6 +192,9 @@ def parse_pe_summary(pe_path: Path) -> dict[str, Any]:
                         sym_rva = struct.unpack_from("<I", data, funcs_off + ord_idx * 4)[0]
                         name = _read_cstr(data, _rva_to_offset(name_rva, sections, data_len), 256)
                         if name:
+                            if (plugin and name in ("v3mf_plugin_load", "V3NL_PluginInit", "v3mf_plugin_manifest")
+                                    and exp_rva <= sym_rva < exp_rva + exp_size):
+                                raise ValueError(f"宿主拒绝转发导出 {name}")
                             exports[name] = sym_rva
 
     manifest: dict[str, Any] | None = None
@@ -219,26 +227,35 @@ def parse_pe_summary(pe_path: Path) -> dict[str, Any]:
                     if struct_size >= 72 and m_off + 72 <= data_len
                     else 0
                 )
+
+                def field(va: int, size: int) -> str | None:
+                    if not va:
+                        return None
+                    offset = _va_to_offset(va, image_base, sections, data_len)
+                    if offset is None or va - image_base >= size_of_image:
+                        raise ValueError("清单字符串指针越界")
+                    end = data.find(b"\x00", offset, offset + 512)
+                    if end == -1:
+                        raise ValueError("清单字符串被截断")
+                    return data[offset:min(end, offset + size - 1)].decode("utf-8", errors="replace")
+
                 manifest = {
                     "struct_size": struct_size,
                     "flags": flags,
                     "min_api_version": min_api,
-                    "id": _read_cstr(data, _va_to_offset(id_va, image_base, sections, data_len), 128),
-                    "version": _read_cstr(data, _va_to_offset(ver_va, image_base, sections, data_len), 64),
-                    "author": _read_cstr(data, _va_to_offset(author_va, image_base, sections, data_len), 128),
-                    "description": _read_cstr(data, _va_to_offset(desc_va, image_base, sections, data_len), 512),
-                    "game_builds": _read_cstr(data, _va_to_offset(builds_va, image_base, sections, data_len), 256)
-                    if builds_va
-                    else None,
-                    "dependencies": _read_cstr(data, _va_to_offset(deps_va, image_base, sections, data_len), 256)
-                    if deps_va
-                    else None,
-                    "capabilities": _read_cstr(data, _va_to_offset(caps_va, image_base, sections, data_len), 128)
-                    if caps_va
-                    else None,
+                    "id": field(id_va, 128),
+                    "version": field(ver_va, 64),
+                    "author": field(author_va, 128),
+                    "description": field(desc_va, 256),
+                    "game_builds": field(builds_va, 512),
+                    "dependencies": field(deps_va, 512),
+                    "capabilities": field(caps_va, 256),
                 }
+        if plugin and not manifest:
+            raise ValueError("无效的 v3mf_plugin_manifest")
 
     return {
+        "sha256": hashlib.sha256(data).hexdigest() if plugin else None,
         "time_date_stamp": time_date_stamp,
         "size_of_image": size_of_image,
         "build_id": f"{time_date_stamp:08x}-{size_of_image:x}",
@@ -288,9 +305,9 @@ def _parse_steam_library_folders(vdf_path: Path) -> list[Path]:
 
 
 def find_game_dir(override: str | None = None) -> Path | None:
-    candidates: list[Path] = []
     if override:
-        candidates.append(Path(override))
+        return Path(override)
+    candidates: list[Path] = []
     env_dir = os.environ.get("VIC3_DIR")
     if env_dir:
         candidates.append(Path(env_dir))
@@ -326,18 +343,30 @@ def find_game_dir(override: str | None = None) -> Path | None:
         seen.add(key)
         if (c / "binaries" / "victoria3.exe").is_file():
             return c
-    if override:
-        return Path(override)
     return None
 
 
 def find_user_dir(override: str | None = None) -> Path:
     if override:
         return Path(override)
-    env_dir = os.environ.get("VIC3_USER_DIR")
+    env_dir = os.environ.get("V3MF_USER_DIR") or os.environ.get("VIC3_USER_DIR")
     if env_dir:
         return Path(env_dir)
     return Path.home() / "Documents" / "Paradox Interactive" / "Victoria 3"
+
+
+def _framework_dir(game_dir: Path) -> Path:
+    return Path(os.environ.get("V3MF_FRAMEWORK_DIR") or game_dir / "binaries" / "V3ModFramework")
+
+
+def _game_version(game_dir: Path) -> str:
+    for folder in (game_dir, game_dir / "game", game_dir / "binaries"):
+        try:
+            with (folder / "caligula_branch.txt").open(encoding="utf-8", errors="replace") as f:
+                return f.readline(4096).rstrip("\r\n \t")[:127]
+        except OSError:
+            continue
+    return "unknown"
 
 
 def detect_v3performance(game_dir: Path) -> dict[str, Any]:
@@ -351,6 +380,7 @@ def detect_v3performance(game_dir: Path) -> dict[str, Any]:
         chain_val = chain_txt.read_text(encoding="utf-8-sig", errors="ignore").strip()
     return {
         "installed": has_dll or has_play,
+        "bundled": (v3p_dir / "V3ModFramework.dll").is_file(),
         "dir": str(v3p_dir),
         "has_v3p_dll": has_dll,
         "has_play_exe": has_play,
@@ -369,14 +399,10 @@ def detect_environment(game_dir_override: str | None = None, calc_sha256: bool =
 
     binaries = game_dir / "binaries"
     exe_path = binaries / "victoria3.exe"
-    branch_file = game_dir / "caligula_branch.txt"
     fw_dir = binaries / "V3ModFramework"
     receipt_path = fw_dir / RECEIPT_FILE
 
-    game_version = "unknown"
-    if branch_file.is_file():
-        game_version = branch_file.read_text(encoding="utf-8-sig", errors="ignore").strip()
-
+    game_version = _game_version(game_dir)
     build_id = parse_pe_build_id_fast(exe_path) if exe_path.is_file() else None
     exe_sha256 = _sha256_file(exe_path) if (exe_path.is_file() and calc_sha256) else None
     v3p = detect_v3performance(game_dir)
@@ -397,11 +423,11 @@ def detect_environment(game_dir_override: str | None = None, calc_sha256: bool =
         "build_id": build_id,
         "exe_sha256": exe_sha256,
         "v3performance": v3p,
-        "framework_dll_installed": (binaries / FRAMEWORK_DLL_NAME).is_file(),
+        "framework_dll_installed": v3p["bundled"] or (binaries / FRAMEWORK_DLL_NAME).is_file(),
         "version_dll_exists": (binaries / VERSION_PROXY_NAME).is_file(),
         "version_orig_exists": (binaries / VERSION_ORIG_NAME).is_file(),
         "install_receipt": receipt,
-        "recommended_mode": "chain" if v3p["installed"] else "standalone",
+        "recommended_mode": "bundled" if v3p["bundled"] else ("chain" if v3p["installed"] else "standalone"),
     }
 
 
@@ -409,83 +435,104 @@ def detect_environment(game_dir_override: str | None = None, calc_sha256: bool =
 # INI 安全更新助手
 # ---------------------------------------------------------------------------
 
-def _ini_value_and_comment(raw: str) -> tuple[str, str]:
-    """Match sdk/v3mf_ini.h: quotes protect delimiters, unquoted comments follow whitespace."""
-    raw = raw.strip(" \t")
-    if raw.startswith(("'", '"')):
-        value, _, tail = raw[1:].partition(raw[0])
-        tail = tail.lstrip(" \t")
-        return value, tail if tail.startswith(("#", ";")) else ""
-    comment = re.search(r"(?:^|[ \t])[;#]", raw)
-    if comment:
-        return raw[:comment.start()].rstrip(" \t"), raw[comment.start():].lstrip(" \t")
-    return raw, ""
+def _ini_entries(lines: list[str]):
+    """匹配 sdk/v3mf_ini.h 的节名、引号和行内注释，保留原行用于就地改值。"""
+    section = ""
+    for i, line in enumerate(lines):
+        entry = line.strip()
+        if not entry or entry.startswith(("#", ";")):
+            continue
+        if entry.startswith("["):
+            if "]" in entry:
+                section = entry[1:entry.index("]")].strip().lower()
+                yield i, section, "", "", ""
+            continue
+        key, eq, value = entry.partition("=")
+        if not eq or not key.strip():
+            continue
+        value = value.lstrip()
+        if value.startswith(("'", '"')):
+            value, _, tail = value[1:].partition(value[0])
+        else:
+            comment = re.search(r"(?:^|\s)[#;]", value)
+            end = comment.start() if comment else len(value)
+            value, tail = value[:end].rstrip(), value[end:]
+        yield i, section, key.strip().lower(), value, tail.strip()
 
 
-def _set_ini_key(ini_path: Path, section: str, key: str, value: str) -> None:
-    lines: list[str] = []
+def _parse_ini_diagnostics(ini_path: Path) -> tuple[list[str], dict[str, dict[str, str]]]:
+    """Return warnings and the same effective settings used by discovery."""
+    warnings: list[str] = []
+    settings: dict[str, dict[str, str]] = {}
     if ini_path.is_file():
-        lines = ini_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        if ini_path.stat().st_size > 512 * 1024:
+            return ["framework.ini exceeds host size limit"], settings
+        for num, line in enumerate(ini_path.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1):
+            entry = line.strip()
+            if not entry or entry.startswith(("#", ";")):
+                continue
+            if entry.startswith("["):
+                if "]" not in entry:
+                    warnings.append(f"framework.ini:{num} section header missing ']': {entry[:60]}")
+            elif "=" not in entry:
+                warnings.append(f"framework.ini:{num} ignored line without '=': {entry[:60]}")
+        for (section, key), value in _read_ini(ini_path).items():
+            settings.setdefault(section, {})[key] = value
+    return warnings, settings
 
-    sec_header = f"[{section}]"
-    # The host reads the last plugin setting, while proxy_version.c reads the first chain key.
-    plugins = section.lower() == "plugins"
-    in_section = False
-    sec_end = -1
-    match = -1
-    for idx, line in enumerate(lines):
-        stripped = line.strip()
-        if plugins and stripped.startswith("[") and "]" in stripped:
-            in_section = stripped[1:stripped.index("]")].strip().lower() == "plugins"
-        elif not plugins and stripped.startswith("[") and stripped.endswith("]"):
-            if in_section:
-                break
-            in_section = stripped.lower() == sec_header.lower()
-        if not in_section:
-            continue
-        sec_end = idx + 1
-        if stripped.startswith(("[", "#", ";")) or "=" not in stripped:
-            continue
-        if stripped.split("=", 1)[0].strip().lower() == key.lower():
-            match = idx
-            if not plugins:
-                break
 
-    new_entry = f"{key} = {value}"
-    if match != -1:
-        if plugins:
-            _, comment = _ini_value_and_comment(lines[match].split("=", 1)[1])
-            if comment:
-                new_entry += " " + comment
-        lines[match] = new_entry
-    elif sec_end == -1:
-        if lines and lines[-1].strip():
-            lines.append("")
-        lines.append(sec_header)
-        lines.append(new_entry)
-    else:
-        lines.insert(sec_end, new_entry)
-
-    ini_path.parent.mkdir(parents=True, exist_ok=True)
-    ini_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+def _read_ini(ini_path: Path) -> dict[tuple[str, str], str]:
+    if not ini_path.is_file() or ini_path.stat().st_size > 512 * 1024:
+        return {}
+    lines = ini_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    return {(sec, key): value.encode()[:511].decode(errors="ignore")
+            for _, sec, key, value, _ in _ini_entries(lines) if key}
 
 
 def _get_ini_key(ini_path: Path, section: str, key: str, default: str = "") -> str:
-    if not ini_path.is_file():
-        return default
-    cur_sec = ""
-    for line in ini_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith(("#", ";")):
-            continue
-        if stripped.startswith("[") and stripped.endswith("]"):
-            cur_sec = stripped[1:-1].strip()
-            continue
-        if cur_sec.lower() == section.lower() and "=" in stripped:
-            k_part, v_part = stripped.split("=", 1)
-            if k_part.strip().lower() == key.lower():
-                return v_part.strip()
+    return _read_ini(ini_path).get((section.lower(), key.lower()), default)
+
+
+def _bool_value(value: str, default: bool = True) -> bool:
+    if value.lower() in ("1", "true", "yes", "on"):
+        return True
+    if value.lower() in ("0", "false", "no", "off"):
+        return False
     return default
+
+
+def _set_ini_key(ini_path: Path, section: str, key: str, value: str) -> None:
+    raw = ini_path.read_bytes() if ini_path.is_file() else b""
+    lines = raw.decode("utf-8-sig").splitlines()
+    insert_at = None
+    match = None
+    for i, sec, name, _, tail in _ini_entries(lines):
+        if sec == section.lower():
+            insert_at = i + 1
+            if name == key.lower():
+                match = (i, tail)
+    entry = f"{key} = {value}"
+    if match is not None:
+        i, tail = match
+        lines[i] = entry + (f"  {tail}" if tail else "")
+    elif insert_at is not None:
+        lines.insert(insert_at, entry)
+    else:
+        lines.extend(["", f"[{section}]", entry])
+    newline = "\r\n" if b"\r\n" in raw else "\n"
+    encoding = "utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8"
+    content = (newline.join(lines) + newline).encode(encoding)
+    if len(content) > 512 * 1024 or len(value.encode()) > 511:
+        raise ValueError("超过 framework.ini 宿主读取上限")
+    ini_path.parent.mkdir(parents=True, exist_ok=True)
+    f = tempfile.NamedTemporaryFile(dir=ini_path.parent, delete=False)
+    temp = Path(f.name)
+    try:
+        with f:
+            f.write(content)
+        temp.replace(ini_path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _ensure_default_framework_ini(ini_path: Path, next_dll: str = "") -> None:
@@ -533,6 +580,10 @@ def install_framework(
         raise FileNotFoundError(f"目标游戏 binaries 目录不存在: {binaries}")
 
     v3p = detect_v3performance(game_dir)
+    if mode == "auto" and v3p["bundled"]:
+        # A second framework on the same chain would load the plugins twice.
+        return {"mode": "bundled", "installed_dll": str(binaries / "V3Performance" / "V3ModFramework.dll"),
+                "already_installed": True}
     if mode == "auto":
         chosen_mode = "chain" if v3p["installed"] else "standalone"
     elif mode in ("chain", "standalone"):
@@ -743,26 +794,45 @@ def _open_sqlite_readonly(db_path: Path) -> tuple[sqlite3.Connection, tempfile.T
         return conn, tmp
 
 
+def _json_object(path: Path, limit: int, issues: list[str]) -> dict[str, Any]:
+    try:
+        if not path.is_file():
+            return {}
+        if path.stat().st_size > limit:
+            raise ValueError("文件超过宿主大小上限")
+        obj = json.loads(path.read_text(encoding="utf-8-sig"))
+        if isinstance(obj, dict):
+            return obj
+        raise ValueError("需要 JSON 对象")
+    except (OSError, ValueError, RecursionError) as exc:
+        issues.append(f"无法解析 {path}，{exc}")
+        return {}
+
+
+def _enabled_mod_paths(user_dir: Path, issues: list[str]) -> list[str]:
+    data = _json_object(user_dir / "content_load.json", 8 * 1024 * 1024, issues)
+    paths = []
+    items = data.get("enabledMods")
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict):
+                if item.get("enabled", True) not in (True, 1):
+                    continue
+                item = item.get("path")
+            if isinstance(item, str) and item and "\0" not in item:
+                paths.append(item)
+    return paths
+
+
 def list_mods(user_dir: Path) -> dict[str, Any]:
     db_path = user_dir / "launcher-v2.sqlite"
-    content_load_path = user_dir / "content_load.json"
     result: dict[str, Any] = {
         "user_dir": str(user_dir),
         "active_playset": None,
         "playsets": [],
         "enabled_mods": [],
-        "content_load_enabled_paths": [],
+        "content_load_enabled_paths": _enabled_mod_paths(user_dir, []),
     }
-
-    if content_load_path.is_file():
-        try:
-            cl = json.loads(content_load_path.read_text(encoding="utf-8-sig"))
-            for item in cl.get("enabledMods", []):
-                p = item.get("path") if isinstance(item, dict) else None
-                if isinstance(p, str):
-                    result["content_load_enabled_paths"].append(p)
-        except (OSError, json.JSONDecodeError):
-            pass
 
     if not db_path.is_file():
         return result
@@ -793,9 +863,9 @@ def list_mods(user_dir: Path) -> dict[str, Any]:
                     continue
                 native_dlls: list[str] = []
                 if isinstance(dir_path, str) and dir_path:
-                    native_dir = Path(dir_path) / "native"
-                    if native_dir.is_dir():
-                        native_dlls = [p.name for p in sorted(native_dir.glob("*.dll"))]
+                    native_dir = user_dir / dir_path / "native"
+                    native_dlls = [dll.name for dll, _ in _scan_directory(native_dir, [])
+                                   if dll.suffix.lower() == ".dll"]
                 result["enabled_mods"].append({
                     "id": mod_id,
                     "name": name,
@@ -812,117 +882,9 @@ def list_mods(user_dir: Path) -> dict[str, Any]:
 
 
 def _split_deps(raw: Any) -> list[str]:
-    if not raw:
-        return []
     if isinstance(raw, list):
-        return [str(x).strip() for x in raw if str(x).strip()]
-    if isinstance(raw, str):
-        return [x.strip() for x in re.split(r"[;,\s]+", raw) if x.strip()]
-    return []
-
-
-def toposort_plugins(plugins: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
-    """对插件执行 DAG 依赖拓扑排序（大小写不敏感匹配并迭代剪枝缺失依赖，对齐 host_core.c）。"""
-    by_key: dict[str, dict[str, Any]] = {p["id"].lower(): p for p in plugins if p.get("id")}
-    active_keys: set[str] = set(by_key.keys())
-    issues: list[str] = []
-
-    # Iterative fixed-point pruning of plugins with missing dependencies (matches host_core.c).
-    changed = True
-    while changed:
-        changed = False
-        for key in sorted(list(active_keys)):
-            p = by_key[key]
-            for dep in p.get("dependencies", []):
-                dep_key = dep.lower()
-                if dep_key not in active_keys:
-                    issues.append(f"插件 {p['id']} 缺少前置依赖: {dep}")
-                    active_keys.remove(key)
-                    changed = True
-                    break
-
-    in_deg: dict[str, int] = {k: 0 for k in active_keys}
-    adj: dict[str, list[str]] = {k: [] for k in active_keys}
-    for key in sorted(active_keys):
-        seen_deps: set[str] = set()
-        for dep in by_key[key].get("dependencies", []):
-            dep_key = dep.lower()
-            if dep_key in seen_deps:
-                continue
-            seen_deps.add(dep_key)
-            adj[dep_key].append(key)
-            in_deg[key] += 1
-
-    # Like host_core.c, reconsider the earliest discovered ready candidate after every load.
-    priority = {key: i for i, key in enumerate(by_key)}
-    queue = [(priority[k], k) for k, deg in in_deg.items() if deg == 0]
-    heapq.heapify(queue)
-    order_keys: list[str] = []
-    while queue:
-        _, cur = heapq.heappop(queue)
-        order_keys.append(cur)
-        for nxt in adj[cur]:
-            in_deg[nxt] -= 1
-            if in_deg[nxt] == 0:
-                heapq.heappush(queue, (priority[nxt], nxt))
-
-    if len(order_keys) != len(active_keys):
-        cycle_nodes = sorted(by_key[k]["id"] for k in (active_keys - set(order_keys)))
-        issues.append(f"检测到循环依赖: {', '.join(cycle_nodes)}")
-
-    return [by_key[k]["id"] for k in order_keys], issues
-
-
-def _ini_bool(raw: str, default: bool) -> bool:
-    low = raw.lower()
-    if low in ("1", "true", "yes", "on"):
-        return True
-    if low in ("0", "false", "no", "off"):
-        return False
-    return default
-
-
-def _parse_ini_diagnostics(ini_path: Path) -> tuple[list[str], dict[str, dict[str, str]]]:
-    """Return syntax warnings and the effective host settings for framework.ini."""
-    warnings: list[str] = []
-    settings: dict[str, dict[str, str]] = {}
-    if not ini_path.is_file():
-        return warnings, settings
-    cur_sec = ""
-    for line_no, raw_line in enumerate(
-        ini_path.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1
-    ):
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith(("#", ";")):
-            continue
-        if stripped.startswith("["):
-            if "]" not in stripped:
-                warnings.append(f"framework.ini:{line_no} section header missing ']': {stripped[:60]}")
-                continue
-            cur_sec = stripped[1:stripped.index("]")].strip().lower()
-            continue
-        if "=" not in stripped:
-            warnings.append(f"framework.ini:{line_no} ignored line without '=': {stripped[:60]}")
-            continue
-        k_part, v_part = stripped.split("=", 1)
-        if k_part.strip():
-            settings.setdefault(cur_sec, {})[k_part.strip().lower()] = _ini_value_and_comment(v_part)[0]
-    return warnings, settings
-
-
-def _build_filter_matches(build_list: str, game_version: str, build_id: str | None) -> bool:
-    if not build_list or build_list.strip() == "*":
-        return True
-    for raw_tok in re.split(r"[;,\s]+", build_list):
-        tok = raw_tok.strip()
-        if not tok:
-            continue
-        # The host recognizes * and ? only. Treat [ literally, even in a glob.
-        pattern = tok.lower().replace("[", "[[]")
-        for candidate in (game_version, build_id or ""):
-            if candidate and fnmatchcase(candidate.lower(), pattern):
-                return True
-    return False
+        return [x for x in raw if isinstance(x, str) and x]
+    return [x for x in re.split(r"[;,\t ]+", raw) if x] if isinstance(raw, str) else []
 
 
 def _redact_text(text: str) -> str:
@@ -949,51 +911,127 @@ def _redact_obj(obj: Any) -> Any:
     return obj
 
 
-def _derive_plugin_id(dll_path: Path) -> str:
-    stem = dll_path.name
-    for suffix in (".dll.disabled", ".dll"):
-        if stem.lower().endswith(suffix):
-            stem = stem[: -len(suffix)]
+_SOURCE_NAMES = {"primary": "primary_plugins", "legacy": "legacy_plugins",
+                 "override": "override_plugins", "mod": "mod_native"}
+
+
+_REASONS = {
+    "disabled": "已禁用", "file_disabled": "文件已停用", "host_disabled": "框架已关闭",
+    "crash_guard": "上次启动中断，跳过一次", "api_version": "需要新版 API",
+    "build": "游戏版本不匹配", "dependency_limit": "依赖超过 16 个",
+    "missing_dependency": "缺少可用前置", "cycle": "受循环依赖阻塞",
+    "load_library": "DLL 加载失败", "init": "入口返回失败", "exception": "插件异常",
+    "dependency_failed": "前置加载失败",
+}
+
+
+def _plan_plugins(plugins: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    """与宿主一样先反复剔除缺失依赖，再按发现顺序选出可加载节点。"""
+    issues = []
+    active = {}
+    for p in plugins:
+        reason = p.get("skip_reason") or ("" if p.get("enabled", True) else "disabled")
+        p.update(predicted_status="SKIPPED" if reason else "READY", skip_reason=reason, blocked_by="")
+        if not reason:
+            active[p["id"].lower()] = p
+        elif reason not in ("disabled", "file_disabled", "host_disabled"):
+            issues.append(f"{p['id']} {_REASONS.get(reason, reason)}")
+
+    while True:
+        before = len(active)
+        for key, p in list(active.items()):
+            for dep in p.get("dependencies", []):
+                if dep.lower() not in active:
+                    p.update(predicted_status="SKIPPED", skip_reason="missing_dependency", blocked_by=dep)
+                    issues.append(f"插件 {p['id']} 缺少可用前置依赖 {dep}")
+                    del active[key]
+                    break
+        if len(active) == before:
             break
-    out = re.sub(r"[^a-z0-9._-]", "_", stem.lower())
-    return out or "unnamed_plugin"
+
+    order = []
+    # 剔除缺失依赖时按原槽位遍历。覆盖不会改变槽位，但会改变同时就绪时的优先级。
+    pending = sorted(active, key=lambda key: active[key].get("order_index", 0))
+    remaining = {key: {d.lower() for d in active[key].get("dependencies", [])} for key in pending}
+    while remaining:
+        ready = next((key for key, deps in remaining.items() if not deps), None)
+        if ready is None:
+            for key in remaining:
+                active[key].update(predicted_status="SKIPPED", skip_reason="cycle")
+            issues.append("循环依赖及其下游插件 " + ", ".join(active[k]["id"] for k in remaining))
+            break
+        order.append(active[ready]["id"])
+        del remaining[ready]
+        for deps in remaining.values():
+            deps.discard(ready)
+    return order, issues
+
+
+def toposort_plugins(plugins: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    return _plan_plugins([dict(p) for p in plugins if p.get("id")])
+
+
+def _scan_directory(folder: Path, issues: list[str], *, child: bool = False, seen: Path | None = None):
+    """复用 Windows 目录枚举顺序。先处理清单点名的文件，再扫描散装文件和一层子目录。"""
+    if not folder.is_dir():
+        return
+    meta = _json_object(folder / "plugin.json", 256 * 1024, issues)
+    rel = meta.get("dll")
+    target = None
+    if isinstance(rel, str) and rel:
+        if not is_safe_rel_path(rel):
+            issues.append(f"拒绝不安全的清单路径 {folder / 'plugin.json'} → {rel!r}")
+        else:
+            target = folder / rel.replace("\\", "/")
+            if target != seen and target.suffix.lower() == ".dll" and target.is_file():
+                yield target, meta
+            elif not target.is_file():
+                issues.append(f"清单指定的 DLL 不存在 {target}")
+        meta = {}
+    try:
+        for path in folder.iterdir():
+            if path.is_dir():
+                if not child:
+                    yield from _scan_directory(path, issues, child=True, seen=target)
+            elif path != seen and path != target and path.name.lower().endswith((".dll", ".dll.disabled")):
+                yield path, meta
+    except OSError as exc:
+        issues.append(f"无法枚举 {folder}，{exc}")
 
 
 def _inspect_plugin_candidate(
     dll: Path,
     pj_meta: dict[str, Any] | None,
     source: str,
-    from_global: bool,
     warnings: list[str],
 ) -> dict[str, Any]:
     meta = pj_meta if isinstance(pj_meta, dict) else {}
     pe_manifest: dict[str, Any] | None = None
     pe_exports: list[str] = []
     pe_error: str | None = None
+    actual_sha = ""
     try:
-        pe_summary = parse_pe_summary(dll)
+        pe_summary = parse_pe_summary(dll, plugin=True)
+        actual_sha = pe_summary["sha256"]
         pe_manifest = pe_summary.get("manifest")
         pe_exports = list(pe_summary.get("exports") or [])
-    except Exception as exc:
+    except (OSError, ValueError, struct.error) as exc:
         pe_error = str(exc)
         warnings.append(f"无法解析 PE {dll.name}: {exc}")
 
-    pid = (
-        (pe_manifest or {}).get("id")
-        or meta.get("id")
-        or _derive_plugin_id(dll)
-    )
-    deps = _split_deps((pe_manifest or {}).get("dependencies"))
-    for extra_dep in _split_deps(meta.get("dependencies")):
-        if extra_dep.lower() not in {d.lower() for d in deps}:
-            deps.append(extra_dep)
-
-    expected_sha = str(meta.get("dll_sha256", "")).lower().strip()
-    actual_sha = _sha256_file(dll).lower()
-    sha_ok = (not expected_sha) or (expected_sha == actual_sha)
-    min_api = int((pe_manifest or {}).get("min_api_version") or 0)
-    manifest_struct_size = int((pe_manifest or {}).get("struct_size") or 0)
-    flags = int((pe_manifest or {}).get("flags") or 0)
+    manifest = pe_manifest or {}
+    name = re.sub(r"\.disabled$", "", dll.name, flags=re.I)
+    fallback = re.sub(rb"[^a-z0-9._-]", b"_", name[:-4].encode().lower())[:127].decode()
+    json_id = meta.get("id") if isinstance(meta.get("id"), str) else None
+    pid = manifest.get("id") or json_id or fallback or "unnamed_plugin"
+    deps = {}
+    for dep in _split_deps(manifest.get("dependencies")) + _split_deps(meta.get("dependencies")):
+        deps.setdefault(dep.lower(), dep)
+    expected_sha = meta.get("dll_sha256")
+    sha_ok = not isinstance(expected_sha, str) or not expected_sha or expected_sha.lower() == actual_sha
+    min_api = int(manifest.get("min_api_version") or 0)
+    manifest_struct_size = int(manifest.get("struct_size") or 0)
+    flags = int(manifest.get("flags") or 0)
     has_v3mf_load = "v3mf_plugin_load" in pe_exports
     has_v3nl_init = "V3NL_PluginInit" in pe_exports
     file_disabled = dll.name.lower().endswith(".dll.disabled")
@@ -1018,14 +1056,17 @@ def _inspect_plugin_candidate(
 
     return {
         "id": str(pid),
-        "version": (pe_manifest or {}).get("version") or meta.get("version") or "unknown",
-        "author": (pe_manifest or {}).get("author") or meta.get("author") or "",
-        "description": (pe_manifest or {}).get("description") or meta.get("description") or "",
-        "game_builds": (pe_manifest or {}).get("game_builds") or meta.get("game_builds") or "*",
-        "dependencies": deps,
+        "version": manifest.get("version") or meta.get("version") or "unknown",
+        "author": manifest.get("author") or meta.get("author") or "",
+        "description": manifest.get("description") or meta.get("description") or "",
+        "game_builds": manifest.get("game_builds") or "*",
+        "dependencies": list(deps.values()),
         "dll_path": str(dll),
-        "source": source,
-        "from_global": from_global,
+        "source": _SOURCE_NAMES[source],
+        "host_source": source,
+        "from_global": source != "mod",
+        "legacy_api": not has_v3mf_load and has_v3nl_init,
+        "require_build": bool(flags & V3MF_FLAG_REQUIRE_BUILD),
         "sha256": actual_sha,
         "sha256_ok": sha_ok,
         "enabled": enabled,
@@ -1043,242 +1084,182 @@ def _inspect_plugin_candidate(
     }
 
 
-def _scan_plugin_dir(
-    base_dir: Path,
-    source: str,
-    from_global: bool,
-    depth: int,
-    max_depth: int,
-    out_active: list[dict[str, Any]],
-    out_disabled_files: list[dict[str, Any]],
-    out_overridden: list[dict[str, Any]],
-    warnings: list[str],
-) -> None:
-    """Scan plugin directories matching host_core.c depth and deduplication rules."""
-    if not base_dir.is_dir():
-        return
+def _select_plugins(roots: list[tuple[str, Path]], issues: list[str]):
+    winners, shadowed, rejected, inactive = {}, [], [], []
+    sequence = 0
+    for source, folder in roots:
+        for dll, meta in _scan_directory(folder, issues):
+            p = _inspect_plugin_candidate(dll, meta, source, issues)
+            key = p["id"].lower()
+            reason = p["disabled_reason"]
+            if reason == "file_disabled":
+                inactive.append(p)
+                continue
+            if reason:
+                if reason == "sha256_mismatch":
+                    issues.append(f"SHA-256 不匹配，已拒绝 {dll}")
+                rejected.append(dict(p, reason="sha256" if reason == "sha256_mismatch" else reason))
+                continue
+            p["order_index"] = sequence
+            sequence += 1
+            previous = winners.get(key)
+            if previous:
+                if source == "mod" and previous["from_global"]:
+                    shadowed.append(p)
+                    continue
+                shadowed.append(previous)
+            elif len(winners) >= 128:
+                rejected.append(dict(p, enabled=False, disabled_reason="plugin_limit", reason="plugin_limit"))
+                issues.append(f"插件数量已达 128，跳过 {dll}")
+                continue
+            winners[key] = p
 
-    pj_path = base_dir / "plugin.json"
-    pj_meta: dict[str, Any] | None = None
-    json_dll_resolved: Path | None = None
-    if pj_path.is_file():
-        try:
-            loaded = json.loads(pj_path.read_text(encoding="utf-8-sig"))
-            if isinstance(loaded, dict):
-                pj_meta = loaded
-                rel_dll = pj_meta.get("dll")
-                if isinstance(rel_dll, str) and rel_dll:
-                    if not is_safe_rel_path(rel_dll):
-                        warnings.append(f"拒绝不安全 plugin.json dll 路径: {pj_path} -> {rel_dll!r}")
-                        pj_meta = None
-                    else:
-                        candidate = (base_dir / rel_dll.replace("\\", "/")).resolve()
-                        if not candidate.is_relative_to(base_dir.resolve()):
-                            warnings.append(f"拒绝越界 plugin.json dll 路径: {pj_path} -> {rel_dll!r}")
-                            pj_meta = None
-                        elif candidate.is_file() and candidate.name.lower().endswith((".dll", ".dll.disabled")):
-                            json_dll_resolved = candidate
-                            item = _inspect_plugin_candidate(candidate, pj_meta, source, from_global, warnings)
-                            _register_discovered(item, out_active, out_disabled_files, out_overridden)
-        except (OSError, json.JSONDecodeError) as exc:
-            warnings.append(f"无法解析 {pj_path}: {exc}")
+    for p in shadowed:
+        p["overridden_by"] = winners[p["id"].lower()]["dll_path"]
+    return list(winners.values()) + inactive, shadowed, rejected
 
+
+def _path_key(path: str) -> str:
+    # 与宿主一致，只有 ASCII 字母转为小写，避免误认不同 Mod 中内容相同的 DLL。
+    normalized = os.path.abspath(path).replace("/", "\\")
+    normalized = re.sub("[A-Z]", lambda m: m[0].lower(), normalized)
+    return hashlib.sha256(normalized.encode("utf-16-le")).hexdigest()
+
+
+def _last_startup(fw_dir: Path) -> dict[tuple[str, str, str, str], tuple[str, str, str]]:
+    """仅匹配同一来源、同一 ID 和同一 DLL 内容的上次结果。"""
+    report = fw_dir / "plugins.last.tsv"
+    result = {}
     try:
-        entries = sorted(base_dir.iterdir(), key=lambda p: p.name.lower())
-    except OSError as exc:
-        warnings.append(f"无法读取插件目录 {base_dir}: {exc}")
-        return
+        if not report.is_file() or report.stat().st_size > 128 * 512 + 128:
+            return result
+        lines = report.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return result
+    if not lines or lines[0] != "source\tsha256\tpath_key\tstate\treason\tid\tblocked_by":
+        return result
+    for line in lines[1:]:
+        fields = line.split("\t")
+        if len(fields) == 7:
+            source, sha, path_key, state, reason, pid, dep = fields
+            result[source, sha, path_key, pid.lower()] = state, reason, dep
+    return result
 
-    for entry in entries:
-        if entry.is_dir():
-            if depth < max_depth:
-                _scan_plugin_dir(
-                    entry, source, from_global, depth + 1, max_depth,
-                    out_active, out_disabled_files, out_overridden, warnings,
-                )
+
+def _build_filter_matches(build_list: str, game_version: str, build_id: str | None) -> bool:
+    if not build_list or build_list.strip() == "*":
+        return True
+    for raw_tok in re.split(r"[;,\s]+", build_list):
+        tok = raw_tok.strip()
+        if not tok:
             continue
-        low_name = entry.name.lower()
-        if not (low_name.endswith(".dll") or low_name.endswith(".dll.disabled")):
-            continue
-        if json_dll_resolved is not None and entry.resolve() == json_dll_resolved:
-            continue
-        use_meta = pj_meta if (pj_meta is not None and not pj_meta.get("dll")) else None
-        item = _inspect_plugin_candidate(entry, use_meta, source, from_global, warnings)
-        _register_discovered(item, out_active, out_disabled_files, out_overridden)
+        # The host recognizes * and ? only. Treat [ literally, even in a glob.
+        pattern = tok[:127].lower().replace("[", "[[]")
+        for candidate in (game_version, build_id or ""):
+            if candidate and fnmatchcase(candidate.lower(), pattern):
+                return True
+    return False
 
 
-def _register_discovered(
-    item: dict[str, Any],
-    out_active: list[dict[str, Any]],
-    out_disabled_files: list[dict[str, Any]],
-    out_overridden: list[dict[str, Any]],
-) -> None:
-    # Rejected/disabled DLLs must never shadow a valid plugin of the same ID (matches pe_inspect/host_core).
-    if not item["enabled"]:
-        out_disabled_files.append(item)
-        return
-    key = item["id"].lower()
-    for idx, existing in enumerate(out_active):
-        if existing["id"].lower() != key:
-            continue
-        # host_core.c rule: global plugins/ > mod native/; later > earlier within same channel.
-        if existing["from_global"] and not item["from_global"]:
-            out_overridden.append({
-                "id": item["id"],
-                "dll_path": item["dll_path"],
-                "source": item["source"],
-                "overridden_by": existing["dll_path"],
-            })
-            return
-        out_overridden.append({
-            "id": existing["id"],
-            "dll_path": existing["dll_path"],
-            "source": existing["source"],
-            "overridden_by": item["dll_path"],
-        })
-        # The replacement gets its own, later order_index in the host.
-        out_active.pop(idx)
-        out_active.append(item)
-        return
-    out_active.append(item)
+_build_matches = _build_filter_matches
 
 
-def list_plugins(game_dir: Path, *, user_dir: Path | None = None) -> dict[str, Any]:
-    """Discover plugins using the exact host_core.c precedence, depth, and disable rules."""
+def list_plugins(game_dir: Path, user_dir: Path | None = None, *, bundled: bool | None = None) -> dict[str, Any]:
     binaries = game_dir / "binaries"
-    fw_dir = binaries / "V3ModFramework"
-    legacy_plugins_dir = fw_dir / "plugins"
-    primary_plugins_dir = binaries / "V3Performance" / "plugins"
-    ini_path = fw_dir / "framework.ini"
-    bundled = (binaries / "V3Performance" / "V3ModFramework.dll").is_file()
-    _, settings = _parse_ini_diagnostics(ini_path)
-    framework_enabled = _ini_bool(settings.get("general", {}).get("enabled", ""), True)
-    scan_enabled_mods = _ini_bool(settings.get("discovery", {}).get("scan_enabled_mods", ""), not bundled)
+    fw_dir = _framework_dir(game_dir)
+    if bundled is None:
+        bundled = (binaries / "V3Performance" / "V3ModFramework.dll").is_file()
+    legacy = binaries / "V3ModFramework" / "plugins"
+    primary = binaries / "V3Performance" / "plugins"
+    roots = [("legacy", legacy)]
+    if fw_dir / "plugins" not in (legacy, primary):
+        roots.append(("override", fw_dir / "plugins"))
+    roots.append(("primary", primary))
 
-    plugin_ini_keys = settings.get("plugins", {})
-    disabled_raw = plugin_ini_keys.get("disabled", "")
-    disabled_set = {x.strip().lower() for x in re.split(r"[;,\s]+", disabled_raw) if x.strip()}
+    issues: list[str] = []
+    ini = _read_ini(fw_dir / "framework.ini")
+    host_enabled = _bool_value(ini.get(("general", "enabled"), ""))
+    if bundled and os.environ.get("V3PERF_MOD_FRAMEWORK") == "0":
+        host_enabled = False
+    scan = _bool_value(ini.get(("discovery", "scan_enabled_mods"), ""), not bundled)
+    if scan:
+        ud = user_dir or find_user_dir()
+        for path in _enabled_mod_paths(ud, issues):
+            roots.append(("mod", ud / path.replace("\\", "/") / "native"))
+    plugins, shadowed, rejected = _select_plugins(roots, issues)
+    disabled = {x.lower() for x in _split_deps(ini.get(("plugins", "disabled")))}
+    try:
+        with (fw_dir / ".crash_guard").open("rb") as guard:
+            crash_id = guard.read(1024).decode("utf-8-sig", errors="replace").rstrip()
+    except OSError:
+        crash_id = ""
 
-    crash_guard_path = fw_dir / ".crash_guard"
-    crash_skip_id = ""
-    if crash_guard_path.is_file():
-        try:
-            crash_skip_id = crash_guard_path.read_text(encoding="utf-8-sig", errors="replace").strip()
-        except OSError:
-            crash_skip_id = ""
-
-    branch_file = game_dir / "caligula_branch.txt"
-    game_version = (
-        branch_file.read_text(encoding="utf-8-sig", errors="ignore").strip()
-        if branch_file.is_file()
-        else ""
-    )
-    exe_path = binaries / "victoria3.exe"
-    build_id = parse_pe_build_id_fast(exe_path) if exe_path.is_file() else None
-
-    active_cands: list[dict[str, Any]] = []
-    disabled_files: list[dict[str, Any]] = []
-    overridden: list[dict[str, Any]] = []
-    security_warnings: list[str] = []
-    scan_dirs: list[str] = []
-
-    # Channel 1: legacy first, primary last so primary wins deduplication (matches host_core.c).
-    for dir_path, source in (
-        (legacy_plugins_dir, "legacy_plugins"),
-        (primary_plugins_dir, "primary_plugins"),
-    ):
-        if dir_path.is_dir():
-            scan_dirs.append(str(dir_path))
-            _scan_plugin_dir(
-                dir_path, source, True, 0, 1,
-                active_cands, disabled_files, overridden, security_warnings,
-            )
-
-    # Channel 2: enabledMods from <user_dir>/content_load.json -> <mod>/native/ (depth 0 only).
-    if user_dir is not None and scan_enabled_mods:
-        cl_path = user_dir / "content_load.json"
-        if cl_path.is_file():
-            try:
-                cl_data = json.loads(cl_path.read_text(encoding="utf-8-sig"))
-                for item in cl_data.get("enabledMods", []) if isinstance(cl_data, dict) else []:
-                    raw_mod = item.get("path") if isinstance(item, dict) else (item if isinstance(item, str) else None)
-                    if not isinstance(raw_mod, str) or not raw_mod.strip():
-                        continue
-                    mod_path = Path(raw_mod)
-                    if not mod_path.is_absolute():
-                        mod_path = user_dir / raw_mod
-                    native_dir = mod_path / "native"
-                    if native_dir.is_dir():
-                        scan_dirs.append(str(native_dir))
-                        # host_core.c calls scan_dir_for_plugins(native_w, 0, depth=0), recursing once.
-                        _scan_plugin_dir(
-                            native_dir, "mod_native", False, 0, 1,
-                            active_cands, disabled_files, overridden, security_warnings,
-                        )
-            except (OSError, json.JSONDecodeError) as exc:
-                security_warnings.append(f"无法解析 {cl_path}: {exc}")
-
-    # Apply read-only host_core.c pre-load gating checks.
-    for p in active_cands:
-        pid_low = p["id"].lower()
-        key_disabled = not _ini_bool(plugin_ini_keys.get(pid_low, ""), True)
-        if not framework_enabled:
-            p["enabled"] = False
-            p["disabled_reason"] = "framework_disabled"
-        elif crash_skip_id and pid_low == crash_skip_id.lower():
-            p["enabled"] = False
-            p["disabled_reason"] = "crash_guard"
-        elif pid_low in disabled_set:
-            p["enabled"] = False
-            p["disabled_reason"] = "ini_disabled_list"
-        elif key_disabled:
-            p["enabled"] = False
-            p["disabled_reason"] = "ini_plugin_key"
+    history = _last_startup(fw_dir)
+    version = _game_version(game_dir)
+    build_id = parse_pe_build_id_fast(binaries / "victoria3.exe")
+    for p in plugins:
+        key = p["id"].lower()
+        key_enabled = _bool_value(ini.get(("plugins", key), ""))
+        p["configured_enabled"] = key not in disabled and key_enabled
+        if p["disabled_reason"] == "file_disabled":
+            reason, detail = "file_disabled", "file_disabled"
+        elif not host_enabled:
+            reason, detail = "host_disabled", "framework_disabled"
+        elif key == crash_id.lower():
+            reason = detail = "crash_guard"
+        elif not p["configured_enabled"]:
+            reason = "disabled"
+            detail = "ini_disabled_list" if key in disabled else "ini_plugin_key"
+        elif len(p["dependencies"]) > 16:
+            reason = detail = "dependency_limit"
         elif p["min_api_version"] > HOST_API_VERSION:
-            p["enabled"] = False
-            p["disabled_reason"] = "min_api_version"
-        elif (p["manifest_flags"] & V3MF_FLAG_REQUIRE_BUILD) and (game_version or build_id):
-            if not _build_filter_matches(p["game_builds"], game_version, build_id):
-                p["enabled"] = False
-                p["disabled_reason"] = "build_mismatch"
+            reason, detail = "api_version", "min_api_version"
+        elif p["require_build"] and not _build_filter_matches(p["game_builds"], version, build_id):
+            reason, detail = "build", "build_mismatch"
+        else:
+            reason, detail = "", None
+        p.update(enabled=not reason, disabled_reason=detail, skip_reason=reason)
+        p["last_state"], p["last_reason"], p["last_blocked_by"] = history.get(
+            (p["host_source"], p["sha256"], _path_key(p["dll_path"]), key), (None, "", ""))
 
-    plugins = active_cands + disabled_files
-    enabled_for_dag = [p for p in plugins if p["enabled"]]
-    load_order, dag_issues = toposort_plugins(enabled_for_dag)
+    load_order, dag_issues = _plan_plugins(plugins)
+    plugins.sort(key=lambda p: p.get("order_index", 1 << 30))
     return {
-        "plugins_dir": str(primary_plugins_dir if primary_plugins_dir.is_dir() else legacy_plugins_dir),
-        "scan_dirs": scan_dirs,
-        "scan_enabled_mods": scan_enabled_mods,
-        "crash_guard_plugin": crash_skip_id or None,
+        "plugins_dir": str(primary if primary.is_dir() or bundled else fw_dir / "plugins"),
+        "scan_dirs": [str(path) for _, path in roots if path.is_dir()],
+        "crash_guard_plugin": crash_id or None,
         "runtime_status": "disk_only",
-        "plugins": plugins,
-        "overridden": overridden,
-        "load_order": load_order,
-        "issues": security_warnings + dag_issues,
+        "overridden": shadowed,
+        "plugins_dirs": [{"source": name, "path": str(path)} for name, path in roots],
+        "bundled": bundled, "host_enabled": host_enabled, "scan_enabled_mods": scan,
+        # Public inventory includes rejected DLLs. Only selected candidates enter the DAG.
+        "plugins": plugins + rejected, "shadowed": shadowed, "rejected": rejected,
+        "load_order": load_order, "issues": issues + dag_issues,
     }
 
 
 def toggle_plugin(game_dir: Path, plugin_id: str, enable: bool) -> dict[str, Any]:
-    fw_dir = game_dir / "binaries" / "V3ModFramework"
-    ini_path = fw_dir / "framework.ini"
+    if not re.fullmatch(r"[a-zA-Z0-9._-]{1,127}", plugin_id):
+        raise ValueError("无效的插件 ID")
+    ini_path = _framework_dir(game_dir) / "framework.ini"
     _ensure_default_framework_ini(ini_path)
-    _, settings = _parse_ini_diagnostics(ini_path)
-    plugin_ini_keys = settings.get("plugins", {})
-    cur_raw = plugin_ini_keys.get("disabled", "")
-    items = [x.strip() for x in re.split(r"[;,\s]+", cur_raw) if x.strip()]
-    lower_map = {x.lower(): x for x in items}
-
-    key_low = plugin_id.strip().lower()
+    ini = _read_ini(ini_path)
+    items = {x.lower(): x for x in _split_deps(ini.get(("plugins", "disabled")))}
+    key = plugin_id.lower()
     if enable:
-        lower_map.pop(key_low, None)
-        if not _ini_bool(plugin_ini_keys.get(key_low, ""), True):
-            _set_ini_key(ini_path, "plugins", plugin_id.strip(), "1")
+        items.pop(key, None)
     else:
-        lower_map[key_low] = plugin_id.strip()
-
-    new_val = ",".join(sorted(lower_map.values()))
-    _set_ini_key(ini_path, "plugins", "disabled", new_val)
-    return {"ok": True, "plugin_id": plugin_id, "enabled": enable, "disabled_list": new_val}
+        items[key] = plugin_id
+    value = ",".join(sorted(items.values()))
+    if len(value.encode()) > 511 and not enable and key != "disabled":
+        # 长禁用列表改用单独的布尔项，避免宿主截断后误启用其它插件。
+        _set_ini_key(ini_path, "plugins", plugin_id, "0")
+        value = ini.get(("plugins", "disabled"), "")
+    else:
+        _set_ini_key(ini_path, "plugins", "disabled", value)
+    if enable and key != "disabled" and not _bool_value(ini.get(("plugins", key), "")):
+        _set_ini_key(ini_path, "plugins", plugin_id, "1")
+    return {"ok": True, "plugin_id": plugin_id, "enabled": enable, "disabled_list": value}
 
 
 # ---------------------------------------------------------------------------
@@ -1365,14 +1346,9 @@ def run_doctor(
     binaries = game_dir / "binaries"
     exe_path = binaries / "victoria3.exe"
     v3p = detect_v3performance(game_dir)
-    fw_dir = binaries / "V3ModFramework"
+    fw_dir = _framework_dir(game_dir)
     ini_path = fw_dir / "framework.ini"
-    branch_file = game_dir / "caligula_branch.txt"
-    game_ver = (
-        branch_file.read_text(encoding="utf-8-sig", errors="ignore").strip()
-        if branch_file.is_file()
-        else "unknown"
-    )
+    game_ver = _game_version(game_dir)
     build_id = parse_pe_build_id_fast(exe_path) if exe_path.is_file() else None
 
     # D001: game install
@@ -1526,7 +1502,7 @@ def run_doctor(
     return {
         "ok": counts["problem"] == 0,
         "summary": counts,
-        "checks": checks,
+        "checks": _redact_obj(checks),
         "plugins": _redact_obj(listing),
     }
 
@@ -1594,7 +1570,7 @@ V3MF_PLUGIN_MANIFEST_EX(
     "{title} 原生插件",
     "*",                  /* 支持的游戏版本过滤，如 "release/1.15.3;release/1.15*" */
     (const char *)0,      /* 前置插件依赖 ID，多个用分号分隔 */
-    "hook script",        /* 申请的最小能力集合 */
+    "hook",               /* 申请的最小能力集合 */
     V3MF_FLAG_NONE,
     V3MF_API_VERSION
 );
@@ -1674,7 +1650,7 @@ V3MF_PLUGIN_MANIFEST_EX(
     "{title} 原生插件 (C++)",
     "*",                  /* 支持的游戏版本过滤，如 "release/1.15.3;release/1.15*" */
     nullptr,              /* 前置插件依赖 ID，多个用分号分隔 */
-    "hook script",        /* 申请的最小能力集合 */
+    "hook",               /* 申请的最小能力集合 */
     V3MF_FLAG_NONE,
     V3MF_API_VERSION
 );
@@ -1743,7 +1719,7 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {{
         "dll_sha256": "",
         "game_builds": "*",
         "dependencies": [],
-        "capabilities": ["hook", "script"],
+        "capabilities": ["hook"],
     }
     plugin_json_path.write_text(json.dumps(plugin_json, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     created_files.append(str(plugin_json_path))
@@ -2079,8 +2055,8 @@ def launch_gui() -> int:
 
     root = tk.Tk()
     root.title("V3ModFramework 管理器 v1.0")
-    root.geometry("920x640")
-    root.minsize(780, 520)
+    root.geometry("990x690")
+    root.minsize(860, 580)
 
     style = ttk.Style(root)
     try:
@@ -2138,7 +2114,7 @@ def launch_gui() -> int:
     tab_install = ttk.Frame(notebook, padding=12)
     notebook.add(tab_install, text="安装与卸载")
 
-    ttk.Label(tab_install, text="安装模式（推荐保持自动检测，若已装 V3Performance 会自动进入无缝共存模式）：").pack(anchor="w")
+    ttk.Label(tab_install, text="自动检测优先沿用内置框架。旧版 V3Performance 使用链式安装。").pack(anchor="w")
     mode_row = ttk.Frame(tab_install, padding=(0, 8))
     mode_row.pack(anchor="w")
     ttk.Radiobutton(mode_row, text="自动检测 (推荐)", variable=mode_var, value="auto").pack(side="left", padx=8)
@@ -2152,6 +2128,10 @@ def launch_gui() -> int:
         gdir = Path(game_dir_var.get().strip())
         try:
             receipt = install_framework(gdir, mode=mode_var.get())
+            if receipt.get("already_installed"):
+                messagebox.showinfo("内置框架", "已检测到标准包内置框架，可以直接管理插件。")
+                refresh_status()
+                return
             append_log(f"[安装成功] 模式={receipt['mode']}，目标={receipt['installed_dll']}")
             messagebox.showinfo("安装完成", f"已按 {receipt['mode']} 模式安装成功！")
             refresh_status()
@@ -2180,62 +2160,140 @@ def launch_gui() -> int:
     tab_plugins = ttk.Frame(notebook, padding=10)
     notebook.add(tab_plugins, text="插件与播放集")
 
-    plugin_tree = ttk.Treeview(tab_plugins, columns=("id", "ver", "state", "builds", "sha"), show="headings", height=8)
-    for col, title, w in (
-        ("id", "插件 ID", 220),
-        ("ver", "版本", 90),
-        ("state", "状态", 80),
-        ("builds", "支持版本", 160),
-        ("sha", "校验", 80),
-    ):
-        plugin_tree.heading(col, text=title)
-        plugin_tree.column(col, width=w, anchor="w")
-    plugin_tree.pack(fill="both", expand=True)
+    mod_scan = tk.BooleanVar()
+    summary = tk.StringVar()
+    plugin_rows: dict[str, dict[str, Any]] = {}
+    game_when_scanned = ""
+    sources = {"primary": "标准目录", "legacy": "旧目录", "override": "自定义目录", "mod": "播放集"}
+    states = {"READY": "可加载", "LOADED": "成功", "SKIPPED": "跳过", "FAILED": "失败", "FAULTED": "异常"}
 
-    pbtn_row = ttk.Frame(tab_plugins, padding=(0, 6))
-    pbtn_row.pack(fill="x")
+    def status_name(state: str | None, reason: str, dep: str) -> str:
+        label = states.get(state, "无记录")
+        if reason:
+            label = _REASONS.get(reason, reason)
+        return f"{label} · {dep}" if dep else label
+
+    ttk.Label(tab_plugins, textvariable=summary).pack(anchor="w", pady=(0, 5))
+    table = ttk.Frame(tab_plugins)
+    table.pack(fill="both", expand=True)
+    columns = (("id", "插件 ID", 188), ("ver", "版本", 72), ("source", "来源", 92),
+               ("enabled", "开关", 55), ("next", "下次预计", 210), ("last", "上次启动", 220))
+    plugin_tree = ttk.Treeview(table, columns=[c[0] for c in columns], show="headings",
+                               selectmode="browse", height=7)
+    for col, title, width in columns:
+        plugin_tree.heading(col, text=title)
+        plugin_tree.column(col, width=width, anchor="w")
+    scroll = ttk.Scrollbar(table, orient="vertical", command=plugin_tree.yview)
+    plugin_tree.configure(yscrollcommand=scroll.set)
+    scroll.pack(side="right", fill="y")
+    plugin_tree.pack(fill="both", expand=True)
+    plugin_tree.tag_configure("problem", foreground="#A13620")
+    plugin_tree.tag_configure("inactive", foreground="#626262")
 
     def refresh_plugins() -> None:
+        nonlocal game_when_scanned
+        game_when_scanned = ""
         plugin_tree.delete(*plugin_tree.get_children())
+        plugin_rows.clear()
         gdir_str = game_dir_var.get().strip()
         if not gdir_str:
+            summary.set("请选择游戏目录")
             return
-        data = list_plugins(Path(gdir_str))
+        try:
+            data = list_plugins(Path(gdir_str))
+        except OSError as exc:
+            summary.set(f"读取插件配置失败，{exc}")
+            return
+        game_when_scanned = gdir_str
+        mod_scan.set(data["scan_enabled_mods"])
+        mode = "内置" if data["bundled"] else "独立 / 链式"
+        summary.set(f"{mode}框架{'已启用' if data['host_enabled'] else '已关闭'}    "
+                    f"预计加载 {len(data['load_order'])} / {len(data['plugins'])}    "
+                    f"同名覆盖 {len(data['shadowed'])}    拒绝 {len(data['rejected'])}    "
+                    "双击查看文件、依赖和原因。更改在重启游戏后生效。")
+        order = {pid: i for i, pid in enumerate(data["load_order"], 1)}
         for p in data["plugins"]:
-            plugin_tree.insert(
-                "",
-                "end",
-                values=(
-                    p["id"],
-                    p["version"],
-                    "启用" if p["enabled"] else "禁用",
-                    p["game_builds"],
-                    "通过" if p["sha256_ok"] else "不匹配",
-                ),
-            )
-        for iss in data["issues"]:
-            append_log(f"[插件警告] {iss}")
+            if "reason" in p:  # Rejected DLLs have a separate, read-only row below.
+                continue
+            upcoming = status_name(p["predicted_status"], p["skip_reason"], p["blocked_by"])
+            if not p["skip_reason"] and p["id"] in order:
+                upcoming = f"{order[p['id']]}. {upcoming}"
+            last = status_name(p["last_state"], p["last_reason"], p["last_blocked_by"])
+            p["details"] = [
+                p["dll_path"], f"下次预计  {upcoming}", f"上次启动  {last}",
+                f"依赖  {', '.join(p['dependencies']) or '无'}",
+                f"游戏版本  {p['game_builds']}", f"SHA-256  {p['sha256']}",
+            ]
+            tag = "problem" if p["last_state"] in ("FAILED", "FAULTED") else (
+                "inactive" if p["skip_reason"] else "")
+            row = plugin_tree.insert("", "end", values=(
+                p["id"], p["version"], sources[p["host_source"]], "开" if p["configured_enabled"] else "关", upcoming, last,
+            ), tags=(tag,))
+            plugin_rows[row] = p
+        for p in data["shadowed"] + data["rejected"]:
+            reason = p.get("reason")
+            label = ("被同名覆盖" if not reason else "校验失败" if reason == "sha256" else "拒绝加载")
+            p["details"] = [p["dll_path"], label, str(reason or p.get("overridden_by"))]
+            row = plugin_tree.insert("", "end", values=(
+                p.get("id") or Path(p["dll_path"]).name, p.get("version", ""), sources[p["host_source"]],
+                "—", label, "—",
+            ), tags=("problem" if reason else "inactive",))
+            plugin_rows[row] = p
+        for issue in data["issues"]:
+            append_log(f"[插件警告] {issue}")
+
+    def plugin_details(event=None) -> None:
+        sel = plugin_tree.selection()
+        if sel:
+            p = plugin_rows[sel[0]]
+            messagebox.showinfo(p.get("id", "插件详情"), "\n".join(p["details"]))
 
     def toggle_selected(enable: bool) -> None:
         sel = plugin_tree.selection()
+        if game_when_scanned != game_dir_var.get().strip():
+            refresh_plugins()
+            return
         if not sel:
             return
-        pid = plugin_tree.item(sel[0], "values")[0]
+        p = plugin_rows[sel[0]]
+        if "configured_enabled" not in p or p["skip_reason"] == "file_disabled":
+            plugin_details()
+            return
         try:
-            toggle_plugin(Path(game_dir_var.get().strip()), pid, enable)
-            append_log(f"[插件] 已{'启用' if enable else '禁用'}: {pid}")
+            toggle_plugin(Path(game_when_scanned), p["id"], enable)
+            append_log(f"[插件] 已{'启用' if enable else '禁用'} {p['id']}，重启游戏生效")
             refresh_plugins()
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             messagebox.showerror("操作失败", str(exc))
 
-    ttk.Button(pbtn_row, text="刷新插件列表", command=refresh_plugins).pack(side="left", padx=4)
-    ttk.Button(pbtn_row, text="启用选中", command=lambda: toggle_selected(True)).pack(side="left", padx=4)
+    def change_mod_scan() -> None:
+        if game_when_scanned and game_when_scanned == game_dir_var.get().strip():
+            try:
+                ini = _framework_dir(Path(game_when_scanned)) / "framework.ini"
+                _set_ini_key(ini, "discovery", "scan_enabled_mods", "1" if mod_scan.get() else "0")
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("操作失败", str(exc))
+        refresh_plugins()
+
+    plugin_tree.bind("<Double-1>", plugin_details)
+    plugin_tree.bind("<Return>", plugin_details)
+    pbtn_row = ttk.Frame(tab_plugins, padding=(0, 6))
+    pbtn_row.pack(fill="x")
+    ttk.Button(pbtn_row, text="刷新", command=refresh_plugins).pack(side="left")
+    ttk.Button(pbtn_row, text="详情", command=plugin_details).pack(side="left", padx=4)
+    ttk.Button(pbtn_row, text="启用选中", command=lambda: toggle_selected(True)).pack(side="left")
     ttk.Button(pbtn_row, text="禁用选中", command=lambda: toggle_selected(False)).pack(side="left", padx=4)
+    ttk.Checkbutton(pbtn_row, text="允许加载已启用 Mod 的原生 DLL", variable=mod_scan,
+                    command=change_mod_scan).pack(side="left", padx=4)
 
     def show_mods_popup() -> None:
         info = list_mods(find_user_dir())
         active = info["active_playset"]["name"] if info["active_playset"] else "未检测到"
-        lines = [f"当前播放集: {active}", f"已启用 Mod 数: {len(info['enabled_mods'])}"]
+        paths = info["content_load_enabled_paths"]
+        lines = [f"启动清单 content_load.json 中有 {len(paths)} 个已启用 Mod",
+                 "插件发现以此清单和播放集扫描开关为准。"]
+        lines.extend(f"- {path}" for path in paths)
+        lines.extend(["", f"启动器数据库中的播放集  {active}，已启用 {len(info['enabled_mods'])} 个 Mod"])
         for m in info["enabled_mods"]:
             tag = " [含原生DLL]" if m["has_native_dll"] else ""
             lines.append(f"- {m['name']}{tag}")
@@ -2326,8 +2384,11 @@ def launch_gui() -> int:
         env = detect_environment(game_dir_var.get().strip() or None, calc_sha256=False)
         if not env.get("found"):
             status_text_var.set(env.get("error", "未检测到游戏"))
+            refresh_plugins()
             return
         v3p_str = "已检测到 V3Performance（推荐共存模式）" if env["v3performance"]["installed"] else "未检测到 V3Performance（独立代理模式）"
+        if env["v3performance"]["bundled"]:
+            v3p_str = "V3Performance 内置框架"
         fw_str = "已安装" if (env["framework_dll_installed"] or env["install_receipt"]) else "未安装"
         status_text_var.set(
             f"版本: {env['game_version']}  |  Build ID: {env['build_id'] or '未知'}  |  {v3p_str}  |  框架: {fw_str}"
@@ -2367,7 +2428,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_plugins = sub.add_parser("list-plugins", help="列出框架插件并执行安全检查与 DAG 依赖拓扑排序")
     p_plugins.add_argument("--game-dir", type=str, required=True)
-    p_plugins.add_argument("--user-dir", type=str, default=None)
+    p_plugins.add_argument("--user-dir", help="游戏 -userdir 指向的目录")
+    p_plugins.add_argument("--mode", choices=("auto", "bundled", "standalone", "chain"), default="auto")
 
     p_doctor = sub.add_parser("doctor", help="只读离线健康诊断（D001..D012）")
     p_doctor.add_argument("--game-dir", type=str, required=True)
@@ -2433,8 +2495,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "list-plugins":
-            ud = Path(args.user_dir) if args.user_dir else None
-            res = list_plugins(Path(args.game_dir), user_dir=ud)
+            bundled = None if args.mode == "auto" else args.mode == "bundled"
+            res = list_plugins(Path(args.game_dir), find_user_dir(args.user_dir), bundled=bundled)
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 

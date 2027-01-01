@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -152,9 +154,11 @@ class TestV3MFManagerReal(unittest.TestCase):
             self.assertTrue(res["enabled_mods"][0]["has_native_dll"])
             self.assertIn(str(mod_dir), res["content_load_enabled_paths"])
 
+    @mock.patch.dict(os.environ, V3MF_FRAMEWORK_DIR="")
     def test_list_plugins_toggle_and_scaffold(self) -> None:
         with tempfile.TemporaryDirectory(prefix="v3mf_pl_") as td:
             game_dir = Path(td) / "Victoria 3"
+            os.environ["V3MF_USER_DIR"] = str(game_dir / "user")
             plugins_dir = game_dir / "binaries" / "V3ModFramework" / "plugins" / "hello"
             plugins_dir.mkdir(parents=True)
             example = ROOT / "examples" / "01_hello_tick_c"
@@ -187,6 +191,10 @@ class TestV3MFManagerReal(unittest.TestCase):
             out_scaf = Path(td) / "new_cpp_mod"
             scaf = mgr.scaffold_new_mod("author.demo_scaf", out_scaf, lang="cpp", with_paradox_mod=True)
             self.assertTrue(scaf["ok"])
+            manifest = Path(scaf["mod_root"]) / "native" / "plugin.json"
+            self.assertEqual(json.loads(manifest.read_text(encoding="utf-8"))["capabilities"], ["hook"])
+            for file in Path(scaf["mod_root"]).rglob("*.cpp"):
+                self.assertNotIn('"hook script"', file.read_text(encoding="utf-8"))
             yml_files = list(Path(scaf["mod_root"]).rglob("*.yml"))
             self.assertTrue(yml_files)
             self.assertTrue(yml_files[0].read_bytes().startswith(b"\xef\xbb\xbf"))
@@ -202,6 +210,7 @@ def _build_min_pe64_dll(
     manifest_struct_size: int = 72,
     manifest_flags: int = 0,
     manifest_builds: str | None = "*",
+    forwarded: bool = False,
 ) -> bytes:
     """Build a minimal deterministic PE32+ DLL image for offline manager/doctor tests."""
     image_base = 0x180000000
@@ -231,7 +240,9 @@ def _build_min_pe64_dll(
 
     exp_names.sort()
     raw_base = 0x200
-    cursor = raw_base
+    # Reserve the mock entry RVA (+0x10) outside the export directory even
+    # for manifest-free DLLs, unless the fixture deliberately tests forwarding.
+    cursor = raw_base if forwarded else raw_base + 0x20
 
     def alloc_cstr(text: str | None) -> int:
         nonlocal cursor
@@ -322,6 +333,22 @@ class TestV3MFHostParityAndDoctor(unittest.TestCase):
             (v3p / "V3ModFramework.dll").write_bytes(_build_min_pe64_dll(exports=["v3mf_get_api"]))
         (game / "caligula_branch.txt").write_text("release/1.15.3\n", encoding="utf-8")
         return game
+
+    def test_forwarded_entry_is_rejected_by_inventory_and_doctor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            game = self._make_game(Path(td))
+            plugins = game / "binaries" / "V3Performance" / "plugins"
+            plugins.mkdir()
+            for entry in ("V3NL_PluginInit", "v3mf_plugin_load"):
+                with self.subTest(entry=entry):
+                    (plugins / "demo.dll").write_bytes(
+                        _build_min_pe64_dll(exports=[entry], forwarded=True))
+                    listing = mgr.list_plugins(game)
+                    self.assertEqual(listing["load_order"], [])
+                    self.assertEqual(listing["plugins"][0]["disabled_reason"], "pe_invalid")
+                    self.assertIn(entry, listing["rejected"][0]["pe_error"])
+                    report = mgr.run_doctor(game, check_process=False)
+                    self.assertEqual(next(c for c in report["checks"] if c["id"] == "D004")["status"], "PROBLEM")
 
     def test_primary_v3performance_plugins_discovered_and_override_legacy(self) -> None:
         with tempfile.TemporaryDirectory(prefix="v3mf_parity_") as td:
@@ -638,6 +665,107 @@ class TestV3MFHostParityAndDoctor(unittest.TestCase):
                 self.assertEqual(d004["status"], "PROBLEM")
                 self.assertIn("missing v3mf_plugin_load", d004["message"])
                 self.assertIn("struct_size=48", d004["message"])
+
+
+class TestPluginDiscovery(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.game = Path(temp.name)
+        self.bin = self.game / "binaries"
+        self.fw = self.bin / "V3ModFramework"
+        self.user = self.game / "用户"
+        self.primary = self.bin / "V3Performance" / "plugins"
+        self.legacy = self.fw / "plugins"
+        self.ini = self.fw / "framework.ini"
+        self.hello = ROOT / "examples" / "01_hello_tick_c" / "hello_tick.dll"
+        for folder in (self.legacy, self.primary, self.user):
+            folder.mkdir(parents=True)
+        self.host = self.primary.parent / "V3ModFramework.dll"
+        shutil.copy2(ROOT / "dist" / "v3mod_framework.dll", self.host)
+        env = mock.patch.dict(os.environ, V3MF_USER_DIR=str(self.user), V3MF_FRAMEWORK_DIR="",
+                              V3PERF_MOD_FRAMEWORK="1")
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_legacy_primary_override_and_playset(self):
+        for name in ["first", "last", "off"]:
+            folder = self.user / name / "native"
+            folder.mkdir(parents=True)
+            shutil.copy2(self.hello, folder / f"{name}.dll")
+        (self.user / "content_load.json").write_text(json.dumps({"enabledMods": [
+            "first", {"path": str(self.user / "last"), "enabled": True}, {"enabled": False, "path": "off"},
+        ]}), encoding="utf-8-sig")
+        self.assertEqual(mgr.list_plugins(self.game)["plugins"], [])
+        legacy = mgr.list_plugins(self.game, bundled=False)
+        self.assertEqual(len(legacy["shadowed"]), 1)
+        self.assertTrue(legacy["plugins"][0]["dll_path"].endswith("last.dll"))
+        custom = self.game / "custom"
+        os.environ["V3MF_FRAMEWORK_DIR"] = str(custom)
+        (custom / "plugins").mkdir(parents=True)
+        (custom / "framework.ini").write_text("[discovery]\nscan_enabled_mods=yes", encoding="utf-8")
+        for folder in (self.legacy, custom / "plugins", self.primary):
+            shutil.copy2(self.hello, folder / "a.dll")
+        data = mgr.list_plugins(self.game)
+        self.assertEqual([p["host_source"] for p in data["plugins"]], ["primary"])
+        self.assertEqual([p["host_source"] for p in data["shadowed"]], ["legacy", "override", "mod", "mod"])
+        self.assertTrue(all(p["overridden_by"] == str(self.primary / "a.dll") for p in data["shadowed"]))
+        self.assertEqual(mgr.install_framework(self.game)["mode"], "bundled")
+        self.assertFalse((self.primary.parent / "chain_dll.txt").exists())
+
+    def test_ini_and_guard_roundtrip(self):
+        shutil.copy2(self.hello, self.primary / "y.dll")
+        self.ini.write_text("[plugins]\nexample.hello_tick = 1\n[PLUGINS] ; repeated\n"
+                            "disabled = 'ex.one;EXAMPLE.HELLO_TICK' # keep\n"
+                            "EXAMPLE.HELLO_TICK = off ; comment\n", encoding="utf-8-sig")
+        listing = mgr.list_plugins(self.game)
+        self.assertFalse(listing["plugins"][0]["enabled"])
+        self.assertEqual(listing["load_order"], [])
+        mgr.toggle_plugin(self.game, "Example.Hello_Tick", True)
+        self.assertEqual(mgr.list_plugins(self.game)["load_order"], ["example.hello_tick"])
+        self.assertEqual(mgr._get_ini_key(self.ini, "plugins", "disabled"), "ex.one")
+        self.assertIn("; comment", self.ini.read_text(encoding="utf-8-sig"))
+        guard = self.fw / ".crash_guard"
+        guard.write_text("EXAMPLE.HELLO_TICK\n", encoding="utf-8")
+        self.assertEqual(mgr.list_plugins(self.game)["plugins"][0]["skip_reason"], "crash_guard")
+        self.assertTrue(guard.is_file())
+        guard.unlink()
+        self.ini.write_text("[general]\nenabled=false\n", encoding="utf-8")
+        self.assertEqual(mgr.list_plugins(self.game)["load_order"], [])
+        with self.assertRaises(ValueError):
+            mgr.toggle_plugin(self.game, "other\n[general]", False)
+
+    def test_manifest_scope_depth_and_integrity(self):
+        folder = self.primary / "child"
+        (folder / "deeper").mkdir(parents=True)
+        for path in (folder / "deeper" / "unseen.dll", folder / "named.dll", self.legacy / "good.dll"):
+            shutil.copy2(self.hello, path)
+        (self.primary / "plugin.json").write_text(json.dumps({
+            "dll": "child/named.dll", "dll_sha256": "0" * 64,
+        }), encoding="utf-8")
+        (self.primary / "not_plugin.dll").write_bytes(b"not a PE")
+        data = mgr.list_plugins(self.game)
+        self.assertEqual(len(data["rejected"]), 2)
+        self.assertFalse(data["shadowed"])
+        self.assertEqual(data["plugins"][0]["host_source"], "legacy")
+        (self.primary / "plugin.json").write_text(json.dumps({
+            "dll": "child/named.dll", "dependencies": ["Miss", "MISS"],
+        }), encoding="utf-8")
+        data = mgr.list_plugins(self.game)
+        self.assertEqual(data["plugins"][0]["dependencies"], ["Miss"])
+        self.assertEqual(data["load_order"], [])
+        self.assertEqual(data["plugins"][0]["blocked_by"], "Miss")
+        (folder / "named.dll").rename(folder / "named.dll.disabled")
+        self.assertEqual(mgr.list_plugins(self.game)["plugins"][0]["host_source"], "legacy")
+
+    def test_dag_excludes_unavailable_and_preserves_discovery_order(self):
+        def p(pid, deps="", enabled=True):
+            return {"id": pid, "dependencies": deps.split(), "enabled": enabled}
+        plugins = [p("Z", "A"), p("a"), p("C", "b"), p("B", "missing"),
+                   p("F", "D"), p("D", enabled=False), p("x", "Y"), p("Y", "X"), p("E", "X"), p("q")]
+        order, issues = mgr.toposort_plugins(plugins)
+        self.assertEqual(order, ["a", "Z", "q"])
+        self.assertTrue(any("循环" in msg for msg in issues))
 
 
 if __name__ == "__main__":

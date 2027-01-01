@@ -25,6 +25,23 @@ scan_enabled_mods=1
 
 此选项适用于播放集中所有已启用的 Mod。独立版和旧链式版默认开启扫描，可将值改为 `0` 关闭。框架日志位于 `binaries\V3ModFramework\v3mf.log`。如需停用内置框架，可在启动游戏的环境中设置 `V3PERF_MOD_FRAMEWORK=0`。
 
+## 检查插件加载结果
+
+用 Python 启动 [管理器](tools/v3mf_manager.py)，打开“插件与播放集”。双击插件查看路径、前置依赖和原因。已安装标准包时，自动安装会沿用内置框架。启用、禁用和播放集开关写入 `binaries\V3ModFramework\framework.ini`，下次启动生效。打开播放集扫描前，请确认已启用 Mod 的来源都可信。
+
+在框架源码目录执行下列命令。安装目录参数指向包含 `binaries` 的游戏根目录。如游戏指定了 `-userdir`，查询时用 `--user-dir` 指向相同位置。若同时保留多种宿主，`list-plugins` 可用 `--mode bundled`、`--mode standalone` 或 `--mode chain` 指定实际启动方式。
+
+```powershell
+python -B -X utf8 tools/v3mf_manager.py
+python -B -X utf8 tools/v3mf_manager.py list-plugins --game-dir "<游戏根目录>" --user-dir "<游戏用户目录>"
+python -B -X utf8 tools/v3mf_manager.py doctor --game-dir "<游戏根目录>" --user-dir "<游戏用户目录>" --format json --report doctor.json
+```
+
+- **发现与覆盖**　全局目录优先级从高到低为 `V3Performance\plugins\`、`V3MF_FRAMEWORK_DIR\plugins\` 和 `V3ModFramework\plugins\`。自定义目录仅在指定环境变量时存在。全局插件优先于播放集。同一 ID 在播放集内采用 `content_load.json` 中靠后的已启用副本。管理器的 `shadowed` 和 `overridden` 列出被覆盖文件。`plugins` 包含被拒绝的文件，`rejected` 单列这些记录，统计总数时不要重复相加。校验失败的副本不参与覆盖。
+- **下次预计**　`configured_enabled` 表示候选插件的配置开关。`enabled` 还考虑框架开关、崩溃保护和版本检查等条件。`load_order` 进一步排除缺失依赖和循环依赖。`[plugins] disabled` 列表和单独的 `插件ID=0` 都可禁用插件。启用时两处限制都会清除。管理器只读取 DLL，不执行入口，也不清除 `.crash_guard`。`READY` 表示具备尝试加载的条件。
+- **离线诊断**　`doctor` 输出 `D001` 到 `D012`。先查 `D004` 的入口、清单和哈希，再查 `D006` 的前置依赖。`runtime_status=disk_only` 表示本次扫描只检查磁盘。`source` 使用诊断名称，如 `primary_plugins`。`host_source` 使用宿主记录中的名称，如 `primary`。两者标识同一来源。报告会遮盖用户主目录，分享前仍需检查自定义路径。
+- **上次启动**　宿主完成初始化后在配置目录更新 `plugins.last.tsv`。管理器按来源、ID、路径摘要和 DLL 的 SHA-256 匹配 `last_state`、`last_reason` 和 `last_blocked_by`。`FAILED` 表示映射或入口失败，`FAULTED` 表示发生异常，`SKIPPED` 表示跳过。沿直接前置逐级查找首个失败项。没有匹配记录时显示“无记录”。启动记录反映最近一次成功写出的快照，游戏运行中发生的后续故障请查 `plugins` 命令和 `v3mf.log`。
+
 ## 构建与开发
 
 ### 构建完整补丁
@@ -42,7 +59,7 @@ python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --all --no-update-manifest
 
 单独构建生成的 `dist/version.dll` 和 `dist/v3mod_framework.dll` 供独立版与旧版链式安装使用。不要用它们覆盖标准包。仅构建宿主时，将 `--all` 换成 `--host`。
 
-链式加载和异常回滚测试会临时编译插件。使用 Zig 时，测试插件和宿主都要指定 `-target x86_64-windows-gnu`，以复用编译缓存。回滚测试应同时显示子进程 `9/9` 和主进程 `54/54` 通过。
+发现测试会在隔离目录临时编译插件，并分别模拟入口报错、异常、DLL 映射失败和旧版 V3NL 入口失败。检查下游 DLL 未映射，独立插件成功启动，再用管理器对照实际状态。使用 Zig 时，测试插件和宿主都要指定 `-target x86_64-windows-gnu`，以复用编译缓存。回滚测试应同时显示子进程 `9/9` 和主进程 `54/54` 通过。
 
 ### 创建 C++ 插件
 

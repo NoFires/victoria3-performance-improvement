@@ -134,13 +134,19 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
    ```c
    api->register_service("core.my_bridge.v1", &g_my_bridge_vtable);
    ```
-2. 在上层业务插件的 `V3MF_PLUGIN_MANIFEST_EX` 中将 `"core.my_bridge"` 写入 `dependencies` 字段。宿主 DAG 拓扑排序器会保证 `core.my_bridge` 先完成加载，上层插件随后直接调用：
+2. 在消费方的 `V3MF_PLUGIN_MANIFEST_EX` 中将 `"core.my_bridge"` 写入 `dependencies`。宿主合并导出清单与 `plugin.json` 中的必需依赖，按 ID 忽略大小写去重。每个插件最多声明 16 个不同前置，超出时跳过该插件。宿主在映射消费方 DLL 前再次确认所有前置已经完成初始化。缺失、禁用、循环依赖、版本限制、映射失败、入口返回错误和异常都会阻断下游。消费方仍应检查服务是否存在、版本和函数指针是否匹配。
    ```c
    const MyBridgeVTable *bridge = (const MyBridgeVTable *)api->get_service("core.my_bridge.v1");
    ```
-   若底层插件因故障被宿主禁用，其名下服务会被自动注销，`get_service` 安全返回 `NULL`。
+   前置检查发生在启动阶段。已完成加载的插件不会因后续回调故障而自动卸载。表和函数指针由提供者维护。建议共用 C 头文件，表头声明版本和字节数。提供者故障后宿主会注销服务，后续查询可能返回 `NULL`，已经缓存的指针不会自动清空。用真实宿主测试插件间通信。`v3mf_testkit.h` 的 `get_service` 固定返回 `NULL`，适合验证缺失分支。
 
 ---
+
+### 排查加载顺序
+
+宿主扫描插件根目录及一层子目录。`plugin.json` 的 `dll` 可明确指定安全的相对路径，只有被点名的文件使用这份清单。未指定时，清单用于同目录的 DLL。导出清单的 ID 优先，其次为 JSON 的 ID，最后由文件名派生。同一 ID 只保留一个候选，选定后若初始化失败，不会改用低优先级副本。详见[发现规则和管理器输出](../README.md#检查插件加载结果)。
+
+排查时先看 `skip_reason` 和 `blocked_by`。预检缺少可用前置会返回 `missing_dependency`。若预检可加载，但上次启动因前置初始化失败而跳过，`last_reason` 为 `dependency_failed`，`last_blocked_by` 指向直接前置。测试时同时检查入口调用记录和模块是否已映射，避免在下游 DLL 初始化代码已经执行后才跳过入口。
 
 ## 5. 离线检查游戏文件
 

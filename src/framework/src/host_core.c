@@ -56,17 +56,22 @@
 #define V3MF_PLUGIN_FAILED   2
 #define V3MF_PLUGIN_FAULTED  3
 #define V3MF_PLUGIN_SKIPPED  4
+#define V3MF_PLUGIN_LOADING  5
 
 typedef DWORD (WINAPI *v3nl_plugin_init_fn)(LPVOID param);
 typedef BOOL  (WINAPI *peek_message_w_fn)(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax, UINT wRemoveMsg);
 typedef VOID  (NTAPI  *rtl_exit_user_process_fn)(LONG ExitStatus);
 
+typedef struct V3mfDeps {
+    char ids[V3MF_MAX_DEPS][128];
+    int count;
+    int overflow;
+} V3mfDeps;
+
 typedef struct V3mfCandidate {
     int                active;
-    int                from_global; /* 1 = V3ModFramework/plugins/, 0 = mod native/ */
+    const char        *source; /* primary, legacy, override or mod */
     int                order_index;
-    int                load_state;
-    int                has_json_sha;
     uint32_t           capabilities;
     wchar_t            dll_path_w[1024];
     wchar_t            plugin_dir_w[1024];
@@ -76,9 +81,7 @@ typedef struct V3mfCandidate {
     char               author[128];
     char               description[256];
     char               game_builds[512];
-    char               expected_sha256[65];
-    char               deps[V3MF_MAX_DEPS][128];
-    int                dep_count;
+    V3mfDeps deps;
     V3mfPeInspectResult pe;
 } V3mfCandidate;
 
@@ -86,6 +89,9 @@ typedef struct V3mfPluginSlot {
     int      in_use;
     int      state;
     int      is_v3nl;
+    const char *source;
+    const char *reason;
+    char     blocked_by[128];
     HMODULE  module;
     uint32_t capabilities;
     int      quota_frames;
@@ -98,6 +104,7 @@ typedef struct V3mfPluginSlot {
     char     description[256];
     char     plugin_dir_utf8[1024]; /* Immutable after registration */
     char     sha256[65];
+    char     path_key[65];
 } V3mfPluginSlot;
 
 typedef struct V3mfCmdEntry {
@@ -574,22 +581,20 @@ static uint32_t parse_capabilities(const char *caps) {
     return mask;
 }
 
-static void add_dep_unique(V3mfCandidate *c, const char *dep) {
-    if (!c || !dep || dep[0] == '\0') return;
-    if (strcmp(dep, c->id) == 0) {
-        /* Keep self-dependency so DAG detects cycle cleanly */
+static void add_dep_unique(V3mfDeps *deps, const char *id) {
+    if (!id || !*id) return;
+    for (int i = 0; i < deps->count; ++i) {
+        if (v3mf_ascii_ieq(deps->ids[i], id)) return;
     }
-    for (int i = 0; i < c->dep_count; ++i) {
-        if (v3mf_ascii_ieq(c->deps[i], dep)) return;
+    if (deps->count >= V3MF_MAX_DEPS) {
+        deps->overflow = 1; /* Never silently discard a required dependency. */
+        return;
     }
-    if (c->dep_count < V3MF_MAX_DEPS) {
-        snprintf(c->deps[c->dep_count], sizeof(c->deps[0]), "%s", dep);
-        c->dep_count++;
-    }
+    snprintf(deps->ids[deps->count++], sizeof(deps->ids[0]), "%s", id);
 }
 
-static void parse_dep_list_str(V3mfCandidate *c, const char *list) {
-    if (!c || !list || list[0] == '\0') return;
+static void parse_dep_list_str(V3mfDeps *deps, const char *list) {
+    if (!list || list[0] == '\0') return;
     const char *p = list;
     while (*p) {
         while (*p == ';' || *p == ',' || *p == ' ' || *p == '\t') ++p;
@@ -601,7 +606,7 @@ static void parse_dep_list_str(V3mfCandidate *c, const char *list) {
             ++p;
         }
         tok[n] = '\0';
-        add_dep_unique(c, tok);
+        add_dep_unique(deps, tok);
     }
 }
 
@@ -750,8 +755,7 @@ typedef struct V3mfPluginJson {
     char dll[256];
     char dll_sha256[65];
     char capabilities[256];
-    char deps[V3MF_MAX_DEPS][128];
-    int  dep_count;
+    V3mfDeps deps;
 } V3mfPluginJson;
 
 static void parse_plugin_json(const wchar_t *dir_w, V3mfPluginJson *out) {
@@ -796,11 +800,11 @@ static void parse_plugin_json(const wchar_t *dir_w, V3mfPluginJson *out) {
                 while (*p) {
                     json_skip_ws(&p);
                     if (*p == ']') { ++p; break; }
+                    if (*p == '}') break;
                     if (*p == '"') {
                         char dep[128];
-                        if (json_parse_string(&p, dep, sizeof(dep)) && out->dep_count < V3MF_MAX_DEPS) {
-                            snprintf(out->deps[out->dep_count++], sizeof(out->deps[0]), "%s", dep);
-                        }
+                        if (!json_parse_string(&p, dep, sizeof(dep))) break;
+                        add_dep_unique(&out->deps, dep);
                     } else {
                         json_skip_value(&p, 1);
                     }
@@ -810,21 +814,7 @@ static void parse_plugin_json(const wchar_t *dir_w, V3mfPluginJson *out) {
             } else if (*p == '"') {
                 char dep_str[512];
                 if (json_parse_string(&p, dep_str, sizeof(dep_str))) {
-                    const char *dp = dep_str;
-                    while (*dp) {
-                        while (*dp == ';' || *dp == ',' || *dp == ' ' || *dp == '\t') ++dp;
-                        if (*dp == '\0') break;
-                        char tok[128];
-                        size_t tn = 0;
-                        while (*dp && *dp != ';' && *dp != ',' && *dp != ' ' && *dp != '\t') {
-                            if (tn + 1 < sizeof(tok)) tok[tn++] = *dp;
-                            ++dp;
-                        }
-                        tok[tn] = '\0';
-                        if (out->dep_count < V3MF_MAX_DEPS) {
-                            snprintf(out->deps[out->dep_count++], sizeof(out->deps[0]), "%s", tok);
-                        }
-                    }
+                    parse_dep_list_str(&out->deps, dep_str);
                 }
             } else {
                 json_skip_value(&p, 1);
@@ -978,6 +968,7 @@ static void host_rollback_and_fault(HMODULE owner, uint32_t exc_code, const char
     V3mfPluginSlot *slot = find_plugin_by_module_locked(owner);
     if (slot) {
         slot->state = V3MF_PLUGIN_FAULTED;
+        slot->reason = "exception";
     }
     ReleaseSRWLockExclusive(&g_plugins_lock);
 
@@ -1518,6 +1509,16 @@ static void cmd_version(const char *args, void *user) {
               V3MF_LOADER_SEMVER, V3MF_API_VERSION, g_load_mode, g_game_version, g_game_build_id);
 }
 
+static const char *plugin_state_name(int state) {
+    switch (state) {
+    case V3MF_PLUGIN_LOADED: return "LOADED";
+    case V3MF_PLUGIN_FAILED: return "FAILED";
+    case V3MF_PLUGIN_FAULTED: return "FAULTED";
+    case V3MF_PLUGIN_SKIPPED: return "SKIPPED";
+    default: return "LOADING";
+    }
+}
+
 static void cmd_plugins(const char *args, void *user) {
     (void)args; (void)user;
     AcquireSRWLockShared(&g_plugins_lock);
@@ -1525,13 +1526,11 @@ static void cmd_plugins(const char *args, void *user) {
     for (int i = 0; i < V3MF_MAX_PLUGINS; ++i) {
         if (!g_plugins[i].in_use) continue;
         ++n;
-        const char *st = "LOADED";
-        if (g_plugins[i].state == V3MF_PLUGIN_FAILED) st = "FAILED";
-        else if (g_plugins[i].state == V3MF_PLUGIN_FAULTED) st = "FAULTED";
-        else if (g_plugins[i].state == V3MF_PLUGIN_SKIPPED) st = "SKIPPED";
-        api_print("  %-28s v%-10s %-8s%s\n",
-                  g_plugins[i].id, g_plugins[i].version[0] ? g_plugins[i].version : "?",
-                  st, g_plugins[i].is_v3nl ? " [v3nl-compat]" : "");
+        const V3mfPluginSlot *p = &g_plugins[i];
+        api_print("  %-28s v%-10s %-8s [%s]%s %s%s%s\n",
+                  p->id, p->version[0] ? p->version : "?", plugin_state_name(p->state),
+                  p->source, p->is_v3nl ? " [v3nl-compat]" : "", p->reason,
+                  p->blocked_by[0] ? " " : "", p->blocked_by);
     }
     ReleaseSRWLockShared(&g_plugins_lock);
     api_print("Total plugins tracked: %d\n", n);
@@ -1625,12 +1624,7 @@ static void derive_id_from_dll_w(const wchar_t *dll_path_w, char out_id[128]) {
 
 static void register_candidate(V3mfCandidate *cands, int *cand_count, int *order_seq,
                                const wchar_t *dll_path_w, const wchar_t *dir_w,
-                               const V3mfPluginJson *pj, int from_global) {
-    if (*cand_count >= V3MF_MAX_PLUGINS) {
-        api_log(V3MF_LOG_WARN, "discover", "plugin limit reached (%d), skipping extra DLL", V3MF_MAX_PLUGINS);
-        return;
-    }
-
+                               const V3mfPluginJson *pj, const char *source) {
     char path_u8[1024];
     w_to_utf8(dll_path_w, path_u8, sizeof(path_u8));
 
@@ -1652,7 +1646,7 @@ static void register_candidate(V3mfCandidate *cands, int *cand_count, int *order
     V3mfCandidate c;
     memset(&c, 0, sizeof(c));
     c.active = 1;
-    c.from_global = from_global;
+    c.source = source;
     c.order_index = (*order_seq)++;
     c.pe = pe;
     wcsncpy(c.dll_path_w, dll_path_w, 1023);
@@ -1682,15 +1676,12 @@ static void register_candidate(V3mfCandidate *cands, int *cand_count, int *order
     }
 
     if (pe.has_manifest && pe.dependencies[0] != '\0') {
-        parse_dep_list_str(&c, pe.dependencies);
+        parse_dep_list_str(&c.deps, pe.dependencies);
     }
     if (pj && pj->valid) {
-        for (int i = 0; i < pj->dep_count; ++i) {
-            add_dep_unique(&c, pj->deps[i]);
-        }
-        if (pj->dll_sha256[0] != '\0') {
-            c.has_json_sha = 1;
-            snprintf(c.expected_sha256, sizeof(c.expected_sha256), "%s", pj->dll_sha256);
+        if (pj->deps.overflow) c.deps.overflow = 1;
+        for (int i = 0; i < pj->deps.count; ++i) {
+            add_dep_unique(&c.deps, pj->deps.ids[i]);
         }
     }
 
@@ -1698,7 +1689,7 @@ static void register_candidate(V3mfCandidate *cands, int *cand_count, int *order
     for (int i = 0; i < *cand_count; ++i) {
         if (!cands[i].active) continue;
         if (v3mf_ascii_ieq(cands[i].id, c.id)) {
-            if (cands[i].from_global && !c.from_global) {
+            if (strcmp(cands[i].source, "mod") && !strcmp(c.source, "mod")) {
                 api_log(V3MF_LOG_INFO, "discover", "keeping global plugin '%s' over mod copy '%s'", c.id, path_u8);
                 v3mf_pe_inspect_close(&c.pe);
                 return;
@@ -1710,11 +1701,16 @@ static void register_candidate(V3mfCandidate *cands, int *cand_count, int *order
         }
     }
 
+    if (*cand_count >= V3MF_MAX_PLUGINS) {
+        api_log(V3MF_LOG_WARN, "discover", "plugin limit reached (%d), skipping '%s'", V3MF_MAX_PLUGINS, c.id);
+        v3mf_pe_inspect_close(&c.pe);
+        return;
+    }
     cands[(*cand_count)++] = c;
 }
 
 static void scan_dir_for_plugins(V3mfCandidate *cands, int *cand_count, int *order_seq,
-                                 const wchar_t *base_dir_w, int from_global, int depth) {
+                                 const wchar_t *base_dir_w, const char *source, const wchar_t *already_seen) {
     if (!dir_exists_w(base_dir_w)) return;
 
     wchar_t dir_w[1024];
@@ -1736,10 +1732,12 @@ static void scan_dir_for_plugins(V3mfCandidate *cands, int *cand_count, int *ord
             normalize_slashes_w(rel_w);
             _snwprintf(json_dll_w, 1024, L"%s%s", dir_w, rel_w);
             json_dll_w[1023] = 0;
-            if (file_exists_w(json_dll_w)) {
+            const wchar_t *suffix = wcsrchr(json_dll_w, L'.');
+            if (suffix && !_wcsicmp(suffix, L".dll") && file_exists_w(json_dll_w) &&
+                (!already_seen || _wcsicmp(already_seen, json_dll_w))) {
                 wchar_t actual_dir_w[1024];
                 parent_dir_w(json_dll_w, actual_dir_w, 1024);
-                register_candidate(cands, cand_count, order_seq, json_dll_w, actual_dir_w, &pj, from_global);
+                register_candidate(cands, cand_count, order_seq, json_dll_w, actual_dir_w, &pj, source);
             }
         }
     }
@@ -1759,17 +1757,20 @@ static void scan_dir_for_plugins(V3mfCandidate *cands, int *cand_count, int *ord
         full_w[1023] = 0;
 
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-            if (depth == 0) {
-                scan_dir_for_plugins(cands, cand_count, order_seq, full_w, from_global, 1);
+            if (!already_seen) {
+                /* The root manifest may name a DLL in this child. Never register
+                 * it twice or drop its hash and dependencies on the second pass. */
+                scan_dir_for_plugins(cands, cand_count, order_seq, full_w, source, json_dll_w);
             }
         } else {
             size_t fn_len = wcslen(fd.cFileName);
             if (fn_len > 4 && _wcsicmp(fd.cFileName + fn_len - 4, L".dll") == 0) {
-                if (json_dll_w[0] != 0 && _wcsicmp(full_w, json_dll_w) == 0) {
+                if ((json_dll_w[0] && !_wcsicmp(full_w, json_dll_w)) ||
+                    (already_seen && !_wcsicmp(full_w, already_seen))) {
                     continue; /* Already processed via plugin.json */
                 }
                 const V3mfPluginJson *use_pj = (pj.valid && pj.dll[0] == '\0') ? &pj : NULL;
-                register_candidate(cands, cand_count, order_seq, full_w, dir_w, use_pj, from_global);
+                register_candidate(cands, cand_count, order_seq, full_w, dir_w, use_pj, source);
             }
         }
     } while (FindNextFileW(hf, &fd));
@@ -1812,6 +1813,8 @@ static void scan_enabled_mods(V3mfCandidate *cands, int *cand_count, int *order_
             while (*p) {
                 json_skip_ws(&p);
                 if (*p == ']') { ++p; break; }
+                if (*p == '}') break;
+                int mod_enabled = 1;
                 char mod_path_u8[1024];
                 mod_path_u8[0] = '\0';
 
@@ -1828,6 +1831,11 @@ static void scan_enabled_mods(V3mfCandidate *cands, int *cand_count, int *order_
                         json_skip_ws(&p);
                         if (strcmp(mk, "path") == 0 && *p == '"') {
                             json_parse_string(&p, mod_path_u8, sizeof(mod_path_u8));
+                        } else if (strcmp(mk, "enabled") == 0) {
+                            const char *value = p;
+                            json_skip_value(&p, 2);
+                            mod_enabled = (p - value == 4 && !strncmp(value, "true", 4)) ||
+                                          (p - value == 1 && *value == '1');
                         } else {
                             json_skip_value(&p, 2);
                         }
@@ -1840,7 +1848,7 @@ static void scan_enabled_mods(V3mfCandidate *cands, int *cand_count, int *order_
                     json_skip_value(&p, 1);
                 }
 
-                if (mod_path_u8[0] != '\0') {
+                if (mod_enabled && mod_path_u8[0] != '\0') {
                     wchar_t mod_w[1024];
                     utf8_to_w(mod_path_u8, mod_w, 1024);
                     normalize_slashes_w(mod_w);
@@ -1858,7 +1866,7 @@ static void scan_enabled_mods(V3mfCandidate *cands, int *cand_count, int *order_
                     wchar_t native_w[1024];
                     _snwprintf(native_w, 1024, L"%snative\\", full_mod_w);
                     native_w[1023] = 0;
-                    scan_dir_for_plugins(cands, cand_count, order_seq, native_w, 0, 0);
+                    scan_dir_for_plugins(cands, cand_count, order_seq, native_w, "mod", NULL);
                 }
 
                 json_skip_ws(&p);
@@ -1875,12 +1883,28 @@ static void scan_enabled_mods(V3mfCandidate *cands, int *cand_count, int *order_
     free(text);
 }
 
-static void record_plugin_slot(const V3mfCandidate *c, HMODULE mod, int state) {
+static void record_plugin_slot(const V3mfCandidate *c, HMODULE mod, int state,
+                               const char *reason, const char *blocked_by) {
+    /* Distinguish identical copies under different mods without storing personal paths. */
+    wchar_t full[1024];
+    char path_key[65] = {0};
+    DWORD len = GetFullPathNameW(c->dll_path_w, 1024, full, NULL);
+    if (len && len < 1024) {
+        normalize_slashes_w(full);
+        for (DWORD i = 0; i < len; i++) {
+            if (full[i] >= L'A' && full[i] <= L'Z') full[i] += L'a' - L'A';
+        }
+        v3mf_sha256_bytes(full, len * sizeof(*full), path_key);
+    }
     AcquireSRWLockExclusive(&g_plugins_lock);
     for (int i = 0; i < V3MF_MAX_PLUGINS; ++i) {
         if (!g_plugins[i].in_use) {
             g_plugins[i].in_use = 1;
             g_plugins[i].state = state;
+            g_plugins[i].source = c->source;
+            memcpy(g_plugins[i].path_key, path_key, sizeof(path_key));
+            g_plugins[i].reason = reason;
+            if (blocked_by) snprintf(g_plugins[i].blocked_by, sizeof(g_plugins[i].blocked_by), "%s", blocked_by);
             g_plugins[i].is_v3nl = (!c->pe.has_v3mf_load && c->pe.has_v3nl_init);
             g_plugins[i].module = mod;
             g_plugins[i].capabilities = c->capabilities;
@@ -1894,6 +1918,51 @@ static void record_plugin_slot(const V3mfCandidate *c, HMODULE mod, int state) {
         }
     }
     ReleaseSRWLockExclusive(&g_plugins_lock);
+}
+
+static void skip_plugin(V3mfCandidate *c, const char *reason, const char *blocked_by) {
+    record_plugin_slot(c, NULL, V3MF_PLUGIN_SKIPPED, reason, blocked_by);
+    v3mf_pe_inspect_close(&c->pe);
+    c->active = 0;
+}
+
+/* The DAG only proves presence and ordering. Check actual entry-point results
+ * before mapping a dependent DLL, including any fault raised during startup. */
+static const char *unavailable_dependency(const V3mfCandidate *c) {
+    if (!c->deps.count) return NULL;
+    const char *missing = NULL;
+    AcquireSRWLockShared(&g_plugins_lock);
+    for (int i = 0; i < c->deps.count; ++i) {
+        const char *dep = c->deps.ids[i];
+        int ready = 0;
+        for (int j = 0; j < V3MF_MAX_PLUGINS; ++j) {
+            const V3mfPluginSlot *p = &g_plugins[j];
+            if (p->in_use && v3mf_ascii_ieq(p->id, dep)) {
+                ready = (p->state == V3MF_PLUGIN_LOADED);
+                break;
+            }
+        }
+        if (!ready) { missing = dep; break; }
+    }
+    ReleaseSRWLockShared(&g_plugins_lock);
+    return missing;
+}
+
+static int finish_plugin_init(HMODULE mod, int success) {
+    AcquireSRWLockExclusive(&g_plugins_lock);
+    V3mfPluginSlot *p = find_plugin_by_module_locked(mod);
+    /* A nested callback may already have faulted and rolled back this owner. */
+    if (p && p->state == V3MF_PLUGIN_LOADING) {
+        p->state = success ? V3MF_PLUGIN_LOADED : V3MF_PLUGIN_FAILED;
+        p->reason = success ? "" : "init";
+    }
+    int loaded = p && p->state == V3MF_PLUGIN_LOADED;
+    ReleaseSRWLockExclusive(&g_plugins_lock);
+    if (!loaded) {
+        v3mf_hook_rollback_owner(mod);
+        unregister_all_host_resources_for_owner(mod);
+    }
+    return loaded;
 }
 
 static int call_v3mf_load_seh(HMODULE mod, v3mf_plugin_load_fn fn, uint32_t *out_code, int *out_rc) {
@@ -1936,6 +2005,42 @@ static int call_v3nl_init_seh(HMODULE mod, v3nl_plugin_init_fn fn, uint32_t *out
     return faulted;
 }
 
+/* Bounded, path-free startup report for the offline manager. Publish only a
+ * complete generation. Failure to write diagnostics must never affect loading. */
+static void write_plugin_report(void) {
+    wchar_t path[1024], tmp[1024];
+    if (wcslen(g_framework_dir_w) + 40 >= 1024) return;
+    _snwprintf(path, 1024, L"%splugins.last.tsv", g_framework_dir_w);
+    _snwprintf(tmp, 1024, L"%splugins.last.%lu.tmp", g_framework_dir_w, (unsigned long)GetCurrentProcessId());
+    const size_t cap = 128 + V3MF_MAX_PLUGINS * 512u;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return;
+    size_t used = (size_t)snprintf(buf, cap, "source\tsha256\tpath_key\tstate\treason\tid\tblocked_by\n");
+    AcquireSRWLockShared(&g_plugins_lock);
+    for (int i = 0; i < V3MF_MAX_PLUGINS; ++i) {
+        const V3mfPluginSlot *p = &g_plugins[i];
+        if (!p->in_use) continue;
+        char id[128], dep[128];
+        v3mf_sanitize_line(id, sizeof(id), p->id);
+        v3mf_sanitize_line(dep, sizeof(dep), p->blocked_by);
+        int n = snprintf(buf + used, cap - used, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+                         p->source, p->sha256, p->path_key, plugin_state_name(p->state), p->reason, id, dep);
+        if (n < 0 || (size_t)n >= cap - used) { used = 0; break; }
+        used += (size_t)n;
+    }
+    ReleaseSRWLockShared(&g_plugins_lock);
+    if (used) {
+        FILE *fp = _wfopen(tmp, L"wb");
+        if (fp) {
+            int ok = fwrite(buf, 1, used, fp) == used;
+            if (fclose(fp) || !ok || !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+                DeleteFileW(tmp);
+            }
+        }
+    }
+    free(buf);
+}
+
 static void discover_and_load_plugins(void) {
     V3mfCandidate *cands = (V3mfCandidate *)calloc(V3MF_MAX_PLUGINS, sizeof(V3mfCandidate));
     if (!cands) return;
@@ -1948,7 +2053,7 @@ static void discover_and_load_plugins(void) {
     wchar_t legacy_plugins_w[1024];
     _snwprintf(legacy_plugins_w, 1024, L"%sV3ModFramework\\plugins\\", g_game_dir_w);
     legacy_plugins_w[1023] = 0;
-    scan_dir_for_plugins(cands, &cand_count, &order_seq, legacy_plugins_w, 1, 0);
+    scan_dir_for_plugins(cands, &cand_count, &order_seq, legacy_plugins_w, "legacy", NULL);
 
     wchar_t primary_plugins_w[1024];
     _snwprintf(primary_plugins_w, 1024, L"%sV3Performance\\plugins\\", g_game_dir_w);
@@ -1959,9 +2064,9 @@ static void discover_and_load_plugins(void) {
     fw_plugins_w[1023] = 0;
     if (_wcsicmp(fw_plugins_w, legacy_plugins_w) != 0 &&
         _wcsicmp(fw_plugins_w, primary_plugins_w) != 0) {
-        scan_dir_for_plugins(cands, &cand_count, &order_seq, fw_plugins_w, 1, 0);
+        scan_dir_for_plugins(cands, &cand_count, &order_seq, fw_plugins_w, "override", NULL);
     }
-    scan_dir_for_plugins(cands, &cand_count, &order_seq, primary_plugins_w, 1, 0);
+    scan_dir_for_plugins(cands, &cand_count, &order_seq, primary_plugins_w, "primary", NULL);
 
     /* Channel 2: enabledMods from content_load.json -> <mod>\native\ */
     /* Updating V3Performance must not opt existing subscriptions into native code. */
@@ -2001,9 +2106,7 @@ static void discover_and_load_plugins(void) {
         if (!cands[i].active) continue;
         if (crash_skip_id[0] != '\0' && v3mf_ascii_ieq(cands[i].id, crash_skip_id)) {
             api_log(V3MF_LOG_WARN, "discover", "skipping crash-guarded plugin '%s'", cands[i].id);
-            record_plugin_slot(&cands[i], NULL, V3MF_PLUGIN_SKIPPED);
-            v3mf_pe_inspect_close(&cands[i].pe);
-            cands[i].active = 0;
+            skip_plugin(&cands[i], "crash_guard", NULL);
             continue;
         }
         int in_disabled_list = 0;
@@ -2024,26 +2127,25 @@ static void discover_and_load_plugins(void) {
         }
         if (in_disabled_list || !v3mf_ini_get_bool(g_ini_text, g_ini_len, "plugins", cands[i].id, 1)) {
             api_log(V3MF_LOG_INFO, "discover", "plugin '%s' disabled by framework.ini", cands[i].id);
-            record_plugin_slot(&cands[i], NULL, V3MF_PLUGIN_SKIPPED);
-            v3mf_pe_inspect_close(&cands[i].pe);
-            cands[i].active = 0;
+            skip_plugin(&cands[i], "disabled", NULL);
+            continue;
+        }
+        if (cands[i].deps.overflow) {
+            api_log(V3MF_LOG_ERROR, "dag", "plugin '%s' exceeds %d required dependencies", cands[i].id, V3MF_MAX_DEPS);
+            skip_plugin(&cands[i], "dependency_limit", NULL);
             continue;
         }
         if (cands[i].pe.has_manifest && cands[i].pe.manifest_min_api_version > V3MF_API_VERSION) {
             api_log(V3MF_LOG_ERROR, "discover", "plugin '%s' requires API v%u (host is v%u)",
                     cands[i].id, cands[i].pe.manifest_min_api_version, V3MF_API_VERSION);
-            record_plugin_slot(&cands[i], NULL, V3MF_PLUGIN_SKIPPED);
-            v3mf_pe_inspect_close(&cands[i].pe);
-            cands[i].active = 0;
+            skip_plugin(&cands[i], "api_version", NULL);
             continue;
         }
         if (cands[i].pe.has_manifest && (cands[i].pe.manifest_flags & V3MF_FLAG_REQUIRE_BUILD) != 0 &&
             !api_build_matches(cands[i].game_builds)) {
             api_log(V3MF_LOG_WARN, "discover", "plugin '%s' build filter '%s' does not match '%s' / '%s'",
                     cands[i].id, cands[i].game_builds, g_game_version, g_game_build_id);
-            record_plugin_slot(&cands[i], NULL, V3MF_PLUGIN_SKIPPED);
-            v3mf_pe_inspect_close(&cands[i].pe);
-            cands[i].active = 0;
+            skip_plugin(&cands[i], "build", NULL);
             continue;
         }
     }
@@ -2054,20 +2156,18 @@ static void discover_and_load_plugins(void) {
         changed = 0;
         for (int i = 0; i < cand_count; ++i) {
             if (!cands[i].active) continue;
-            for (int d = 0; d < cands[i].dep_count; ++d) {
+            for (int d = 0; d < cands[i].deps.count; ++d) {
                 int found = 0;
                 for (int j = 0; j < cand_count; ++j) {
-                    if (cands[j].active && v3mf_ascii_ieq(cands[j].id, cands[i].deps[d])) {
+                    if (cands[j].active && v3mf_ascii_ieq(cands[j].id, cands[i].deps.ids[d])) {
                         found = 1;
                         break;
                     }
                 }
                 if (!found) {
                     api_log(V3MF_LOG_ERROR, "dag", "plugin '%s' missing required dependency '%s'; skipping",
-                            cands[i].id, cands[i].deps[d]);
-                    record_plugin_slot(&cands[i], NULL, V3MF_PLUGIN_SKIPPED);
-                    v3mf_pe_inspect_close(&cands[i].pe);
-                    cands[i].active = 0;
+                            cands[i].id, cands[i].deps.ids[d]);
+                    skip_plugin(&cands[i], "missing_dependency", cands[i].deps.ids[d]);
                     changed = 1;
                     break;
                 }
@@ -2085,7 +2185,7 @@ static void discover_and_load_plugins(void) {
 
     for (int i = 0; i < cand_count; ++i) {
         if (!cands[i].active) continue;
-        for (int d = 0; d < cands[i].dep_count; ++d) {
+        for (int d = 0; d < cands[i].deps.count; ++d) {
             indeg[i]++;
         }
     }
@@ -2104,8 +2204,8 @@ static void discover_and_load_plugins(void) {
 
         for (int j = 0; j < cand_count; ++j) {
             if (!cands[j].active || processed[j]) continue;
-            for (int d = 0; d < cands[j].dep_count; ++d) {
-                if (v3mf_ascii_ieq(cands[j].deps[d], cands[picked].id)) {
+            for (int d = 0; d < cands[j].deps.count; ++d) {
+                if (v3mf_ascii_ieq(cands[j].deps.ids[d], cands[picked].id)) {
                     indeg[j]--;
                 }
             }
@@ -2115,31 +2215,36 @@ static void discover_and_load_plugins(void) {
     /* Report cyclic dependencies */
     for (int i = 0; i < cand_count; ++i) {
         if (cands[i].active && !processed[i]) {
-            api_log(V3MF_LOG_ERROR, "dag", "plugin '%s' is part of a dependency cycle; skipping", cands[i].id);
-            record_plugin_slot(&cands[i], NULL, V3MF_PLUGIN_SKIPPED);
-            v3mf_pe_inspect_close(&cands[i].pe);
-            cands[i].active = 0;
+            api_log(V3MF_LOG_ERROR, "dag", "plugin '%s' is blocked by a dependency cycle; skipping", cands[i].id);
+            skip_plugin(&cands[i], "cycle", NULL);
         }
     }
 
     /* Load plugins in verified DAG order */
     for (int k = 0; k < load_len; ++k) {
         V3mfCandidate *c = &cands[load_order[k]];
+        const char *blocked_by = unavailable_dependency(c);
+        if (blocked_by) {
+            api_log(V3MF_LOG_ERROR, "dag", "plugin '%s' requires '%s' which did not load; skipping", c->id, blocked_by);
+            skip_plugin(c, "dependency_failed", blocked_by);
+            continue;
+        }
         write_text_file_w(guard_path_w, c->id);
 
         HMODULE mod = LoadLibraryW(c->dll_path_w);
+        DWORD load_error = mod ? 0 : GetLastError();
         /* Close anti-TOCTOU file handle only AFTER LoadLibraryW completes */
         v3mf_pe_inspect_close(&c->pe);
 
         if (!mod) {
             api_log(V3MF_LOG_ERROR, "loader", "LoadLibraryW failed for '%s' (err=%lu)",
-                    c->id, (unsigned long)GetLastError());
-            record_plugin_slot(c, NULL, V3MF_PLUGIN_FAILED);
+                    c->id, (unsigned long)load_error);
+            record_plugin_slot(c, NULL, V3MF_PLUGIN_FAILED, "load_library", NULL);
             DeleteFileW(guard_path_w);
             continue;
         }
 
-        record_plugin_slot(c, mod, V3MF_PLUGIN_LOADED);
+        record_plugin_slot(c, mod, V3MF_PLUGIN_LOADING, "", NULL);
 
         if (c->pe.has_v3mf_load) {
             v3mf_plugin_load_fn fn = (v3mf_plugin_load_fn)GetProcAddress(mod, "v3mf_plugin_load");
@@ -2156,13 +2261,8 @@ static void discover_and_load_plugins(void) {
                 host_rollback_and_fault(mod, exc, "v3mf_plugin_load");
             } else if (rc != V3MF_OK) {
                 api_log(V3MF_LOG_WARN, "loader", "plugin '%s' returned rc=%d; rolling back", c->id, rc);
-                v3mf_hook_rollback_owner(mod);
-                unregister_all_host_resources_for_owner(mod);
-                AcquireSRWLockExclusive(&g_plugins_lock);
-                V3mfPluginSlot *ps = find_plugin_by_module_locked(mod);
-                if (ps) ps->state = V3MF_PLUGIN_FAILED;
-                ReleaseSRWLockExclusive(&g_plugins_lock);
-            } else {
+                finish_plugin_init(mod, 0);
+            } else if (finish_plugin_init(mod, 1)) {
                 api_log(V3MF_LOG_INFO, "loader", "loaded plugin '%s' v%s (sha256=%.12s...)",
                         c->id, c->version, c->pe.sha256);
             }
@@ -2182,13 +2282,8 @@ static void discover_and_load_plugins(void) {
             } else if (rc != 0) {
                 api_log(V3MF_LOG_WARN, "v3nl-compat", "plugin '%s' V3NL_PluginInit returned %lu; rolling back",
                         c->id, (unsigned long)rc);
-                v3mf_hook_rollback_owner(mod);
-                unregister_all_host_resources_for_owner(mod);
-                AcquireSRWLockExclusive(&g_plugins_lock);
-                V3mfPluginSlot *ps = find_plugin_by_module_locked(mod);
-                if (ps) ps->state = V3MF_PLUGIN_FAILED;
-                ReleaseSRWLockExclusive(&g_plugins_lock);
-            } else {
+                finish_plugin_init(mod, 0);
+            } else if (finish_plugin_init(mod, 1)) {
                 api_log(V3MF_LOG_INFO, "v3nl-compat", "loaded legacy V3NL plugin '%s' (sha256=%.12s...)",
                         c->id, c->pe.sha256);
             }
@@ -2441,6 +2536,7 @@ static BOOL WINAPI host_init_once_cb(INIT_ONCE *once, PVOID param, PVOID *ctx) {
 
     /* Emit lifecycle event once all plugins finish loading */
     host_emit_event(V3MF_EVENT_PLUGINS_LOADED, NULL);
+    write_plugin_report();
     return TRUE;
 }
 
