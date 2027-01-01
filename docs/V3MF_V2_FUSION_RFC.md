@@ -1,12 +1,31 @@
 # V3ModFramework v2 融合演进与宿主架构改进规划（RFC）
 
-> 本文档是 `feat/v3mf-v2-platform` 分支的**设计与 Draft PR 追踪基线**，仅记录框架侧功能需求与性能优化宿主自身的架构改进清单，不代表下文代码改动已合入当前分支。文中行号与静态扫描计数均基于 `main` 基线提交 `1b66b9f`。相关现状见 [ARCHITECTURE.md](ARCHITECTURE.md) 与 [ROADMAP_SPECS.md](ROADMAP_SPECS.md)。
+> [#33](https://github.com/NoFires/victoria3-performance-improvement/pull/33) 统一跟踪 `feat/v3mf-v2-platform` 分支的开发与验收。分支已纳入 il0-0li 的 [#32](https://github.com/NoFires/victoria3-performance-improvement/pull/32) 全部八笔提交（截至 `23507cf`），当前 API 仍为 v1。下文保留的源码行号和扫描计数以 `main` 的 `1b66b9f` 为准。现有行为见 [架构说明](ARCHITECTURE.md) 和 [插件开发指南](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md)。
+
+## 联合开发清单
+
+勾选表示实现已进入开发分支。实机验证范围见 [#32 的对照记录](https://github.com/NoFires/victoria3-performance-improvement/pull/32) 和 [测试结果](RESULTS.md)。合入主线前仍须按第 5 节验收。
+
+- [x] `af1c133` 统一宿主和管理器的插件发现规则，映射前复查必需依赖，记录实际加载结果和阻塞者。
+- [x] `1f9820c` 共享 Hook 入口登记表，检查重叠写入，提供查询、枚举和只读计数订阅。两套 MinHook 各自启停和回滚。
+- [x] `69f55df` 提供单机脚本调用与原生 Trigger、Effect 注册。
+- [x] `17be1f1` 在主线程分发状态切换和保存的起止事件。保存调用返回不代表写盘成功。
+- [x] `14f87fc` 提供启动事件与目录内容包挂载，区分申请和实际挂载结果。
+- [x] `0e27203` 提供原生 GUI 动作、布尔值、文本绑定及双语示例。
+- [x] `5494ae8` 提供玩家、日期、州、商品数据读取及战局面板示例。
+- [x] `23507cf` 提供配置 SDK、主菜单和暂停菜单设置，插件启停与管理器共用 `[plugins]`。
+- [ ] **宿主与 ABI**（§2.1–2.2）完成两阶段启动、v1 兼容扩展、能力解析、软依赖、服务撤销与日志轮转。
+- [ ] **桥接与工具链**（§2.3–2.4）完成会话、GUI、游戏服务和异步事件，补齐 Lite / Heavy 构建、诊断和打包。
+- [ ] **性能模块**（§4）在现有登记表上完善回滚和模块注册，收敛联机判定、配置与日志。
+- [ ] **物流与公共服务**（§3）接入 Pre-VFS、DXGI、GUI 变量和地图叠加层，保留两套界面及可编辑资源。估值桥等物流 V1 验收后再评估。
+- [ ] **目录迁移** 按 [迁移方案](https://github.com/NoFires/victoria3-performance-improvement/pull/33#issuecomment-8283376515) 先兼容读取旧目录，验证配置、插件、用户资源和回滚后再分版本处理旧目录与更名。
 
 ## 1. 战略目标与边界
 
 - **永久一体分发**：`V3Performance` 与 `V3ModFramework` 作为同一宿主体系绑定分发，避免独立代理链式抢占、双份 MinHook 和多套安装回滚逻辑长期割裂。
 - **薄内核 + 按需惰性官方服务（V3MF v2）**：内核仅负责插件发现、依赖排序、权限校验、主线程队列、安全挂钩账本、日志与故障隔离；VFS、图形/UI、GUI 变量桥、地图叠加层等高成本能力一律做成**官方惰性标准服务**——无插件订阅时零挂钩、纯性能玩家零图形与热路径开销。
 - **旗舰插件与完整 UI 保留**：物流 MOD（`plugins/v3_freight/`）作为首个验证该体系的复杂插件（Heavy 档位），**完整保留其原版物流面板与 ImGui 调试诊断 UI（绝不移除或阉割）**，并将可复用的 Pre-VFS、DXGI/ImGui、地图箭头池等能力沉淀回通用框架服务，供其他 Native DLL 插件复用。
+  - 通过 `plugin_dir_utf8()` 定位 [可编辑资源](https://github.com/NoFires/victoria3-performance-improvement/pull/33#issuecomment-8283257205)。迁移时保留 `assets/`、`native-gui/`、`.defaults/`、`data/`、配置与状态文件。验证用户修改在升级、重新打包和回滚后均可恢复。
 - **开发阶段与红线**：
   - 不改变原版玩法规则、不破坏存档兼容性、不显著降低画面质量；
   - 物流第一版（V1）验收完成前保持第二版冻结：`freight.shadow_valuation.v1`（`#26` 估值只读桥）仅作 V1 验收后的纯只读遥测规划，不作为 V3MF v2 前置依赖，不切交易价、不改写原生评分/排序/RNG。
@@ -30,14 +49,20 @@
 - **插件侧早期约束**：声明 `V3MF_FLAG_EARLY_INIT` 的插件在 `v3mf_plugin_load` 中仅允许执行极轻量 Pre-VFS 挂钩注册（目标 `< 50 ms`），严禁在 `5000 ms` 屏障内创建 D3D11 设备或窗口；重型初始化推迟至 `V3MF_EVENT_PLUGINS_LOADED` 或首个主线程 `on_frame`。
 - **独立宿主边界**：standalone `version.dll` 代理模式（`proxy_version.c`）目前无 `GetCommandLineW` pre-`main` 屏障；如需在无 `V3Performance` 场景下保障 Pre-VFS 挂载，须单独补齐同款屏障或在文档中明确依赖关系。
 
+**与现有启动流程衔接**
+
+- 两阶段共用一次发现结果和依赖状态。早期插件缺少已成功加载的必需前置时，不得提前映射。验证普通插件和早期插件各初始化一次，失败依赖不会被第二阶段重新加载。
+- 主线程完成 GUI、配置及脚本注册后派发一次 `plugins_loaded`。保留 [启动事件](../src/framework/src/startup.c) 的顺序和窗口检查。错过窗口时跳过挂载，仍报告结果。覆盖屏障超时与首次 `PeekMessageW` 重入。
+
 ### 2.2 `V3MF_API v2` 内核修复与加固
 
 | 项目 | 位置（`1b66b9f`） | 需求与契约 |
 |---|---|---|
 | 修复 `capabilities` 数组解析 Bug | `src/framework/src/host_core.c:791-792` | `parse_plugin_json` 目前仅在 `*p == '"'` 时解析 `"capabilities"`，会静默丢弃 `["hook", "gfx"]` 等 JSON 数组写法（对比 `"dependencies"` 已支持数组与字符串）。须同时支持数组与逗号分隔字符串，并解析 `"gfx"` → `V3MF_CAP_GFX`。 |
-| API v2 向后兼容扩展 | `src/framework/include/v3mf.h`、`v3mf.hpp` | 升 `V3MF_API_VERSION = 2u`（兼容 `min_api_version: 1`）；新增 `V3MF_FLAG_EARLY_INIT (1u << 2)`、`V3MF_CAP_GFX (1u << 4)`（**严禁**纳入空串默认 `V3MF_CAP_ALL`，遵循最小权限）、`V3MF_MODE_BUNDLED_HOST = 5u`；`V3MF_API` 尾部追加 `exe_sha256()`、`exe_size()`、`is_early_init_phase()`。 |
-| 软依赖排序 | `src/framework/src/host_core.c` | 解析 `"optional_dependencies"` JSON 数组，作为 Kahn DAG 软排序边（目标存在时排在其后，缺失不跳过插件）。 |
-| 安全钩子槽位与补丁日志扩容 | `src/framework/src/safe_hook.c:18-20` | 将 `V3MF_SAFE_MAX_SLOTS` 与 `V3MF_RAW_MAX_SLOTS` 由 `128` 扩至 `512`，`V3MF_PATCH_MAX_LOGS` 由 `256` 扩至 `512`。维持禁用阶段绝不调用 `MH_RemoveHook`（仅在 `:300` 创建未启用即失败时允许回滚），确保在途线程安全。 |
+| API v2 向后兼容扩展 | [v3mf.h](../src/framework/include/v3mf.h)、`v3mf.hpp` | 规划 `V3MF_API_VERSION = 2u`，兼容 `min_api_version: 1`。保留 v1 到 `unsubscribe_hook` 为止的全部字段及偏移，依次追加 `exe_sha256()`、`exe_size()`、`is_early_init_phase()`，调用前用 `V3MF_HAS` 检查。新增 `V3MF_FLAG_EARLY_INIT (1u << 2)` 和 `V3MF_MODE_BUNDLED_HOST = 5u`。 |
+| 图形权限 | [host_core.c](../src/framework/src/host_core.c) | 第 4–7 位已分配给 `CONTENT`、`GUI`、`DATA`、`CONFIG`。为 `V3MF_CAP_GFX` 预留 `1u << 8`，仅显式声明时授权。空声明、`all`、`*` 和单独的 `content` 均不得授予图形权限。 |
+| 软依赖排序 | `host_core.c`、`v3mf_manager.py` | 两端统一解析 `optional_dependencies`。优先满足必需依赖，软依赖仅影响排序。缺失、失败或形成软环时不得阻断可独立加载的插件。 |
+| 安全钩子槽位与补丁日志扩容 | [safe_hook.c](../src/framework/src/safe_hook.c)、[hook_registry.c](../src/framework/src/hook_registry.c) | Safe 与 Raw 共用槽池，目标从 128 扩至 512，补丁日志从 256 扩至 512。共享表当前上限 1024，还需计入任务入口和撤销失败保留项。扩容时同步核对两端协议和满表回退，禁用时保留 trampoline。 |
 | 故障回滚事件顺序修复 | `src/framework/src/host_core.c:990` | 插件故障隔离时，须先针对该插件注册的每个服务发出 `V3MF_EVENT_SERVICE_REMOVED`（以及 `V3MF_EVENT_PLUGIN_FAULTED`），**再**清空服务槽位，避免消费者持有悬垂指针。 |
 | 日志缓冲与大小轮转 | `src/framework/src/host_core.c:324,2397` | 将无轮转的 `CREATE_ALWAYS` 无缓冲 `v3mf.log` 改为缓冲写入 + `4 MiB` 大小轮转（`v3mf.prev.log`）；warn/error/init/exit 路径立即刷盘。 |
 | 宿主侧加载模式与 EXE 哈希兜底 | `src/framework/src/host_core.c:152,2359`、`pe_inspect.c` | 区分内置宿主模式 `V3MF_MODE_BUNDLED_HOST`（不再误报 `V3MF_MODE_REMOTE_INJECTED`）；若未收到 `v3mf_set_exe_identity`，按需复用 `pe_inspect.c` 纯标量 FIPS 180-4 实现流式计算并缓存 EXE SHA-256（零新增系统 DLL 依赖）。 |
@@ -79,12 +104,12 @@ V3MF_EXPORT int v3mf_host_init_early_sync(void);
   - `new-mod` 扩展 `--profile lite|heavy`；后续可增补 `install-plugin` / `uninstall-plugin` / `update-plugin` / `migrate-legacy`（`Play.exe` 与 `updater.cpp` 维持 10 文件严格白名单，绝不覆盖/删除 `V3Performance\plugins\`）。
 - **打包与构建时间戳缺口**：
   - `src/framework/tools/make_release.py` 将 `sdk/v3mf_services.h`、`sdk/v3mf_shadow_valuation_v1.h`、`cmake/V3mfSdkConfig.cmake` 纳入 `source-sdk.zip`。
-  - `build.ps1:73` 的 `$fwFiles` 当前仅匹配 `*.c,*.h,*.def`，**漏掉 `*.hpp`（及需明确纳入 `sdk/*.h`）**，需补齐以免修改 `v3mf.hpp` 时 Ninja 跳过框架重建。
-- **单测补齐建议**：在既有 4 个 C 单测与 `test_manager_py.py` 上新增 `tests/test_services_abi.c`，覆盖两阶段启动不锁死 `g_main_thread_id`、`capabilities` 数组与 `gfx` 授权/越权拒绝、`optional_dependencies` 软排序、512 槽、`service_removed` 顺序、异步事件队列及 `doctor` 新检项。
+  - `build.ps1` 的 `$fwFiles` 已覆盖 `sdk/*.h` 和 `*.inc`，需补齐 `*.hpp` 并验证单改 `v3mf.hpp` 能触发 Ninja 重建。
+- **单测补齐建议**：扩展 [SDK 兼容测试](../src/framework/tests/test_sdk_compat.c) 和 [管理器测试](../src/framework/tests/test_manager_py.py)，新增 `tests/test_services_abi.c`，覆盖两阶段主线程绑定、`capabilities` 数组与 `gfx` 授权、软排序、512 槽、服务撤销顺序、异步事件及 `doctor` 新检项。
 
 ## 3. Phase 2：官方惰性标准服务规划
 
-以下服务在**零订阅时保持零挂钩与零帧开销**，按插件声明或首次请求惰性激活：
+以下服务按插件声明或首次请求惰性激活，目标是零订阅时零挂钩、零帧开销。沿用 `v3mf.content.v1` 的目录挂载和 `v3mf.gui.v1` 的动作与文本绑定。Pre-VFS 与现有目录挂载共用内容包去重规则，GUI 变量复用已有绑定，避免同一资源重复挂载或同名动作重复注册。
 
 | 服务名 | 职责范围 | 关键设计约束 |
 |---|---|---|
@@ -105,7 +130,7 @@ V3MF_EXPORT int v3mf_host_init_early_sync(void);
 
 1. **双 MinHook 实例与全局批量使能（最高优先级）**
    - `src/performance/scheduling/tasks.cpp:373` 独立调用 `MH_Initialize()`、`:705` 调用 `MH_EnableHook(MH_ALL_HOOKS)`，且同文件存在 **24 处** `MH_Uninitialize()`；全 `src/performance/` 共 **177 处 `MH_CreateHook(`（88 个文件）**。
-   - 无法与 `V3ModFramework.dll`（`host_core.c:2406`）共享钩子账本与冲突检测；需逐步收编为统一安全钩子服务与单实例回滚表。
+   - #32 已通过 [链接包装](../src/performance/scheduling/task_hooks.cpp) 和 [共享登记表](../src/framework/src/hook_registry.c) 协调两套 MinHook。后续在此基础上统一回滚，保留按模块撤销的边界。用 [双 DLL 用例](../tests/hook_service.cpp) 验证两种加载顺序、并发争用、重叠范围、撤销与只读订阅。
 2. **`V3StartTasks` 集中硬编码与撞址治理**
    - `src/performance/scheduling/tasks.cpp:337-728` 串行硬编码全部模块 `prepare()`，包括 `:715` 脱离 MinHook 回滚的 `gfx_driver_opt` IAT hook 与 `:719` `infra_sync_fix`。
    - 需演进为声明式模块注册与统一 `PrologueGuard` 撞址表；同时明确治理 `V3_PROFILE` 构建下 `0x036AF950` 与外部插件的挂钩冲突（玩家模式不冲突）。
@@ -122,13 +147,14 @@ V3MF_EXPORT int v3mf_host_init_early_sync(void);
 
 ## 5. 后续实施验证基线
 
-未来分 PR 落地上述需求时，每批改动须通过以下仓内验证门禁（禁止在游戏运行时部署）：
+在 #33 下按批次验证。禁止在游戏运行时部署。每批记录对应提交、验证范围和未覆盖项。
 
 1. 框架宿主与测试（Zig Clang `--werror` + PE 合规）：
    `python -B -X utf8 src/framework/tools/v3mf_build.py --bootstrap-zig --all --no-update-manifest --werror`
 2. 宿主诊断版与正式版双构建 + 全部 Release C++ 单测：
-   `./build.ps1 -TaskTiming` 与 `./build.ps1`
+   先 `./build.ps1 -TaskTiming`，再 `./build.ps1`。两次构建共用输出目录，每次结束立即运行 `python -B -m unittest tests.bootstrap`。
 3. 引导/链路/部署与回归测试：
-   `python -B -m unittest tests.bootstrap`、`python -B -m unittest`、`./tests/test_deploy.ps1`、`python -B -m tests.regressions`
+   正式版运行 `python -B -m unittest tests.chain`，另运行 `python -B -m unittest`、`./tests/test_deploy.ps1`、`python -B -m tests.regressions`。
 4. 文档与链接校验：
    `python -B scripts/check_docs.py`
+5. 默认配置按 [贡献指南](CONTRIBUTING.md) 做 120 天对照，要求 `same_simulation=true` 且错误增减均为空。单独验证存档双向读取、菜单交互和同场景画面。未经真实双端零 OOS 验证的模拟快路径须在联机时回退原版。
