@@ -38,6 +38,7 @@ typedef struct { char name[128]; const void *table; } V3mfTkService_;
 typedef struct V3mfTestkitState_ {
     uint8_t *mapped_image;
     size_t   image_size;
+    uint64_t exe_size;
     char     game_version[128];
     char     build_id[64];
     char     game_dir[1024];
@@ -64,6 +65,10 @@ static inline const char *v3mf_tk_loader_ver_(void) { return V3MF_LOADER_SEMVER;
 static inline int v3mf_tk_load_mode_(void) { return V3MF_MODE_OFFLINE_TESTKIT; }
 static inline uintptr_t v3mf_tk_base_(void) { return (uintptr_t)g_v3mf_tk_.mapped_image; }
 static inline size_t v3mf_tk_size_(void) { return g_v3mf_tk_.image_size; }
+/* The header-only testkit records raw file size but does not hash the file. */
+static inline const char *v3mf_tk_exe_sha256_(void) { return ""; }
+static inline uint64_t v3mf_tk_exe_size_(void) { return g_v3mf_tk_.exe_size; }
+static inline int v3mf_tk_early_(void) { return 0; }
 static inline const char *v3mf_tk_game_ver_(void) { return g_v3mf_tk_.game_version; }
 static inline const char *v3mf_tk_build_id_(void) { return g_v3mf_tk_.build_id; }
 static inline uint32_t v3mf_tk_main_tid_(void) { return g_v3mf_tk_.main_tid; }
@@ -424,6 +429,7 @@ static inline int v3mf_testkit_emit(const char *name, void *data) {
 
 static inline int v3mf_tk_emit_ev_(const char *name, void *data) {
     static const char *const reserved[] = {
+        V3MF_EVENT_MAIN_READY, V3MF_EVENT_SESSION_RESET,
         V3MF_EVENT_PLUGINS_LOADED, V3MF_EVENT_PROCESS_EXIT, V3MF_EVENT_CONFIG_RELOAD,
         V3MF_EVENT_PLUGIN_FAULTED, V3MF_EVENT_SERVICE_REMOVED, V3MF_EVENT_HOOK_SAMPLE, V3MF_EVENT_CONFIG_CHANGED,
         V3MF_EVENT_LOAD_TRANSITION_BEGIN, V3MF_EVENT_LOAD_TRANSITION, V3MF_EVENT_SAVE_BEGIN,
@@ -546,6 +552,9 @@ static inline const V3MF_API *v3mf_tk_init_(void) {
     a->register_service    = v3mf_tk_reg_svc_;
     a->unregister_service  = v3mf_tk_unreg_svc_;
     a->get_service         = v3mf_tk_get_svc_;
+    a->exe_sha256          = v3mf_tk_exe_sha256_;
+    a->exe_size            = v3mf_tk_exe_size_;
+    a->is_early_init_phase = v3mf_tk_early_;
     return a;
 }
 
@@ -647,6 +656,7 @@ static inline const V3MF_API *v3mf_testkit_open_exe(const char *exe_path_utf8, i
 
     g_v3mf_tk_.mapped_image = mapped;
     g_v3mf_tk_.image_size = img_sz;
+    g_v3mf_tk_.exe_size = fsz;
     g_v3mf_tk_.quiet = quiet;
     snprintf(g_v3mf_tk_.build_id, sizeof(g_v3mf_tk_.build_id), "%08lx-%llx",
              (unsigned long)time_date_stamp, (unsigned long long)img_sz);

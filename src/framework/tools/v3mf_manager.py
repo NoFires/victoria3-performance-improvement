@@ -42,9 +42,10 @@ FRAMEWORK_DLL_NAME = "v3mod_framework.dll"
 VERSION_PROXY_NAME = "version.dll"
 VERSION_ORIG_NAME = "version_orig.dll"
 RECEIPT_FILE = "install_receipt.json"
-HOST_API_VERSION = 1
+HOST_API_VERSION = 2
 HOST_MANIFEST_SIZE = 72  # sizeof(V3MF_PluginManifest) on x64, checked in pe_inspect.c
 V3MF_FLAG_REQUIRE_BUILD = 1
+V3MF_FLAG_EARLY_INIT = 1 << 2
 FOREIGN_PROXY_NAMES = (
     "dinput8.dll",
     "dxgi.dll",
@@ -470,7 +471,20 @@ def find_user_dir(override: str | None = None) -> Path:
 
 
 def _framework_dir(game_dir: Path) -> Path:
-    return Path(os.environ.get("V3MF_FRAMEWORK_DIR") or game_dir / "binaries" / "V3ModFramework")
+    override = os.environ.get("V3MF_FRAMEWORK_DIR")
+    if override:
+        return Path(override)
+    legacy = game_dir / "binaries" / "V3ModFramework"
+    core = game_dir / "binaries" / "V3Performance"
+    # Keep existing grants, quarantine and config together. Never migrate on read.
+    try:
+        legacy.lstat()
+    except FileNotFoundError:
+        if (core / "V3ModFramework.dll").is_file():
+            return core
+    except OSError:
+        pass  # The old path may exist but be inaccessible.
+    return legacy
 
 
 def _game_version(game_dir: Path) -> str:
@@ -483,6 +497,27 @@ def _game_version(game_dir: Path) -> str:
     return "unknown"
 
 
+def _chain_partner(path: Path) -> str:
+    """Match version_chain.hpp: one DLL basename on the first non-comment line."""
+    with path.open("rb") as stream:
+        raw = stream.read(4097)
+    if len(raw) > 4096 or b"\0" in raw:
+        raise ValueError("invalid chain_dll.txt")
+    reserved = {"version.dll", "v3performance.dll", "v3scheduler.dll", "v3taskqueue.dll",
+                "v3memory.dll", "v3modframework.dll", "v3performanceloader.dll", "steam_api64.dll"}
+    for line in raw.removeprefix(b"\xef\xbb\xbf").split(b"\n"):
+        line = line.removesuffix(b"\r").strip(b" \t")
+        if not line or line.startswith(b"#"):
+            continue
+        name = line.decode("utf-8")
+        if (not is_safe_rel_path(name) or "/" in name or "\\" in name or ".." in name or
+                len(name.encode("utf-16-le")) > 256 or len(name) <= 4 or
+                not name.lower().endswith(".dll") or name.lower() in reserved):
+            raise ValueError("invalid partner filename")
+        return name
+    return ""
+
+
 def detect_v3performance(game_dir: Path) -> dict[str, Any]:
     binaries = game_dir / "binaries"
     v3p_dir = binaries / "V3Performance"
@@ -490,8 +525,13 @@ def detect_v3performance(game_dir: Path) -> dict[str, Any]:
     has_play = (v3p_dir / "Play.exe").is_file()
     chain_txt = v3p_dir / "chain_dll.txt"
     chain_val = ""
-    if chain_txt.is_file():
-        chain_val = chain_txt.read_text(encoding="utf-8-sig", errors="ignore").strip()
+    invalid_chain = False
+    try:
+        chain_val = _chain_partner(chain_txt)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        invalid_chain = True
     return {
         "installed": has_dll or has_play,
         "bundled": (v3p_dir / "V3ModFramework.dll").is_file(),
@@ -499,6 +539,7 @@ def detect_v3performance(game_dir: Path) -> dict[str, Any]:
         "has_v3p_dll": has_dll,
         "has_play_exe": has_play,
         "chain_dll_txt": chain_val,
+        "invalid_chain": invalid_chain,
         "chain_dll_txt_exists": chain_txt.is_file(),
     }
 
@@ -513,8 +554,8 @@ def detect_environment(game_dir_override: str | None = None, calc_sha256: bool =
 
     binaries = game_dir / "binaries"
     exe_path = binaries / "victoria3.exe"
-    fw_dir = binaries / "V3ModFramework"
-    receipt_path = fw_dir / RECEIPT_FILE
+    # Only the standalone/chain installer owns a receipt, regardless of the active data root.
+    receipt_path = binaries / "V3ModFramework" / RECEIPT_FILE
 
     game_version = _game_version(game_dir)
     build_id = parse_pe_build_id_fast(exe_path) if exe_path.is_file() else None
@@ -532,6 +573,7 @@ def detect_environment(game_dir_override: str | None = None, calc_sha256: bool =
         "found": True,
         "game_dir": str(game_dir),
         "binaries_dir": str(binaries),
+        "framework_dir": str(_framework_dir(game_dir)),
         "exe_exists": exe_path.is_file(),
         "game_version": game_version,
         "build_id": build_id,
@@ -670,10 +712,10 @@ def _ensure_default_framework_ini(ini_path: Path, next_dll: str = "") -> None:
         _set_ini_key(ini_path, "chain", "next_dll", next_dll)
 
 
-def _dll_has_v3mf_api(dll_path: Path) -> bool:
+def _dll_has_v3mf_api(dll_path: Path, export: str = "v3mf_get_api") -> bool:
     try:
         info = parse_pe_summary(dll_path)
-        return "v3mf_get_api" in info["exports"]
+        return export in info["exports"]
     except Exception:
         return False
 
@@ -1001,6 +1043,26 @@ def _split_deps(raw: Any) -> list[str]:
     return [x for x in re.split(r"[;,\t ]+", raw) if x] if isinstance(raw, str) else []
 
 
+def _check_load_metadata(pe: dict[str, Any], meta: dict[str, Any], errors: list[str]) -> list[str]:
+    """PE sets the actual API/phase. Soft ordering hints are JSON-only."""
+    if "min_api_version" in meta and (type(meta["min_api_version"]) is not int or
+                                      meta["min_api_version"] != pe.get("min_api_version")):
+        errors.append("min_api_version 与 DLL 导出清单不一致")
+    early = bool(pe.get("flags", 0) & V3MF_FLAG_EARLY_INIT)
+    if "early_init" in meta and meta["early_init"] is not early:
+        errors.append("early_init 与 DLL 导出清单不一致")
+    raw = meta.get("optional_dependencies", [])
+    if not isinstance(raw, (str, list)) or (isinstance(raw, list) and
+                                           any(not isinstance(item, str) or not item for item in raw)):
+        errors.append("optional_dependencies 须为字符串或非空名称组成的数组")
+    optional = {}
+    for dep in _split_deps(raw):
+        optional.setdefault(dep.lower(), dep)
+    if len(optional) > 16:
+        errors.append("optional_dependencies 超过 16 项")
+    return list(optional.values())[:16]
+
+
 def _redact_text(text: str) -> str:
     """Mask local user folder and username before presenting diagnostic text."""
     out = text
@@ -1044,13 +1106,14 @@ _REASONS = {
 }
 
 
-def _plan_plugins(plugins: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+def _plan_plugins(plugins: list[dict[str, Any]], *, early: bool = True) -> tuple[list[str], list[str]]:
     """与宿主一样先反复剔除缺失依赖，再按发现顺序选出可加载节点。"""
     issues = []
     active = {}
     for p in plugins:
         reason = p.get("skip_reason") or ("" if p.get("enabled", True) else "disabled")
-        p.update(predicted_status="SKIPPED" if reason else "READY", skip_reason=reason, blocked_by="")
+        p.update(predicted_status="SKIPPED" if reason else "READY", skip_reason=reason,
+                 blocked_by="", planned_phase=None)
         if not reason:
             active[p["id"].lower()] = p
         elif reason not in ("disabled", "file_disabled", "host_disabled"):
@@ -1073,12 +1136,22 @@ def _plan_plugins(plugins: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
     pending = sorted(active, key=lambda key: active[key].get("order_index", 0))
     remaining = {key: {d.lower() for d in active[key].get("dependencies", [])} for key in pending}
     while remaining:
-        ready = next((key for key, deps in remaining.items() if not deps), None)
-        if ready is None:
+        candidates = [key for key, deps in remaining.items() if not deps]
+        if not candidates:
             for key in remaining:
                 active[key].update(predicted_status="SKIPPED", skip_reason="cycle")
             issues.append("循环依赖及其下游插件 " + ", ".join(active[k]["id"] for k in remaining))
             break
+        if early:
+            first = [k for k in candidates if active[k].get("early_init")]
+            early = bool(first)
+            if early:
+                candidates = first
+        # Only consider ready peers in the same phase. Break soft cycles by discovery order.
+        peers = set(candidates)
+        ready = next((k for k in candidates if not any(
+            d.lower() in peers for d in active[k].get("optional_dependencies", []))), candidates[0])
+        active[ready]["planned_phase"] = "early" if early else "main"
         order.append(active[ready]["id"])
         del remaining[ready]
         for deps in remaining.values():
@@ -1185,6 +1258,8 @@ def _inspect_plugin_candidate(
     flags = int(manifest.get("flags") or 0)
     has_v3mf_load = "v3mf_plugin_load" in pe_exports
     has_v3nl_init = "V3NL_PluginInit" in pe_exports
+    metadata_errors: list[str] = []
+    optional = _check_load_metadata(manifest, meta, metadata_errors)
     file_disabled = dll.name.lower().endswith(".dll.disabled")
     try:
         requested = []
@@ -1223,6 +1298,9 @@ def _inspect_plugin_candidate(
         "description": manifest.get("description") or meta.get("description") or "",
         "game_builds": manifest.get("game_builds") or "*",
         "dependencies": list(deps.values()),
+        "optional_dependencies": optional,
+        "early_init": bool(flags & V3MF_FLAG_EARLY_INIT),
+        "metadata_errors": metadata_errors,
         "dll_path": str(dll),
         "source": _SOURCE_NAMES[source],
         "host_source": source,
@@ -1387,7 +1465,7 @@ def plugin_decision(game_dir: Path, plugin_id: str, action: str, sha256: str, *,
             p[key] != reviewed[key] for key in ("id", "host_source", "path_key", "build_id",
                                                 "requested_capabilities", "quarantine"))):
         raise ValueError("插件、权限或游戏构建已变化，请刷新并再次审核")
-    fw_dir = _framework_dir(game_dir)
+    fw_dir = Path(listing["framework_dir"])
     grant, fault, pending = _policy_files(fw_dir, p)
     if action == "trust-plugin":
         if p["trust"] in ("invalid_capabilities", "unknown_build") or (
@@ -1445,8 +1523,9 @@ _build_matches = _build_filter_matches
 def list_plugins(game_dir: Path, user_dir: Path | None = None, *, bundled: bool | None = None) -> dict[str, Any]:
     binaries = game_dir / "binaries"
     fw_dir = _framework_dir(game_dir)
+    bundled_host = binaries / "V3Performance" / "V3ModFramework.dll"
     if bundled is None:
-        bundled = (binaries / "V3Performance" / "V3ModFramework.dll").is_file()
+        bundled = bundled_host.is_file()
     legacy = binaries / "V3ModFramework" / "plugins"
     primary = binaries / "V3Performance" / "plugins"
     roots = [("legacy", legacy)]
@@ -1505,16 +1584,31 @@ def list_plugins(game_dir: Path, user_dir: Path | None = None, *, bundled: bool 
         p["last_state"], p["last_reason"], p["last_blocked_by"] = history.get(
             (p["host_source"], p["sha256"], _path_key(p["dll_path"]), key), (None, "", ""))
 
-    load_order, dag_issues = _plan_plugins(plugins)
+    early_missing = bundled and any(p["early_init"] for p in plugins) and not _dll_has_v3mf_api(
+        bundled_host, "v3mf_host_init_early_sync")
+    load_order, dag_issues = _plan_plugins(plugins, early=bundled and not early_missing)
+    # Disabled or untrusted native candidates still need the menu. Files ending
+    # in .dll.disabled and rejected DLLs do not receive an order_index.
+    installed = any("order_index" in p for p in plugins)
+    config = _bool_value(ini.get(("config", "enabled"), ""), installed)
+    menu = installed and config and _bool_value(ini.get(("config", "menu"), ""))
+    menu = menu and all(_bool_value(ini.get((key, "enabled"), "")) for key in ("content", "gui"))
+    content = menu or any(p["planned_phase"] and "content" in p["granted_capabilities"] for p in plugins)
+    defaults = dict(config=config, gui=menu, content=content, lifecycle=False, data=False, script=False)
+    switches = {key: host_enabled and _bool_value(ini.get((key, "enabled"), ""), default)
+                for key, default in defaults.items()}
+    switches["menu"] = host_enabled and menu
     plugins.sort(key=lambda p: p.get("order_index", 1 << 30))
     return {
+        "framework_dir": str(fw_dir),
         "plugins_dir": str(primary if primary.is_dir() or bundled else fw_dir / "plugins"),
         "scan_dirs": [str(path) for _, path in roots if path.is_dir()],
         "crash_guard_plugin": crash_id or None,
         "runtime_status": "disk_only",
         "overridden": shadowed,
         "plugins_dirs": [{"source": name, "path": str(path)} for name, path in roots],
-        "bundled": bundled, "host_enabled": host_enabled, "scan_enabled_mods": scan,
+        "bundled": bundled, "early_export_missing": early_missing, "host_enabled": host_enabled,
+        "scan_enabled_mods": scan, "switches": switches,
         # Public inventory includes rejected DLLs. Only selected candidates enter the DAG.
         "plugins": plugins + rejected, "shadowed": shadowed, "rejected": rejected,
         "load_order": load_order, "issues": issues + dag_issues,
@@ -1534,10 +1628,8 @@ def debug_plugin(game_dir: Path, plugin_id: str, *, user_dir: Path | None = None
     matches += [p for p in inventory["shadowed"] if p["id"].lower() == key]
     if not matches:
         raise ValueError("未发现该插件，请检查安装目录和播放集")
-    fw = _framework_dir(game_dir)
-    ini = _read_ini(fw / "framework.ini")
-    switches = {name: _bool_value(ini.get((name, "enabled"), ""), False)
-                for name in ("config", "lifecycle", "content", "gui", "data", "script")}
+    fw = Path(inventory["framework_dir"])
+    switches = inventory["switches"]
     digest = _sha256_file(dll) if dll else None
     copies = []
     selected = None
@@ -1555,6 +1647,7 @@ def debug_plugin(game_dir: Path, plugin_id: str, *, user_dir: Path | None = None
     if selected:
         summary = {k: selected[k] for k in (
             "host_source", "sha256", "trust", "requested_capabilities", "granted_capabilities",
+            "min_api_version", "early_init", "planned_phase", "optional_dependencies",
             "quarantine", "predicted_status", "skip_reason", "blocked_by", "last_state",
             "last_reason", "last_blocked_by")}
         requested = selected["requested_capabilities"] or []
@@ -1701,32 +1794,50 @@ def run_doctor(
         add("D001", "game_install", "PROBLEM", "binaries/victoria3.exe missing", "Verify --game-dir.")
 
     # D002: entry and layout
-    bundled_fw = binaries / "V3Performance" / "V3ModFramework.dll"
+    listing = list_plugins(game_dir, user_dir=user_dir)
+    plugins = listing["plugins"]
+    loader = "plugins/V3PerformanceLoader.dll"
     chain_val = v3p["chain_dll_txt"]
-    if v3p["installed"] and chain_val and not is_safe_rel_path(chain_val):
-        add("D002", "entry_and_layout", "PROBLEM", f"unsafe chain_dll.txt entry: {chain_val!r}",
-            "Use a single safe .dll filename with no path separators.")
+    partner = chain_val or VERSION_ORIG_NAME
+    if v3p["invalid_chain"]:
+        add("D002", "entry_and_layout", "PROBLEM", "Invalid or unreadable V3Performance/chain_dll.txt",
+            "Use a single UTF-8 partner DLL filename with no path separators.")
+    elif chain_val and not (binaries / chain_val).is_file():
+        add("D002", "entry_and_layout", "PROBLEM", f"V3Performance/chain_dll.txt partner missing: {chain_val}",
+            "Check the custom -ChainName and restore the matching partner DLL.")
+    elif v3p["bundled"] and (partner.lower() == FRAMEWORK_DLL_NAME or
+                            ((binaries / partner).is_file() and _dll_has_v3mf_api(binaries / partner))):
+        add("D002", "entry_and_layout", "PROBLEM", f"{partner} can preempt bundled V3Performance/V3ModFramework.dll",
+            "Verify the existing chain and its install receipt before switching to the bundled host.")
+    elif listing["early_export_missing"]:
+        add("D002", "entry_and_layout", "WARN", "Bundled host lacks v3mf_host_init_early_sync",
+            "Update the bundled host. The compatibility entry cannot guarantee pre-VFS initialization.")
     elif v3p["installed"]:
-        layout = "bundled" if bundled_fw.is_file() else ("chained" if chain_val else "v3perf_no_fw")
-        status = "OK" if (binaries / VERSION_PROXY_NAME).is_file() else "WARN"
+        layout = "bundled" if v3p["bundled"] else ("chained" if chain_val else "v3perf_no_fw")
+        version = (binaries / VERSION_PROXY_NAME).is_file()
+        status = "OK" if version or (binaries / loader).is_file() else "WARN"
         add("D002", "entry_and_layout", status,
-            f"v3perf=yes, layout={layout}, version_dll={(binaries / VERSION_PROXY_NAME).is_file()}")
+            f"v3perf=yes, layout={layout}, version_dll={version}, -ChainName={chain_val or 'default'}")
     elif (binaries / FRAMEWORK_DLL_NAME).is_file() or (fw_dir / RECEIPT_FILE).is_file():
         add("D002", "entry_and_layout", "OK", "standalone V3ModFramework detected")
     else:
         add("D002", "entry_and_layout", "WARN", "no V3Performance or V3ModFramework entry detected",
             "Install V3Performance (recommended) or run v3mf_manager.py install.")
 
-    # D003: foreign proxy DLLs next to victoria3.exe
-    foreign = [n for n in FOREIGN_PROXY_NAMES if (binaries / n).is_file()] if binaries.is_dir() else []
+    # D003: report potential competing entries without changing user files.
+    entries = (*FOREIGN_PROXY_NAMES, "chain_dll.txt", "V3ModFramework/chain_dll.txt", "V3Performance/.chain-install",
+               VERSION_ORIG_NAME, loader)
+    foreign = [n for n in entries if (binaries / n).is_file()]
+    if v3p["bundled"] and (binaries / FRAMEWORK_DLL_NAME).is_file():
+        foreign.append(FRAMEWORK_DLL_NAME)
+    for p in listing["shadowed"]:
+        if p["host_source"] == "legacy":
+            foreign.append(f"V3ModFramework/plugins duplicate ID {p['id']}")
     if foreign:
-        add("D003", "foreign_proxies", "WARN", f"other proxy DLLs present: {', '.join(foreign)}",
-            "Check for hook conflicts if crashes occur.")
+        add("D003", "foreign_proxies", "WARN", f"Check installed proxies and legacy entries: {', '.join(foreign)}",
+            "Confirm the active entry in the startup log. Back up custom partners and plugins before migration.")
     else:
         add("D003", "foreign_proxies", "OK", "no other common proxy DLLs next to victoria3.exe")
-
-    listing = list_plugins(game_dir, user_dir=user_dir)
-    plugins = listing["plugins"]
 
     # D004: plugin manifests & hashes
     manifest_problems: list[str] = []
@@ -1736,7 +1847,7 @@ def run_doctor(
             manifest_problems.append(f"{p['id']}: PE error")
         elif p["disabled_reason"] == "missing_entrypoint":
             manifest_problems.append(f"{p['id']}: missing v3mf_plugin_load / V3NL_PluginInit entrypoint")
-        for problem in p["import_errors"]:
+        for problem in p["import_errors"] + p["metadata_errors"]:
             manifest_problems.append(f"{p['id']}: {problem}")
         if p["requested_capabilities"] is None:
             manifest_problems.append(f"{p['id']}: invalid capabilities or inconsistent gfx declarations")
@@ -1760,7 +1871,9 @@ def run_doctor(
         add("D004", "plugin_manifests", "WARN", "; ".join(manifest_warns),
             "Check plugin game_builds compatibility.")
     else:
-        add("D004", "plugin_manifests", "OK", f"checked {len(plugins)} plugin(s), manifests valid")
+        early = sum(p["early_init"] for p in plugins)
+        add("D004", "plugin_manifests", "OK",
+            f"checked {len(plugins)} plugin(s), manifests valid, early_init={early}")
 
     # D005: plugin inventory (explicitly disk_only!)
     by_src: dict[str, int] = {}
@@ -1771,7 +1884,7 @@ def run_doctor(
     add("D005", "plugin_inventory", "OK",
         f"disk_only total={len(plugins)} enabled={len(plugins)-disabled_cnt} "
         f"disabled={disabled_cnt} overridden={len(listing['overridden'])} "
-        f"v3nl_compat={v3nl_cnt} sources={by_src}",
+        f"v3nl_compat={v3nl_cnt} menu={int(listing['switches']['menu'])} sources={by_src}",
         "Offline scan checks disk only; verify runtime loading in v3perf_error.log / console.")
 
     # D006: DAG dependencies
@@ -1783,6 +1896,8 @@ def run_doctor(
         add("D006", "plugin_dependencies", "OK", f"DAG valid ({len(listing['load_order'])} enabled)")
 
     # D007: framework.ini syntax & stale plugin entries
+    ini_label = "V3MF_FRAMEWORK_DIR/framework.ini" if os.environ.get("V3MF_FRAMEWORK_DIR") else (
+        f"binaries/{fw_dir.name}/framework.ini")
     ini_warns, settings = _parse_ini_diagnostics(ini_path)
     known_ids = {p["id"].lower() for p in plugins}
     stale = sorted(k for k in settings.get("plugins", {}) if k != "disabled" and k not in known_ids)
@@ -1790,9 +1905,9 @@ def run_doctor(
         ini_warns.append(f"stale [plugins] entries without DLL: {', '.join(stale)}")
     if ini_warns:
         add("D007", "ini_syntax", "WARN", "; ".join(ini_warns),
-            "Review binaries/V3ModFramework/framework.ini.")
+            f"Review {ini_label}.")
     else:
-        add("D007", "ini_syntax", "OK", "framework.ini clean or absent")
+        add("D007", "ini_syntax", "OK", f"{ini_label} clean or absent")
 
     # D008: crash guard (read-only!)
     cg = listing["crash_guard_plugin"]
@@ -1883,7 +1998,7 @@ def run_doctor(
             "plugins": [{k: p.get(k) for k in (
                 "id", "host_source", "sha256", "trust", "requested_capabilities", "granted_capabilities",
                 "quarantine", "skip_reason", "blocked_by", "last_state", "last_reason", "last_blocked_by",
-                "disabled_reason")} for p in plugins],
+                "disabled_reason", "min_api_version", "early_init", "planned_phase")} for p in plugins],
         }),
     }
 
@@ -2691,9 +2806,12 @@ def launch_gui() -> int:
             if not p["skip_reason"] and p["id"] in order:
                 upcoming = f"{order[p['id']]}. {upcoming}"
             last = status_name(p["last_state"], p["last_reason"], p["last_blocked_by"])
+            phase = {"early": "早期", "main": "常规", None: "跳过"}[p["planned_phase"]]
             p["details"] = [
                 p["dll_path"], f"下次预计  {upcoming}", f"最近记录  {last}",
                 f"依赖  {', '.join(p['dependencies']) or '无'}",
+                f"可选前置  {', '.join(p['optional_dependencies']) or '无'}",
+                f"预计初始化  {phase}    最低 API  {p['min_api_version']}",
                 f"游戏版本  {p['game_builds']}", f"SHA-256  {p['sha256']}",
                 f"授权  {_REASONS[p['trust']]}    构建  {p['build_id'] or '未知'}",
                 f"申请  {', '.join(p['requested_capabilities'] or []) or '无'}",

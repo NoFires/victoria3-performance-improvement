@@ -23,7 +23,7 @@ static void notify(HMODULE owner) {
 static void logger(int level, const char *tag, const char *fmt, ...) {
     (void)level; (void)tag; (void)fmt;
 }
-static int slots;
+static int slots, settings;
 const V3MF_Content *v3mf_content_service(void) { static V3MF_Content content; return &content; }
 const V3MF_Gui *v3mf_gui_service(void) { static V3MF_Gui gui; return &gui; }
 int v3mf_gui_internal(const char *name, v3mf_gui_action_fn a, v3mf_gui_bool_fn b, v3mf_gui_text_fn t, void *u) {
@@ -32,7 +32,7 @@ int v3mf_gui_internal(const char *name, v3mf_gui_action_fn a, v3mf_gui_bool_fn b
     ++slots;
     return 0;
 }
-int v3mf_gui_settings(void) { return 0; }
+int v3mf_gui_settings(void) { ++settings; return 0; }
 int v3mf_gui_page(const char *id, const char *widget) { (void)id; (void)widget; return V3MF_EPERM; }
 static void write_ini(const char *text) {
     FILE *f = _wfopen(path, L"wb");
@@ -72,16 +72,19 @@ int v3mf_localize_key(const char *key, char *out, size_t n) {
     return 0;
 }
 static const char *names[] = {"OPT_A","OPT_B","OPT_C"};
-static void setup(const char *ini) {
+static void begin(const char *ini, int third_party) {
     free(cfg.file.text);
     memset(&cfg,0,sizeof(cfg));
-    slots=0;
-    v3mf_config_start(&api, caller, notify, is_busy, ini, strlen(ini));
+    slots=settings=0;
+    v3mf_config_start(&api, caller, notify, is_busy, ini, ini ? strlen(ini) : 0, third_party);
+}
+static void setup(const char *ini) {
+    begin(ini, 1);
     if (!cfg.api) return;
     assert(slots == 100);
-    v3mf_config_track(current, "demo", "1", "author", "description", NULL, 0, "");
-    v3mf_config_track((HMODULE)2, "second", "1", "", "", NULL, 0, "");
-    v3mf_config_track(NULL, "disabled.mod", "1", "", "", NULL, 0, "disabled");
+    v3mf_config_track(current, "demo", "1", "author", "description", NULL, 0, "", NULL);
+    v3mf_config_track((HMODULE)2, "second", "1", "", "", NULL, 0, "", NULL);
+    v3mf_config_track(NULL, "disabled.mod", "1", "", "", NULL, 0, "disabled", NULL);
     service=v3mf_config_service();
     assert(service && service->struct_size == sizeof(*service));
 }
@@ -121,6 +124,67 @@ static int32_t value(const char *key) {
     return v;
 }
 static void click(int id,int i) { cfg_action((void *)(uintptr_t)(8*id+i)); }
+static void test_visibility(void) {
+    begin(NULL, 0);
+    assert(!cfg.api && !slots);
+    begin("[config]\nenabled=1\nmenu=1\n[plugins]\ndisabled=old\n", 0);
+    v3mf_config_publish();
+    assert(!slots && !settings); /* Stale flags after uninstall. */
+    const char *off[] = {"[config]\nmenu=0", "[gui]\nenabled=0", "[content]\nenabled=0"};
+    for (size_t i = 0; i < sizeof(off)/sizeof(*off); ++i) {
+        begin(off[i], 1);
+        v3mf_config_track(current, "demo", "1", "", "", NULL, 0, "", NULL);
+        v3mf_config_publish();
+        assert(v3mf_config_service() && !slots && !settings);
+    }
+    begin(NULL, 1);
+    v3mf_config_track(NULL, "failed", "1", "", "", NULL, 0, "dependency_failed", "upstream");
+    v3mf_config_publish();
+    assert(slots == 100 && settings == 1 && !v3mf_config_service());
+    assert(GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES);
+    click(UI_Open,0);
+    char buf[512];
+    cfg_text(buf, sizeof(buf), (void *)(uintptr_t)(UI_Info*8));
+    cfg_text(buf, sizeof(buf), (void *)(uintptr_t)(UI_Load*8));
+    v3mf_config_frame();
+    cfg_text(buf, sizeof(buf), (void *)(uintptr_t)(UI_Info*8));
+    assert(!strcmp(buf, "test_V3MF_CFG_BLOCKED_BY upstream"));
+    cfg_text(buf, sizeof(buf), (void *)(uintptr_t)(UI_Load*8));
+    assert(!strcmp(buf, "test_V3MF_CFG_BLOCKED"));
+    click(UI_Toggle,0); click(UI_Apply,0); v3mf_config_frame();
+    read_ini(buf,sizeof(buf));
+    assert(strstr(buf, "failed=0"));
+    assert(DeleteFileW(path));
+    begin(NULL, 1);
+    v3mf_config_track(NULL, "skipped", "1", "", "", NULL, 0, "untrusted", NULL);
+    v3mf_config_publish();
+    write_ini("; external\n");
+    click(UI_Open,0); click(UI_Toggle,0); click(UI_Apply,0); v3mf_config_frame();
+    assert(!strcmp(cfg.ui.status, "V3MF_CFG_CONFLICT"));
+    read_ini(buf,sizeof(buf));
+    assert(!strcmp(buf, "; external\n"));
+    const char *disabled = "[plugins]\ndisabled=demo\n";
+    write_ini(disabled);
+    begin(disabled, 1);
+    v3mf_config_track(NULL, "demo", "1", "", "", NULL, 0, "disabled", NULL);
+    v3mf_config_publish();
+    assert(settings == 1 && !cfg.plugins[0].draft);
+    click(UI_Open,0); click(UI_Toggle,0); click(UI_Apply,0); v3mf_config_frame();
+    assert(cfg_enabled(&cfg.file, "demo"));
+    write_ini("");
+    begin("", 1);
+    v3mf_config_track(current, "demo", "1", "", "", NULL, 0, "", NULL);
+    service = v3mf_config_service();
+    assert(service);
+    define_options();
+    v3mf_config_status("DEMO", "init", NULL);
+    v3mf_config_publish();
+    assert(!v3mf_config_service() && !cfg_row(cfg.plugins, 0));
+    assert(!strcmp(cfg.plugins[0].failure, "V3MF_CFG_INIT"));
+    click(UI_Open,0); click(UI_Toggle,0); click(UI_Apply,0); v3mf_config_frame();
+    read_ini(buf,sizeof(buf));
+    assert(strstr(buf, "demo=0") && !events);
+}
 static void test_config(void) {
     const char *ini="\xef\xbb\xbf; test\n[config]\nenabled=1\nmenu=1\n"
                     "[plugins]\ndisabled=abc,disabled.mod\n[cfg.demo]\namount=bad\n";
@@ -198,6 +262,7 @@ int main(void) {
     swprintf(dir,1200,L"%lsv3mf-config-%lu-%llu\\",tmp,GetCurrentProcessId(),(unsigned long long)GetTickCount64());
     assert(CreateDirectoryW(dir,NULL));
     swprintf(path,1400,L"%lsframework.ini",dir);
+    test_visibility();
     test_file();
     test_config();
     assert(DeleteFileW(path) && RemoveDirectoryW(dir));

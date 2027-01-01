@@ -1,11 +1,22 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cwchar>
 #include "../scheduling/pace.hpp"
 
 namespace v3::gui_update_fast {
+
+inline std::atomic<uint64_t> g_external_gui_epoch{};
+
+inline void mark_gui_dirty() noexcept {
+    g_external_gui_epoch.fetch_add(1, std::memory_order_release);
+}
+
+inline uint64_t gui_dirty_epoch() noexcept {
+    return g_external_gui_epoch.load(std::memory_order_acquire);
+}
 
 struct GuiRoots {
     uintptr_t focus{}, manager{}, main{}, overlay{};
@@ -31,6 +42,7 @@ struct GuiUpdateInput {
     long long now_qpc = 0;
     GuiRoots roots{};
     uint16_t stamp = 0;
+    uint64_t external_gui_epoch = 0;
 };
 
 struct GuiUpdateCache {
@@ -57,6 +69,7 @@ struct GuiUpdateCache {
                in.tt_cnt == 0u &&
                last.tick_date == in.tick_date &&
                last.cmd_epoch == in.cmd_epoch &&
+               last.external_gui_epoch == in.external_gui_epoch &&
                !pace::ActivityScope::busy(in.cmd_epoch);
     }
 };
@@ -123,6 +136,7 @@ constexpr bool should_record_after_run(const GuiUpdateInput& pre, const GuiUpdat
                                        unsigned ran_walks) noexcept {
     return ran_walks == 2u && is_gui_skip_env_eligible(pre) && is_gui_skip_env_eligible(post) &&
            pre.mp_role == post.mp_role && pre.cmd_epoch == post.cmd_epoch &&
+           pre.external_gui_epoch == post.external_gui_epoch &&
            pre.tick_date == post.tick_date && pre.tt_cnt == 0u && post.tt_cnt == 0u &&
            pre.roots == post.roots && pre.gui_ctx == post.gui_ctx &&
            (post.mp_role == 0u || (post.mp_role <= 2u && post.now_qpc > 0));

@@ -4,6 +4,10 @@
 #include <cstring>
 #include <iterator>
 #include "session_reset.hpp"
+#include "../../framework/include/v3mf.h"
+#include "../../framework/sdk/v3mf_services.h"
+#include "../gui/gui_update_fast.hpp"
+#include "../memory/vfs_neg_cache.hpp"
 #ifdef V3_PROFILE
 #include "../memory/join_deflate.hpp"
 #endif
@@ -17,6 +21,17 @@ namespace v3::mi_worker_collect { void on_session_reset() noexcept; }
 
 namespace v3::session_reset {
 namespace {
+const unsigned char* game_image = nullptr;
+std::atomic<v3mf_post_host_event_main_fn> post_reset{};
+
+uint8_t mp_role() noexcept {
+    return game_image ? *reinterpret_cast<const volatile uint8_t*>(game_image + 0x5c9d578) : UINT8_MAX;
+}
+uint8_t mp_flag_alt() noexcept {
+    return game_image ? (*reinterpret_cast<const volatile uint32_t*>(game_image + 0x5c9d6d0) != 0) : UINT8_MAX;
+}
+int is_singleplayer() noexcept { return mp_role() == 0 && mp_flag_alt() == 0; }
+
 using AccessFn = void (WINAPI*)();
 using LoadFn = bool (WINAPI*)(void*, const void*, void*);
 using CommandFn = void (WINAPI*)(void*);
@@ -40,6 +55,10 @@ void reset_all_caches(Reset why) noexcept {
     gui_cache::reset_session();
     pace::reset_session();
     mi_worker_collect::on_session_reset();
+    if (auto post = post_reset.load(std::memory_order_acquire)) {
+        const V3SessionResetEventV1 event{sizeof(event), static_cast<uint32_t>(why), gen};
+        post(V3MF_EVENT_SESSION_RESET, &event, sizeof(event));
+    }
 }
 
 void WINAPI on_destroyed() {
@@ -111,6 +130,22 @@ void WINAPI on_hotjoin(void* cmd) {
     guard.end = Reset::joined;
 }
 } // namespace
+
+// The validated engine supplies the image once, before publishing these tables.
+extern "C" __declspec(dllexport) int V3BindFrameworkServices(
+    const unsigned char* image, v3mf_register_host_service_fn publish, v3mf_post_host_event_main_fn post) {
+    if (!image || !publish || !post) return V3MF_EARG;
+    if (game_image) return V3MF_EBUSY;
+    game_image = image;
+    static const V3PerfSessionV1 session{sizeof(session), 1, generation, mp_role, mp_flag_alt, is_singleplayer};
+    static const V3PerfGuiV1 gui{sizeof(gui), 1, gui_update_fast::mark_gui_dirty, gui_update_fast::gui_dirty_epoch};
+    static const V3PerfGameV1 game{sizeof(game), 1, &session, &gui, vfs_neg_cache::invalidate_vfs_neg_cache};
+    int rc = publish(V3PERF_SESSION_SERVICE, &session);
+    if (rc != V3MF_OK) return rc;
+    post_reset.store(post, std::memory_order_release);
+    rc = publish(V3PERF_GUI_SERVICE, &gui);
+    return rc == V3MF_OK ? publish(V3PERF_GAME_SERVICE, &game) : rc;
+}
 
 bool prepare(unsigned char* image, bool enabled) {
     if (!enabled) return true;

@@ -89,7 +89,7 @@ def build_source_sdk_zip(repo: Path, out_zip: Path) -> None:
             if p.suffix.lower() in EXCLUDE_SUFFIXES:
                 continue
             # 源码包内不打包编译生成的示例 .dll，保持 100% 纯文本源码树
-            if p.suffix.lower() in (".dll", ".exe", ".zip", ".allow", ".disabled"):
+            if p.suffix.lower() in (".dll", ".exe", ".zip", ".allow", ".disabled") or p.name.lower() == "dispatch.user.ini":
                 continue
             arcname = f"V3ModFramework/{p.relative_to(repo).as_posix()}"
             zf.write(p, arcname)
@@ -110,12 +110,13 @@ def build_author_sdk_zip(repo: Path, out_zip: Path) -> None:
                        if p.suffix in (".h", ".hpp"))
     for example in ("01_hello_tick_c", "02_mod_with_dll_cpp", "03_hook_stats_c",
                     "04_script_c", "05_lifecycle_c", "06_content_c", "07_gui_c",
-                    "08_panels_c", "09_settings_c", "10_objects_c"):
+                    "08_panels_c", "09_settings_c", "10_objects_c", "11_dispatch_cpp"):
         for p in (repo / "examples" / example).rglob("*"):
             rel = p.relative_to(repo)
             if p.is_file() and not any(part in EXCLUDE_Top_DIRS for part in rel.parts) and (
                     p.suffix in (".c", ".cpp", ".h", ".hpp", ".gui", ".yml")
-                    or p.name in ("metadata.json", "plugin.json", "v3mf_pack_demo.txt", "v3mf_demo_effects.txt")):
+                    or p.name in ("metadata.json", "plugin.json", "v3mf_pack_demo.txt", "v3mf_demo_effects.txt")
+                    or (example == "11_dispatch_cpp" and p.name in ("CMakeLists.txt", "README.md"))):
                 entries.append(rel.as_posix())
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for name in sorted(entries):

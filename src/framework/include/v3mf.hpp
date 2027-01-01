@@ -45,6 +45,16 @@ public:
         const char *s = V3MF_HAS(api_, game_build_id) ? api_->game_build_id() : "";
         return s ? s : "";
     }
+    [[nodiscard]] std::string_view exe_sha256() const noexcept {
+        const char *s = V3MF_HAS(api_, exe_sha256) ? api_->exe_sha256() : "";
+        return s ? s : "";
+    }
+    [[nodiscard]] uint64_t exe_size() const noexcept {
+        return V3MF_HAS(api_, exe_size) ? api_->exe_size() : 0;
+    }
+    [[nodiscard]] bool is_early_init_phase() const noexcept {
+        return V3MF_HAS(api_, is_early_init_phase) && api_->is_early_init_phase();
+    }
     [[nodiscard]] std::string_view game_dir() const noexcept {
         const char *s = V3MF_HAS(api_, game_dir_utf8) ? api_->game_dir_utf8() : "";
         return s ? s : "";

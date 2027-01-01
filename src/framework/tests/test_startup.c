@@ -13,7 +13,7 @@ static V3MF_API api;
 static DWORD main_id;
 static unsigned char *image;
 static HMODULE owner;
-static int observed, refreshes, mounts, inject, late;
+static int observed, refreshes, mounts, inject, late, early;
 static V3MF_StartupEvent last;
 static char parent[1024];
 static wchar_t temp[1024];
@@ -28,9 +28,16 @@ static size_t bytes(void) { return 0x612f000; }
 static const char *version(void) { return "release/1.15.3"; }
 static const char *build(void) { return "6b0d428d-612f000"; }
 static int mode(void) { return V3MF_MODE_STANDALONE_PROXY; }
+static int bundled_mode(void) { return V3MF_MODE_BUNDLED_HOST; }
+static int early_phase(void) { return early; }
 static uint32_t thread_id(void) { return main_id; }
 static const wchar_t *bin(void) { return L"Z:\\sandbox\\binaries\\"; }
 static const char *dir(void) { return parent; }
+static const char *package_dir(void) {
+    static char path[1100];
+    snprintf(path, sizeof(path), "%sV3Performance\\", parent);
+    return path;
+}
 static const char *userdir(void) { return "Z:\\data\\"; }
 static HMODULE caller(void) { return owner; }
 static void logger(int level, const char *tag, const char *fmt, ...) {
@@ -71,18 +78,36 @@ static DWORD WINAPI worker(void *p) {
     return 0;
 }
 
-static void start(const char *ini) {
+static void start_with_default(const char *ini, int content_default) {
     memset(&cp, 0, sizeof(cp));
     memset(&last, 0, sizeof(last));
     mounts = refreshes = observed = inject = late = 0;
     roots[0] = "Z:/sandbox/game";
     owner = NULL;
-    v3mf_startup_init(&api, caller, ini, strlen(ini));
+    v3mf_startup_init(&api, caller, ini, strlen(ini), content_default);
     if (cp.context) {
         cp.context = current;
         cp.mount = mount_test;
         cp.refresh = refresh;
     }
+}
+
+static void start(const char *ini) { start_with_default(ini, 0); }
+
+static DWORD WINAPI bootstrap(void *arg) {
+    main_id = 0;
+    early = 1;
+    start(arg);
+    owner = (HMODULE)(uintptr_t)1;
+    assert(request_pack("cancel") == V3MF_OK);
+    v3mf_startup_cancel(owner);
+    owner = (HMODULE)(uintptr_t)2;
+    assert(request_pack("plugin") == V3MF_OK && mounted("plugin") == V3MF_EPERM);
+    v3mf_startup_poll(receive);
+    assert(!observed);
+    early = 0;
+    assert(request_pack("cancel") == V3MF_EPERM);
+    return 0;
 }
 
 static void fixtures(int create) {
@@ -97,11 +122,13 @@ static void fixtures(int create) {
     }
 }
 
-static int menu_builds, panels;
+static int menu_builds, panels, settings;
 static int build_menu(const V3MF_API *host, unsigned target, const char *const *types, unsigned count, unsigned pages,
                       char *path, size_t capacity) {
-    assert(!pages && host == &api && count == 1 && !strcmp(types[0], "V3MFPanel"));
-    assert(panels ? target == START_MARKET || target == START_STATE : target == START_MENU);
+    assert(!pages && host == &api && count == 1);
+    assert(!strcmp(types[0], settings ? "V3MFSettings" : "V3MFPanel"));
+    if (settings) assert(target == START_MENU || target == START_PAUSE);
+    else assert(panels ? target == START_MARKET || target == START_STATE : target == START_MENU);
     ++menu_builds;
     int n = snprintf(path, capacity, "%scontent_packs/base", parent);
     assert(n > 0 && (size_t)n < capacity);
@@ -111,9 +138,46 @@ static int build_menu(const V3MF_API *host, unsigned target, const char *const *
 static int mount_menu(void *unused, const char *path, const char *point) {
     assert(!unused && !point);
     const char *id = strrchr(path, '/') + 1;
-    assert(!strcmp(id, mounts ? "base" : "plugin"));
+    assert(!strcmp(id, mounts ? "base" : settings ? "v3mf.settings" : "plugin"));
     ++mounts;
     return 1;
+}
+
+static void settings_fixture(void) {
+    wchar_t root[1100], packs[1150], pack[1200], gui[1250], file[1300];
+    swprintf(root, 1100, L"%ls\\V3Performance", temp);
+    swprintf(packs, 1150, L"%ls\\content_packs", root);
+    swprintf(pack, 1200, L"%ls\\v3mf.settings", packs);
+    swprintf(gui, 1250, L"%ls\\gui", pack);
+    swprintf(file, 1300, L"%ls\\V3MFSettings.gui", gui);
+    assert(CreateDirectoryW(root, NULL) && CreateDirectoryW(packs, NULL));
+    assert(CreateDirectoryW(pack, NULL) && CreateDirectoryW(gui, NULL));
+    FILE *p = _wfopen(file, L"wb");
+    assert(p && !fclose(p));
+    api.framework_dir_utf8 = package_dir;
+    start("[content]\nenabled=1\npacks=v3mf.settings\n");
+    assert(!cp.count && cp.rejected == 1);
+    assert(v3mf_startup_settings(build_menu) == V3MF_OK);
+    api.framework_dir_utf8 = dir;
+    start_with_default("", 1);
+    assert(v3mf_startup_settings(build_menu) == V3MF_ENOTFOUND); /* standalone */
+    api.load_mode = bundled_mode;
+    assert(SetEnvironmentVariableW(L"V3MF_FRAMEWORK_DIR", temp));
+    assert(v3mf_startup_settings(build_menu) == V3MF_ENOTFOUND); /* explicit root */
+    assert(SetEnvironmentVariableW(L"V3MF_FRAMEWORK_DIR", NULL));
+    owner = GetModuleHandleW(NULL);
+    assert(request_pack("V3MF.Settings") == V3MF_EPERM);
+    assert(v3mf_startup_settings(build_menu) == V3MF_OK);
+    cp.mount = mount_menu;
+    settings = 1;
+    menu_builds = 0;
+    v3mf_startup_poll(receive);
+    assert(menu_builds == 2 && mounts == 3 && refreshes == 1);
+    assert(last.mounted == 1 && !last.failed && cp.overlay[START_MENU] && cp.overlay[START_PAUSE]);
+    settings = 0;
+    api.load_mode = mode;
+    assert(DeleteFileW(file) && RemoveDirectoryW(gui) && RemoveDirectoryW(pack));
+    assert(RemoveDirectoryW(packs) && RemoveDirectoryW(root));
 }
 
 static void request_menu(const char *name, void *data) {
@@ -189,14 +253,30 @@ int main(void) {
     api.image_base = base; api.image_size = bytes; api.game_build_id = build; api.game_version = version;
     api.load_mode = mode; api.main_thread_id = thread_id; api.log = logger;
     api.framework_dir_utf8 = dir; api.plugin_dir_utf8 = dir; api.game_dir_w = bin; api.user_dir_utf8 = userdir;
+    api.struct_size = sizeof(api); api.is_early_init_phase = early_phase; api.game_dir_utf8 = dir;
 
     start("");
     v3mf_startup_poll(receive);
     assert(!observed && !v3mf_content_service());
+    start_with_default("[content]\nenabled=0\n", 1);
+    assert(!v3mf_content_service());
+    settings_fixture();
     start("[startup]\nenabled=yes\n");
     v3mf_startup_poll(receive);
     assert(observed == 3 && !mounts && !last.content_enabled && !v3mf_content_service());
     const char *config = "[content]\nenabled=1\npacks=base,broken,missing,BASE\n";
+    HANDLE init = CreateThread(NULL, 0, bootstrap, (void *)config, 0, NULL);
+    assert(init && WaitForSingleObject(init, 5000) == WAIT_OBJECT_0);
+    CloseHandle(init);
+    early = 1;
+    assert(request_pack("cancel") == V3MF_EPERM); /* wrong bootstrap thread */
+    early = 0;
+    main_id = GetCurrentThreadId();
+    assert(request_pack("cancel") == V3MF_EPERM);
+    v3mf_startup_init(&api, caller, config, strlen(config), 1);
+    v3mf_startup_poll(receive);
+    assert(last.requested == 5 && last.mounted == 2 && last.failed == 3);
+    assert(mounted("plugin") == 1 && !mounted("cancel"));
     for (size_t i = 0; i < sizeof(cp_sites)/sizeof(cp_sites[0]); ++i) {
         image[cp_sites[i].rva+23] ^= 1;
         start(config);

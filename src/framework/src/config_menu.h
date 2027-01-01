@@ -174,16 +174,19 @@ static void cfg_text(char *out, size_t n, void *user) {
     case UI_Author:
         if (p) snprintf(out, n, "%s    %s", p->version, p->author);
         return;
-    case UI_Info: s = p ? p->description : ""; break;
+    case UI_Info:
+        if (p && p->blocked_by[0]) {
+            snprintf(out, n, "%s %s", cfg_translate("V3MF_CFG_BLOCKED_BY"), p->blocked_by);
+            return;
+        }
+        s = p ? p->description : "";
+        break;
     case UI_Deps: s = p && p->dependencies[0] ? p->dependencies : "-"; break;
     case UI_Tabs: s = cfg.ui.custom ? "V3MF_CFG_NORMAL" : "V3MF_CFG_CUSTOM"; break;
     case UI_Enabled: s = p && p->draft ? "V3MF_CFG_ON" : "V3MF_CFG_OFF"; break;
     case UI_Load:
-        if (p) s = p->fault ? "V3MF_CFG_FAULT" : p->owner ? "V3MF_CFG_ACTIVE" :
-                   !strcmp(p->reason, "disabled") ? "V3MF_CFG_DISABLED" :
-                   !strcmp(p->reason, "quarantined") ? "V3MF_CFG_QUARANTINED" :
-                   (!strcmp(p->reason, "untrusted") || !strcmp(p->reason, "trust_changed") ||
-                    !strcmp(p->reason, "trust_invalid")) ? "V3MF_CFG_UNTRUSTED" : "V3MF_CFG_SKIPPED";
+        if (p) s = p->failure ? p->failure : p->fault ? "V3MF_CFG_FAULT" :
+                   p->owner ? "V3MF_CFG_ACTIVE" : "V3MF_CFG_SKIPPED";
         break;
     case UI_Name:
         if (cfg.ui.first+i < cfg.count) {

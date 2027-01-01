@@ -237,6 +237,10 @@ void test_sha256_and_zip_and_rollback() {
     assert(up::is_allowlisted_member("version.dll"));
     assert(up::is_allowlisted_member("V3Performance/Play.exe"));
     assert(up::is_allowlisted_member("V3Performance/V3ModFramework.dll"));
+    assert(up::is_allowlisted_member("V3Performance/content_packs/v3mf.settings/gui/V3MFSettings.gui"));
+    assert(up::is_allowlisted_member("V3Performance/content_packs/v3mf.settings/localization/english/v3mf_settings_l_english.yml"));
+    assert(up::is_allowlisted_member("V3Performance/content_packs/v3mf.settings/localization/simp_chinese/v3mf_settings_l_simp_chinese.yml"));
+    assert(!up::is_allowlisted_member("V3Performance/content_packs/v3mf.settings/gui/custom.gui"));
     assert(up::is_allowlisted_member("V3Performance/Setup_Steam_Launch.cmd"));
     assert(up::is_allowlisted_member("V3Performance/setup_steam_launch.ps1"));
     assert(!up::is_allowlisted_member("version_orig.dll"));
@@ -294,6 +298,9 @@ void test_sha256_and_zip_and_rollback() {
         {"V3Performance/V3Performance.dll", {'P', 'E', 'R', 'F'}, {}, 0u, 0u, false},
         {"V3Performance/V3Memory.dll", new_mem, defl_hello, 8u, 0u, false},
         {"V3Performance/V3ModFramework.dll", {'V', '3', 'M', 'F'}, {}, 0u, 0u, false},
+        {"V3Performance/content_packs/v3mf.settings/gui/V3MFSettings.gui", {'G'}, {}, 0u, 0u, false},
+        {"V3Performance/content_packs/v3mf.settings/localization/english/v3mf_settings_l_english.yml", {'E'}, {}, 0u, 0u, false},
+        {"V3Performance/content_packs/v3mf.settings/localization/simp_chinese/v3mf_settings_l_simp_chinese.yml", {'C'}, {}, 0u, 0u, false},
         {"V3Performance/V3Scheduler.dll", fixed_raw, fixed_comp, 8u, 0u, false},
         {"V3Performance/V3TaskQueue.dll", dyn_raw, dyn_comp, 8u, 0u, false},
         {utf8_cmd, {'@', 'e', 'c', 'h', 'o'}, {}, 0u, 0u, false},
@@ -308,7 +315,7 @@ void test_sha256_and_zip_and_rollback() {
     std::vector<std::string> members;
     std::string err;
     assert(up::extract_allowlisted_zip(zip_file, staging, sums, members, err));
-    assert(members.size() == 10u);
+    assert(members.size() == 13u);
     assert(read_text(staging / L"V3Performance" / L"V3ModFramework.dll") == "V3MF");
     assert(read_text(staging / L"V3Performance" / L"V3Scheduler.dll") == fixed_str);
     assert(read_text(staging / L"V3Performance" / L"V3TaskQueue.dll") == dyn_str);
@@ -395,6 +402,17 @@ void test_sha256_and_zip_and_rollback() {
     write_text(play_dir / L"chain_dll.txt", "version_orig.dll\n");
     write_text(bin / L"version_orig.dll", "PARTNER");
     write_text(play_dir / L"plugins" / L"other.dll", "PLUGIN");
+    const auto gui = play_dir / L"content_packs/v3mf.settings/gui/V3MFSettings.gui";
+    const auto gui_text = read_text(gui);
+    char gui_hash[65]{};
+    assert(up::compute_file_sha256(gui, gui_hash));
+    const auto preserved = play_dir / (std::string("V3MFSettings.gui.") + gui_hash + ".bak");
+    write_text(preserved, "USER");
+    DWORD werr = 0;
+    assert(!up::apply_staged_update(bin, staging, backup, members, err, werr));
+    assert(err == "resource_backup_failed" && read_text(preserved) == "USER");
+    assert(read_text(gui) == gui_text && !std::filesystem::exists(framework));
+    std::filesystem::remove(preserved);
     const auto check_partner = [&] {
         assert(read_text(play_dir / L"chain_dll.txt") == "version_orig.dll\n");
         assert(read_text(bin / L"version_orig.dll") == "PARTNER");
@@ -405,7 +423,6 @@ void test_sha256_and_zip_and_rollback() {
     HANDLE lock_h = CreateFileW((play_dir / L"setup_steam_launch.ps1").c_str(), GENERIC_READ,
                                 FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     assert(lock_h != INVALID_HANDLE_VALUE);
-    DWORD werr = 0;
     assert(!up::apply_staged_update(bin, staging, backup, members, err, werr));
     CloseHandle(lock_h);
     assert(err == "replace_file_failed");
@@ -419,6 +436,7 @@ void test_sha256_and_zip_and_rollback() {
     assert(up::apply_staged_update(bin, staging, backup, members, err, werr));
     for (const auto& [path, content] : expected) assert(read_text(path) == content);
     assert(read_text(framework) == "V3MF");
+    assert(read_text(gui) == "G" && read_text(preserved) == gui_text);
     assert(read_text(play_dir / L"Play.exe.old") == "OLD_V3Performance/Play.exe");
     check_partner();
     up::cleanup_old_launcher(play_dir / L"Play.exe");

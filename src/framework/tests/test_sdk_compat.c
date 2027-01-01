@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "v3mf.h"
+#include "v3mf_testkit.h"
 
 typedef uint32_t (*v3nl_plugin_init_fn)(void *);
 
@@ -47,6 +48,9 @@ static uintptr_t stub_image_base(void) { return 0x140000000ULL; }
 static size_t stub_image_size(void) { return 0x1000u; }
 static const char *stub_game_version(void) { return "release/1.15.3"; }
 static const char *stub_game_build_id(void) { return "test-build"; }
+static const char *stub_exe_sha256(void) { return ""; }
+static uint64_t stub_exe_size(void) { return UINT64_C(0x100000001); }
+static int stub_early(void) { return 1; }
 static int stub_build_matches(const char *s) { return (s && strcmp(s, "*") == 0) ? 1 : 0; }
 static uint32_t stub_main_tid(void) { return 1u; }
 static const char *stub_dir(void) { return "C:\\game\\"; }
@@ -156,6 +160,9 @@ static V3MF_API make_full_api(void) {
     api.enum_hooks         = stub_enum_hooks;
     api.subscribe_hook     = stub_hook_subscription;
     api.unsubscribe_hook   = stub_hook_subscription;
+    api.exe_sha256         = stub_exe_sha256;
+    api.exe_size           = stub_exe_size;
+    api.is_early_init_phase = stub_early;
     return api;
 }
 
@@ -206,14 +213,47 @@ static void test_api_forward_and_backward_compat(void) {
     truncated.struct_size = (uint32_t)offsetof(V3MF_API, query_hook);
     EXPECT(V3MF_HAS(&truncated, get_service), "last original v1 slot remains available");
     EXPECT(!V3MF_HAS(&truncated, query_hook), "original v1 host has no observer API");
-    truncated.struct_size = (uint32_t)sizeof(V3MF_API) - 1;
+    truncated.struct_size = (uint32_t)offsetof(V3MF_API, exe_sha256) - 1;
     EXPECT(V3MF_HAS(&truncated, subscribe_hook), "fully covered observer slot available");
     EXPECT(!V3MF_HAS(&truncated, unsubscribe_hook), "partial final observer slot rejected");
-    EXPECT(V3MF_HAS(&full, unsubscribe_hook), "full observer table available");
+    truncated.api_version = 1;
+    ++truncated.struct_size;
+    EXPECT(V3MF_HAS(&truncated, unsubscribe_hook), "full observer table available on v1");
+    EXPECT(!V3MF_HAS(&truncated, exe_sha256), "v1 table ends before first v2 field");
+    truncated.api_version = 2;
+    truncated.struct_size = (uint32_t)offsetof(V3MF_API, exe_size) - 1;
+    EXPECT(!V3MF_HAS(&truncated, exe_sha256), "partial digest slot rejected");
+    truncated.struct_size = (uint32_t)offsetof(V3MF_API, is_early_init_phase) - 1;
+    EXPECT(!V3MF_HAS(&truncated, exe_size), "partial file size slot rejected");
+    truncated.struct_size = (uint32_t)sizeof(V3MF_API) - 1;
+    EXPECT(V3MF_HAS(&truncated, exe_size) && truncated.exe_size() > UINT32_MAX, "64-bit file size");
+    EXPECT(!V3MF_HAS(&truncated, is_early_init_phase), "partial final v2 slot rejected");
+    EXPECT(V3MF_HAS(&full, is_early_init_phase) && full.is_early_init_phase(), "full v2 table available");
 
     truncated = full;
     truncated.hook_safe = NULL;
     EXPECT(!V3MF_HAS(&truncated, hook_safe), "NULL slot inside struct_size rejected by V3MF_HAS");
+
+    const V3MF_API *mock = v3mf_testkit_open_mock(1);
+    EXPECT(mock->api_version == 2u && !mock->is_early_init_phase(), "mock host starts after early init");
+    EXPECT(!mock->exe_size() && !mock->exe_sha256()[0], "mock host has no file identity");
+    EXPECT(mock->emit_event(V3MF_EVENT_MAIN_READY, NULL) == V3MF_EPERM &&
+           mock->emit_event(V3MF_EVENT_SESSION_RESET, NULL) == V3MF_EPERM, "v2 host events are reserved");
+    v3mf_testkit_close();
+}
+
+static void test_offline_identity(void) {
+    wchar_t path[1024];
+    char utf8[4096];
+    WIN32_FILE_ATTRIBUTE_DATA attr;
+    DWORD len = GetModuleFileNameW(NULL, path, 1024);
+    int ok = len && len < 1024 && GetFileAttributesExW(path, GetFileExInfoStandard, &attr) &&
+             WideCharToMultiByte(CP_UTF8, 0, path, -1, utf8, sizeof(utf8), NULL, NULL);
+    const V3MF_API *offline = ok ? v3mf_testkit_open_exe(utf8, 1) : NULL;
+    EXPECT(offline && offline->exe_size() == (((uint64_t)attr.nFileSizeHigh << 32) | attr.nFileSizeLow),
+           "offline identity reports file length, independent of mapped image size");
+    EXPECT(offline && !offline->exe_sha256()[0], "offline testkit does not synthesize a digest");
+    v3mf_testkit_close();
 }
 
 static void test_v3nl_legacy_entry(void) {
@@ -226,6 +266,7 @@ static void test_v3nl_legacy_entry(void) {
 int main(void) {
     test_manifest_backcompat();
     test_api_forward_and_backward_compat();
+    test_offline_identity();
     test_v3nl_legacy_entry();
     if (g_failures > 0) {
         fprintf(stderr, "[test_sdk_compat] FAILED: %d/%d checks failed\n", g_failures, g_checks);

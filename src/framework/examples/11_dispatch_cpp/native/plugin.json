@@ -1,0 +1,15 @@
+{
+  "id": "example.dispatch",
+  "name": "Dispatch Demo",
+  "author": "V3MF",
+  "version": "1.0.0",
+  "description": "Synthetic route preview",
+  "min_api_version": 2,
+  "early_init": true,
+  "require_build": true,
+  "game_builds": "release/1.15.3",
+  "dll": "dispatch_demo.dll",
+  "dll_sha256": "",
+  "dependencies": [],
+  "capabilities": ["content", "gui", "config"]
+}

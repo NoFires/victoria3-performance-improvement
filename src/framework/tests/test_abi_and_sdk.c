@@ -94,6 +94,12 @@ static void test_v3mf_has_boundaries(void) {
     EXPECT(!V3MF_HAS(&api, hook_safe), "V3MF_HAS must be false for NULL field");
 
     EXPECT(offsetof(V3MF_API, query_hook) == 320, "preserve all 39 legacy v1 functions on x64");
+    EXPECT(offsetof(V3MF_API, unsubscribe_hook) == 344, "preserve final v1 observer on x64");
+    EXPECT(offsetof(V3MF_API, exe_sha256) == 352, "first v2 field follows the complete v1 table");
+    EXPECT(offsetof(V3MF_API, exe_size) == 360, "v2 executable file length");
+    EXPECT(offsetof(V3MF_API, is_early_init_phase) == 368, "v2 startup phase");
+    EXPECT(V3MF_API_VERSION == 2u && V3MF_FLAG_EARLY_INIT == 4u && V3MF_MODE_BUNDLED_HOST == 5u,
+           "v2 bootstrap constants");
     EXPECT(sizeof(V3MF_HookInfo) == 96, "hook snapshot layout on x64");
     api.query_hook = dummy_query;
     api.struct_size = 320;

@@ -47,6 +47,10 @@ VERSION_DLL_EXPORTS: tuple[str, ...] = (
 HOST_REQUIRED_EXPORTS: tuple[str, ...] = (
     "v3mf_get_api",
     "v3mf_host_init_sync",
+    "v3mf_set_exe_identity",
+    "v3mf_register_host_service",
+    "v3mf_post_host_event_main",
+    "v3mf_host_init_early_sync",
 )
 
 # The standalone manager ships in the runtime package too. Both tools use its
@@ -456,8 +460,11 @@ def _collect_plugin_sources(target: Path) -> tuple[Path, list[Path], Path | None
         for f in sorted(search_root.glob(ext)):
             if not f.is_file():
                 continue
+            # test.demo and demo.test are valid IDs. Keep the declared main
+            # unit even when its project folder has been renamed.
             low = f.name.lower()
-            if low.startswith("test_") or low.endswith("_test.c") or low.endswith("_test.cpp"):
+            test_name = low.startswith("test_") or low.endswith(("_test.c", "_test.cpp"))
+            if test_name and f.with_suffix(".dll").resolve() != _manifest_output(pj):
                 continue
             sources.append(f)
 
@@ -467,7 +474,7 @@ def _collect_plugin_sources(target: Path) -> tuple[Path, list[Path], Path | None
     return target, sources, pj
 
 
-def _resolve_plugin_output_path(root_dir: Path, sources: list[Path], pj: Path | None) -> Path:
+def _manifest_output(pj: Path | None) -> Path | None:
     if pj is not None:
         try:
             meta = json.loads(pj.read_text(encoding="utf-8-sig"))
@@ -481,7 +488,13 @@ def _resolve_plugin_output_path(root_dir: Path, sources: list[Path], pj: Path | 
                 return out_candidate
         except json.JSONDecodeError:
             pass
+    return None
 
+
+def _resolve_plugin_output_path(root_dir: Path, sources: list[Path], pj: Path | None) -> Path:
+    declared = _manifest_output(pj)
+    if declared:
+        return declared
     src_parent = sources[0].parent
     if len(sources) == 1:
         stem = sources[0].stem
@@ -562,8 +575,7 @@ def check_project(project: Path) -> dict[str, Any]:
             errors.append("缺少完整的 v3mf_plugin_manifest")
         if int(pe.get("min_api_version") or 0) > mgr.HOST_API_VERSION:
             errors.append("min_api_version 高于当前 SDK")
-        if "min_api_version" in meta and meta["min_api_version"] != pe.get("min_api_version"):
-            errors.append("min_api_version 与 DLL 导出清单不一致")
+        optional = mgr._check_load_metadata(pe, meta, errors)
         if "require_build" in meta and meta["require_build"] != bool((pe.get("flags") or 0) & mgr.V3MF_FLAG_REQUIRE_BUILD):
             errors.append("require_build 与 DLL 导出清单不一致")
         if "game_builds" in meta:
@@ -592,6 +604,8 @@ def check_project(project: Path) -> dict[str, Any]:
             errors.append("依赖项超过 16 个或存在自依赖")
         report.update(id=pe.get("id"), version=pe.get("version"), dll=filename, sha256=info["sha256"],
                       game_builds=pe.get("game_builds") or "*", dependencies=dependencies,
+                      min_api_version=pe.get("min_api_version"), optional_dependencies=optional,
+                      early_init=bool(pe.get("flags", 0) & mgr.V3MF_FLAG_EARLY_INIT),
                       capabilities=mgr._cap_names(requested), ok=not errors)
     except (OSError, ValueError, struct.error) as exc:
         errors.append(str(exc))

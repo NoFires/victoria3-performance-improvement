@@ -70,7 +70,7 @@ rule resources
 '@)
 # The framework host is independent of the performance DLLs.
 $fw = 'src/framework'
-$fwFiles = Get-ChildItem "$fw/src", "$fw/include", "$fw/sdk", "$fw/third_party/minhook" -Recurse -File -Include *.c,*.h,*.inc,*.def |
+$fwFiles = Get-ChildItem "$fw/src", "$fw/include", "$fw/sdk", "$fw/third_party/minhook" -Recurse -File -Include *.c,*.h,*.hpp,*.inc,*.def |
     ForEach-Object { $_.FullName.Substring($PSScriptRoot.Length + 1).Replace('\', '/').Replace(' ', '$ ') }
 # A removed source disappears from Ninja's input list. Include the list itself in the stamp.
 Write-BuildStamp framework "$fwFiles $env:PYTHONPATH"
@@ -259,6 +259,15 @@ Write-Host "Ninja: $jobs jobs, $($objects.Count) distinct C++ objects"
 if ($LASTEXITCODE -ne 0) { throw "Native build failed" }
 
 foreach ($folder in $out, 'dist-plugin\V3Performance') {
+    foreach ($asset in @(
+        'content_packs/v3mf.settings/gui/V3MFSettings.gui'
+        'content_packs/v3mf.settings/localization/english/v3mf_settings_l_english.yml'
+        'content_packs/v3mf.settings/localization/simp_chinese/v3mf_settings_l_simp_chinese.yml'
+    )) {
+        $target = Join-Path $folder $asset
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $fw $asset) -Destination $target -Force
+    }
     $legacyNotice = Join-Path $folder 'MinHook-LICENSE.txt'
     if (Test-Path -LiteralPath $legacyNotice -PathType Leaf) {
         Remove-Item -LiteralPath $legacyNotice

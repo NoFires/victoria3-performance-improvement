@@ -26,7 +26,7 @@ static struct {
     GetContext context;
     MountDir mount;
     RefreshRoots refresh;
-    DWORD main_id;
+    DWORD main_id, early_id;
     int enabled, state, sealed;
     unsigned count, rejected;
     StartupMenu build_menu;
@@ -145,9 +145,10 @@ static int cp_files(const Pack *p) {
     return 1;
 }
 
-/* Only the main thread may enqueue. Cancellation can also come from rollback. */
+/* Enqueue on the bootstrap thread until main binds. Rollback can cancel requests. */
 static int cp_queue(const char *id, const char *parent, HMODULE owner, const char *const *widgets) {
     if (!cp_valid(id) || !parent || !*parent) return V3MF_EARG;
+    if (v3mf_ascii_ieq(id, "v3mf.settings") && (owner || !widgets)) return V3MF_EPERM;
     char path[2048];
     int n = snprintf(path, sizeof(path), "%scontent_packs/%s", parent, id);
     if (n <= 0 || (size_t)n >= sizeof(path)) return V3MF_EARG;
@@ -182,7 +183,11 @@ static int cp_queue(const char *id, const char *parent, HMODULE owner, const cha
 }
 
 static int request_pack(const char *id) {
-    if (GetCurrentThreadId() != cp.main_id || !cp.enabled) return V3MF_EPERM;
+    if (!cp.enabled) return V3MF_EPERM;
+    if (!cp.main_id) {
+        if (GetCurrentThreadId() != cp.early_id || !V3MF_HAS(cp.api, is_early_init_phase) ||
+            !cp.api->is_early_init_phase()) return V3MF_EPERM;
+    } else if (GetCurrentThreadId() != cp.main_id) return V3MF_EPERM;
     if (cp.state != START_OPEN && cp.state != START_DISPATCH) return V3MF_EBUSY;
     HMODULE owner = cp.caller();
     if (!owner) return V3MF_EPERM;
@@ -214,7 +219,19 @@ int v3mf_startup_settings(StartupMenu build) {
     if (GetCurrentThreadId() != cp.main_id || !cp.enabled || !cp.context || !build) return V3MF_EPERM;
     if (cp.state != START_OPEN) return V3MF_EBUSY;
     const char *widgets[START_WIDGETS] = {[START_MENU]="V3MFSettings", [START_PAUSE]="V3MFSettings"};
-    int rc = cp_queue("v3mf.settings", cp.api->framework_dir_utf8(), NULL, widgets);
+    const char *parent = cp.api->framework_dir_utf8();
+    char bundled[2048];
+    /* Keep the shipped pack separate from legacy user configuration. Match
+     * resolve_directories, allowing for the terminator in a size query. */
+    DWORD override_size = GetEnvironmentVariableW(L"V3MF_FRAMEWORK_DIR", NULL, 0);
+    if (cp.api->load_mode() == V3MF_MODE_BUNDLED_HOST && (override_size <= 1 || override_size > 1024)) {
+        const char *bin = cp.api->game_dir_utf8();
+        if (!bin || !*bin) return V3MF_EARG;
+        int n = snprintf(bundled, sizeof(bundled), "%sV3Performance/", bin);
+        if (n < 0 || (size_t)n >= sizeof(bundled)) return V3MF_EARG;
+        parent = bundled;
+    }
+    int rc = cp_queue("v3mf.settings", parent, NULL, widgets);
     if (!rc) cp.build_menu = build;
     return rc;
 }
@@ -306,12 +323,19 @@ int v3mf_startup_reserved(const char *name) {
            v3mf_ascii_ieq(name, V3MF_EVENT_FIRST_FRAME);
 }
 
-void v3mf_startup_init(const V3MF_API *api, StartupOwner caller, const char *ini, size_t len) {
-    int enabled = v3mf_ini_get_bool(ini, len, "content", "enabled", 0);
+void v3mf_startup_init(const V3MF_API *api, StartupOwner caller, const char *ini, size_t len,
+                        int content_default) {
+    if (cp.api) {
+        /* Preserve the original queue, including explicit cancellations. */
+        if (!cp.main_id && cp.api == api) cp.main_id = api->main_thread_id();
+        return;
+    }
+    int enabled = v3mf_ini_get_bool(ini, len, "content", "enabled", content_default);
     if (!enabled && !v3mf_ini_get_bool(ini, len, "startup", "enabled", 0)) return;
     cp.api = api;
     cp.caller = caller;
     cp.main_id = api->main_thread_id();
+    if (!cp.main_id) cp.early_id = GetCurrentThreadId();
     cp.enabled = enabled;
     cp.state = START_OPEN;
     if (api->load_mode() == V3MF_MODE_OFFLINE_TESTKIT || !cp_layout(api)) {

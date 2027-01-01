@@ -132,6 +132,8 @@ static void test_bindings(void) {
     assert(g->register_action("V3MF", click, NULL) == V3MF_EARG);
     assert(g->register_action("V3MFSettingsOpen", click, NULL) == V3MF_EARG);
     assert(g->request_menu_pack("pack", "V3MFSettings") == V3MF_EARG);
+    assert(g->request_panels("pack", "V3MFSettings", NULL) == V3MF_EARG);
+    assert(g->request_panels("pack", NULL, "V3MFsettingsDialog") == V3MF_EARG);
     assert(g->register_bool("V3MF())", read_flag, NULL) == V3MF_EARG);
     assert(g->register_bool("V3MFNil", NULL, NULL) == V3MF_EARG);
     assert(g->register_action("V3MFNotLocal", (v3mf_gui_action_fn)(void *)GetTickCount, NULL) == V3MF_EPERM);

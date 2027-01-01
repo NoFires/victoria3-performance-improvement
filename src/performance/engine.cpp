@@ -3,7 +3,9 @@
 #include "diag/runtime_diag.hpp"
 #include "memory/options.hpp"
 #include "scheduling/features.hpp"
+#include "../framework/include/v3mf.h"
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -49,7 +51,7 @@ void signal_tasks_ready_event() noexcept {
         CloseHandle(h);
     }
 }
-void maybe_load_mod_framework(const std::wstring& log_dir, bool record) noexcept {
+void maybe_load_mod_framework(const std::wstring& log_dir, bool record, const BuildCheck& check) noexcept {
     wchar_t opt[16]{};
     const DWORD n = GetEnvironmentVariableW(L"V3PERF_MOD_FRAMEWORK", opt, 16);
     const bool explicit_on = (n == 1 && opt[0] == L'1');
@@ -76,6 +78,21 @@ void maybe_load_mod_framework(const std::wstring& log_dir, bool record) noexcept
     }
     v3::diag::append_error_log(log_dir, "mod_framework", "framework_loaded",
                                0, "dll=V3ModFramework.dll\n");
+    const auto early = std::bit_cast<v3mf_host_init_early_sync_fn>(GetProcAddress(h, "v3mf_host_init_early_sync"));
+    if (!early) return; // A v1 host must still initialize on its first main-thread poll.
+    const auto identify = std::bit_cast<v3mf_set_exe_identity_fn>(GetProcAddress(h, "v3mf_set_exe_identity"));
+    if (identify && check.has_hash) identify(check.actual_size, check.actual_sha256);
+    const auto publish = std::bit_cast<v3mf_register_host_service_fn>(GetProcAddress(h, "v3mf_register_host_service"));
+    const auto post = std::bit_cast<v3mf_post_host_event_main_fn>(GetProcAddress(h, "v3mf_post_host_event_main"));
+    using Bind = int (*)(const unsigned char*, v3mf_register_host_service_fn, v3mf_post_host_event_main_fn);
+    if (HMODULE tasks = GetModuleHandleW(L"V3TaskQueue.dll")) {
+        const auto bind = std::bit_cast<Bind>(GetProcAddress(tasks, "V3BindFrameworkServices"));
+        if (bind && publish && post && bind(reinterpret_cast<const unsigned char*>(GetModuleHandleW(nullptr)),
+                                             publish, post) != V3MF_OK)
+            v3::diag::append_error_log(log_dir, "mod_framework", "services_unavailable", 0, {});
+    }
+    if (early() != V3MF_OK)
+        v3::diag::append_error_log(log_dir, "mod_framework", "early_init_unavailable", 0, {});
 }
 } // namespace
 
@@ -96,7 +113,10 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
 
     wchar_t exe[32768]{};
     auto n = GetModuleFileNameW(nullptr, exe, 32768);
-    if (!n || n >= 32768) return;
+    if (!n || n >= 32768) {
+        signal_tasks_ready_event();
+        return;
+    }
     const std::wstring exe_dir = v3::diag::dir_of(std::wstring(exe, n));
     const std::wstring log_dir = v3::diag::join_path(exe_dir, L"V3Performance");
     const BuildCheck check = check_build(exe);
@@ -147,9 +167,9 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
         signal_tasks_ready_event();
         return;
     }
+    maybe_load_mod_framework(log_dir, record, check);
     signal_tasks_ready_event();
     if (mode != v3::feature::memory_only) v3::diag::runtime::mark_tasks_ready();
-    maybe_load_mod_framework(log_dir, record);
     bool run_scheduler = !length;
     if (record && length && (mode & v3::feature::mp_resync_guard)) {
         wchar_t opt[2]{};

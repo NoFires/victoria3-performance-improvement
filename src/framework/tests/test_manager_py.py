@@ -412,6 +412,43 @@ class TestV3MFHostParityAndDoctor(unittest.TestCase):
             self.assertEqual(len(listing["overridden"]), 1)
             self.assertEqual(listing["overridden"][0]["source"], "legacy_plugins")
             self.assertEqual(listing["load_order"], ["demo.other", "demo.hello"])
+            checks = mgr.run_doctor(game, check_process=False)["checks"]
+            self.assertIn("V3ModFramework/plugins duplicate ID demo.hello",
+                          next(c for c in checks if c["id"] == "D003")["message"])
+
+    @mock.patch.dict(os.environ, V3MF_FRAMEWORK_DIR="", V3PERF_MOD_FRAMEWORK="1")
+    def test_menu_requires_a_native_candidate_even_if_disabled(self):
+        with tempfile.TemporaryDirectory() as td:
+            game = self._make_game(Path(td))
+            folder = game / "binaries/V3Performance/plugins"
+            folder.mkdir()
+            ini = game / "binaries/V3ModFramework/framework.ini"
+            ini.parent.mkdir()
+            ini.write_text("[discovery]\nscan_enabled_mods=1\n")
+            (game / "content_load.json").write_text('{"enabledMods":["ordinary"]}')
+            (game / "ordinary").mkdir()
+            dll = folder / "demo.dll.disabled"
+            dll.write_bytes(_build_min_pe64_dll(exports=["v3mf_plugin_load"], manifest_id="demo",
+                                               manifest_caps="content"))
+            (folder / "other.dll").write_bytes(_build_min_pe64_dll())
+            self.assertFalse(mgr.list_plugins(game, user_dir=game)["switches"]["menu"])
+            dll.rename(folder / "demo.dll")
+            for override, menu, config in (("", True, True), ("[config]\nmenu=0", False, True),
+                                            ("[config]\nenabled=0", False, False),
+                                            ("[gui]\nenabled=0", False, True),
+                                            ("[content]\nenabled=0", False, True)):
+                ini.write_text("[plugins]\ndisabled=demo\n" + override)
+                report = mgr.debug_plugin(game, "demo")
+                self.assertEqual(report["selected"]["skip_reason"], "disabled")
+                switches = report["switches"]
+                self.assertEqual((switches["menu"], switches["config"]), (menu, config))
+                self.assertEqual((switches["gui"], switches["content"]), (menu, menu))
+            ini.write_text("[config]\nmenu=0\n")
+            _approve_fixtures(game)
+            report = mgr.debug_plugin(game, "demo")
+            self.assertFalse(report["switches"]["menu"])
+            self.assertTrue(report["switches"]["content"])
+            self.assertFalse(report["selected"]["services_off"])
 
     def test_toposort_case_insensitive_and_missing_dep_pruning(self) -> None:
         plugins = [
@@ -428,6 +465,93 @@ class TestV3MFHostParityAndDoctor(unittest.TestCase):
     def test_ready_plugins_keep_host_discovery_priority(self) -> None:
         plugins = [{"id": "Z"}, {"id": "B", "dependencies": ["z"]}, {"id": "C"}]
         self.assertEqual(mgr.toposort_plugins(plugins), (["Z", "B", "C"], []))
+
+    def test_optional_order_respects_phase_and_required_dependencies(self):
+        def p(name, optional="", required="", early=False):
+            return {"id": name, "optional_dependencies": optional.split(),
+                    "dependencies": required.split(), "early_init": early}
+        # The late dependency keeps waiting until the main phase. Optional cycles
+        # cannot block either independent plugin or a mandatory dependency.
+        plugins = [p("normal"), p("first", "SECOND", early=True),
+                   p("second", "normal", early=True), p("a", "b"), p("b", "a"),
+                   p("unrelated", "missing"), p("last", required="normal", early=True)]
+        self.assertEqual(mgr.toposort_plugins(plugins),
+                         (["second", "first", "normal", "unrelated", "last", "a", "b"], []))
+        self.assertEqual(mgr.toposort_plugins([p("x", "y"), p("y", required="x"), p("z")]),
+                         (["x", "y", "z"], []))
+        self.assertEqual(mgr.toposort_plugins([p("x", "off"), {"id": "off", "enabled": False}]),
+                         (["x"], []))
+
+    def test_v2_manifest_parity(self):
+        from tools import v3mf_build as build
+        with tempfile.TemporaryDirectory() as td:
+            game = self._make_game(Path(td))
+            folder = game / "binaries/V3Performance/plugins"
+            folder.mkdir()
+            host = folder.parent / "V3ModFramework.dll"
+            host.write_bytes(_build_min_pe64_dll(exports=["v3mf_get_api", "v3mf_host_init_early_sync"]))
+            dll = folder / "demo.dll"
+            dll.write_bytes(_build_min_pe64_dll(exports=["v3mf_plugin_load"], manifest_id="demo",
+                                               manifest_min_api=2, manifest_flags=4))
+            meta = {"id": "demo", "dll": dll.name, "dll_sha256": mgr._sha256_file(dll),
+                    "min_api_version": 2, "early_init": True, "capabilities": ["hook"]}
+            def check(**changes):
+                (folder / "plugin.json").write_text(json.dumps({**meta, **changes}), encoding="utf-8")
+                report = mgr.run_doctor(game, check_process=False)
+                return (build.check_project(folder),
+                        next(c for c in report["checks"] if c["id"] == "D004"))
+            for raw in ("ui;UI,stats", ["ui", "UI", "stats"]):
+                project, doctor = check(optional_dependencies=raw)
+                self.assertTrue(project["ok"], project)
+                self.assertTrue(project["early_init"])
+                self.assertEqual(doctor["status"], "OK", doctor)
+                self.assertIn("early_init=1", doctor["message"])
+                self.assertEqual(mgr.list_plugins(game)["plugins"][0]["optional_dependencies"], ["ui", "stats"])
+            _approve_fixtures(game)
+            self.assertEqual(mgr.debug_plugin(game, "demo")["selected"]["planned_phase"], "early")
+            compat = mgr.list_plugins(game, bundled=False, user_dir=game)
+            self.assertEqual(compat["plugins"][0]["planned_phase"], "main")
+            for args in ({"early_init": False}, {"early_init": 1}, {"min_api_version": 1},
+                         {"optional_dependencies": [42]}, {"optional_dependencies": [str(i) for i in range(17)]}):
+                project, doctor = check(**args)
+                self.assertFalse(project["ok"], args)
+                self.assertEqual(doctor["status"], "PROBLEM", args)
+                self.assertEqual(mgr.list_plugins(game)["load_order"], ["demo"])
+            check()
+            host.write_bytes(_build_min_pe64_dll(exports=["v3mf_get_api", "v3mf_host_init_sync"]))
+            self.assertEqual(mgr.debug_plugin(game, "demo")["selected"]["planned_phase"], "main")
+            report = mgr.run_doctor(game, check_process=False)
+            self.assertEqual(next(c for c in report["checks"] if c["id"] == "D002")["status"], "WARN")
+
+    def test_doctor_reports_entry_conflicts_without_changing_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            game = self._make_game(Path(td))
+            root = game / "binaries"
+            core = root / "V3Performance"
+            chain = core / "chain_dll.txt"
+            def doctor():
+                return {c["id"]: c for c in mgr.run_doctor(game, check_process=False)["checks"]}
+            self.assertEqual(doctor()["D002"]["status"], "OK")
+            for entry in ("subdir/other.dll", "version.dll", "not_a_dll", "absent.dll"):
+                chain.write_text(entry)
+                self.assertEqual(doctor()["D002"]["status"], "PROBLEM", entry)
+            chain.write_text("# partner\n  extra.dll\n")
+            (root / "extra.dll").write_bytes(b"other")
+            self.assertIn("extra.dll", doctor()["D002"]["message"])
+            chain.write_text("v3mod_framework.dll")
+            for item in ("v3mod_framework.dll", "V3ModFramework/chain_dll.txt", "version_orig.dll",
+                         "V3Performance/.chain-install", "plugins/V3PerformanceLoader.dll"):
+                path = root / item
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"legacy")
+            checks = doctor()
+            self.assertEqual(checks["D002"]["status"], "PROBLEM")
+            self.assertIn("v3mod_framework.dll", checks["D002"]["message"])
+            self.assertEqual(checks["D003"]["status"], "WARN")
+            for name in ("V3ModFramework/chain_dll.txt", "version_orig.dll", ".chain-install",
+                         "plugins/V3PerformanceLoader.dll"):
+                self.assertIn(name, checks["D003"]["message"])
+            self.assertEqual(chain.read_text(), "v3mod_framework.dll")
 
     def test_build_filter_host_wildcards(self) -> None:
         self.assertTrue(mgr._build_filter_matches("1.1?.3", "1.15.3", None))
@@ -494,6 +618,33 @@ class TestV3MFHostParityAndDoctor(unittest.TestCase):
             listing_re = mgr.list_plugins(game, user_dir=user_dir)
             by_id_re = {p["id"]: p for p in listing_re["plugins"]}
             self.assertTrue(by_id_re["legacy"]["enabled"])
+
+    @mock.patch.dict(os.environ, V3MF_FRAMEWORK_DIR="")
+    def test_framework_directory_selection_and_legacy_policy(self):
+        with tempfile.TemporaryDirectory() as td:
+            game = self._make_game(Path(td))
+            bundled = game / "binaries/V3Performance"
+            legacy = game / "binaries/V3ModFramework"
+            plugin = bundled / "plugins/demo.dll"
+            plugin.parent.mkdir()
+            plugin.write_bytes(_build_min_pe64_dll(exports=["v3mf_plugin_load"], manifest_id="demo"))
+            self.assertEqual(mgr._framework_dir(game), bundled)
+            self.assertEqual(mgr.detect_environment(str(game))["framework_dir"], str(bundled))
+            _approve_fixtures(game)
+            mgr.toggle_plugin(game, "demo", False)
+            self.assertTrue((bundled / "framework.ini").is_file())
+            self.assertFalse(legacy.exists())
+            legacy.mkdir()
+            self.assertEqual(mgr._framework_dir(game), legacy)
+            self.assertEqual(mgr.list_plugins(game)["plugins"][0]["skip_reason"], "untrusted")
+            _approve_fixtures(game)
+            self.assertEqual(mgr.list_plugins(game)["load_order"], ["demo"])
+            standalone = self._make_game(Path(td) / "standalone", bundled=False)
+            self.assertEqual(mgr._framework_dir(standalone), standalone / "binaries/V3ModFramework")
+            custom = game / "custom"
+            os.environ["V3MF_FRAMEWORK_DIR"] = str(custom)
+            self.assertEqual(mgr._framework_dir(game), custom)
+            self.assertEqual(mgr._framework_dir(standalone), custom)
 
     def test_primary_only_hello_plugin(self) -> None:
         with tempfile.TemporaryDirectory(prefix="v3mf_prim_") as td:
@@ -656,7 +807,7 @@ class TestV3MFHostParityAndDoctor(unittest.TestCase):
             report = mgr.run_doctor(game, user_dir=user_dir)
             by_id = {c["id"]: c for c in report["checks"]}
             self.assertEqual(by_id["D003"]["status"], "WARN")       # foreign proxy dxgi.dll
-            self.assertEqual(by_id["D004"]["status"], "PROBLEM")    # min_api_version=99 > 1
+            self.assertEqual(by_id["D004"]["status"], "PROBLEM")    # min_api_version=99 > 2
             self.assertEqual(by_id["D006"]["status"], "PROBLEM")    # missing.dep
             self.assertEqual(by_id["D007"]["status"], "WARN")       # malformed INI + ghost plugin
             self.assertEqual(by_id["D008"]["status"], "WARN")       # .crash_guard still intact!
@@ -942,11 +1093,18 @@ class TestPluginDiscovery(unittest.TestCase):
                          "requires native test harness built by v3mf_build.py --all")
     def test_policy_in_disposable_children(self):
         from tools import v3mf_build
+        # Remove only the empty legacy fixture directories for a fresh bundled install.
+        self.legacy.rmdir()
+        self.fw.rmdir()
+        self.fw = self.primary.parent
+        self.ini = self.fw / "framework.ini"
         child = self.bin / "child.exe"
         shutil.copy2(ROOT / ".local/build_tests/test_chain_and_discovery.exe", child)
         shutil.copy2(child, self.bin / "victoria3.exe")
         (self.game / "caligula_branch.txt").write_text("release/1.15.3\n", encoding="utf-8")
         (self.primary.parent / "chain_dll.txt").write_text("v3mod_framework.dll\n", encoding="utf-8")
+        # The policy child explicitly checks that optional services are unavailable.
+        self.ini.write_text("[config]\nenabled=0\n")
         fixture = self.game / "fixture.dll"
         tc = v3mf_build.detect_toolchain(ROOT)
         subprocess.run([*tc.cc_cmd, "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-O2",
@@ -986,6 +1144,8 @@ class TestPluginDiscovery(unittest.TestCase):
             return next(c for c in mgr.run_doctor(self.game)["checks"] if c["id"] == name)
 
         self.assertEqual(start(), set())  # even DllMain must not run
+        self.assertTrue((self.fw / "plugins.last.tsv").is_file())
+        self.assertFalse(self.legacy.parent.exists())
         self.assertEqual(rows()["a"]["last_reason"], "untrusted")
         self.assertEqual(check("D013")["status"], "WARN")
         for letter in "abcd":
@@ -996,14 +1156,28 @@ class TestPluginDiscovery(unittest.TestCase):
         self.assertEqual(start(), healthy)
         meta = self.primary / "a/plugin.json"
         original = meta.read_text()
+        # Compare the actual DllMain sequence against the offline plan. A soft
+        # edge, a soft cycle, and an edge to a blocked node must all terminate.
+        other = self.primary / "d/plugin.json"
+        independent_meta = other.read_text()
+        for soft_a, soft_d in ((["TEST.D"], ""), ("test.d", "test.a;missing"), (["test.b"], ["test.a"])):
+            meta.write_text(json.dumps({**json.loads(original), "optional_dependencies": soft_a}))
+            other.write_text(json.dumps({**json.loads(independent_meta), "optional_dependencies": soft_d}))
+            order = mgr.list_plugins(self.game)["load_order"]
+            self.assertEqual(start(), healthy)
+            trace = (self.bin / "policy_trace.txt").read_text().splitlines()
+            self.assertEqual(["test." + line[0] for line in trace if line.endswith("M")], order)
+        # Failure of test.a still allows its soft dependent test.d to load.
+        meta.write_text(original)
+        self.assertEqual(start("fail"), independent | {"aM"})
+        self.assertIsNone(rows()["a"]["quarantine"])
+        other.write_text(independent_meta)
         for caps, reason in [(["exec"], "trust_changed"), (["x"], "invalid_capabilities")]:
             meta.write_text(json.dumps({**json.loads(original), "capabilities": caps}))
             self.assertEqual(start(), independent)
             self.assertEqual(rows()["a"]["last_reason"], reason)
             self.assertEqual(rows()["a"]["skip_reason"], reason)
         meta.write_text(original)
-        self.assertEqual(start("fail"), independent | {"aM"})
-        self.assertIsNone(rows()["a"]["quarantine"])
         self.assertEqual(start("fault"), independent | {"aM", "a+", "aE", "bM", "b+", "cM", "c+", "dR"})
         state = rows()
         self.assertEqual(state["a"]["last_state"], "FAULTED")
@@ -1076,7 +1250,7 @@ class TestPluginDiscovery(unittest.TestCase):
         self.primary.joinpath("plugin.json").write_text(
             '{"dll":"hello.dll","dependencies":["EXAMPLE.script"]}', encoding="utf-8")
         shutil.copy2(ROOT / "examples/03_hook_stats_c/hook_stats.dll", self.primary / "independent.dll")
-        self.ini.write_text("[discovery]\nscan_enabled_mods = true\n", encoding="utf-8")
+        self.ini.write_text("[discovery]\nscan_enabled_mods = true\n[config]\nenabled=0\n", encoding="utf-8")
 
         def start():
             env = dict(os.environ, V3MF_HOST_DLL=r"V3Performance\V3ModFramework.dll", V3MF_CONSOLE="0")
@@ -1093,6 +1267,7 @@ class TestPluginDiscovery(unittest.TestCase):
         self.assertEqual(rows["example.hello_tick"]["last_state"], "SKIPPED")
         self.assertEqual(rows["example.hello_tick"]["last_blocked_by"], "EXAMPLE.script")
         self.assertEqual(rows["example.hook_stats"]["last_state"], "LOADED")
+        self.assertFalse((self.primary.parent / "plugins.last.tsv").exists())
         self.assertNotIn(str(self.game), (self.fw / "plugins.last.tsv").read_text(encoding="utf-8"))
         (self.user / "content_load.json").write_text('{"enabledMods":["mod1"]}', encoding="utf-8")
         with (self.primary / "independent.dll").open("ab") as dll:
@@ -1106,6 +1281,21 @@ class TestPluginDiscovery(unittest.TestCase):
 
 
 class TestPluginDevelopment(unittest.TestCase):
+    def test_plugin_names_that_look_like_tests(self):
+        from tools import v3mf_build as build
+        with tempfile.TemporaryDirectory() as td:
+            for lang in ("c", "cpp"):
+                for name in (f"test.demo.{lang}", f"demo.{lang}.test"):
+                    project = mgr.scaffold_new_mod(name, Path(td), lang=lang)
+                    original = Path(project["mod_root"])
+                    root = original.rename(original.with_name("renamed_" + original.name))
+                    native = root / "native"
+                    (native / "test_helper.c").touch()
+                    (native / "other_test.cpp").touch()
+                    for base in (root, native):
+                        _, sources, _ = build._collect_plugin_sources(base)
+                        self.assertEqual(sources, [native / f"{original.name}.{lang}"])
+
     def test_scaffold_is_non_destructive_and_portable(self):
         with tempfile.TemporaryDirectory() as td:
             out = Path(td)
@@ -1149,7 +1339,8 @@ class TestPluginDevelopment(unittest.TestCase):
                 z.extractall(td)
             sdk = Path(td) / "V3ModFramework"
             for required in ("cmake/V3mfSdkConfig.cmake", "cmake/V3mfSdkManifest.cmake",
-                             "include/v3mf.hpp", "sdk/v3mf_sdk.h", "sdk/v3mf_testkit.h",
+                             "include/v3mf.hpp", "sdk/v3mf_sdk.h", "sdk/v3mf_testkit.h", "sdk/v3mf_services.h",
+                             "examples/11_dispatch_cpp/native/plugin.json", "examples/11_dispatch_cpp/CMakeLists.txt",
                              "tools/v3mf_build.py", "tools/v3mf_manager.py", "docs/PLUGIN_DEVELOPER_GUIDE.md"):
                 self.assertTrue((sdk / required).is_file(), required)
             for doc in sdk.rglob("*.md"):
@@ -1219,12 +1410,24 @@ class TestPluginDevelopment(unittest.TestCase):
                 mgr.debug_plugin(game, "demo.id", log_lines=101)
 
     @unittest.skipUnless((ROOT / ".local/build_tests/test_devkit.exe").is_file(), "requires native build")
+    def test_dispatch_example(self):
+        from tools import make_release, v3mf_build as build
+        with tempfile.TemporaryDirectory() as td:
+            archive = Path(td) / "sdk.zip"
+            make_release.build_author_sdk_zip(ROOT, archive)
+            shutil.unpack_archive(archive, td)
+            sdk = Path(td) / "V3ModFramework"
+            project = sdk / "examples/11_dispatch_cpp"
+            exe = build.test_plugin(sdk, build.detect_toolchain(ROOT), project, run=True, werror=True)
+            self.assertTrue(exe.is_file())
+
+    @unittest.skipUnless((ROOT / ".local/build_tests/test_devkit.exe").is_file(), "requires native build")
     def test_generated_plugin_entry(self):
         from tools import v3mf_build as build
         tc = build.detect_toolchain(ROOT)
         with tempfile.TemporaryDirectory() as td:
-            for lang, template in (("c", "script"), ("cpp", "service")):
-                project = mgr.scaffold_new_mod("dev." + lang, Path(td) / "中文 工程", lang=lang,
+            for lang, template, name in (("c", "script", "test.demo"), ("cpp", "service", "demo.test")):
+                project = mgr.scaffold_new_mod(name, Path(td) / "中文 工程", lang=lang,
                                                template=template, author='A "quoted"')
                 root = Path(project["mod_root"])
                 build.compile_plugin_target(ROOT, tc, root, werror=True)

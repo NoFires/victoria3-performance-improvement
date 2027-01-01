@@ -1,11 +1,40 @@
-// Offline host for tests/bootstrap.py. It loads only the built entry points.
-// The real core must reject this small test executable before starting any tasks.
+// Offline host for tests/bootstrap.py. Never start the game or its tasks.
 #include <windows.h>
+#include "../framework/include/v3mf.h"
+#include "../framework/sdk/v3mf_services.h"
+#include <bit>
 #include <cstdio>
 #include <filesystem>
 #include <string_view>
 
 namespace {
+bool check_services() {
+    constexpr auto flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+    const auto tasks = LoadLibraryExW(std::filesystem::absolute(L"V3Performance/V3TaskQueue.dll").c_str(), nullptr, flags);
+    const auto host = LoadLibraryExW(std::filesystem::absolute(L"V3Performance/V3ModFramework.dll").c_str(), nullptr, flags);
+    if (!tasks || !host) return false;
+    using Bind = int (*)(const unsigned char*, v3mf_register_host_service_fn, v3mf_post_host_event_main_fn);
+    const auto bind = std::bit_cast<Bind>(GetProcAddress(tasks, "V3BindFrameworkServices"));
+    const auto publish = std::bit_cast<v3mf_register_host_service_fn>(GetProcAddress(host, "v3mf_register_host_service"));
+    const auto post = std::bit_cast<v3mf_post_host_event_main_fn>(GetProcAddress(host, "v3mf_post_host_event_main"));
+    const auto early = std::bit_cast<v3mf_host_init_early_sync_fn>(GetProcAddress(host, "v3mf_host_init_early_sync"));
+    const auto api = std::bit_cast<v3mf_get_api_fn>(GetProcAddress(host, "v3mf_get_api"));
+    // Never query the two game-specific flags for this fixture.
+    if (!bind || !publish || !post || !early || !api ||
+        bind(reinterpret_cast<const unsigned char*>(GetModuleHandleW(nullptr)), publish, post) != V3MF_OK ||
+        early() != V3MF_OK || !api()->is_early_init_phase()) return false;
+    const auto* game = v3perf_game_get(api());
+    if (!game || game->session != v3perf_session_get(api()) || game->gui != v3perf_gui_get(api())) return false;
+    const auto epoch = game->gui->gui_dirty_epoch();
+    game->gui->mark_gui_dirty();
+    game->invalidate_vfs_neg_cache();
+    MSG msg{};
+    PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
+    return !api()->is_early_init_phase() && api()->main_thread_id() == GetCurrentThreadId() &&
+           game == v3perf_game_get(api()) && game->gui->gui_dirty_epoch() == epoch + 1 &&
+           publish("test.late", game) == V3MF_EBUSY;
+}
+
 bool check_entry(bool plugin) {
     const auto path = std::filesystem::absolute(
         plugin ? L"plugins\\V3PerformanceLoader.dll" : L"version.dll");
@@ -35,6 +64,7 @@ bool check_entry(bool plugin) {
 int main(int argc, char** argv) {
     if (argc != 3) return 2;
     const std::string_view mode = argv[1];
+    if (mode == "services") return check_services() ? 0 : 5;
     if ((mode == "standard" || mode == "both") && !check_entry(false)) return 3;
     if ((mode == "plugin" || mode == "both") && !check_entry(true)) return 4;
     if (std::string_view(argv[2]) == "active") {

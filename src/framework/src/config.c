@@ -20,7 +20,8 @@ typedef struct {
 typedef struct {
     HMODULE owner;
     char id[128], version[64], author[128], description[256], dependencies[384], section[128];
-    char page[64], reason[64];
+    char page[64], blocked_by[128];
+    const char *failure;
     int count, editable, initial, saved, draft, notify;
     volatile LONG fault;
     CfgOption *options[CFG_PER_PLUGIN];
@@ -259,9 +260,16 @@ const V3MF_Config *v3mf_config_service(void) {
     return cfg_owner() ? &service : NULL;
 }
 
+int v3mf_config_menu_enabled(const char *ini, size_t length, int third_party) {
+    return third_party && v3mf_ini_get_bool(ini, length, "config", "enabled", 1) &&
+           v3mf_ini_get_bool(ini, length, "config", "menu", 1) &&
+           v3mf_ini_get_bool(ini, length, "gui", "enabled", 1) &&
+           v3mf_ini_get_bool(ini, length, "content", "enabled", 1);
+}
+
 void v3mf_config_start(const V3MF_API *api, ConfigCaller caller, ConfigNotify notify, ConfigBusy busy,
-                       const char *ini, size_t length) {
-    if (!v3mf_ini_get_bool(ini, length, "config", "enabled", 0)) return;
+                       const char *ini, size_t length, int third_party) {
+    if (!v3mf_ini_get_bool(ini, length, "config", "enabled", third_party)) return;
     if (!cfg_clone(&cfg.file, ini, length)) {
         api->log(V3MF_LOG_WARN, "config", "cannot read framework.ini, settings unavailable");
         return;
@@ -272,14 +280,54 @@ void v3mf_config_start(const V3MF_API *api, ConfigCaller caller, ConfigNotify no
     cfg.notify = notify;
     cfg.busy = busy;
     cfg.accepting = 1;
-    if (v3mf_ini_get_bool(ini, length, "config", "menu", 0)) {
+    if (v3mf_config_menu_enabled(ini, length, third_party)) {
         cfg.menu = v3mf_content_service() && v3mf_gui_service() && cfg_register_menu();
         if (!cfg.menu) api->log(V3MF_LOG_WARN, "config", "menu unavailable, check gui and content");
     }
 }
 
+static void cfg_failure(CfgPlugin *p, const char *reason, const char *blocked_by) {
+    static const struct { const char *reason, *label; } failures[] = {
+        {"disabled", "V3MF_CFG_DISABLED"},
+        {"missing_dependency", "V3MF_CFG_MISSING"},
+        {"dependency_failed", "V3MF_CFG_BLOCKED"},
+        {"dependency_limit", "V3MF_CFG_LIMIT"},
+        {"cycle", "V3MF_CFG_CYCLE"},
+        {"api_version", "V3MF_CFG_API"},
+        {"build", "V3MF_CFG_BUILD"},
+        {"load_library", "V3MF_CFG_DLL"},
+        {"init", "V3MF_CFG_INIT"},
+        {"exception", "V3MF_CFG_FAULT"},
+        {"crash_guard", "V3MF_CFG_CRASH"},
+        {"guard_unavailable", "V3MF_CFG_GUARD"},
+        {"quarantined", "V3MF_CFG_QUARANTINED"},
+        {"untrusted", "V3MF_CFG_UNTRUSTED"},
+        {"trust_changed", "V3MF_CFG_CHANGED"},
+        {"trust_invalid", "V3MF_CFG_INVALID"},
+        {"gfx_not_granted", "V3MF_CFG_GFX"}
+    };
+    if (!reason || !*reason) return;
+    p->failure = "V3MF_CFG_SKIPPED";
+    for (size_t i = 0; i < sizeof(failures)/sizeof(*failures); ++i)
+        if (!strcmp(reason, failures[i].reason)) { p->failure = failures[i].label; break; }
+    snprintf(p->blocked_by, sizeof(p->blocked_by), "%s", blocked_by ? blocked_by : "");
+    if (p->owner) InterlockedExchange(&p->fault, 1);
+}
+
+/* Initialization may fail after the plugin registered settings. Update the
+ * original entry before publication and hide callbacks from faulted owners. */
+void v3mf_config_status(const char *id, const char *reason, const char *blocked_by) {
+    if (!cfg.accepting || !id || !reason || !*reason) return;
+    for (int i = 0; i < cfg.count; ++i)
+        if (v3mf_ascii_ieq(id, cfg.plugins[i].id)) {
+            cfg_failure(&cfg.plugins[i], reason, blocked_by);
+            return;
+        }
+}
+
 void v3mf_config_track(HMODULE owner, const char *id, const char *version, const char *author,
-                       const char *description, const char (*deps)[128], int count, const char *reason) {
+                       const char *description, const char (*deps)[128], int count, const char *reason,
+                       const char *blocked_by) {
     if (!cfg.accepting || cfg.count == CFG_PLUGINS) return;
     CfgPlugin *p = &cfg.plugins[cfg.count];
     p->owner = owner;
@@ -287,7 +335,7 @@ void v3mf_config_track(HMODULE owner, const char *id, const char *version, const
     snprintf(p->version, sizeof(p->version), "%s", version);
     snprintf(p->author, sizeof(p->author), "%s", author);
     snprintf(p->description, sizeof(p->description), "%s", description);
-    if (reason) snprintf(p->reason, sizeof(p->reason), "%s", reason);
+    cfg_failure(p, reason, blocked_by);
     for (int i = 0; i < count; ++i) {
         size_t used = strlen(p->dependencies);
         snprintf(p->dependencies+used, sizeof(p->dependencies)-used, "%s%s", i ? ", " : "", deps[i]);

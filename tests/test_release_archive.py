@@ -18,6 +18,9 @@ MEMBERS = (
     'V3Performance/V3Scheduler.dll', 'V3Performance/V3TaskQueue.dll',
     'V3Performance/V3Memory.dll', FRAMEWORK, 'V3Performance/设置Steam一键启动.cmd',
     'V3Performance/Setup_Steam_Launch.cmd', 'V3Performance/setup_steam_launch.ps1',
+    'V3Performance/content_packs/v3mf.settings/gui/V3MFSettings.gui',
+    'V3Performance/content_packs/v3mf.settings/localization/english/v3mf_settings_l_english.yml',
+    'V3Performance/content_packs/v3mf.settings/localization/simp_chinese/v3mf_settings_l_simp_chinese.yml',
 )
 
 

@@ -14,7 +14,8 @@ int v3mf_startup_menu_mounted(const char *id);
 int v3mf_startup_panel_pack(const char *id, const char *market, const char *state, StartupMenu build);
 int v3mf_startup_panel_mounted(const char *id, uint32_t target);
 typedef void (*StartupDeliver)(const char *, void *);
-void v3mf_startup_init(const V3MF_API *api, StartupOwner caller, const char *ini, size_t len);
+void v3mf_startup_init(const V3MF_API *api, StartupOwner caller, const char *ini, size_t len,
+                        int content_default);
 void v3mf_startup_poll(StartupDeliver deliver);
 void v3mf_startup_cancel(HMODULE owner);
 int v3mf_startup_reserved(const char *name);

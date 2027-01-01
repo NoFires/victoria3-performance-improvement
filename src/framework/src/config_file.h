@@ -9,13 +9,14 @@
 #include <wchar.h>
 
 enum { CFG_INI_MAX = 512 * 1024 };
-typedef struct { char *text; size_t length; } CfgFile;
+typedef struct { char *text; size_t length; int missing; } CfgFile;
 
 static int cfg_clone(CfgFile *file, const char *ini, size_t n) {
-    if (!ini || !n || n > CFG_INI_MAX || memchr(ini, 0, n)) return 0;
+    if (n > CFG_INI_MAX || (n && (!ini || memchr(ini, 0, n)))) return 0;
+    file->missing = !ini;
     file->text = malloc(n + 1);
     if (!file->text) return 0;
-    memcpy(file->text, ini, n);
+    if (n) memcpy(file->text, ini, n);
     file->text[n] = 0;
     file->length = n;
     return 1;
@@ -108,24 +109,27 @@ static int cfg_store(const wchar_t *root, const CfgFile *before, const CfgFile *
     if (!root || !*root || wcslen(root) > 1800) return V3MF_CONFIG_EIO;
     swprintf(path, 2048, L"%lsframework.ini", root);
     swprintf(tmp, 2048, L"%ls.%lu.%llu.tmp", path, GetCurrentProcessId(), (unsigned long long)GetTickCount64());
-    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL,
-                           OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (f == INVALID_HANDLE_VALUE) return V3MF_CONFIG_EIO;
-    BY_HANDLE_FILE_INFORMATION info;
+    HANDLE f = INVALID_HANDLE_VALUE;
     int rc = V3MF_CONFIG_EIO;
-    if (!GetFileInformationByHandle(f, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
-                                  FILE_ATTRIBUTE_READONLY))) goto done;
-    rc = V3MF_CONFIG_ECONFLICT;
-    if (info.nFileSizeHigh || info.nFileSizeLow != before->length) goto done;
-    char buf[4096];
     DWORD got;
-    for (size_t i = 0; i < before->length;) {
-        DWORD count = (DWORD)(before->length - i);
-        if (count > sizeof(buf)) count = sizeof(buf);
-        if (!ReadFile(f, buf, count, &got, NULL) || got != count || memcmp(buf, before->text+i, count))
-            goto done;
-        i += count;
+    if (!before->missing) {
+        f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (f == INVALID_HANDLE_VALUE) return V3MF_CONFIG_EIO;
+        BY_HANDLE_FILE_INFORMATION info;
+        if (!GetFileInformationByHandle(f, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
+                                      FILE_ATTRIBUTE_READONLY))) goto done;
+        rc = V3MF_CONFIG_ECONFLICT;
+        if (info.nFileSizeHigh || info.nFileSizeLow != before->length) goto done;
+        char buf[4096];
+        for (size_t i = 0; i < before->length;) {
+            DWORD count = (DWORD)(before->length - i);
+            if (count > sizeof(buf)) count = sizeof(buf);
+            if (!ReadFile(f, buf, count, &got, NULL) || got != count || memcmp(buf, before->text+i, count))
+                goto done;
+            i += count;
+        }
     }
     rc = V3MF_CONFIG_EIO;
     HANDLE out = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -133,11 +137,18 @@ static int cfg_store(const wchar_t *root, const CfgFile *before, const CfgFile *
     int ok = WriteFile(out, after->text, (DWORD)after->length, &got, NULL) &&
              got == after->length && FlushFileBuffers(out);
     if (!CloseHandle(out)) ok = 0;
-    CloseHandle(f);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
     f = INVALID_HANDLE_VALUE;
-    if (ok && MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    /* First save must never replace a file created since the initial scan. */
+    DWORD flags = MOVEFILE_WRITE_THROUGH | (before->missing ? 0 : MOVEFILE_REPLACE_EXISTING);
+    if (ok && MoveFileExW(tmp, path, flags))
         rc = V3MF_OK;
-    else DeleteFileW(tmp);
+    else {
+        DWORD error = GetLastError();
+        if (ok && before->missing && (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS))
+            rc = V3MF_CONFIG_ECONFLICT;
+        DeleteFileW(tmp);
+    }
 done:
     if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
     return rc;

@@ -28,6 +28,9 @@ constexpr const char* kAllowlistedMembers[] = {
     "V3Performance/V3TaskQueue.dll",
     "V3Performance/V3Memory.dll",
     "V3Performance/V3ModFramework.dll",
+    "V3Performance/content_packs/v3mf.settings/gui/V3MFSettings.gui",
+    "V3Performance/content_packs/v3mf.settings/localization/english/v3mf_settings_l_english.yml",
+    "V3Performance/content_packs/v3mf.settings/localization/simp_chinese/v3mf_settings_l_simp_chinese.yml",
     // UTF-8 bytes for "V3Performance/设置Steam一键启动.cmd"
     "V3Performance/\xE8\xAE\xBE\xE7\xBD\xAESteam\xE4\xB8\x80\xE9\x94\xAE\xE5\x90\xAF\xE5\x8A\xA8.cmd",
     "V3Performance/Setup_Steam_Launch.cmd",
@@ -1552,6 +1555,21 @@ bool extract_allowlisted_zip(const std::filesystem::path& zip_path,
     return true;
 }
 
+// A successful update discards the rollback directory. Keep distinct editable
+// resources outside the mounted pack, including changes from older releases.
+static bool preserve_resource(const std::filesystem::path& old_file,
+                              const std::filesystem::path& staged,
+                              const std::filesystem::path& play_dir) {
+    char before[65]{}, after[65]{};
+    if (!compute_file_sha256(old_file, before) || !compute_file_sha256(staged, after)) return false;
+    if (std::strcmp(before, after) == 0) return true;
+    const auto saved = play_dir / (old_file.filename().string() + "." + before + ".bak");
+    if (!CopyFileW(old_file.c_str(), saved.c_str(), TRUE) && GetLastError() != ERROR_FILE_EXISTS) return false;
+    const auto attrs = GetFileAttributesW(saved.c_str());
+    return !(attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
+           compute_file_sha256(saved, after) && std::strcmp(before, after) == 0;
+}
+
 bool apply_staged_update(const std::filesystem::path& bin_dir,
                          const std::filesystem::path& staging_dir,
                          const std::filesystem::path& backup_dir,
@@ -1603,6 +1621,18 @@ bool apply_staged_update(const std::filesystem::path& bin_dir,
         const std::filesystem::path staged = staging_dir / wrel;
         const std::filesystem::path target = bin_dir / wrel;
         const std::filesystem::path backup = backup_dir / wrel;
+        const bool resource = rel.starts_with("V3Performance/content_packs/");
+        if (resource) {
+            auto path = bin_dir;
+            for (const auto& part : std::filesystem::path(wrel)) {
+                path /= part;
+                const auto attr = GetFileAttributesW(path.c_str());
+                if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                    out_error = "resource_path_redirected";
+                    return false;
+                }
+            }
+        }
         AppliedEntry ae{staged, target, backup, {}, false, rel == "V3Performance/Play.exe", false};
         if (std::filesystem::exists(target)) {
             std::filesystem::create_directories(backup.parent_path(), ec);
@@ -1612,6 +1642,10 @@ bool apply_staged_update(const std::filesystem::path& bin_dir,
                 return false;
             }
             ae.existed = true;
+            if (resource && !preserve_resource(backup, staged, bin_dir / L"V3Performance")) {
+                out_error = "resource_backup_failed";
+                return false;
+            }
         }
         backed_up.push_back(std::move(ae));
     }

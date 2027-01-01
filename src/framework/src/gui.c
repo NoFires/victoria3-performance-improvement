@@ -119,13 +119,17 @@ static int gui_name(const char *name) {
     return 1;
 }
 
+static int gui_plugin_name(const char *name) {
+    return gui_name(name) && _strnicmp(name, "V3MFSettings", 12) != 0;
+}
+
 static int gui_queue(const char *name, v3mf_gui_action_fn action, v3mf_gui_bool_fn query,
                      v3mf_gui_text_fn text, void *user) {
     if (GetCurrentThreadId() != gui.main_id) return V3MF_EPERM;
     if (!gui.accepting) return V3MF_EBUSY;
     HMODULE owner = gui.caller(), module = NULL;
     if (!owner) return V3MF_EPERM;
-    if (!gui_name(name) || !_strnicmp(name, "V3MFSettings", 12) || (!action && !query && !text)) return V3MF_EARG;
+    if (!gui_plugin_name(name) || (!action && !query && !text)) return V3MF_EARG;
     LPCWSTR addr = action ? (LPCWSTR)(void *)action : query ? (LPCWSTR)(void *)query : (LPCWSTR)(void *)text;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             addr, &module) || module != owner) return V3MF_EPERM;
@@ -269,7 +273,7 @@ void v3mf_gui_publish(void) {
 
 static int gui_menu_pack(const char *id, const char *widget) {
     if (GetCurrentThreadId() != gui.main_id || !gui.caller()) return V3MF_EPERM;
-    if (!gui_name(widget) || !_strnicmp(widget, "V3MFSettings", 12)) return V3MF_EARG;
+    if (!gui_plugin_name(widget)) return V3MF_EARG;
     return v3mf_startup_menu_pack(id, widget, gui_build_menu);
 }
 
@@ -282,13 +286,13 @@ int v3mf_gui_settings(void) {
 
 int v3mf_gui_page(const char *id, const char *widget) {
     if (GetCurrentThreadId() != gui.main_id || !gui.caller()) return V3MF_EPERM;
-    if (!gui_name(widget) || !_strnicmp(widget, "V3MFSettings", 12)) return V3MF_EARG;
+    if (!gui_plugin_name(widget)) return V3MF_EARG;
     return v3mf_startup_page(id, widget);
 }
 
 static int gui_panel_pack(const char *id, const char *market, const char *state) {
     if (GetCurrentThreadId() != gui.main_id || !gui.caller()) return V3MF_EPERM;
-    if ((market && !gui_name(market)) || (state && !gui_name(state))) return V3MF_EARG;
+    if ((market && !gui_plugin_name(market)) || (state && !gui_plugin_name(state))) return V3MF_EARG;
     return v3mf_startup_panel_pack(id, market, state, gui_build_menu);
 }
 

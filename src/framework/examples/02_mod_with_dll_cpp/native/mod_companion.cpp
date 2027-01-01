@@ -128,7 +128,7 @@ V3MF_PLUGIN_MANIFEST_EX(
 );
 
 V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
-    if (!api || api->api_version < V3MF_API_VERSION) {
+    if (!api || api->api_version < v3mf_plugin_manifest.min_api_version) {
         return V3MF_EFAIL;
     }
 

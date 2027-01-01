@@ -122,20 +122,47 @@ static void sha256_final(V3mfSha256Ctx *ctx, uint8_t digest[32]) {
     }
 }
 
-void v3mf_sha256_bytes(const void *data, size_t len, char out_hex[65]) {
+static void sha256_hex(V3mfSha256Ctx *ctx, char out_hex[65]) {
     static const char hex[] = "0123456789abcdef";
-    V3mfSha256Ctx ctx;
     uint8_t digest[32];
-    sha256_init(&ctx);
-    if (data && len > 0) {
-        sha256_update(&ctx, (const uint8_t *)data, len);
-    }
-    sha256_final(&ctx, digest);
+    sha256_final(ctx, digest);
     for (size_t i = 0; i < 32; ++i) {
         out_hex[i * 2 + 0] = hex[(digest[i] >> 4) & 0x0Fu];
         out_hex[i * 2 + 1] = hex[digest[i] & 0x0Fu];
     }
     out_hex[64] = '\0';
+}
+
+void v3mf_sha256_bytes(const void *data, size_t len, char out_hex[65]) {
+    V3mfSha256Ctx ctx;
+    sha256_init(&ctx);
+    if (data && len > 0) sha256_update(&ctx, (const uint8_t *)data, len);
+    sha256_hex(&ctx, out_hex);
+}
+
+int v3mf_sha256_file_w(const wchar_t *path, uint64_t *size, char out_hex[65]) {
+    if (!size || !out_hex) return V3MF_EARG;
+    *size = 0;
+    out_hex[0] = '\0';
+    if (!path || !*path) return V3MF_EARG;
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                              FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (file == INVALID_HANDLE_VALUE) return V3MF_EFAIL;
+    V3mfSha256Ctx ctx;
+    sha256_init(&ctx);
+    uint8_t chunk[16384];
+    DWORD n;
+    uint64_t total = 0;
+    BOOL ok;
+    while ((ok = ReadFile(file, chunk, sizeof(chunk), &n, NULL)) && n) {
+        sha256_update(&ctx, chunk, n);
+        total += n;
+    }
+    CloseHandle(file);
+    if (!ok) return V3MF_EFAIL;
+    sha256_hex(&ctx, out_hex);
+    *size = total;
+    return V3MF_OK;
 }
 
 /* ============================================================================

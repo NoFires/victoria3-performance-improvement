@@ -3,6 +3,9 @@
 #include <MinHook.h>
 #include "session_reset.hpp"
 #include "pace.hpp"
+#include "../../framework/include/v3mf.h"
+#include "../../framework/sdk/v3mf_services.h"
+#include "../memory/vfs_neg_cache.hpp"
 #ifdef V3_PROFILE
 #include "../memory/join_deflate.hpp"
 namespace jd = v3::join_deflate;
@@ -31,7 +34,26 @@ namespace {
 using AccessFn = void (WINAPI*)();
 using CommandFn = void (WINAPI*)(void*);
 constexpr auto count = std::size(sr::hooks);
-unsigned char image[0x36af7a0 + 24]{};
+alignas(4) unsigned char image[0x5c9d6d0 + 4]{};
+const V3PerfSessionV1* session;
+const V3PerfGuiV1* gui;
+const V3PerfGameV1* game;
+std::uint64_t notified = 1;
+int publish(const char* name, const void* table) {
+    if (!std::strcmp(name, V3PERF_SESSION_SERVICE)) session = static_cast<const V3PerfSessionV1*>(table);
+    else if (!std::strcmp(name, V3PERF_GUI_SERVICE)) gui = static_cast<const V3PerfGuiV1*>(table);
+    else if (!std::strcmp(name, V3PERF_GAME_SERVICE)) game = static_cast<const V3PerfGameV1*>(table);
+    else assert(false);
+    return V3MF_OK;
+}
+int post(const char* name, const void* data, size_t size) {
+    assert(!std::strcmp(name, V3MF_EVENT_SESSION_RESET) && size == sizeof(V3SessionResetEventV1));
+    const auto& e = *static_cast<const V3SessionResetEventV1*>(data);
+    assert(e.struct_size == size && e.session_gen == session->session_gen());
+    assert(e.session_gen == ++notified && e.reason == (sr::history[notified % sr::history_size].load() & 255u));
+    for (auto n : resets) assert(n == notified - 1);
+    return V3MF_OK;
+}
 void* detours[count]{};
 std::size_t fail_at = count;
 unsigned created = 0;
@@ -75,7 +97,25 @@ MH_STATUS WINAPI MH_RemoveHook(void* target) {
     return MH_OK;
 }
 
+extern "C" int V3BindFrameworkServices(const unsigned char*, v3mf_register_host_service_fn,
+                                        v3mf_post_host_event_main_fn);
 int main() {
+    assert(V3BindFrameworkServices(nullptr, publish, post) == V3MF_EARG && !session);
+    assert(V3BindFrameworkServices(image, publish, post) == V3MF_OK);
+    assert(V3BindFrameworkServices(image, publish, post) == V3MF_EBUSY);
+    assert(game && game->session == session && game->gui == gui);
+    assert(v3perf_session_valid(session) && v3perf_gui_valid(gui) && session->is_singleplayer());
+    for (auto index : {0x5c9d578, 0x5c9d6d0, 0x5c9d6d1}) {
+        image[index] = 1;
+        assert(!session->is_singleplayer());
+        image[index] = 0;
+    }
+    const auto epoch = gui->gui_dirty_epoch();
+    gui->mark_gui_dirty();
+    assert(gui->gui_dirty_epoch() == epoch + 1);
+    const auto cache = v3::vfs_neg_cache::g_cache_epoch.load();
+    game->invalidate_vfs_neg_cache();
+    assert(v3::vfs_neg_cache::g_cache_epoch.load() == cache + 1);
     assert(sr::prepare(nullptr, false) && !sr::prepare(nullptr, true));
     for (const auto& h : sr::hooks) std::memcpy(image + h.rva, h.bytes, 24);
     for (const auto& h : sr::hooks) {
@@ -171,4 +211,5 @@ int main() {
         assert((sr::history[seen % sr::history_size].load() & 255u) == static_cast<unsigned>(end));
         for (const auto n : resets) assert(n == seen - 1);
     }
+    assert(notified == sr::generation());
 }

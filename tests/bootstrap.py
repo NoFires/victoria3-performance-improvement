@@ -21,6 +21,9 @@ class BootstrapTest(unittest.TestCase):
         shared = {CORE / name for name in (
             'V3Performance.dll', 'Play.exe', 'V3Memory.dll', 'V3Scheduler.dll',
             'V3TaskQueue.dll', 'V3ModFramework.dll',
+            'content_packs/v3mf.settings/gui/V3MFSettings.gui',
+            'content_packs/v3mf.settings/localization/english/v3mf_settings_l_english.yml',
+            'content_packs/v3mf.settings/localization/simp_chinese/v3mf_settings_l_simp_chinese.yml',
             '\u8bbe\u7f6eSteam\u4e00\u952e\u542f\u52a8.cmd',
             'Setup_Steam_Launch.cmd', 'setup_steam_launch.ps1')}
         for folder, entry in [('dist', Path('version.dll')), ('dist-plugin', PLUGIN)]:
@@ -103,6 +106,18 @@ class BootstrapTest(unittest.TestCase):
                 self.assertNotIn('session_active', text)
             else:
                 self.assertFalse(log.exists())
+
+    def test_bundled_services(self):
+        with tempfile.TemporaryDirectory(dir=LOCAL, prefix='services ') as tmp:
+            root = Path(tmp)
+            shutil.copytree(ROOT / 'dist' / CORE, root / CORE)
+            exe = root / 'bootstrap_test.exe'
+            shutil.copyfile(LOCAL / exe.name, exe)
+            settings = dict(os.environ, V3MF_ALLOW_HOST='1', V3MF_USER_DIR=tmp)
+            settings.pop('V3MF_FRAMEWORK_DIR', None)
+            subprocess.run([exe, 'services', 'idle'], cwd=root, env=settings, timeout=15, check=True)
+            self.assertTrue((root / CORE / 'plugins.last.tsv').is_file())
+            self.assertFalse((root / 'V3ModFramework').exists())
 
     def test_activation(self):
         for mode in ('standard', 'plugin'):

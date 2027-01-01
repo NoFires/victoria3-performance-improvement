@@ -139,6 +139,7 @@ GuiUpdateInput sample_state(const unsigned char* gui_ctx, long long mp_pace_tick
     in.single_player = (in.mp_role == 0u);
     in.tt_cnt = load<uint32_t>(gui_ctx + 0x1c4);
     in.cmd_epoch = v3::pace::command_epoch();
+    in.external_gui_epoch = gui_dirty_epoch();
     const auto owner = live_logic(image);
     if (session_reset::changed(g_ui.session) || g_ui.owner != owner) {
         g_ui.cache.invalidate();
@@ -195,6 +196,7 @@ struct UpdateFrame {
 
     bool unchanged() const noexcept {
         return pace::command_epoch() == pre.cmd_epoch &&
+               gui_dirty_epoch() == pre.external_gui_epoch &&
                !pace::ActivityScope::busy(pre.cmd_epoch) &&
                load<uint16_t>(ctx + 0x4bc) == static_cast<uint16_t>(pre.stamp + 1) &&
                load<uint32_t>(ctx + 0x1c4) == 0u &&
