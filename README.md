@@ -35,6 +35,8 @@ Steam 版 `1.15.3` · Windows x64
 > - **画面防撕裂**：建议在游戏图形设置中开启 **垂直同步（VSync）**，避免五速与操作切换高帧率时出现画面撕裂。
 > - **双语 Steam 一键启动**：包内附带 `设置Steam一键启动.cmd` 与 `Setup_Steam_Launch.cmd`，可自动备份并配置或还原 Steam 启动项。
 
+**仅限当前开发分支**　新装标准包将 `framework.ini`、授权和 `v3mf.log` 保存在 `binaries\V3Performance\`。已有 `binaries\V3ModFramework\` 时沿用旧目录。菜单资源随标准包放在 `V3Performance\content_packs\`。显式设置 `V3MF_FRAMEWORK_DIR` 后，配置和菜单资源都跟随该目录。启动时识别到第三方原生插件才自动显示[模组设置](src/framework/README.md#启用模组设置)，即使插件全部停用或加载失败也可查看。仅有官方性能插件或普通工坊 Mod 时隐藏。设 `[config] menu=0` 可单独关闭入口。
+
 **首次安装请先看[安装指南](#安装与使用)**。如果 `binaries` 里已有 `version.dll`，请保留原件。安装后用 `V3Performance\Play.exe`（或运行一键启动脚本配置 Steam 直接启动）进入游戏。
 
 ## 实测性能提升
@@ -111,7 +113,7 @@ Steam 版 `1.15.3` · Windows x64
 
 1. 打开[最新发布页](https://github.com/NoFires/victoria3-performance-improvement/releases/latest)，在 **Assets** 下下载以 `V3Performance-` 开头的 ZIP 和同一版本的 `SHA256SUMS.txt`。跳过两个 `Source code` 源码包，按[校验说明](docs/TROUBLESHOOTING.md#核对下载与安装)核对 ZIP。
 2. 先解压到游戏目录外。把包里的 `version.dll` 和整个 `V3Performance` 文件夹复制到 `binaries`。如果提示替换或合并，取消操作并检查已有文件。
-3. 对照下面的目录。标准包共 **10 个文件**，`victoria3.exe` 是游戏原有文件。确认无误后直接看[启动与验证](#启动与验证)。
+3. 对照下面的目录。`v0.5.7` 发布包有 **10 个文件**。当前开发分支的标准包有 **13 个文件**，额外包含模组设置界面及中英文文本。`victoria3.exe` 是游戏原有文件。确认无误后直接看[启动与验证](#启动与验证)。
 
 ```text
 Victoria 3\binaries\
@@ -124,6 +126,10 @@ Victoria 3\binaries\
     ├── V3TaskQueue.dll
     ├── V3Memory.dll
     ├── V3ModFramework.dll
+    ├── content_packs\v3mf.settings\   （仅开发分支）
+    │   ├── gui\V3MFSettings.gui
+    │   ├── localization\english\v3mf_settings_l_english.yml
+    │   └── localization\simp_chinese\v3mf_settings_l_simp_chinese.yml
     ├── 设置Steam一键启动.cmd
     ├── Setup_Steam_Launch.cmd
     └── setup_steam_launch.ps1
@@ -146,7 +152,7 @@ Victoria 3\binaries\
 保持 Steam 运行，双击 **`binaries\V3Performance\Play.exe`**。若出现 Paradox 启动器，选择播放集并在 15 分钟内进入游戏。
 
 - **Steam 一键启动脚本（推荐）**　**先完全关闭 Steam**（脚本在检测到 `steam.exe` 运行时会拒绝写入），再双击 `V3Performance\设置Steam一键启动.cmd`（英文版为 `Setup_Steam_Launch.cmd`）。脚本会自动备份 `localconfig.vdf.v3perf.bak`、保留已有启动参数，并支持菜单一键安装、查看状态或卸载还原。也可手工在 Steam 启动项填入 `"<游戏路径>\binaries\V3Performance\Play.exe" --steam-wrap -- %command%`。
-- **标准版自动更新（默认开启）**　`Play.exe` 从官方 GitHub 发布页检查更新，按 `SHA256SUMS.txt` 校验压缩包与文件。游戏退出后，更新器先备份到 `.update_backup\`，只替换标准包中的 10 个白名单文件，保留链式转发设置、更新配置和用户插件。失败时回滚，记录见 `V3Performance\updater.log`。
+- **标准版自动更新（默认开启）**　`Play.exe` 从官方 GitHub 发布页检查更新，按 `SHA256SUMS.txt` 校验压缩包与文件。游戏退出后，更新器先备份到 `.update_backup\`，只替换该版本标准包中的白名单文件，保留链式转发设置、更新配置和用户插件。失败时回滚，记录见 `V3Performance\updater.log`。
   - **关闭自动更新**：在 Steam 启动项 `--` 前加 `--no-update`（如 `"...Play.exe" --no-update --steam-wrap -- %command%`，也识别 `-no-update`），或设 `V3PERF_NO_UPDATE=1`，或在 `V3Performance\update_config.txt` 中写入 `auto_update=off`。**多人联机请务必保持房主与全部客机版本一致。**
 - **画面防撕裂**　建议在游戏图形设置中开启 **垂直同步（VSync）**，减少五速推进与鼠标操作切回高帧率时的画面撕裂。
 
@@ -162,9 +168,11 @@ Victoria 3\binaries\
 
 从 `v0.5.4` 自动升级后，请检查 `binaries\V3Performance\V3ModFramework.dll`。旧更新器只处理原有 9 个文件。缺少框架时，请按上面的[标准版步骤](#标准版)安装完整包，保留原有第三方组件。
 
+**从 `v0.5.x` 切换到开发分支**　旧更新器会漏装三个菜单资源文件。请手动安装同一构建的完整 13 文件包。保留两个目录中的配置、插件、授权、备份及其他用户数据。若目录仍在，按包内相对路径逐项复制，遇到来源不明的同名文件先停下核对。
+
 | 目前安装的版本 | 如何移除 |
 |---|---|
-| 标准版 | 对照原包，只移走上图中本项目的 10 个文件（若曾通过一键启动脚本修改 Steam 启动项，先关闭 Steam 并运行卸载选项还原，或手工清掉 `--steam-wrap -- %command%`；如存在 `updater.log` / `update_config.txt` / `.update_backup\` 可一并移走）。若使用链式转发，同时移走自己创建的 `chain_dll.txt`（如有），再把 `version_orig.dll`（或自定义文件名）改回 `version.dll`。用源码脚本部署的，按[贡献指南](docs/CONTRIBUTING.md#常用命令)用匹配构建卸载（脚本会自动还原原组件）。 |
+| 标准版 | 对照原包，只移走该版本随包提供的文件，保留原有配置、插件和用户数据（若曾通过一键启动脚本修改 Steam 启动项，先关闭 Steam 并运行卸载选项还原，或手工清掉 `--steam-wrap -- %command%`）。若使用链式转发，同时备份并移出自己创建的 `chain_dll.txt`（如有），再把 `version_orig.dll`（或自定义文件名）改回 `version.dll`。用源码脚本部署的，按[贡献指南](docs/CONTRIBUTING.md#常用命令)用匹配构建卸载（脚本会自动还原原组件）。 |
 | 普通插件版 | 在原构建目录按[插件版说明](docs/CONTRIBUTING.md#已有第三方-versiondll-时使用插件入口)用 `-Plugin -Uninstall` 卸载。保留第三方 `version.dll` 和其他插件。 |
 
 卸载后若 `V3Performance` 里只剩日志，请将日志移到别处保存，再移走空目录，再部署标准版或普通插件版。还有不认识的文件时，请先查明来源。

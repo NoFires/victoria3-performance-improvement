@@ -2,7 +2,7 @@
 
 **简体中文** | [English](en/TROUBLESHOOTING.md) · [首页](../README.md)
 
-适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。标准包共 **10 个文件**（内置统一原生 Mod 框架宿主 `V3ModFramework.dll` 及中英文 Steam 一键启动脚本 `设置Steam一键启动.cmd`、`Setup_Steam_Launch.cmd`、`setup_steam_launch.ps1`）。`Play.exe` 启动游戏后默认在后台静默检查更新并在退出后替换；无参数双击 `Play.exe` 默认请求 Steam 启动游戏，用 `--launcher` 或 `--dowser` 可直接打开 Paradox 启动器。
+适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。`v0.5.7` 标准包共 **10 个文件**（内置统一原生 Mod 框架宿主 `V3ModFramework.dll` 及中英文 Steam 一键启动脚本 `设置Steam一键启动.cmd`、`Setup_Steam_Launch.cmd`、`setup_steam_launch.ps1`）。`Play.exe` 启动游戏后默认在后台静默检查更新并在退出后替换；无参数双击 `Play.exe` 默认请求 Steam 启动游戏，用 `--launcher` 或 `--dowser` 可直接打开 Paradox 启动器。
 
 ## 如何确认补丁已生效
 
@@ -32,7 +32,9 @@
   ```
 
 - 将输出的 `Hash` 与校验文件中 **ZIP 文件名对应的一行** 比较，忽略大小写。若不一致，停止安装并重新下载。校验文件也列出了各个 DLL 的哈希值，切勿用 ZIP 的哈希值核对 DLL。
-- 标准包共 **10 个文件**。`binaries\` 下应并列放置 `victoria3.exe`、`version.dll` 和 `V3Performance\`（含 `Play.exe`、4 个核心优化 DLL、统一原生 Mod 框架宿主 `V3ModFramework.dll`、`设置Steam一键启动.cmd`、`Setup_Steam_Launch.cmd`、`setup_steam_launch.ps1`）。如果其他插件已占用 `version.dll`，请勿覆盖。目录结构见[安装与使用](../README.md#安装与使用)。
+- `v0.5.7` 标准包共 **10 个文件**。`binaries\` 下应并列放置 `victoria3.exe`、`version.dll` 和 `V3Performance\`（含 `Play.exe`、4 个核心优化 DLL、统一原生 Mod 框架宿主 `V3ModFramework.dll`、`设置Steam一键启动.cmd`、`Setup_Steam_Launch.cmd`、`setup_steam_launch.ps1`）。如果其他插件已占用 `version.dll`，请勿覆盖。目录结构见[安装与使用](../README.md#安装与使用)。
+- **开发分支**标准包共 **13 个文件**。若从 `v0.5.x` 升级，旧更新器会漏装设置资源。请手动安装完整包，核对 `V3Performance\content_packs\v3mf.settings\` 下的 GUI、英文和简体中文文件。保留旧配置、插件和用户数据。
+- **开发分支未显示设置菜单**　启动时识别到第三方原生插件才会默认显示菜单，即使全部停用或加载失败也可查看。普通工坊 Mod 和官方性能插件不会触发入口。新装从 `binaries\V3Performance\` 读取 `framework.ini` 和 `v3mf.log`，已有 `binaries\V3ModFramework\` 时沿用旧目录。显式设置的 `V3MF_FRAMEWORK_DIR` 优先，菜单资源也随该目录。检查 `[config] menu=0`、相关服务开关和[菜单日志](../src/framework/README.md#启用模组设置)。
 
 ## 自动更新、Steam 一键启动与画面防撕裂
 
@@ -146,7 +148,7 @@
 1. `binaries\V3Performance\plugins\`（**最高优先级**，同名覆盖旧目录）
 2. `V3MF_FRAMEWORK_DIR\plugins\`（显式设置框架目录时）
 3. `binaries\V3ModFramework\plugins\`（兼容旧手动安装目录）
-4. `<userdir>\content_load.json` 中已启用 Mod 的 `<mod>\native\*.dll`（仅在 `binaries\V3ModFramework\framework.ini` 的 `[discovery]` 显式配置 `scan_enabled_mods=1` 时启用；同级后加载覆盖先加载，低于全局 `plugins/`）
+4. `<userdir>\content_load.json` 中已启用 Mod 的 `<mod>\native\*.dll`（仅在框架配置目录下的 `framework.ini` 中为 `[discovery]` 显式配置 `scan_enabled_mods=1` 时启用；同级后加载覆盖先加载，低于全局 `plugins/`）
 
 使用离线只读巡检工具核查布局、清单哈希、依赖 DAG 与日志状态（不启动游戏、不改文件）：
 

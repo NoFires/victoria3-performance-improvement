@@ -32,6 +32,8 @@ Starting with `v0.5.5`, one installation of **V3 Performance** enables both engi
 > - **Anti-tearing reminder:** Enable **VSync** in Victoria 3 graphics settings to avoid screen tearing when frame rates ramp back up during Speed-5 interactions.
 > - **Bilingual Steam one-click setup:** Includes `Setup_Steam_Launch.cmd` and `设置Steam一键启动.cmd` to configure or restore Steam launch options with automatic backup.
 
+**Development branch only.** A fresh standard install keeps `framework.ini`, approvals and `v3mf.log` in `binaries\V3Performance\`. Existing installs keep using `binaries\V3ModFramework\` when present. The bundled menu resources stay under `V3Performance\content_packs\`. Setting `V3MF_FRAMEWORK_DIR` overrides both the configuration and menu resource locations. Mod settings appear when startup detects a third-party native plugin, even if all such plugins are disabled or fail to load. Official performance plugins and ordinary Workshop mods alone leave the menu hidden. Set `[config] menu=0` to hide both menu entries independently.
+
 **Read the [installation guide](#installation) before copying files.** Keep any existing `version.dll` in `binaries` until you identify it. Launch the game with `V3Performance\Play.exe` (or configure Steam directly via the setup script).
 
 ## Benchmarks
@@ -108,7 +110,7 @@ The filename alone tells you nothing about plugin support. Check the component's
 
 1. Open the [latest release](https://github.com/NoFires/victoria3-performance-improvement/releases/latest). Under **Assets**, download the ZIP starting with `V3Performance-` and the matching `SHA256SUMS.txt`. Skip both `Source code` archives. [Verify the ZIP](docs/en/TROUBLESHOOTING.md#verify-the-download-and-installation).
 2. Extract the ZIP outside the game folder. Copy `version.dll` and the entire `V3Performance` folder into `binaries`. Cancel if prompted to merge folders or replace files.
-3. Check the layout below and skip to [launch and verification](#launch-and-verification). The archive contains **ten files**. The game already supplies `victoria3.exe`.
+3. Check the layout below and skip to [launch and verification](#launch-and-verification). The `v0.5.7` release contains **10 files**. The development branch packages **13 files**, including the settings panel and its English and Simplified Chinese text. The game already supplies `victoria3.exe`.
 
 ```text
 Victoria 3\binaries\
@@ -121,6 +123,10 @@ Victoria 3\binaries\
     ├── V3TaskQueue.dll
     ├── V3Memory.dll
     ├── V3ModFramework.dll
+    ├── content_packs\v3mf.settings\   (development branch only)
+    │   ├── gui\V3MFSettings.gui
+    │   ├── localization\english\v3mf_settings_l_english.yml
+    │   └── localization\simp_chinese\v3mf_settings_l_simp_chinese.yml
     ├── 设置Steam一键启动.cmd
     ├── Setup_Steam_Launch.cmd
     └── setup_steam_launch.ps1
@@ -143,7 +149,7 @@ Check that your host can load `plugins\V3PerformanceLoader.dll` early in `victor
 Keep Steam open and run **`binaries\V3Performance\Play.exe`**. If the Paradox launcher appears, choose your playset and start the game within 15 minutes.
 
 - **One-click Steam launch setup (recommended).** **Close Steam completely first** (the script refuses to write while `steam.exe` is running), then run `V3Performance\Setup_Steam_Launch.cmd` (or `设置Steam一键启动.cmd` for Chinese). It backs up `localconfig.vdf.v3perf.bak`, preserves existing launch options and `%command%` wrappers, and supports one-click uninstall/restore. You can also set Steam launch options manually to `"<game-path>\binaries\V3Performance\Play.exe" --steam-wrap -- %command%`.
-- **Standard package auto-update (on by default).** `Play.exe` checks the official GitHub releases and verifies the ZIP and its files against `SHA256SUMS.txt`. After the game exits, the updater backs up files to `.update_backup\` and replaces only the ten allowlisted files, preserving forwarding settings, update preferences and your plugins. It rolls back on failure and logs the outcome in `V3Performance\updater.log`.
+- **Standard package auto-update (on by default).** `Play.exe` checks the official GitHub releases and verifies the ZIP and its files against `SHA256SUMS.txt`. After the game exits, the updater backs up files to `.update_backup\` and replaces only that version’s allowlisted files, preserving forwarding settings, update preferences and your plugins. It rolls back on failure and logs the outcome in `V3Performance\updater.log`.
   - **Opt out:** Add `--no-update` (or `-no-update`) **before `--`** in Steam launch options (e.g. `"...Play.exe" --no-update --steam-wrap -- %command%`), set `V3PERF_NO_UPDATE=1`, or put `auto_update=off` in `V3Performance\update_config.txt`. **Keep all multiplayer players on the same version.**
 - **Anti-tearing.** Enable **VSync** in Victoria 3 graphics settings to prevent screen tearing during Speed-5 transitions.
 
@@ -159,9 +165,11 @@ Close the game and launcher and back up any logs you need. **Remove the old inst
 
 After an automatic update from `v0.5.4`, check for `binaries\V3Performance\V3ModFramework.dll`. The old updater handles only the original nine files. If the framework is missing, follow the [standard installation steps](#standard-package) for the complete ZIP and keep third-party components intact.
 
+**Switching from `v0.5.x` to a development build.** Older updaters skip the three menu resources. Install all 13 files from the same build manually. Preserve settings, plugins, approvals, backups and other user data in both directories. If a directory already exists, copy files individually using their paths in the archive. Check the origin of any conflicting file before replacing it.
+
 | Installed version | Removal |
 |---|---|
-| Standard | Match the original archive and remove only the ten project files shown above. If you used the Steam launch script, close Steam and run its uninstall option first (or remove `--steam-wrap -- %command%` manually); remove `updater.log`, `update_config.txt`, or `.update_backup\` if present. If chaining, remove `chain_dll.txt` (if created) and rename `version_orig.dll` (or your custom filename) back to `version.dll`. For scripted deployments use the [matching build](docs/en/CONTRIBUTING.md), which restores the partner DLL automatically. |
+| Standard | Match the original archive and remove only files shipped with that version. Keep existing settings, plugins and user data. If you used the Steam launch script, close Steam and run its uninstall option first (or remove `--steam-wrap -- %command%` manually). If chaining, back up and move `chain_dll.txt` out of the game directory (if created) and rename `version_orig.dll` (or your custom filename) back to `version.dll`. For scripted deployments use the [matching build](docs/en/CONTRIBUTING.md), which restores the partner DLL automatically. |
 | Plugin | Follow the [plugin instructions](docs/en/CONTRIBUTING.md#optional-plugin-entry-for-an-existing-third-party-versiondll) with `-Plugin -Uninstall` from the original build. Keep the third-party `version.dll` and other plugins. |
 
 If only logs remain in `V3Performance`, move them elsewhere and move the empty folder out before installing the standard package or plugin. Investigate any unfamiliar files first.

@@ -2,7 +2,7 @@
 
 [简体中文](../TROUBLESHOOTING.md) | **English** · [Home](../../README.en.md)
 
-For Victoria 3 1.15.3 on Steam (Windows x64). The standard package contains **ten files** (including the built-in `V3ModFramework.dll` unified native mod host and bilingual Steam launch-option scripts `Setup_Steam_Launch.cmd`, `设置Steam一键启动.cmd`, and `setup_steam_launch.ps1`). `Play.exe` checks for updates silently in the background after launching the game and swaps files after exit. Opening `Play.exe` without arguments requests launch through Steam; use `--launcher` or `--dowser` to open the Paradox launcher directly.
+For Victoria 3 1.15.3 on Steam (Windows x64). The `v0.5.7` standard package contains **10 files** (including the built-in `V3ModFramework.dll` unified native mod host and bilingual Steam launch-option scripts `Setup_Steam_Launch.cmd`, `设置Steam一键启动.cmd`, and `setup_steam_launch.ps1`). `Play.exe` checks for updates silently in the background after launching the game and swaps files after exit. Opening `Play.exe` without arguments requests launch through Steam; use `--launcher` or `--dowser` to open the Paradox launcher directly.
 
 ## Check whether the patch is active
 
@@ -27,7 +27,9 @@ When using [built-in chain forwarding](../../README.en.md#chain-forwarding), fin
   ```
 
 - Compare `Hash` with the line for **that ZIP filename** in the checksum file, ignoring case. If they differ, stop and download the archive again. Each DLL has its own checksum in the same file.
-- The standard archive contains **ten files**. Check that `victoria3.exe`, `version.dll` and the `V3Performance\` folder (containing `Play.exe`, the four core DLLs, `V3ModFramework.dll`, `Setup_Steam_Launch.cmd`, `设置Steam一键启动.cmd`, and `setup_steam_launch.ps1`) sit directly inside `binaries\`. Do not overwrite another plugin's `version.dll`. See the [installation instructions](../../README.en.md) for the folder layout.
+- The `v0.5.7` standard archive contains **10 files**. Check that `victoria3.exe`, `version.dll` and the `V3Performance\` folder (containing `Play.exe`, the four core DLLs, `V3ModFramework.dll`, `Setup_Steam_Launch.cmd`, `设置Steam一键启动.cmd`, and `setup_steam_launch.ps1`) sit directly inside `binaries\`. Do not overwrite another plugin's `version.dll`. See the [installation instructions](../../README.en.md) for the folder layout.
+- **Development builds** contain **13 files**. Older `v0.5.x` updaters skip the settings resources. Install the complete archive manually and check for the GUI file and both English and Simplified Chinese language files under `V3Performance\content_packs\v3mf.settings\`. Preserve existing settings, plugins and user data.
+- **Missing mod settings in development builds.** Startup must detect a third-party native plugin. Disabled or failed plugins still count. Ordinary Workshop mods and official performance plugins alone leave the menu hidden. Check `framework.ini` and `v3mf.log` in `binaries\V3Performance\` for fresh installs or `binaries\V3ModFramework\` if that directory already exists. `V3MF_FRAMEWORK_DIR` overrides both the configuration and settings resource locations. Check for `[config] menu=0` or disabled configuration, GUI or content services.
 
 ## Auto-updater, Steam one-click setup and screen tearing
 

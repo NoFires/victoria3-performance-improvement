@@ -50,7 +50,13 @@ Ninja 在 `.local/native/` 下按源码路径和编译选项复用对象文件�
 
 **插件开发工具**　修改 [SDK](../src/framework/sdk/v3mf_sdk.h)、测试夹具、工程模板或打包脚本时，先在 `src/framework/` 完成框架全量测试。Windows 下启动管理器测试子进程时也要传 `-X utf8`，父进程的命令行选项不会自动继承，重定向中文编译日志时可能触发 `UnicodeEncodeError`。再从解压后的 `*-author-sdk.zip` 独立运行[建项目、编译、静态检查、离线测试](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#工程模板与调试)。使用带空格和中文的目录，覆盖 C11、C++20、同名冲突、缺失服务和清单不匹配。分别用 `--profile lite` 和 `--profile heavy` 生成工程，检查解压后的 `V3MF::SDK` 只暴露公开头文件。两种构建均用 `--check-plugin` 核对成品，另在管理器 D004 确认单方声明 `gfx` 和动态运行库导入会被报告。调试符号可携带本机路径，不能进入发布包。测试真实插件时通过 `debug-plugin --dll` 确认选中副本的 SHA-256 和上次加载记录，避免误测旧文件。
 
-**升级或卸载**时先关闭游戏，保留与已安装文件完全匹配的旧版 `dist`。指定同一游戏目录运行 `./deploy.ps1 -GameDir $gameDir -Uninstall`，其中 `$gameDir` 为实际的 `binaries` 路径。脚本校验哈希后将文件移到本地备份目录。若旧目录仍有日志，请先备份并检查剩余内容。安装程序不会覆盖已有的 `version.dll` 或 `V3Performance` 目录。
+**升级前**先关闭游戏，将匹配已安装版本的 `dist` 或 `dist-plugin` 保存到构建目录外的 `$oldDist`。`$gameDir` 指向实际的 `binaries` 目录。构建并验证新版后，保持原入口类型，使用 `./deploy.ps1 -GameDir $gameDir -UpgradeFrom $oldDist`。插件入口另加 `-Plugin`，链式入口沿用原配置，无需再传 `-ChainName`。
+
+脚本先按旧包逐项核对已安装文件的 SHA-256，发现本地改动或未确认的同名文件就停止。旧文件移到仓库的 `.local/removed-*`，新文件逐一校验后才启用入口。安装报错时尝试恢复旧文件。进程被强制终止时应先核对备份与安装目录，避免直接覆盖。卸载时保留匹配的构建产物，运行 `./deploy.ps1 -GameDir $gameDir -Uninstall`。用户配置、第三方插件和改过的菜单资源会留在原处。
+
+**跨目录升级演练**使用[只读脚本](../scripts/rehearse_upgrade.py)。把可信的新版 `SHA256SUMS.txt` 放到解压包根目录，与 `version.dll` 并列。旧标准包提供对应版本的原始校验清单，执行 `python -B scripts/rehearse_upgrade.py "$gameDir" "<新版解压目录>" --previous-sums "<旧版清单路径>"`。全新安装或只装了旧独立框架时省略 `--previous-sums`。旧独立及链式框架另需匹配的 `install_receipt.json` 和入口 DLL。旧插件入口、归属不明或同路径内容冲突时停止。
+
+演练只在临时目录生成并校验副本，退出后清理副本。`python -B -m unittest tests.test_framework_upgrade` 用模拟 Steam 配置核对启动路径切换和恢复。正式部署仍使用 `V3Performance\`。旧独立框架收据或旧框架转发链仍在时，部署脚本拒绝直接升级，尚需验证单宿主启动、实际配置生效和用户数据完整性后才能清理旧目录。
 
 **初装或升级后重装**时按以下顺序执行。两次构建共用 `dist`，先验证[统一诊断版](BENCHMARKING.md#定位每周慢-tick-与自治投资开销)，最后生成正式版。任一步失败时先排查原因，不要部署。
 
@@ -97,7 +103,9 @@ python -B -m tests.regressions 26 27 mp save
 
 源码构建还会生成独立的 `dist-plugin/`。仅当你已有可信的插件宿主，能在 `victoria3.exe` 启动早期加载 `binaries\plugins\V3PerformanceLoader.dll` 并保持加载至进程退出时，才选用此入口。仅凭存在 `version.dll` 无法判断宿主能力。项目不安装或配置宿主，标准发布包仍使用 `dist/`。
 
-两个输出目录各有十个文件，入口不同，`V3Performance\` 内的九个文件相同。用 `V3Performance\Play.exe --licenses` 查看内嵌的项目、MinHook 和 V3ModFramework 许可。增量构建会清理两个输出目录中的旧版 `MinHook-LICENSE.txt`。卸载旧版时，若旧构建与安装目录中都有该文件，脚本会在移动任何文件前一并校验它。若只有安装目录中有该文件，脚本会保留它。
+自动更新仅接收白名单内的三份设置菜单资源。替换不同内容前，更新器把原件保存为 `V3Performance\<原文件名>.<原件 SHA256>.bak`。备份同名但内容不符时停止更新，保留双方。运行 `updater_test` 验证备份冲突、锁定后回滚和原包重试。旧版更新器不会补齐这三份资源。
+
+两个输出目录各有 13 个文件，入口不同，`V3Performance\` 内的 12 个文件相同，含 `content_packs\v3mf.settings\` 下的菜单界面、中英文文本。用 `V3Performance\Play.exe --licenses` 查看内嵌的项目、MinHook 和 V3ModFramework 许可。增量构建会清理两个输出目录中的旧版 `MinHook-LICENSE.txt`。卸载旧版时，若旧构建与安装目录中都有该文件，脚本会在移动任何文件前一并校验它。若只有安装目录中有该文件，脚本会保留它。
 
 按上方步骤完成离线检查，跳过默认部署命令。保留同一次构建的两个输出目录，在游戏关闭时执行插件部署。
 
@@ -105,7 +113,7 @@ python -B -m tests.regressions 26 27 mp save
 ./deploy.ps1 -GameDir $gameDir -Plugin
 ```
 
-仍使用 `V3Performance\Play.exe` 启动。按[排错指南](TROUBLESHOOTING.md)核对本次运行记录。标准版（含内置链式转发）和普通插件版只选一种。升级或切换前，关闭游戏，在重新构建前用匹配的旧构建执行 `./deploy.ps1 -GameDir $gameDir -Plugin -Uninstall`。脚本逐一校验后只移走项目文件，保留第三方 `version.dll`、其他插件及日志。若仅剩日志，请将其备份到别处并移走空的 `V3Performance` 目录再部署。
+仍使用 `V3Performance\Play.exe` 启动。按[排错指南](TROUBLESHOOTING.md)核对本次运行记录。标准版（含内置链式转发）和普通插件版只选一种。切换入口前，关闭游戏，用匹配的旧构建执行 `./deploy.ps1 -GameDir $gameDir -Plugin -Uninstall`。脚本逐一校验后只移走项目文件，保留第三方 `version.dll`、其他插件及日志。若仅剩日志，请将其备份到别处并移走空的 `V3Performance` 目录再部署。
 
 ---
 
@@ -124,7 +132,7 @@ python -B -m tests.regressions 26 27 mp save
 ```
 
 - `./build.ps1` 会在测试区编译 `.local/chain-test/{host.exe, partner.dll, partner2.dll, partner_no_exports.dll}`。随后运行 `python -B -m unittest tests.bootstrap tests.chain` 直接以真实的 `dist/version.dll` 验证默认转发、自定义 `chain_dll.txt`（BOM/注释/空行/非法拒绝）、零导出组件、缺失/加载失败、非 `victoria3.exe` 拒绝及跨版本转发行为。
-- `./tests/test_deploy.ps1` 在临时夹具中覆盖 `-ChainName version_orig.dll`、自定义 `-ChainName`、非法名称拒绝、与 `-Plugin` 互斥以及安装/卸载失败回滚。
+- `./tests/test_deploy.ps1` 在临时夹具中覆盖默认和自定义 `-ChainName`、非法名称拒绝、与 `-Plugin` 互斥、`-UpgradeFrom` 旧包校验、用户资源保留及安装、升级和卸载失败回滚。
 - 实机验证时建议先用隔离副本确认两层日志（`stage=version_chain` 与 `stage=runtime`/`reason=session_active`）、原组件功能、读档/退出及停用优化时的转发行为。不要将第三方原件、个人路径、原始日志或本机产物入库。
 
 ## 三、新增一项引擎优化的标准流程
