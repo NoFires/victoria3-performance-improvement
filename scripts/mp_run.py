@@ -18,8 +18,7 @@ import v3
 from benchmark import mod_digest
 from benchmark_config import DISPLAY_MODES, FPS_CAPS
 from benchmark_install import diagnostic_build
-from benchmark_threads import (native_cpu_count, parse_cpu_sets_hybrid_taskthreads, parse_taskthreads, query_cpu_sets_raw,
-                               recommended_hybrid_taskthreads, resolve_hybrid_taskthreads, worker_counts)
+from benchmark_threads import (native_cpu_count, parse_taskthreads, resolve_hybrid_taskthreads, worker_counts)
 if __package__:
     from .mp_compare import DLLS, region_counters, valid_pop_trace, valid_witness
 else:

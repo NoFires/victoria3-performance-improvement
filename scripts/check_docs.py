@@ -2,7 +2,6 @@
 import argparse
 import re
 from decimal import Decimal, ROUND_HALF_UP
-from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from github_slugger import GithubSlugger
