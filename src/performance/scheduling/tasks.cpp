@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include "queue.hpp"
+#include "../../framework/src/hook_registry.h"
 #include "features.hpp"
 #include "session_reset.hpp"
 #include "join_transfer.hpp"
@@ -702,6 +703,12 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
 #ifdef V3_PROFILE
     v3::frame_telemetry::prepare(image, mode);
 #endif
+    if (policy) v3_hook_counter(entry, "task.batches", []() -> uint64_t {
+        return calls.load(std::memory_order_relaxed);
+    });
+    if (use_wait && record) v3_hook_counter(wait_entry, "task.waits", []() -> uint64_t {
+        return waits.load(std::memory_order_relaxed);
+    });
     const MH_STATUS enable_st = MH_EnableHook(MH_ALL_HOOKS);
     if (enable_st != MH_OK) {
         const DWORD error = GetLastError();

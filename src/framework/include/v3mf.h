@@ -173,6 +173,30 @@ typedef struct V3MF_PluginManifest {
 #define V3MF_PLUGIN_MANIFEST(id_, ver_, author_, desc_, builds_) \
     V3MF_PLUGIN_MANIFEST_EX((id_), (ver_), (author_), (desc_), (builds_), (const char *)0, (const char *)0, 0u, 1u)
 
+/* Entry ownership. The kind identifies the manager, not an individual subscriber.
+ * A nonempty counter name identifies an opt-in, read-only V3P statistic. */
+#define V3MF_HOOK_TASK     1u
+#define V3MF_HOOK_SAFE     2u
+#define V3MF_HOOK_RAW      3u
+#define V3MF_HOOK_PATCH    4u
+#define V3MF_HOOK_PREPARED 1u
+#define V3MF_HOOK_ACTIVE   2u
+#define V3MF_HOOK_RETAINED 3u
+#define V3MF_EVENT_HOOK_SAMPLE "hook_sample"
+
+typedef struct V3MF_HookInfo {
+    uint32_t struct_size;      /* Set to sizeof(V3MF_HookInfo) before query_hook. */
+    uint32_t kind;
+    uint32_t state;
+    uint32_t writers;          /* Includes safe hook subscribers, excludes observers. */
+    const void *target;
+    const void *protected_begin;
+    size_t protected_size;
+    uint64_t value;            /* Latest counter value, not necessarily total calls. */
+    char counter[48];          /* Empty for exclusive entries without telemetry. */
+} V3MF_HookInfo;
+typedef void (*v3mf_enum_hook_fn)(const V3MF_HookInfo *info, void *user);
+
 /* Payload of V3MF_EVENT_PLUGIN_FAULTED */
 typedef struct V3MF_PluginFaultInfo {
     uint32_t    struct_size;
@@ -245,6 +269,14 @@ typedef struct V3MF_API {
     int         (*register_service)(const char *service_name, const void *service_table);
     int         (*unregister_service)(const char *service_name);
     const void *(*get_service)(const char *service_name);
+
+    /* Optional v1 tail. Enumeration and samples use copies valid during the callback.
+     * subscribe_hook delivers V3MF_EVENT_HOOK_SAMPLE with a V3MF_HookInfo copy
+     * on the host thread. Values are coalesced, never sent from the game's hook. */
+    int (*query_hook)(const void *target, V3MF_HookInfo *info);
+    int (*enum_hooks)(v3mf_enum_hook_fn fn, void *user);
+    int (*subscribe_hook)(const void *target, v3mf_event_fn fn, void *user);
+    int (*unsubscribe_hook)(const void *target, v3mf_event_fn fn, void *user);
 } V3MF_API;
 
 #define V3MF_HAS(api, field) \

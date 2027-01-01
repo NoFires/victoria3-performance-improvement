@@ -313,6 +313,13 @@ static int run_child_rollback_test(const char *host_dll) {
     const V3MF_API *api = get_api_fn();
     EXPECT(api != NULL, "child: v3mf_get_api returned valid table");
     if (api) {
+        V3MF_HookInfo info = {0};
+        info.struct_size = sizeof(info);
+        EXPECT(V3MF_HAS(api, query_hook) &&
+               api->query_hook((const void *)&target_rollback_victim, &info) == V3MF_ENOTFOUND,
+               "child: failed hook relinquished ownership");
+        EXPECT(V3MF_HAS(api, query_hook) && api->query_hook(patch_victim, &info) == V3MF_ENOTFOUND,
+               "child: restored patch relinquished ownership");
         EXPECT(api->get_service("fixture.good.v1") != NULL, "child: good fixture stayed loaded");
         EXPECT(api->get_service("fixture.fail.v1") == NULL, "child: fail fixture service rolled back");
         EXPECT(api->get_service("fixture.crash.v1") == NULL, "child: crash fixture service rolled back");

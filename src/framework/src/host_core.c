@@ -29,6 +29,7 @@
 #include "pe_inspect.h"
 #include "proxy_version.h"
 #include "safe_hook.h"
+#include "hook_registry.h"
 
 #if !defined(V3MF_BUILD_VERSION_PROXY)
 #define V3MF_BUILD_VERSION_PROXY 0
@@ -136,6 +137,9 @@ typedef struct V3mfEventEntry {
     char          name[96];
     v3mf_event_fn fn;
     void         *user;
+    const void   *sample_target;
+    uint64_t      last_value;
+    int           delivered;
 } V3mfEventEntry;
 
 typedef struct V3mfServiceEntry {
@@ -197,6 +201,7 @@ static uint32_t                 g_main_q_count = 0;
 
 static SRWLOCK                  g_event_lock = SRWLOCK_INIT;
 static V3mfEventEntry           g_events[V3MF_MAX_EVENTS];
+static volatile LONG            g_sample_watchers;
 
 static SRWLOCK                  g_service_lock = SRWLOCK_INIT;
 static V3mfServiceEntry         g_services[V3MF_MAX_SERVICES];
@@ -898,7 +903,8 @@ static void host_emit_event(const char *event_name, void *data) {
 
     AcquireSRWLockShared(&g_event_lock);
     for (int i = 0; i < V3MF_MAX_EVENTS; ++i) {
-        if (g_events[i].in_use && v3mf_ascii_ieq(g_events[i].name, event_name)) {
+        if (g_events[i].in_use && !g_events[i].sample_target &&
+            v3mf_ascii_ieq(g_events[i].name, event_name)) {
             snap[count++] = g_events[i];
         }
     }
@@ -931,6 +937,7 @@ static void unregister_all_host_resources_for_owner(HMODULE owner) {
     AcquireSRWLockExclusive(&g_event_lock);
     for (int i = 0; i < V3MF_MAX_EVENTS; ++i) {
         if (g_events[i].in_use && g_events[i].owner == owner) {
+            if (g_events[i].sample_target) InterlockedDecrement(&g_sample_watchers);
             memset(&g_events[i], 0, sizeof(g_events[i]));
         }
     }
@@ -981,6 +988,36 @@ static void host_rollback_and_fault(HMODULE owner, uint32_t exc_code, const char
     host_emit_event(V3MF_EVENT_PLUGIN_FAULTED, &info);
 }
 
+/* Sample existing counters only when requested. No plugin executes inside a
+ * task detour. Re-check each registration after callbacks (including faults). */
+static void deliver_hook_samples(void) {
+    static ULONGLONG next_sample;
+    static int delivering;
+    if (!InterlockedCompareExchange(&g_sample_watchers, 0, 0) || delivering) return;
+    ULONGLONG now = GetTickCount64();
+    if (now < next_sample) return;
+    next_sample = now + 250;
+    delivering = 1;
+    AcquireSRWLockExclusive(&g_event_lock);
+    for (int i = 0; i < V3MF_MAX_EVENTS; ++i) {
+        V3mfEventEntry *sub = &g_events[i];
+        if (!sub->sample_target) continue;
+        V3MF_HookInfo info;
+        info.struct_size = sizeof(info);
+        if (v3_hook_query(sub->sample_target, &info) != V3MF_OK ||
+            info.state != V3MF_HOOK_ACTIVE || !info.counter[0] ||
+            (sub->delivered && sub->last_value == info.value)) continue;
+        sub->delivered = 1;
+        sub->last_value = info.value;
+        V3mfEventEntry call = *sub;
+        ReleaseSRWLockExclusive(&g_event_lock);
+        invoke_event_seh(call.owner, call.fn, V3MF_EVENT_HOOK_SAMPLE, &info, call.user);
+        AcquireSRWLockExclusive(&g_event_lock);
+    }
+    ReleaseSRWLockExclusive(&g_event_lock);
+    delivering = 0;
+}
+
 static void drain_main_queue_and_frames(void) {
     /* 1. Drain run_on_main tasks */
     for (;;) {
@@ -997,6 +1034,8 @@ static void drain_main_queue_and_frames(void) {
         if (!has) break;
         invoke_frame_seh(task.owner, task.fn, task.user, "run_on_main");
     }
+
+    deliver_hook_samples();
 
     /* 2. Run on_frame callbacks */
     V3mfFrameEntry snap[V3MF_MAX_FRAMES];
@@ -1294,9 +1333,9 @@ static int api_run_on_main(v3mf_frame_fn fn, void *user) {
     return V3MF_OK;
 }
 
-static int api_on_event(const char *event_name, v3mf_event_fn fn, void *user) {
+static int register_event(HMODULE owner, const char *event_name, v3mf_event_fn fn,
+                          void *user, const void *sample_target) {
     if (!event_name || event_name[0] == '\0' || !fn) return V3MF_EARG;
-    HMODULE owner = resolve_caller_owner(__builtin_return_address(0));
     if (owner) {
         AcquireSRWLockExclusive(&g_plugins_lock);
         V3mfPluginSlot *ps = find_plugin_by_module_locked(owner);
@@ -1315,6 +1354,8 @@ static int api_on_event(const char *event_name, v3mf_event_fn fn, void *user) {
             snprintf(g_events[i].name, sizeof(g_events[i].name), "%s", event_name);
             g_events[i].fn = fn;
             g_events[i].user = user;
+            g_events[i].sample_target = sample_target;
+            if (sample_target) InterlockedIncrement(&g_sample_watchers);
             ReleaseSRWLockExclusive(&g_event_lock);
             return V3MF_OK;
         }
@@ -1329,14 +1370,15 @@ static int api_on_event(const char *event_name, v3mf_event_fn fn, void *user) {
     return V3MF_EQUOTA;
 }
 
-static int api_off_event(const char *event_name, v3mf_event_fn fn, void *user) {
+static int unregister_event(HMODULE owner, const char *event_name, v3mf_event_fn fn,
+                            void *user, const void *sample_target) {
     if (!event_name || !fn) return V3MF_EARG;
-    HMODULE owner = resolve_caller_owner(__builtin_return_address(0));
     AcquireSRWLockExclusive(&g_event_lock);
     for (int i = 0; i < V3MF_MAX_EVENTS; ++i) {
         if (g_events[i].in_use && v3mf_ascii_ieq(g_events[i].name, event_name) &&
-            g_events[i].fn == fn && g_events[i].user == user &&
+            g_events[i].fn == fn && g_events[i].user == user && g_events[i].sample_target == sample_target &&
             (!owner || g_events[i].owner == owner)) {
+            if (sample_target) InterlockedDecrement(&g_sample_watchers);
             memset(&g_events[i], 0, sizeof(g_events[i]));
             ReleaseSRWLockExclusive(&g_event_lock);
             if (owner) {
@@ -1350,6 +1392,30 @@ static int api_off_event(const char *event_name, v3mf_event_fn fn, void *user) {
     }
     ReleaseSRWLockExclusive(&g_event_lock);
     return V3MF_ENOTFOUND;
+}
+
+static int api_on_event(const char *event_name, v3mf_event_fn fn, void *user) {
+    return register_event(resolve_caller_owner(__builtin_return_address(0)), event_name, fn, user, NULL);
+}
+
+static int api_off_event(const char *event_name, v3mf_event_fn fn, void *user) {
+    return unregister_event(resolve_caller_owner(__builtin_return_address(0)), event_name, fn, user, NULL);
+}
+
+static int api_subscribe_hook(const void *target, v3mf_event_fn fn, void *user) {
+    V3MF_HookInfo info;
+    info.struct_size = sizeof(info);
+    int rc = v3_hook_query(target, &info);
+    if (rc != V3MF_OK) return rc;
+    if (!info.counter[0] || info.state != V3MF_HOOK_ACTIVE) return V3MF_EPERM;
+    return register_event(resolve_caller_owner(__builtin_return_address(0)),
+                          V3MF_EVENT_HOOK_SAMPLE, fn, user, target);
+}
+
+static int api_unsubscribe_hook(const void *target, v3mf_event_fn fn, void *user) {
+    if (!target) return V3MF_EARG;
+    return unregister_event(resolve_caller_owner(__builtin_return_address(0)),
+                            V3MF_EVENT_HOOK_SAMPLE, fn, user, target);
 }
 
 static int api_emit_event(const char *event_name, void *data) {
@@ -1486,6 +1552,10 @@ static void populate_api_table(void) {
     g_api.register_service   = api_register_service;
     g_api.unregister_service = api_unregister_service;
     g_api.get_service        = api_get_service;
+    g_api.query_hook         = v3_hook_query;
+    g_api.enum_hooks         = v3_hook_enum;
+    g_api.subscribe_hook     = api_subscribe_hook;
+    g_api.unsubscribe_hook   = api_unsubscribe_hook;
 }
 
 /* ============================================================================

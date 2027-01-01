@@ -59,7 +59,7 @@ python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --all --no-update-manifest
 
 单独构建生成的 `dist/version.dll` 和 `dist/v3mod_framework.dll` 供独立版与旧版链式安装使用。不要用它们覆盖标准包。仅构建宿主时，将 `--all` 换成 `--host`。
 
-发现测试会在隔离目录临时编译插件，并分别模拟入口报错、异常、DLL 映射失败和旧版 V3NL 入口失败。检查下游 DLL 未映射，独立插件成功启动，再用管理器对照实际状态。使用 Zig 时，测试插件和宿主都要指定 `-target x86_64-windows-gnu`，以复用编译缓存。回滚测试应同时显示子进程 `9/9` 和主进程 `54/54` 通过。
+发现测试会在隔离目录临时编译插件，并分别模拟入口报错、异常、DLL 映射失败和旧版 V3NL 入口失败。检查下游 DLL 未映射，独立插件成功启动，再用管理器对照实际状态。使用 Zig 时，测试插件和宿主都要指定 `-target x86_64-windows-gnu`，以复用编译缓存。回滚测试应同时显示子进程 `11/11` 和主进程 `54/54` 通过。
 
 ### 创建 C++ 插件
 
@@ -72,7 +72,7 @@ python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --plugin .local/mods/my_fi
 
 编译结果位于 `.local/mods/my_first_mod/native/`。要单独测试这个插件，把其中的 `my_first_mod.dll` 和 `plugin.json` 一起复制到 `binaries\V3Performance\plugins\my_first_mod\`，重启游戏。打开 `binaries\V3ModFramework\v3mf.log`，查找包含插件 ID 的 `loaded plugin` 记录。
 
-如果要随 Mod 分发，请按[安装插件](#安装插件)一节启用扫描。测试播放集开关前先移走全局副本，同一 ID 的全局插件优先。API 与测试示例见[插件开发者指南](docs/PLUGIN_DEVELOPER_GUIDE.md)。
+如果要随 Mod 分发，请按[安装插件](#安装插件)一节启用扫描。测试播放集开关前先移走全局副本，同一 ID 的全局插件优先。API 与测试示例见[插件开发者指南](docs/PLUGIN_DEVELOPER_GUIDE.md)。如需读取 V3P 已开放的统计，可参考[只读订阅示例](examples/03_hook_stats_c/hook_stats.c)，通过名称查找计数器，避免重复接管游戏入口。
 
 ## 源码目录
 

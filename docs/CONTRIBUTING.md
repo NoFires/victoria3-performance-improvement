@@ -44,6 +44,10 @@ Ninja 在 `.local/native/` 下按源码路径和编译选项复用对象文件�
 
 在仓库根目录运行以下命令。`python -B -m unittest` 自动发现 `tests/test_*.py`，单独复测联机脚本可用 `python -B -m unittest tests.test_mp`。部署测试使用临时文件。入口测试 `tests/bootstrap.py` 依赖构建产物，每次构建后单独运行。
 
+在 Windows 下，`build.ps1` 会把当前 PowerShell 会话的 `TEMP` 和 `TMP` 指向 `.local`。构建后重跑全量 Python 测试时请使用新终端或恢复原来的临时目录。否则 `test_public_room` 可能在临时用户目录里建立共享 `shadercache` 联接，随后作为文件读取时报 `PermissionError`。无需删除缓存。
+
+改动 Hook 管理时，`build.ps1` 会用[双 DLL 用例](../tests/hook_service.cpp)验证两种加载顺序、并发争用、字节区间、撤销和主线程采样。另在 `src/framework/` 运行 `python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --all --no-update-manifest --werror`，核对旧 API 边界和插件异常回滚。向 `V3MF_API` 末尾追加可选字段时，同步更新[兼容性测试](../src/framework/tests/test_sdk_compat.c)的完整模拟表，保留旧表截断和最后一个指针不完整的检查。构造[管理器测试 DLL](../src/framework/tests/test_manager_py.py)时，即使没有清单，也要把普通入口的 RVA 留在导出目录之外。落在目录内的入口会被宿主识别为转发导出并拒绝加载。实机验证需确认框架在游戏进程内加载，参见[跨模块 Hook 对照](BENCHMARKING.md#跨模块-hook-对照)。
+
 **升级或卸载**时先关闭游戏，保留与已安装文件完全匹配的旧版 `dist`。指定同一游戏目录运行 `./deploy.ps1 -GameDir $gameDir -Uninstall`，其中 `$gameDir` 为实际的 `binaries` 路径。脚本校验哈希后将文件移到本地备份目录。若旧目录仍有日志，请先备份并检查剩余内容。安装程序不会覆盖已有的 `version.dll` 或 `V3Performance` 目录。
 
 **初装或升级后重装**时按以下顺序执行。两次构建共用 `dist`，先验证[统一诊断版](BENCHMARKING.md#定位每周慢-tick-与自治投资开销)，最后生成正式版。任一步失败时先排查原因，不要部署。

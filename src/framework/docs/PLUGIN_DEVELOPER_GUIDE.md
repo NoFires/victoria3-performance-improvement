@@ -13,6 +13,21 @@
 
 框架读取插件的 `v3mf_plugin_manifest` 和 `plugin.json`，按依赖关系排列加载顺序，并兼容导出 `V3NL_PluginInit` 的旧插件。完整示例见 [C 插件](../examples/01_hello_tick_c/) 和 [C++ 插件与 Paradox Mod](../examples/02_mod_with_dll_cpp/)。
 
+### 读取 V3P 统计
+
+[可编译的 C 示例](../examples/03_hook_stats_c/hook_stats.c)按名称查找造船队列缓存命中次数，不依赖游戏地址。运行 `python -B tools/v3mf_build.py --bootstrap-zig --plugin examples/03_hook_stats_c` 后，仅在测试目录的插件文件夹放入 `hook_stats.dll`。在 `v3mf.log` 中检查首个样本和退出查询，再与同一进程的 `[ship_queue_batch] hits` 核对。
+
+1. 用 `V3MF_HAS` 逐项检查新增的 v1 尾部接口。旧宿主或离线 testkit 缺少接口时跳过。独立宿主可以列出自己的入口，未启用 V3P 对应功能时找不到该计数器。
+2. `enum_hooks(fn, user)` 返回登记数，负值表示失败。通过快照的 `kind` 区分任务模块、框架共享 Hook、独占 Hook 和字节补丁。`writers` 为写入方数量，观察者不计入。回调期间可重入查询。用 `query_hook(target, &info)` 查询精确起始地址，C 调用前设置 `info.struct_size = sizeof(info)`。需要判断区间时枚举 `protected_begin` 和 `protected_size`。快照不保证后续安装成功，实际冲突返回 `V3MF_EHOOK_CONFLICT`。
+3. 仅对 `ACTIVE` 且 `counter` 非空的入口调用 `subscribe_hook(target, fn, user)`。未登记返回 `V3MF_ENOTFOUND`，已登记但未开放返回 `V3MF_EPERM`。订阅占用每个插件 32 个事件名额中的一个，故障回滚时自动清理。取消时用相同的三个参数调用 `unsubscribe_hook`。
+4. 主线程处理消息时最多每 250 毫秒采样一次，首次发送当前值，之后仅发送变化值。`V3MF_EVENT_HOOK_SAMPLE` 的 `data` 指向本次回调独享的 `V3MF_HookInfo` 副本，仅在回调期间有效。`emit_event` 无法模拟这类投递。数值可能合并多次更新，退出前需要最终值时主动查询。此接口无法改写参数、跳过原函数或修改返回值。
+
+| 计数器 | 出现条件与含义 |
+|---|---|
+| `ship_queue.hits` | 启用造船队列优化时的缓存命中总数 |
+| `task.batches` | 启用任务批处理策略时，批处理入口的调用总数 |
+| `task.waits` | 启用等待优化且记录统计时，等待入口的调用总数 |
+
 ---
 
 ## 2. 最小完整插件示例
@@ -116,12 +131,12 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
 1. **`DllMain` 保持空白或极简**：所有扫描、挂钩、读文件工作一律放在 `v3mf_plugin_load`、`V3MF_EVENT_PLUGINS_LOADED` 事件或 `on_frame` 中完成，切勿在 `DllMain` 内调用 `LoadLibrary` 或创建线程同步锁。
 2. **优先使用 `api->hook_safe` 而非手写 `hook_raw`**：
    - 手写 Detour 一旦猜错引擎函数的参数个数（比如把 6 参数函数写成 4 参数），会直接破坏栈上传参导致几分钟后莫名闪退；
-   - `hook_safe` 自动转发全部 16 个整数参数槽（`RCX, RDX, R8, R9` + 12 个栈槽）和浮点参数（`XMM0..XMM3`），还允许多个不同作者的 DLL Mod 同时挂载同一个引擎函数而不冲突！
-3. **坚持 Fail-Closed（宁可不生效，绝不盲猜地址）**：不要把 `exe + 0x123456` 硬编码写死在插件里。使用 `V3mfAnchor` 先验证字符串、XREF 与函数头特征字节；一旦游戏更新导致匹配失败，返回非 `0`，宿主会自动回滚所有已注册资源并在 `v3mf.log` 中记录原因。
+   - `hook_safe` 转发 16 个整数参数槽（`RCX, RDX, R8, R9` 和 12 个栈槽）及浮点参数（`XMM0..XMM3`）。同一目标最多允许 8 个订阅者。修改参数或跳过原函数会影响其他订阅者。
+3. **坚持 Fail-Closed（宁可不生效，绝不盲猜地址）**：不要把 `exe + 0x123456` 硬编码写死在插件里。使用 `V3mfAnchor` 先验证字符串、XREF 与函数头特征字节；一旦游戏更新导致匹配失败，返回非 `0`，宿主会回滚经框架安装的挂钩和补丁，撤销命令、帧回调、事件及服务注册，并在 `v3mf.log` 中记录原因。已入队的 `run_on_main` 任务和插件自建线程不在上述清理范围内。
 4. **注意线程边界**：
    - `v3mf_plugin_load`、`on_frame`、`run_on_main` 与 `V3MF_EVENT_PLUGINS_LOADED` 保证运行在**游戏主线程**；
    - `hook_safe` 的 `pre`/`post` 回调运行在调用该引擎函数的线程上（经常是后台并行 Tick 工作线程！），务必使用原子操作（如 `InterlockedIncrement64`）保护共享变量，切勿在高频热路径钩子里加慢速全局锁或做磁盘 I/O；
-   - 控制台命令回调运行在控制台输入线程上，若需读写游戏主线程状态，请调用 `api->run_on_main(fn, user)` 投递到下一帧主线程执行。
+   - `exec_command` 和 `exec_capture` 在调用线程执行命令。需要主线程操作时用 `run_on_main` 投递。`reload [id]` 会广播 `config_reload`，订阅方检查可选的 ID 并重读自己的配置。更换插件 DLL 后需重启进程。
 5. **多人联机安全**：任何会改变游戏模拟状态、随机数推进次数或并行分片顺序的插件，**严禁**添加 `V3MF_FLAG_MULTIPLAYER_SAFE` 标志，以免引发联机 OOS（失步）。
 
 ---

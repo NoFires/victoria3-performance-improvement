@@ -758,6 +758,25 @@ class TestPluginDiscovery(unittest.TestCase):
         (folder / "named.dll").rename(folder / "named.dll.disabled")
         self.assertEqual(mgr.list_plugins(self.game)["plugins"][0]["host_source"], "legacy")
 
+    def test_version_dependency_limits_and_disabled_file(self):
+        # 只有设置 REQUIRE_BUILD 的导出清单才会强制限定游戏版本。
+        hook = self.primary / "stats.dll"
+        shutil.copy2(ROOT / "examples/03_hook_stats_c/hook_stats.dll", hook)
+        shutil.copy2(self.hello, self.primary / "hello.dll")
+        data = mgr.list_plugins(self.game)
+        self.assertEqual(data["load_order"], ["example.hello_tick"])
+        self.assertTrue(any(p["skip_reason"] == "build" for p in data["plugins"]))
+        self.game.joinpath("caligula_branch.txt").write_text("release/1.15.3\n", encoding="utf-8")
+        meta = self.primary / "plugin.json"
+        meta.write_text(json.dumps({"dll": "hello.dll", "dependencies": [f"dep{i}" for i in range(17)]}),
+                        encoding="utf-8")
+        data = mgr.list_plugins(self.game)
+        self.assertEqual(data["load_order"], ["example.hook_stats"])
+        self.assertEqual(data["plugins"][0]["skip_reason"], "dependency_limit")
+        hook.rename(hook.with_suffix(".dll.disabled"))
+        self.assertFalse(mgr.list_plugins(self.game)["load_order"])
+        self.assertTrue(mgr._build_matches("foo;RELEASE/1.1?.*", "release/1.15.3", None))
+
     def test_dag_excludes_unavailable_and_preserves_discovery_order(self):
         def p(pid, deps="", enabled=True):
             return {"id": pid, "dependencies": deps.split(), "enabled": enabled}
