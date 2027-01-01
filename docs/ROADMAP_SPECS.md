@@ -92,7 +92,7 @@
 | 顺序 | 交付内容 | 验收依据 |
 |---|---|---|
 | 1. 游戏生命周期与启动顺序 | 已提供[状态切换与保存事件](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#游戏生命周期事件)和[启动通知](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#启动事件与内容包)。宿主首次轮询可用于调度，不能据此判断 GUI 已就绪。 | 已验证单机新开、读档、自动保存和退出。继续核对返回菜单、同进程再读档、手动保存和取消路径。 |
-| 2. 内容包、脚本与原生 GUI | 已验证[内容包脚本调用原生 Trigger](../src/framework/examples/06_content_c/content_demo.c)、[主菜单双向交互](../src/framework/examples/07_gui_c/gui_demo.c)和[市场与州面板接入](../src/framework/examples/08_panels_c/panels_demo.c)。[游戏数据绑定](../src/framework/sdk/v3mf_data.h)已覆盖玩家字段、日期、州和市场商品。 | 已核对中英文显示、按钮触发、多个插件共存和禁用重启。战局内已验证动态文本和原版面板往返。后续检查换档、不同 UI 缩放、真实鼠标操作和播放集完整覆写冲突。 |
+| 2. 内容包、脚本与原生 GUI | 已验证[内容包脚本调用原生 Trigger](../src/framework/examples/06_content_c/content_demo.c)、[主菜单双向交互](../src/framework/examples/07_gui_c/gui_demo.c)和[市场与州面板接入](../src/framework/examples/08_panels_c/panels_demo.c)。[游戏数据绑定](../src/framework/sdk/v3mf_data.h)已覆盖玩家字段、日期、州和市场商品。[对象服务](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#游戏对象和显式脚本作用域)支持七类对象取值及指定脚本根作用域。 | 已核对中英文显示、按钮触发、多个插件共存和禁用重启。战局内已验证动态文本、原版面板往返和七类根作用域的 Trigger、Effect 回调。后续检查换档、不同 UI 缩放、真实鼠标操作和播放集完整覆写冲突。 |
 | 3. 插件信任与诊断 | [逐文件授权](../src/framework/README.md#授权与解除隔离)支持按权限授予和撤销。宿主在加载前复核，异常后隔离根故障并停止下游。 | 子进程已验证未授权、替换文件、权限收窄、异常链、启动中断和恢复。继续实机核对游戏升级后的重新授权及菜单提示。 |
 | 4. 玩家和作者工具 | [游戏内模组设置](../src/framework/README.md#启用模组设置)已提供自动布局、插件自定义页和重启开关。继续验证缺译回退、命令补全和 SDK 示例。 | 核对菜单与管理器的启停结果、外部修改冲突、插件故障及禁用重启。保留已有翻译，菜单加载失败时回退原版。 |
 

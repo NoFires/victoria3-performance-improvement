@@ -312,6 +312,41 @@ if (!d->read("GetPlayer.GetNameNoFormatting", country, sizeof(country)) &&
 3. 在 `content_ready` 分别用 `panel_mounted(id, V3MF_GUI_PANEL_MARKET)` 和 `panel_mounted(id, V3MF_GUI_PANEL_STATE)` 查询。控件按申请顺序插在原版页签前，共用该面板的上下文。原版文件校验失败、锚点不唯一、同批内容包提供完整替换或缓存异常时，仅跳过相应目标的派生界面。后加载的 Mod 仍能覆盖。
 4. GUI 回调只读缓存或记录意图，例子在主线程收到显示请求后最多每 500 毫秒刷新一次。按钮动作在下一次 `on_frame` 再处理，打开州前复核行 ID。主线程任务也可由 `run_on_main` 调度。不要在频繁查询里遍历全部商品或将读取结果直接拼成可执行脚本。
 
+### 游戏对象和显式脚本作用域
+
+[对象接口](../sdk/v3mf_objects.h)由独立服务 `v3mf.objects.v1` 提供，沿用 `[data]` 开关和 `data` 权限。加载时用 `v3mf_objects_get(api)` 查询。未授权、旧宿主、服务关闭或游戏构建校验失败时可返回 `NULL`。不需要改动 `V3MF_API`、`V3MF_Data` 或 `V3MF_Script` 的表布局。[示例的安装和授权](../README.md#读取游戏对象和指定脚本作用域) · [完整 C 示例](../examples/10_objects_c/objects_demo.c)
+
+在有玩家国家的单机战局中，从主线程的 `on_frame`、`run_on_main` 任务、事件或命令回调访问。只在本次回调内使用 `V3MF_ObjectRef`。插件可以缓存服务表和复制出来的文本，不能跨帧、跨插件或跨嵌套回调转交引用。GUI 和脚本回调内只记录意图，等下一次主线程任务重新选取对象。
+
+```c
+/* o 是已检查的 const V3MF_Objects *。按国家列表取州，按州归属反查。 */
+V3MF_ObjectRef country, state, owner;
+uint32_t count;
+char name[256];
+if (!o->player(&country) && !o->state_count(&country, &count) && count &&
+    !o->state_at(&country, 0, &state) && !o->state_owner(&state, &owner) &&
+    owner.scope.id == country.scope.id &&
+    !o->read(&state, "State.GetNameNoFormatting", name, sizeof(name))) {
+    /* name 已复制到本地。此处也可将 &state 传给 o->eval_trigger。 */
+}
+```
+
+| 对象 | `V3MF_SCRIPT_` 常量后缀 | 作用域类型值 | 验证过的 `read` 表达式 |
+|---|---|---:|---|
+| 国家 | `COUNTRY` | 5 | `Country.GetNameNoFormatting` |
+| 州 | `STATE` | 76 | `State.GetNameNoFormatting` |
+| 建筑 | `BUILDING` | 8 | `Building.GetNameNoFormatting` |
+| 市场 | `MARKET` | 51 | `Market.GetNameNoFormatting` |
+| 人物 | `CHARACTER` | 11 | `Character.GetFullName` |
+| 利益集团 | `INTEREST_GROUP` | 44 | `InterestGroup.GetNameNoFormatting` |
+| 人口群体 | `POP` | 63 | `Pop.GetNameNoIcon` |
+
+- `next(type, &cursor, &ref)` 从 `uint32_t cursor = 0` 开始，按该类对象的数据库顺序跳过空槽。`V3MF_ENOTFOUND` 表示结束。游标和 `state_at` 的从零起算的行号都可能变化。按需限制每次查询量，尤其不要每帧遍历全部人口。
+- `resolve(&scope, &ref)` 在当前战局中按类型和完整 ID 查找。`scope.reserved` 必须清零。有效 ID 含高 8 位代数，`0` 有效，`UINT32_MAX` 无效。类型未知、保留位非零或 ID 超范围返回 `V3MF_EARG`，没有匹配对象返回 `V3MF_ENOTFOUND`。从脚本回调复制的类型和 ID 只能作为同一战局的查询条件，换档或返回菜单必须清空。不同战局可能复用相同 ID。
+- `read` 的首段必须与对象匹配，后续段沿用[数据表达式限制](#游戏数据绑定和战局面板)。返回本地化 UTF-8 文本，人物和人口等名称可包含提示框标记。对象引用过期、槽位已复用或州与所属国不再匹配时，相关操作可返回 `V3MF_OBJECT_ESTALE`（`-36`）。丢弃引用并从当前战局重新查询。
+- `eval_trigger(&ref, text, &result, error, capacity)` 和 `run_effect(&ref, text, error, capacity)` 另需 `[script] enabled=1` 和 `script` 权限。选定对象作为解析和执行时的 `ROOT`。失败直接返回错误，不会改用玩家国家。先检查返回码，`V3MF_OK` 且 `result == 0` 才表示条件为假。仅使用适用于目标作用域的脚本。Effect 可以改变战局，框架无法撤销已经执行的写入。
+- 权限不足或缺少有效的主线程回调时返回 `V3MF_EPERM`。对象检查沿用 `V3MF_DATA_*` 和重入保护，进入脚本执行后沿用 `V3MF_SCRIPT_*`。加载中应等候，联机时应停止调用。脚本错误缓冲区可能为空，务必检查数值返回码。
+
 ### 启动事件与内容包
 
 [启动配置与示例](../README.md#启用启动事件与内容包)适用于独立和内置宿主。`[startup] enabled=1` 开启只读启动通知。`[content] enabled=1` 同时开启通知和挂载服务。两项均关闭时保留原有 `plugins_loaded`。无需开启 `[lifecycle]` 或扫描播放集。
@@ -359,7 +394,7 @@ if (!d->read("GetPlayer.GetNameNoFormatting", country, sizeof(country)) &&
 1. 在 `v3mf_plugin_load` 里调用 `v3mf_script_get(api)`。宿主较旧、未启用、版本或机器码不符、调用方未获授权时返回 `NULL`。表指针不能把权限转给其他插件。宿主只接受带插件归属的调用，插件自己创建的线程要通过 `run_on_main` 投递。
 2. 在加载时用 `register_trigger` 和 `register_effect` 登记名字、回调和用户数据。名字匹配 `v3mf_[a-z0-9_]+`，最长 63 字节。两类共用名字空间，每个插件最多 32 个，宿主本轮最多接收 128 个。函数必须位于调用插件自身。返回 `V3MF_OK` 代表已排队。所有插件初始化结束后宿主才向游戏注册，在 `plugins_loaded` 或首帧用 `is_registered(name)` 逐项确认。初始化失败的插件不会发布关键词。
 3. 游戏脚本可直接使用这些名字。值由引擎按字符串读取。`trigger` 返回非零表示条件成立，`effect` 回调没有返回值。`scope` 是本次回调的作用域类型和标识，`value` 是本次调用借用的 UTF-8 文本。需要保留时复制内容，不缓存游戏指针。回调可能运行在模拟工作线程，保持 Trigger 只读，不阻塞、不做磁盘 I/O、不递归调用执行器。插件失效时已发布的关键词留到进程退出，Effect 不再执行，Trigger 返回假。单个关键词回调异常会停用该关键词。
-4. 需要从原生代码调用游戏脚本时，用 `eval_trigger_text` 求值或 `run_effect_text` 执行。只在主线程、稳定的单机战局内调用，根作用域为当前玩家国家。文本最长 32,768 字节。服务不会自动执行 Mod 文件，也不负责挂载内容包。普通 Mod 仍由游戏启动器加载，`native/` 放 DLL。
+4. 需要从原生代码调用游戏脚本时，用 `eval_trigger_text` 求值或 `run_effect_text` 执行。只在主线程、稳定的单机战局内调用，这两个入口仍以当前玩家国家为根。要指定其他对象，使用[对象服务](#游戏对象和显式脚本作用域)。文本最长 32,768 字节。服务不会自动执行 Mod 文件，也不负责挂载内容包。普通 Mod 仍由游戏启动器加载，`native/` 放 DLL。
 
 ```txt
 if = {

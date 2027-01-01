@@ -123,6 +123,8 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 
 [数据服务](../src/framework/sdk/v3mf_data.h)由 `[data]` 独立启用。插件在主线程任务中读取玩家和日期，按需重新获取州或市场商品行。上下文、模型和分配器均留在宿主，插件只拿到文本副本或行数。两个面板跳转还要求 `gui` 权限和 GUI 服务。禁止在 GUI 和游戏脚本回调内取数。示例按需缓存，按钮只记录意图。详见[引擎边界与验证](ENGINE_RE_NOTES.md#214-游戏数据绑定与战局面板)。
 
+[对象服务](../src/framework/sdk/v3mf_objects.h)在数据服务可用并核对七类数据库与取值缓存后发布。`host_core.c` 按当前插件及主线程回调分配引用有效期，嵌套回调返回后恢复外层身份。`objects.c` 每次访问时检查完整 ID、槽位代数及对象自身 ID。取值在数据服务的 `Interface` 保护范围内完成，只向插件交付引用值和文本。显式脚本调用另需 `script` 权限，释放 `Interface` 后才把选定的类型和 ID 交给脚本解析器与执行器。旧入口仍以玩家国家为根。详见[用法和限制](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#游戏对象和显式脚本作用域)。
+
 ### 原生插件配置与模组设置
 
 [配置服务](../src/framework/src/config.c)按 DLL 所属插件隔离注册、读取和写入，插件清单声明 `config`。它使用发现阶段已确认的插件 ID、依赖和版本信息。未加载的插件也能修改下次启动开关。配置写入仅影响 `framework.ini` 的目标键，`[plugins]` 与外部管理器共用。`[cfg.<id>]` 保存插件自己的选项。即时改动合并通知所属插件，重启项保持旧运行值，详情见[开发指南](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#插件配置与自定义页面)。

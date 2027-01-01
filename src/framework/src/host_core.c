@@ -36,6 +36,7 @@
 #include "startup.h"
 #include "gui.h"
 #include "data.h"
+#include "objects.h"
 #include "config.h"
 
 #if !defined(V3MF_BUILD_VERSION_PROXY)
@@ -417,6 +418,30 @@ static int data_access(int navigate) {
         return V3MF_EPERM;
     return (!g_initialized || v3mf_gui_busy() || v3mf_script_busy()) ? V3MF_EBUSY : V3MF_OK;
 }
+/* Object references belong to one invocation, including nested dispatch.
+ * Only the main thread reads or changes this window. */
+typedef struct { HMODULE owner; uint64_t id; } ObjectWindow;
+static ObjectWindow g_window;
+static uint64_t g_window_serial;
+
+static ObjectWindow object_enter(HMODULE owner) {
+    if (GetCurrentThreadId() != g_main_thread_id) return (ObjectWindow){0};
+    ObjectWindow saved = g_window;
+    g_window = (ObjectWindow){owner, ++g_window_serial};
+    return saved;
+}
+
+static void object_leave(ObjectWindow saved) {
+    if (GetCurrentThreadId() == g_main_thread_id) g_window = saved;
+}
+
+static uint64_t object_lifetime(int scripted) {
+    if (GetCurrentThreadId() != g_main_thread_id || !g_window.owner ||
+        active_caller(V3MF_CAP_DATA) != g_window.owner ||
+        (scripted && script_caller() != g_window.owner)) return 0;
+    return g_window.id;
+}
+
 static HMODULE config_caller(void) { return active_caller(V3MF_CAP_CONFIG); }
 static int config_busy(void) { return !g_initialized || v3mf_gui_busy() || v3mf_script_busy(); }
 static HMODULE gui_caller(void) { return active_caller(V3MF_CAP_GUI); }
@@ -911,6 +936,7 @@ static void parse_plugin_json(const wchar_t *dir_w, V3mfPluginJson *out) {
 static int invoke_frame_seh(HMODULE owner, v3mf_frame_fn fn, void *user, const char *stage) {
     if (!fn || !owner_running(owner)) return 0;
     HMODULE prev = owner_swap_tls(owner);
+    ObjectWindow saved = object_enter(owner);
     uint32_t code = 0;
     int faulted = 0;
 #if defined(_MSC_VER) || defined(__clang__)
@@ -922,6 +948,7 @@ static int invoke_frame_seh(HMODULE owner, v3mf_frame_fn fn, void *user, const c
 #else
     fn(user);
 #endif
+    object_leave(saved);
     owner_swap_tls(prev);
     if (faulted) host_rollback_and_fault(owner, code, stage);
     return faulted;
@@ -930,6 +957,7 @@ static int invoke_frame_seh(HMODULE owner, v3mf_frame_fn fn, void *user, const c
 static int invoke_event_seh(HMODULE owner, v3mf_event_fn fn, const char *ev, void *data, void *user) {
     if (!fn || !owner_running(owner)) return 0;
     HMODULE prev = owner_swap_tls(owner);
+    ObjectWindow saved = object_enter(owner);
     uint32_t code = 0;
     int faulted = 0;
 #if defined(_MSC_VER) || defined(__clang__)
@@ -941,6 +969,7 @@ static int invoke_event_seh(HMODULE owner, v3mf_event_fn fn, const char *ev, voi
 #else
     fn(ev, data, user);
 #endif
+    object_leave(saved);
     owner_swap_tls(prev);
     if (faulted) host_rollback_and_fault(owner, code, "event_handler");
     return faulted;
@@ -949,6 +978,7 @@ static int invoke_event_seh(HMODULE owner, v3mf_event_fn fn, const char *ev, voi
 static int invoke_cmd_seh(HMODULE owner, v3mf_command_fn fn, const char *args, void *user, const char *stage) {
     if (!fn || !owner_running(owner)) return 0;
     HMODULE prev = owner_swap_tls(owner);
+    ObjectWindow saved = object_enter(owner);
     uint32_t code = 0;
     int faulted = 0;
 #if defined(_MSC_VER) || defined(__clang__)
@@ -960,6 +990,7 @@ static int invoke_cmd_seh(HMODULE owner, v3mf_command_fn fn, const char *args, v
 #else
     fn(args, user);
 #endif
+    object_leave(saved);
     owner_swap_tls(prev);
     if (faulted) host_rollback_and_fault(owner, code, stage);
     return faulted;
@@ -1576,6 +1607,7 @@ static int api_register_service(const char *service_name, const void *service_ta
     if (v3mf_ascii_ieq(service_name, V3MF_SCRIPT_SERVICE) ||
         v3mf_ascii_ieq(service_name, V3MF_CONFIG_SERVICE) ||
         v3mf_ascii_ieq(service_name, V3MF_DATA_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_OBJECTS_SERVICE) ||
         v3mf_ascii_ieq(service_name, V3MF_GUI_SERVICE) ||
         v3mf_ascii_ieq(service_name, V3MF_CONTENT_SERVICE) ||
         v3mf_ascii_ieq(service_name, V3MF_LIFECYCLE_SERVICE)) return V3MF_EPERM;
@@ -1653,6 +1685,8 @@ static int api_unregister_service(const char *service_name) {
 static const void *api_get_service(const char *service_name) {
     if (!service_name || service_name[0] == '\0') return NULL;
     if (v3mf_ascii_ieq(service_name, V3MF_CONFIG_SERVICE)) return v3mf_config_service();
+    if (v3mf_ascii_ieq(service_name, V3MF_OBJECTS_SERVICE))
+        return active_caller(V3MF_CAP_DATA) ? v3mf_objects_service() : NULL;
     if (v3mf_ascii_ieq(service_name, V3MF_DATA_SERVICE)) return active_caller(V3MF_CAP_DATA) ? v3mf_data_service() : NULL;
     if (v3mf_ascii_ieq(service_name, V3MF_GUI_SERVICE)) return gui_caller() ? v3mf_gui_service() : NULL;
     if (v3mf_ascii_ieq(service_name, V3MF_CONTENT_SERVICE)) return content_caller() ? v3mf_content_service() : NULL;
@@ -2796,6 +2830,8 @@ static BOOL WINAPI host_init_once_cb(INIT_ONCE *once, PVOID param, PVOID *ctx) {
              v3mf_ini_get_bool(g_ini_text, g_ini_len, "config", "enabled", 0) &&
              v3mf_ini_get_bool(g_ini_text, g_ini_len, "config", "menu", 0)))
             v3mf_data_start(&g_api, data_enabled ? data_access : NULL);
+        if (data_enabled && v3mf_data_service())
+            v3mf_objects_start(&g_api, object_lifetime, v3mf_script_at);
         v3mf_config_start(&g_api, config_caller, config_changed, config_busy, g_ini_text, g_ini_len);
         discover_and_load_plugins();
         v3mf_gui_publish();

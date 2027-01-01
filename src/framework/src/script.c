@@ -212,7 +212,7 @@ static int sc_complete(const char *text, size_t len) {
     return !quoted && braces == 0;
 }
 
-static int sc_run(const char *text, int *result, char *err, size_t n) {
+static int sc_run(const V3MF_ScriptScope *selected, const char *text, int *result, char *err, size_t n) {
     if (!sc_main_thread()) return V3MF_SCRIPT_ETHREAD;
     if (!sc.caller()) return V3MF_EPERM;
     if (!(sc_features() & V3MF_SCRIPT_RUNTIME)) return V3MF_SCRIPT_EOFF;
@@ -231,6 +231,7 @@ static int sc_run(const char *text, int *result, char *err, size_t n) {
     DWORD code = 0;
     __try {
         rc = sc_country(&sc.engine, &root);
+        if (!rc && selected) root = *selected;
         if (!rc) rc = sc_enter(&sc.engine, &record);
         if (!rc) {
             held = 1;
@@ -248,21 +249,30 @@ static int sc_run(const char *text, int *result, char *err, size_t n) {
     return rc;
 }
 
-static int sc_text(const char *text, int *result, int trigger, char *err, size_t n) {
+static int sc_text(const V3MF_ScriptScope *selected, const char *text, int *result, int trigger,
+                   char *err, size_t n) {
     if (err && n) *err = 0;
     int value = 0;
-    int rc = trigger && !result ? V3MF_EARG : sc_run(text, trigger ? &value : NULL, err, n);
+    int rc = trigger && !result ? V3MF_EARG : sc_run(selected, text, trigger ? &value : NULL, err, n);
     if (result) *result = rc ? 0 : value;
     if (rc && err && n && !*err) snprintf(err, n, "%s", sc_reason(rc));
     return rc;
 }
 
 static int sc_run_effect(const char *text, char *err, size_t n) {
-    return sc_text(text, NULL, 0, err, n);
+    return sc_text(NULL, text, NULL, 0, err, n);
 }
 
 static int sc_eval_trigger(const char *text, int *result, char *err, size_t n) {
-    return sc_text(text, result, 1, err, n);
+    return sc_text(NULL, text, result, 1, err, n);
+}
+
+int v3mf_script_at(const V3MF_ScriptScope *scope, const char *text, int *result, char *err, size_t n) {
+    if (result) *result = 0;
+    if (err && n) *err = 0;
+    if (!scope) return V3MF_EARG;
+    if (!sc.api || !sc.caller) return V3MF_SCRIPT_EOFF;
+    return sc_text(scope, text, result, result != NULL, err, n);
 }
 
 const V3MF_Script *v3mf_script_service(void) {

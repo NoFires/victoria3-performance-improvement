@@ -108,6 +108,7 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
 
 #include "v3mf_gui.h"
 #include "v3mf_data.h"
+#include "v3mf_objects.h"
 #include "v3mf_config.h"
 
 static int g_checks = 0;
@@ -323,6 +324,9 @@ static int run_child_discovery(const char *host_dll) {
                api->register_service("V3MF.CONFIG.V1", api) == V3MF_EPERM &&
                api->emit_event(V3MF_EVENT_CONFIG_CHANGED, NULL) == V3MF_EPERM,
                "child: reserved config service and change events cannot be spoofed");
+        EXPECT(!v3mf_objects_get(api) &&
+               api->register_service("V3MF.OBJECTS.V1", api) == V3MF_EPERM,
+               "child: reserved object service cannot be spoofed");
         EXPECT(!v3mf_data_get(api) &&
                api->register_service("V3MF.DATA.V1", api) == V3MF_EPERM,
                "child: reserved data service cannot be spoofed");

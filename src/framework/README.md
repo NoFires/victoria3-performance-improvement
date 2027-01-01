@@ -156,6 +156,16 @@ enabled=1
 
 [游戏数据接口](sdk/v3mf_data.h) · [战局面板接口](sdk/v3mf_gui.h) · [取数与刷新示例](docs/PLUGIN_DEVELOPER_GUIDE.md#游戏数据绑定和战局面板)
 
+### 读取游戏对象和指定脚本作用域
+
+在 Steam Win64 `release/1.15.3` 单机中，插件可以查询国家、州、建筑、市场、人物、利益集团和人口群体，也可以选定其中一个对象作为脚本的 `ROOT`。只读插件只需开启 `[data] enabled=1` 和授权 `data`。内置版和独立版均适用。
+
+1. 在 `src/framework/` 下运行 `python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --plugin examples/10_objects_c --werror`。将[示例](examples/10_objects_c/objects_demo.c)生成的 `objects_demo.dll` 放进 `binaries\V3Performance\plugins\`，在 `binaries\V3ModFramework\framework.ini` 中开启 `[data]`。无需 GUI 或内容包。
+2. 在管理器中给 `example.objects` [仅授权 `data`](#授权与解除隔离)。重启并载入有领土的单机国家，在 `v3mf.log` 中找 `[example.objects]`。示例从玩家国家找到第一个州，再从州查回所属国。`trigger=-1 rc=0` 表示取数成功、跳过脚本。
+3. 要测试以州为根的条件判断，再开启 `[script] enabled=1`，将授权改为 `data` 和 `script` 并重启。应看到相同的国家、州数和州名，以及 `trigger=1 rc=0`。示例只检查作用域，不执行修改战局的 Effect。完成后可移走示例 DLL，恢复原有开关和授权。
+
+[对象接口](sdk/v3mf_objects.h) · [七类取值示例和引用有效期](docs/PLUGIN_DEVELOPER_GUIDE.md#游戏对象和显式脚本作用域)
+
 ### 启用启动事件与内容包
 
 仅在 Steam Win64 `release/1.15.3` 上用可信内容做单机测试。保持框架启用。在 `binaries\V3ModFramework\framework.ini` 中添加或更新以下配置，重启生效。内置版和独立版默认都关闭。
