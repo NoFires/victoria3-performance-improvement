@@ -39,20 +39,24 @@ def compiler():
     return Path(shutil.which('g++.exe') or 'C:/msys64/ucrt64/bin/g++.exe')
 
 
-def native(case, target, folder, gxx):
-    source = Path('src' if target.startswith('launcher/') else 'src/performance') / target
-    sources = [str(source) + '_test.cpp']
-    if target.startswith('launcher/'):
-        sources.append('src/launcher/updater.cpp')
-    if target == 'scheduling/session_reset':
-        sources.append('src/performance/scheduling/session_reset.cpp')
-    exe = folder / (source.name + '.exe')
+def build_inputs(target, lines):
+    # Use the same translation units and import libraries as the full build.
+    prefix = 'src/' if target.startswith('launcher/') else 'src/performance/'
+    source = prefix + target + '_test.cpp'
+    matches = [s.split() for s in lines if s.strip().startswith('Build-Target ' + source + ' ')]
+    if len(matches) != 1:
+        raise ValueError(f'Expected one Build-Target for {source}, found {len(matches)}')
+    return [arg for arg in matches[0] if arg.endswith('.cpp') or arg.startswith('-l')]
+
+
+def native(case, target, folder, gxx, inputs):
+    exe = folder / (Path(target).name + '.exe')
     env = {**os.environ, 'PATH': str(gxx.parent) + os.pathsep + os.environ['PATH']}
     flags = ['-std=c++20', '-O2', '-static', '-I', 'third_party/minhook/include']
     if case == 'mp':
         flags.append('-DV3_PROFILE')  # Includes synchronized two-thread fixtures.
     try:
-        for cmd in ([gxx, *flags, *sources, '-o', exe], [exe]):
+        for cmd in ([gxx, *flags, *inputs, '-o', exe], [exe]):
             subprocess.run(cmd, cwd=ROOT, env=env, check=True, timeout=180,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
@@ -74,10 +78,12 @@ def main():
     gxx = compiler()
     if not gxx.is_file():
         parser.error('Set V3_TOOLCHAIN or .local/toolchain.txt to the MSYS2 UCRT64 bin directory')
+    lines = (ROOT / 'build.ps1').read_text('utf-8-sig').splitlines()
+    targets = [(key, target, build_inputs(target, lines)) for key in cases for target in GROUPS[key][1]]
     failed = []
     with tempfile.TemporaryDirectory(prefix='v3-regression-') as tmp, ThreadPoolExecutor(4) as pool:
-        jobs = [(key, pool.submit(native, key, target, Path(tmp), gxx))
-                for key in cases for target in GROUPS[key][1]]
+        jobs = [(key, pool.submit(native, key, target, Path(tmp), gxx, inputs))
+                for key, target, inputs in targets]
         for key in cases:
             title, _, tests = GROUPS[key]
             print(f'[{key}] {title}', flush=True)
