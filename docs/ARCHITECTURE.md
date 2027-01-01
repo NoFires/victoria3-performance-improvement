@@ -172,7 +172,7 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 | **调度与等待** | 38 | `yield_fast_skip` | `src/performance/scheduling/pace.cpp` | 否 | 快速跳过 `enabled=0, limited=1` 空让锁构造及无渲染请求时的 `0x147be00`。 |
 | **节流与 UI** | 32 | `smart_pace` | `src/performance/scheduling/pace.cpp` | `<= 2`（分级） | 单机五速无输入时将渲染节流至 50 ms（20 Hz），配合会话唤醒事件与开局 96h 宽限期，输入/暂停 `<1 ms` 恢复。`v0.5.0` 起联机（`mp_role == 1 \|\| 2`）改用纯墙钟空闲节流（默认 `50 ms`，`V3PERF_MP_PACE_MS=0` 或 `[25, 100]`，绝不改写 `on_poll`/`on_sleep`），配合 `MsgWaitForMultipleObjects(..., QS_ALLINPUT)` 与 `150 ms` 前台输入唤醒（`<1 ms` 恢复）。 |
 | **节流与 UI** | 52 | `adaptive_pace` | `src/performance/scheduling/pace.cpp` | **仅单机 (`==0`)** | 依赖 bit 32；在重 tick 在途时自适应将帧间隔平滑延展至 150 ms（`V3PERF_PACE_MAX_MS`）。 |
-| **节流与 UI** | 53 | `gui_update_skip` | `src/performance/gui/gui_update_fast.cpp` | `<= 2`（分级） | 依赖 bit 32；单机五速无操作、无焦点变化、无脏标记时每 4 tick（1 游戏日）执行一次 `0x38d6550` 控件树遍历并维护 `0x4bc` 邮戳。`v0.5.0` 起联机对 `0x38cfe00` 采用纯墙钟空闲跳过（不套用 4 tick 规则，遇 `tt_cnt`/`cmd_epoch`/`dirty_150`/`focus_same` 变化立即唤醒）。 |
+| **节流与 UI** | 53 | `gui_update_skip` | `src/performance/gui/gui_update_fast.cpp` | `<= 2`（分级） | 依赖 bit 32。五速空闲且焦点稳定、无脏标记、无提示框时，单机默认每 4 tick 遍历控件树，联机按墙钟间隔调节，命令变化立即恢复遍历。两次 `0x38d6550` 都跳过时恢复 `0x4bc` 邮戳。提示框关闭后，完整遍历一次才可重新使用缓存。 |
 | **节流与 UI** | 42 | `military_gui_cache` | `src/performance/gui/military_cache.cpp` | `<= 2` | 为 4 处无原生缓存的军事面板绑定函数（`0x1a86640/720/810/aa0`）建立 2048 槽 TLS 缓存，在命令与选择变更时即时失效。 |
 | **内存与存档** | 21 | `compact_save` | `src/performance/memory/save_capacity.cpp` | **仅单机 (`==0`)** | 优化本地保存时的缓冲预留与扩容行为，减少大档保存时的重复搬移。 |
 | **人口与迁移** | 11 | `copy_slots` | `src/performance/population/migration.cpp` | `<= 2` | 复用迁移查找表缓冲，避免重复分配。 |

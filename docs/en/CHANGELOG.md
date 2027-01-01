@@ -2,7 +2,14 @@
 
 [简体中文](../CHANGELOG.md) | **English** · [Home](../../README.en.md)
 
-The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.5.5.
+The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.5.6.
+
+## v0.5.6 · 2027-01-01
+
+For Steam Victoria 3 1.15.3 on Windows x64. Standard `v0.5.5` installations can update automatically. If you still use `v0.5.4`, [install the full ZIP manually](../../README.en.md#upgrading-and-uninstalling) so the framework is included.
+
+- **Tooltip stability.** To address a possible cause of the crash in [#30](https://github.com/NoFires/victoria3-performance-improvement/issues/30), single-player and multiplayer now refresh the full widget tree and clear the cache used to skip that work while a tooltip is open. This reduces the risk of retaining a reference to an expired timed modifier. Idle refresh intervals are unchanged when no tooltip is open. The reporter’s save was unavailable, so a retest on that save is still needed.
+- **Single-player investment estimates.** [PR #20](https://github.com/NoFires/victoria3-performance-improvement/pull/20) prepares goods data up front to reduce copying when an estimate already has valid orders and needs no breakdown. Order generation, detailed estimates and multiplayer keep the previous behavior.
 
 ## v0.5.5 · 2027-01-01
 

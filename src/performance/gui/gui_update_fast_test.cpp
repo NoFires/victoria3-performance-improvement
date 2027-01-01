@@ -35,12 +35,13 @@ struct SimHarness {
             else ++ran;
         }
         if (skip && skipped == 2u) {
+            if (post.tt_cnt != 0u) cache.invalidate();
             ctx.stamp = old_stamp;
             ++skips;
             return true;
         }
         ++runs;
-        if (should_record_after_run(post, ran, pre.tick_date)) {
+        if (!skip && pre.tt_cnt == 0u && should_record_after_run(post, ran, pre.tick_date)) {
             cache.record(post.gui_ctx, post.tick_date);
         } else {
             cache.invalidate();
@@ -183,8 +184,30 @@ int main() {
     assert(!h.cache.valid);
     assert(ctx.stamp == 49);
 
-    // End-to-end #105 WarmupTracker + U1a-v2 integration (tooltip stack no longer blocks;
-    // ticks T0..T0+15 never skip, tick T0+16 populates cache then skips cleanly; reload resets).
+    // #30: a stationary tooltip can outlive its timed modifier even with unchanged focus.
+    for (int32_t date : {60098616, 60243720}) {
+        SimHarness gui{};
+        FakeCtx window{};
+        auto idle = base; idle.tick_date = date - kH;
+        assert(!gui.step(window, idle, idle, 4u));
+        auto tip = idle; tip.tick_date = date; tip.tt_cnt = 1;
+        assert(!gui.step(window, tip, tip, 4u));
+        assert(!gui.cache.valid);
+        assert(!gui.step(window, tip, tip, 4u));
+        tip.tick_date += kH;
+        assert(!gui.step(window, tip, tip, 4u));
+        idle.tick_date = tip.tick_date;
+        assert(!gui.step(window, tip, idle, 4u));
+        assert(!gui.cache.valid);
+        assert(!gui.step(window, idle, idle, 4u));
+        assert(gui.step(window, idle, idle, 4u));
+        assert(window.stamp == 106);
+        assert(gui.step(window, idle, tip, 4u)); // opens after both walks
+        assert(!gui.cache.valid);
+        assert(!gui.step(window, idle, idle, 4u));
+    }
+
+    // End-to-end #105 WarmupTracker: ticks T0..T0+15 never skip, reload resets.
     {
         v3::pace::WarmupTracker wt{};
         SimHarness wh{};
@@ -208,7 +231,6 @@ int main() {
         assert(wh.skips == 0);
 
         // T0+16 (+96h): grace reached -> first frame runs full walk and populates cache, next frame skips!
-        // (Tooltip-open frames with focus_same==true && dirty_150==false are now eligible!)
         auto f16 = base; f16.tick_date = t0 + v3::pace::kStartupWarmupHours;
         f16.past_startup_grace = wt.update_and_ready(f16.in_game, f16.running, f16.first_start_pending, f16.tick_date);
         assert(f16.past_startup_grace);
@@ -280,7 +302,7 @@ int main() {
             0x22220000ULL,
             60258576,
             1u,    // mp_role = client
-            3u,    // tt_cnt
+            0u,    // tt_cnt
             11u,   // cmd_epoch
             hz * 20
         };
@@ -333,6 +355,13 @@ int main() {
         mc.record(host_in.gui_ctx, host_in.tick_date, 2u, host_in.tt_cnt, host_in.cmd_epoch, host_in.now_qpc);
         host_in.now_qpc += 20 * ms;
         assert(should_skip_widget_walk_mp(host_in, mc, mp50));
+        for (uint8_t role : {1u, 2u}) {
+            auto tip = mp_base; tip.mp_role = role; tip.tt_cnt = 1u;
+            mc.record(tip.gui_ctx, tip.tick_date, role, tip.tt_cnt, tip.cmd_epoch, tip.now_qpc);
+            tip.now_qpc += ms;
+            assert(!should_skip_widget_walk_mp(tip, mc, mp50));
+            assert(!should_record_after_run_mp(tip, 2u, role, tip.cmd_epoch));
+        }
         mc.invalidate();
         assert(!should_skip_widget_walk_mp(host_in, mc, mp50));
     }

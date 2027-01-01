@@ -22,8 +22,8 @@ Starting with `v0.5.5`, one installation of **V3 Performance** enables both engi
 - **Native mod framework.** The built-in [V3ModFramework](src/framework/README.md) loads compatible DLL plugins through a shared entry point in dependency order. Mod authors can use C or C++ to register commands, schedule work on the main thread and share services across plugins.
 
 > [!IMPORTANT]
-> **Installing and upgrading to v0.5.5**
-> - **Upgrading from `v0.5.4`.** The old updater skips the new `V3ModFramework.dll`. The game still launches, but please [install the complete ten-file ZIP manually](#upgrading-and-uninstalling) once.
+> **Installing and upgrading to v0.5.6**
+> - **Upgrades.** Standard `v0.5.5` installations can update automatically. If you still use `v0.5.4`, [install the complete ZIP manually](#upgrading-and-uninstalling) because the old updater skips `V3ModFramework.dll`.
 > - **Native plugins.** By default, the bundled framework loads compatible plugins installed manually in `binaries\V3Performance\plugins\` or the legacy `binaries\V3ModFramework\plugins\` folder. To also scan enabled mods’ `native\` folders, set `scan_enabled_mods=1` under `[discovery]` in `binaries\V3ModFramework\framework.ini`. This scan is off by default. Only load plugins you trust. Set `V3PERF_MOD_FRAMEWORK=0` to disable the framework.
 > - **Automatic updates.** The standard `Play.exe` checks in the background by default and installs updates after the game exits. Source-built plugin installations skip standard ZIP updates. **All multiplayer participants should use matching patch and plugin versions.**
 > - **Anti-tearing reminder:** Enable **VSync** in Victoria 3 graphics settings to avoid screen tearing when frame rates ramp back up during Speed-5 interactions.
@@ -182,7 +182,7 @@ See the [full troubleshooting guide](docs/en/TROUBLESHOOTING.md). To [report a p
 
 **Will Speed 5 make the interface less responsive?**
 
-After the first four game days, idle single-player Speed 5 normally renders every 50 ms, up to 150 ms during heavy ticks. Static interface data refreshes once per game day. Input, opening a panel, pausing or returning to speeds 1–4 restores normal refresh behavior. In `v0.5.0`, idle Speed-5 multiplayer adds wall-clock `50 ms` (20 Hz) render and UI-walk pacing (`V3PERF_MP_PACE_MS`, `0` disables or `[25, 100]` ms) without touching network polling, waking in `<1 ms` on input or command changes.
+After the first four game days, idle single-player Speed 5 normally renders every 50 ms, up to 150 ms during heavy ticks. Static interface data refreshes once per game day. Input, opening a panel, pausing or returning to speeds 1–4 restores normal refresh behavior. In `v0.5.0`, idle Speed-5 multiplayer adds wall-clock `50 ms` (20 Hz) render and UI-walk pacing (`V3PERF_MP_PACE_MS`, `0` disables or `[25, 100]` ms) without touching network polling, waking in `<1 ms` on input or command changes. From `v0.5.6`, both modes run the full widget traversal whenever a tooltip is open.
 
 | Variable | What it controls | Range | Default |
 |---|---|---|---|
@@ -200,6 +200,11 @@ After the first four game days, idle single-player Speed 5 normally renders ever
 DX11 driver allocations, terrain and loading buffers still account for much of the memory footprint. Tests with the original texture budget showed roughly 0.1%–2.0% lower memory use. On the 16 GB test laptop, low-memory mode enabled texture streaming automatically; steady-state Private Bytes fell by 2.70 GiB over the 60-day test, with graphics settings unchanged on disk. `v0.5.3` adds shader reflection slimming, read-only font mapping, SHA-256 texture deduplication and unified `(10, 100)` decommit delays; see [v0.5.3 highlights](docs/en/CHANGELOG.md#v053--2026-12-30) and [desktop re-tests](docs/en/RESULTS.md#v053-tier-1-memory-and-stability).
 
 ## Optimizations
+
+**Changes in `v0.5.6`** ([changelog](docs/en/CHANGELOG.md#v056--2027-01-01))
+
+- While a tooltip is open, single-player and multiplayer now refresh all widgets and clear the cache used to skip that work. This reduces the risk of retaining a reference to an expired timed modifier. [Crash #30](https://github.com/NoFires/victoria3-performance-improvement/issues/30) still needs a retest on the reporter’s save.
+- Single-player investment estimates copy less goods data when orders are supplied and no breakdown is needed. Multiplayer follows the previous path.
 
 **Changes in `v0.5.5`** ([changelog](docs/en/CHANGELOG.md#v055--2027-01-01) · [pre-merge single-player comparison](docs/en/RESULTS.md#v055-pre-merge-single-player-comparison))
 
@@ -224,7 +229,7 @@ DX11 driver allocations, terrain and loading buffers still account for much of t
 - Low-memory mode reduces temporary storage for single-player saves and map borders. When memory allows, city rendering can briefly reuse one idle segment. This mode is automatic on systems with up to 17 GiB of RAM.
 - Pathfinding, construction scoring, population updates and migration sorting use less temporary memory. Multiplayer keeps the v0.5.1 infrastructure fix.
 
-There is one `v0.5.5` release package with the built-in native mod framework and chain forwarding (10 files). Run `Play.exe` as usual. The [original mask](src/performance/scheduling/features.hpp) still selects **27 features**, alongside automatic role-based optimizations:
+There is one `v0.5.6` release package with the built-in native mod framework and chain forwarding (10 files). Run `Play.exe` as usual. The [original mask](src/performance/scheduling/features.hpp) still selects **27 features**, alongside automatic role-based optimizations:
 
 - **Lock-free OOS checksum acceleration (`oos_checksum_fast`).** Hooks `0x3e4b180` (skips the global RWLock with inline 2B Fletcher-16) and `0x3de69f0` (`<= 8 B` unrolled path plus `4096 B` chunked folding preserving `0xffff`) as zero-frame leaf functions, cutting client `check6_ms` compared with `v0.4.4` from `589.4 ms` to **`136.4 ms`** (`4.32×`) and host from `223.6 ms` to **`67.8 ms`** (`3.30×`) while also speeding up binary saves.
 - **Wave 3 autonomous investment parallelism (`invest_priority_fast`).** Hooks `0x166b2d0` (with `queue_eval_fast`, deferred under `wall_profile`, now single-player only in source) to precompute `64–512`-state countries in parallel and commit PRNG-bearing state serially in original order, cutting single-player VC 1878 60-day runtime from `55.26 s` in `v0.4.2` to **`51.17 s`** (**`3.06×`** vs vanilla).

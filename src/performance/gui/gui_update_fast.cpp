@@ -34,7 +34,7 @@ thread_local uint64_t tl_session = 1;
 thread_local UiLogic tl_owner{};
 thread_local v3::pace::WarmupTracker tl_warmup{};
 thread_local bool tl_in_update_ctx = false;
-thread_local bool tl_skip_active = false;
+thread_local const unsigned char* tl_skip_ctx = nullptr;
 thread_local uint8_t tl_skip_role = 0;
 thread_local uint64_t tl_skip_cmd_epoch = 0;
 thread_local unsigned tl_skipped_walks = 0;
@@ -143,21 +143,21 @@ GuiUpdateInput sample_state(const unsigned char* gui_ctx, long long mp_pace_tick
 
 struct UpdateScopeGuard {
     bool prev_in = false;
-    bool prev_skip = false;
+    const unsigned char* prev_skip = nullptr;
     uint8_t prev_role = 0;
     uint64_t prev_cmd_epoch = 0;
     unsigned prev_skipped = 0;
     unsigned prev_ran = 0;
 
-    UpdateScopeGuard(bool skip, uint8_t role, uint64_t epoch) noexcept
+    UpdateScopeGuard(const unsigned char* skip_ctx, uint8_t role, uint64_t epoch) noexcept
         : prev_in(tl_in_update_ctx),
-          prev_skip(tl_skip_active),
+          prev_skip(tl_skip_ctx),
           prev_role(tl_skip_role),
           prev_cmd_epoch(tl_skip_cmd_epoch),
           prev_skipped(tl_skipped_walks),
           prev_ran(tl_ran_walks) {
         tl_in_update_ctx = true;
-        tl_skip_active = skip;
+        tl_skip_ctx = skip_ctx;
         tl_skip_role = role;
         tl_skip_cmd_epoch = epoch;
         tl_skipped_walks = 0;
@@ -166,7 +166,7 @@ struct UpdateScopeGuard {
 
     ~UpdateScopeGuard() noexcept {
         tl_in_update_ctx = prev_in;
-        tl_skip_active = prev_skip;
+        tl_skip_ctx = prev_skip;
         tl_skip_role = prev_role;
         tl_skip_cmd_epoch = prev_cmd_epoch;
         tl_skipped_walks = prev_skipped;
@@ -179,7 +179,7 @@ void WINAPI on_update_ctx(unsigned char* gui_ctx) {
                           reinterpret_cast<uintptr_t>(image);
     if (tl_in_update_ctx) {
         // A reentrant update must neither inherit the skip nor restore the outer widget stamp.
-        tl_skip_active = false;
+        tl_skip_ctx = nullptr;
         tl_owner = {};
     }
     if (ret != 0x239e88d || !gui_ctx || tl_in_update_ctx) {
@@ -198,7 +198,7 @@ void WINAPI on_update_ctx(unsigned char* gui_ctx) {
     unsigned skipped = 0;
     unsigned ran = 0;
     {
-        UpdateScopeGuard guard(skip, pre.mp_role, pre.cmd_epoch);
+        UpdateScopeGuard guard(skip ? gui_ctx : nullptr, pre.mp_role, pre.cmd_epoch);
         orig_update_ctx(gui_ctx);
         skipped = tl_skipped_walks;
         ran = tl_ran_walks;
@@ -214,6 +214,8 @@ void WINAPI on_update_ctx(unsigned char* gui_ctx) {
     const uint32_t tt_cnt = pre.tt_cnt > post_tt ? pre.tt_cnt : post_tt;
 
     if (skip && skipped == 2u) {
+        // A tooltip may have opened after the walks, before native text binding.
+        if (tt_cnt != 0u) tl_cache.invalidate();
         // Auditor guard #80a: preserve widget visit stamp when both 0x38d6550 walks are skipped.
         store<uint16_t>(gui_ctx + 0x4bc, old_stamp);
         skip_count.fetch_add(1, std::memory_order_relaxed);
@@ -223,7 +225,7 @@ void WINAPI on_update_ctx(unsigned char* gui_ctx) {
 
     run_count.fetch_add(1, std::memory_order_relaxed);
     v3::mp_gui_diag::on_gui_update_sample(tt_cnt, pre.dirty_150, pre.focus_same, pre.recent_input, false);
-    if (ran == 2u) {
+    if (!skip && ran == 2u && tt_cnt == 0u) {
         const GuiUpdateInput post = sample_state(gui_ctx, mp_pace_ticks);
         if (pre.single_player && post.single_player) {
             if (should_record_after_run(post, ran, pre.tick_date)) {
@@ -248,11 +250,14 @@ void WINAPI on_walk_root(void* mgr, void* root, uint16_t stamp, void** out) {
                              (cur_role == 0u ||
                               ((cur_role == 1u || cur_role == 2u) &&
                                v3::pace::command_epoch() == tl_skip_cmd_epoch));
-        if (tl_skip_active && tl_session == session_reset::generation() &&
-            role_ok && tl_owner == live_logic(image)) {
+        // #30: a stationary tooltip can retain an expired TimedModifier across ticks.
+        if (tl_skip_ctx && tl_session == session_reset::generation() &&
+            role_ok && tl_owner == live_logic(image) &&
+            load<uint32_t>(tl_skip_ctx + 0x1c4) == 0u) {
             ++tl_skipped_walks;
             return;
         }
+        tl_skip_ctx = nullptr;
         orig_walk_root(mgr, root, stamp, out);
         ++tl_ran_walks;
         return;

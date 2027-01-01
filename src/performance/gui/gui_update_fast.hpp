@@ -64,6 +64,7 @@ constexpr uint32_t clamp_gui_ticks(unsigned long long raw) noexcept {
 
 constexpr bool is_gui_skip_env_eligible(const GuiUpdateInput& in) noexcept {
     return in.single_player &&
+           in.tt_cnt == 0u &&
            in.in_game &&
            in.running &&
            !in.first_start_pending &&
@@ -77,6 +78,7 @@ constexpr bool is_gui_skip_env_eligible(const GuiUpdateInput& in) noexcept {
 
 constexpr bool is_mp_gui_skip_env_eligible(const GuiUpdateInput& in) noexcept {
     return (in.mp_role == 1u || in.mp_role == 2u) &&
+           in.tt_cnt == 0u &&
            in.in_game &&
            in.running &&
            !in.first_start_pending &&
