@@ -117,6 +117,12 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 
 [数据服务](../src/framework/sdk/v3mf_data.h)由 `[data]` 独立启用。插件在主线程任务中读取玩家和日期，按需重新获取州或市场商品行。上下文、模型和分配器均留在宿主，插件只拿到文本副本或行数。两个面板跳转还要求 `gui` 权限和 GUI 服务。禁止在 GUI 和游戏脚本回调内取数。示例按需缓存，按钮只记录意图。详见[引擎边界与验证](ENGINE_RE_NOTES.md#214-游戏数据绑定与战局面板)。
 
+### 原生插件配置与模组设置
+
+[配置服务](../src/framework/src/config.c)按 DLL 所属插件隔离注册、读取和写入，插件清单声明 `config`。它使用发现阶段已确认的插件 ID、依赖和版本信息。未加载的插件也能修改下次启动开关。配置写入仅影响 `framework.ini` 的目标键，`[plugins]` 与外部管理器共用。`[cfg.<id>]` 保存插件自己的选项。即时改动合并通知所属插件，重启项保持旧运行值，详情见[开发指南](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#插件配置与自定义页面)。
+
+[菜单](../src/framework/src/config_menu.h)以独立宿主槽提供翻页、草稿、选择、重置和状态显示，不占用插件的 64 个 GUI 槽。`[config] menu=1` 还依赖 GUI、内容服务与[菜单资源](../src/framework/content_packs/v3mf.settings/)。同一套控件附加到主菜单和战局暂停菜单，各自核对原版文件和冲突。选项使用引擎按当前语言解析的静态键。每页文本通过主线程任务缓存，内部语言键解析不向插件开放玩家数据接口。
+
 ### 游戏生命周期事件
 
 在 `[general] enabled=1` 且 `[lifecycle] enabled=1` 时，[宿主](../src/framework/src/host_core.c)在加载插件前启动[只读观察器](../src/framework/src/lifecycle.c)。两个入口共用上述登记机制。构建或签名不符就跳过，第二处安装失败时撤销第一处。插件通过 `v3mf.lifecycle.v1` 判断能力，沿用 v1 事件总线订阅。没有新增 `V3MF_API` 表项。

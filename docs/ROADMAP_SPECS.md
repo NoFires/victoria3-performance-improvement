@@ -72,6 +72,84 @@
 
 **统一验收。** 复用同一批回放，按普通日、周结算和 AI 峰值分别统计，记录各路径命中、回退和额外内存。以[历史 120 日单机基准](RESULTS.md#五组-120-天实测)为例，若只靠 17 次过周让整窗耗时减少 1%，VC 每次需净省约 68 毫秒，CWP 约 62 毫秒。用本轮对照总耗时 × 目标比例 ÷ 实际触发次数重新估算。组合对照只证明组合效果，按[贡献指南](CONTRIBUTING.md)核对模拟一致性、报错和联机回退。
 
+## V3X 功能整合
+
+对照 **V3P v0.5.6（`900c5d5`）** 与 [V3X `6ef7f52`](https://github.com/kleeedolinux/v3x/tree/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad)。当前阶段集中在[插件框架能力](#插件框架整合顺序)，保留后文的性能候选供单独评估。V3X 的 `tick_par` 和 `ai_par` 都拒绝直接开启跨任务或串行循环并行，不能计作现成的五速提速方案。
+
+### 宿主与版本
+
+- **默认行为看安装器。** [安装清单](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/installer/profile.txt)列出 33 项，5 项随包启用（`crash_logger`、`content_packs`、`mod_menu`、`script_ext`、`doctor`），22 项随包关闭，6 项不打包。插件自身的 INI 默认值和目录文档不能代替安装清单。另有独立的低配着色器 Mod，涉及画质变化，单独评测。
+- **构建限制与接口兼容分开判断。** [V3X 核心](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/src/core.c)已知构建为 1.15.1。27 份插件清单指定 `release/1.15.1`，其余 6 份为通配符。即使离线定位成功也要保留 V3P 的 1.15.3 哈希与签名检查。详见[离线核对和挂钩冲突](ENGINE_RE_NOTES.md#29-v3x-在-1153-上的离线定位)。
+- **保留一个宿主。** [V3ModFramework](../src/framework/README.md)（V3MF）已有插件发现、依赖排序、权限、挂钩、命令、事件和服务注册。[V3X API v6](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/include/v3x.h) 与 [V3MF API v1](../src/framework/include/v3mf.h) 的入口分别为 `v3x_plugin_load` 和 `v3mf_plugin_load`。两张表首个函数分别是 `log` 和 `loader_version`，日志参数、命令枚举回调和目录语义也不同。现有 V3NL 入口和 DLL 链式转发均不能直接运行 V3X 插件。本阶段不实现 V3X 二进制兼容层。涉及旧游戏构建或引擎内部对象的功能按源码逐项适配。
+- **按实际初始化顺序扩展。** V3X 在主程序入口、CRT 初始化前加载插件。[V3P 主控](../src/performance/engine.cpp)在性能模块就绪后加载内置框架，[宿主](../src/framework/src/host_core.c)通常到首次截获 `PeekMessageW` 才初始化。此时基础目录已挂载。1.15.3 上可在脚本关键词发布后、DLC 和 Mod 挂载前[加入内容目录](ENGINE_RE_NOTES.md#212-启动阶段与内容包挂载)。错过窗口就跳过，禁止重跑引擎初始化。
+
+### 插件框架整合顺序
+
+以 V3MF 原生 API 和版本化服务实现所需能力。保留现有 V3NL 支持。用真实 Mod 验收，旧版 V3X 插件的入口、配置格式和 SDK 调用约定不列为交付要求。
+
+**Win64 兼容性基线。** 对照 [V3X v6 头文件](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/include/v3x.h) 和当前工作树的 [V3MF v1 头文件](../src/framework/include/v3mf.h)，用同一 x64 编译器检查 `sizeof` 和 `offsetof`。两张 API 表分别有 36 和 43 个函数指针，占 296 和 352 字节。29 个同名函数的偏移均不同，`log` 分别在第 8 和 120 字节，`on_frame` 分别在第 96 和 248 字节。插件清单分别为 64 和 72 字节。仅改入口名称或强转 API 表都会调用错误函数。数值用于固定本次对照版本，新接口按各自结构长度判断。
+
+| 顺序 | 交付内容 | 验收依据 |
+|---|---|---|
+| 1. 游戏生命周期与启动顺序 | 已提供[状态切换与保存事件](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#游戏生命周期事件)和[启动通知](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#启动事件与内容包)。宿主首次轮询可用于调度，不能据此判断 GUI 已就绪。 | 已验证单机新开、读档、自动保存和退出。继续核对返回菜单、同进程再读档、手动保存和取消路径。 |
+| 2. 内容包、脚本与原生 GUI | 已验证[内容包脚本调用原生 Trigger](../src/framework/examples/06_content_c/content_demo.c)、[主菜单双向交互](../src/framework/examples/07_gui_c/gui_demo.c)和[市场与州面板接入](../src/framework/examples/08_panels_c/panels_demo.c)。[游戏数据绑定](../src/framework/sdk/v3mf_data.h)已覆盖玩家字段、日期、州和市场商品。 | 已核对中英文显示、按钮触发、多个插件共存和禁用重启。战局内已验证动态文本和原版面板往返。后续检查换档、不同 UI 缩放、真实鼠标操作和播放集完整覆写冲突。 |
+| 3. 插件信任与诊断 | 复用管理器和启动记录，提供文件授权、撤销、未知构建处理、崩溃定位和自检报告。 | 验证未授权和已变更文件在映射前被拦截，故障报告能定位插件及受影响的依赖链。 |
+| 4. 玩家和作者工具 | [游戏内模组设置](../src/framework/README.md#启用模组设置)已提供自动布局、插件自定义页和重启开关。继续验证缺译回退、命令补全和 SDK 示例。 | 核对菜单与管理器的启停结果、外部修改冲突、插件故障及禁用重启。保留已有翻译，菜单加载失败时回退原版。 |
+
+### 原生 Mod 加载器的能力缺口
+
+单独评估 DLL 加载和 Mod 开发时，先验证插件是否按玩家选择和依赖关系启动，再扩展游戏接口。V3MF 已有播放集发现、跨插件服务、命令、事件、故障回滚和 [Hook 入口登记](ARCHITECTURE.md#hook-入口归属与只读订阅)。保留这些能力，游戏相关接口可通过版本化服务和事件提供。
+
+**插件发现与依赖失败传播已纳入回归测试。** 用[管理器](../src/framework/tools/v3mf_manager.py)的 `list-plugins` 查看下次启动计划，和宿主 `plugins` 命令、上次启动记录及插件实际入口调用核对。配置开关、通过预检和初始化成功是三个独立结果。
+
+| 场景 | 验收条件 |
+|---|---|
+| 同一 ID 同时出现在全局目录和播放集 | 只加载胜出的副本。管理器列出来源及被覆盖的文件。切换播放集、更换 DLL 后不能误用其他副本的历史状态。内置版默认关闭播放集扫描。 |
+| B 依赖 A，C 依赖 B，另有独立插件 D | 缺失、禁用、崩溃保护、版本不匹配和循环依赖会阻止下游进入加载计划。A 映射失败、入口报错或抛异常时，B、C 的 DLL 均不映射，记录各自的直接前置。D 正常加载。恢复 A 后按 A、B、C 的顺序初始化。 |
+
+[原生测试](../src/framework/tests/test_chain_and_discovery.c)在独立进程验证 DLL 映射、入口、回滚结果以及 V3NL 兼容路径。[管理器测试](../src/framework/tests/test_manager_py.py)将离线预测和实际启动结果对照。复测方法见[框架说明](../src/framework/README.md#检查插件加载结果)。
+
+单机复测可将 A 放在标准目录，B 放入已启用 Mod 的 `native/`，C 放在自定义目录，再放一个 A 的播放集副本和独立的只读统计插件。1.15.3 实机对照中，A 返回失败时仅 A 进入测试链的入口，恢复后 A、B、C 各调用一次。独立插件两次均加载。同一初始存档下，120 天窗口的模拟状态摘要一致，错误日志无差异。测试链只记录调用，带玩法改动的插件需自行验证存档和同步。
+
+**与 V3X 对照时区分宿主和可选插件。**
+
+- **插件信任和诊断。** V3MF 可比对 `plugin.json` 中的 `dll_sha256`，只能确认文件与随包清单一致，无法确认玩家是否信任这份 DLL。参考 [V3X 加载前检查](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/src/core.c)的签名清单和用户按哈希授权机制，在加载前显示来源、版本和权限，验证未授权、文件变更和撤销授权。结合 `doctor` 的做法提供脱敏报告和处理建议。原生 DLL 与游戏同进程，权限声明和回滚无法隔离任意代码。
+- **游戏事件和早期注册。** V3MF 的 `[lifecycle]` 默认关闭。启用后由框架发布状态切换和保存起止事件，独立版不依赖性能模块。V3X 的 `fast_load` 和 `enhance` 仅作为功能参考。早期注册仍需单独核对主线程与引擎初始化顺序，避免所有插件都提前执行。
+- **内容、脚本与菜单。** [V3X 内容包](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/plugins/content_packs/content_packs.c)在游戏虚拟文件系统挂载目录。扫描 `native/` 只发现 DLL。V3MF 可[显式挂载内容包](../src/framework/README.md#启用启动事件与内容包)，已核对包间同名文件覆盖和关闭挂载后的重启行为。[原生 GUI 服务](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#原生-gui-接口与本地化)提供无参动作、布尔查询和多插件菜单控件。示例使用游戏本地化文件，已在单机主菜单[核实触发和状态回显](ENGINE_RE_NOTES.md#213-原生-gui-绑定与本地化)。V3MF 已支持[脚本调用及原生 Trigger、Effect 注册](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#游戏脚本扩展)，默认关闭，已在 1.15.3 单机[核实执行与回调](ENGINE_RE_NOTES.md#210-原生-effect-和-trigger)。V3X 的[脚本指南](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/docs/scripting.md)仅记录离线验证，[插件目录](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/docs/plugins.md)也未验证菜单按钮交互。V3MF 示例只改变插件内存中的状态。[模组设置](../src/framework/sdk/v3mf_config.h)已与管理器共用启停配置，变更后仍需重启，`reload` 只通知重读配置。
+- **作者工具。** V3MF 已有 C/C++ 工程模板和测试工具。可参考 [V3X SDK](https://github.com/kleeedolinux/v3x/tree/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/sdk)补充游戏上下文检查、脚本接口和示例，明确能在哪个线程、哪个阶段调用。先用[跨插件服务](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md)验证提供者缺失、版本不符和故障后重新查询的行为，避免调用失效的服务指针。
+
+### 插件功能的去向
+
+下表按[插件源码](https://github.com/kleeedolinux/v3x/tree/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/plugins)拆分功能。V3MF 与 V3TaskQueue 已共用[入口登记表](ARCHITECTURE.md#hook-入口归属与只读订阅)。移植前用 `enum_hooks` 确认归属。需要观察已有优化时优先复用公开计数，涉及参数、返回值或执行时序的改动放回管理该入口的模块验证。
+
+| V3X 插件 | V3P 落点与建议 | 放行前要检查什么 |
+|---|---|---|
+| `fast_load`、`par_load` | 首批在诊断版分解状态切换、数据库、模型、校验、GUI 和资源读取耗时。状态切换边界已由 V3MF 提供。 | 先测串行阶段，保留原加载、线程数和校验流程。检查漏报、嵌套、计时开销。 |
+| `doctor`、`crash_logger`、`log_filter` | 合并 Play 预检、框架状态和现有崩溃摘要，给出原因、处理建议与脱敏报告。只在报告层归并重复项。 | 缺文件、版本不符、插件冲突、框架停用均能区分。保留原始错误计数，不再装第二套异常处理器。 |
+| `mod_loader` | 先做 VFS 命中统计和覆盖顺序报告，再评估只读 DLC 目录的缺失索引。 | 每次预测对照真实查询，比较结果、错误码和最终来源。重挂载、目录变化或索引不完整立即失效。动态 Mod 目录、用户目录和存档不缓存缺失，不屏蔽 Mod。 |
+| `lazy_gfx`、`map_cache` | 在现有纹理诊断增加寻址、解码、上传和重读计时。先定位卡顿再决定是否缓存。 | 按真实二次命中、显存峰值和切图长帧评估。资源引用期不明或解码结果矛盾时禁用复用。 |
+| `asset_stream`、`gfx_driver` | 在低内存模式分别试验引擎纹理流送预算、D3D11 驱动线程选项，逐项开关。 | 设备创建失败保留原参数路径。对照集显、独显、不同纹理档位的清晰度、闪烁、帧时间与提交峰值。 |
+| `cpu_sched`、`frame_pacer` | 沿用 V3Scheduler、`multicore_boost` 和 `pace`，补测受限 CPU 集合、空闲、后台及最小化时的限帧。 | 不叠加线程亲和策略和限帧器。测恢复前台首帧、输入响应、五速吞吐和暂停刷新。 |
+| `mem_tuner`、`alloc_tracker`、`devtools` | 复用 V3Memory 与诊断版，先做分配来源、线程开销和提交变化采样。 | 区分当前线程堆与全进程。单独测探针开销，避免主线程周期性全量报告。强制回收和替换内存不足处理器另评。 |
+| `enhance`、`fast_lookup` | V3MF 已提供保存起止、格式字节与调用耗时。另测令牌查询。调试二进制存档、压缩级别、文本缩进分别评估。 | 普通压缩档与调试文本档分测。逐项核对输出、寄存器和对象有效期，做双向读档。保留原速度表。 |
+| `tick_profiler`、`tick_par`、`ai_par`、`sim_opt` | 并入已有任务和周结算诊断，补充依赖关系、贸易迭代分布、AI 串行提交与日志条目开销。 | 区分估算与实测。保留随机数、原有提交顺序和调用次数。不移植 `throttle` 跳任务及已撤回的错峰执行。 |
+| `hello`、`console_plus` | 扩展 V3MF 示例和命令枚举，先补全插件命令，游戏数据库参数单独适配。 | 跨读档清除数据引用，字符串由原分配器释放。宿主命令与游戏控制台分别测试。 |
+| `content_packs`、`script_ext`、`loc_fallback`、`mod_menu` | 作为可选框架功能。先用已有管理器切换插件并重启，再验证内容挂载、缺译回退和游戏内菜单。脚本执行与关键词注册已由 V3MF 提供，独立于内容挂载。 | 明确优先级、依赖、禁用清理和菜单冲突。不能覆盖已有翻译、改写游戏文件或默认注入玩法脚本。 |
+| `keep_history` | 保留换国前图表和增加 AI 采样频率分开评估，仅作为独立单机候选。 | 比较切换国家、长局体积、历史字段、停用后回读和模拟一致性。 |
+| `updater` | 保留 Play 进程负责更新，评估为发布清单增加签名验证。 | 验证离线、签名缺失或无效、版本不符、文件占用和回滚。游戏内 DLL 继续离线。 |
+| `devconsole`、`devbridge` | 仅考虑开发环境中的本地只读指标查询与导出。 | 玩家包不开放外部命令通道，不导出个人路径、存档名或原始日志。 |
+| `ironman_console` | 不纳入性能补丁。 | 保留原版铁人模式、成就和联机限制。 |
+
+### 首批实施与验收
+
+下列性能实验留待框架阶段完成后评估。
+
+1. **加载事件和自检。** [框架发布者](../src/framework/src/lifecycle.c)以固定副本记录状态切换和保存，由主线程分发。按 `operation_id` 配对，跨操作按 `sequence` 排序。`generation` 记录观察到的状态切换次数。正常返回、异常展开和退出时未完成均有独立状态。底层返回值无法确认落盘或取消，新增成功或失败事件前需找到可独立核验的结果来源。用[并发与溢出测试](../src/framework/tests/test_lifecycle.c)及[单机实测方法](ENGINE_RE_NOTES.md#211-游戏生命周期事件)复验。
+2. **用同一时间线决定先做哪项优化。** 原版、当前 V3P、V3P 加探针分别跑相同播放集，再单独打开候选。冷、热缓存分列，至少覆盖原版内容与大型 Mod 组合。按进程启动至菜单、读档至可操作、首次打开人物和地图切换分别记录墙钟、长帧与峰值内存。若目录未命中主导就试 VFS 索引。计入预取和建索引成本。加载局部耗时不能外推为整局提升。
+3. **分开验收再组合。** 按[贡献指南](CONTRIBUTING.md)完成入口、调用点、ABI、互斥和回退检查。候选进入默认配置前跑[标准 120 天对照](BENCHMARKING.md)，要求 `same_simulation=true` 且 `added_errors`、`removed_errors` 均为空，另做双向读档与同场景画面对照。未通过双端零 OOS 的模拟快路径只允许在 `[base + 0x5c9d578] == 0` 时启用。现有 64 位特性表已用至 bit 63，不复用退役位，新增独立位前先设计版本化扩展并保留旧基准兼容。
+
+**代码来源。** V3X 仓库包含 [Apache-2.0 许可正文](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/LICENSE)、[NOTICE](https://github.com/kleeedolinux/v3x/blob/6ef7f5279ce9d9e090755407a7248a8c5d4f2bad/NOTICE)及第三方声明，README 徽章信息滞后。V3P 主体采用 [MITNC-1.1](../LICENSE)，[V3MF](../src/framework/LICENSE)采用 MIT。若引入源文件，按文件记录来源、版本、修改和适用声明，在发布前核对许可文本、署名及第三方依赖，并检查 `Play.exe --licenses` 和分发包。本文仅记录对照和验证方法。
+
 ## 1. 过周卡顿二期：`W8-INV-SCORE`（自治投资评分加速）
 
 ### 1.1 现状与未覆盖热点

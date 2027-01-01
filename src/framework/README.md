@@ -74,6 +74,32 @@ python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --plugin .local/mods/my_fi
 
 如果要随 Mod 分发，请按[安装插件](#安装插件)一节启用扫描。测试播放集开关前先移走全局副本，同一 ID 的全局插件优先。API 与测试示例见[插件开发者指南](docs/PLUGIN_DEVELOPER_GUIDE.md)。如需读取 V3P 已开放的统计，可参考[只读订阅示例](examples/03_hook_stats_c/hook_stats.c)，通过名称查找计数器，避免重复接管游戏入口。
 
+### 启用模组设置
+
+Steam Win64 `release/1.15.3` 的内置和独立宿主均支持。菜单入口位于主菜单和战局内 Esc 菜单的右上角。仅需插件配置 API 时只开启 `[config] enabled=1`。完整菜单默认关闭，安装方法如下。
+
+1. 从[菜单资源](content_packs/v3mf.settings/)复制整个 `v3mf.settings` 文件夹到 `binaries\V3ModFramework\content_packs\`。自定义了框架目录时，配置和菜单资源都跟随该目录。不要把 `v3mf.settings` 再填进 `[content] packs`。
+2. 在 `binaries\V3ModFramework\framework.ini` 合并下列设置。已有同名节时修改原节。保留原有的插件开关和用户配置。
+
+```ini
+[config]
+enabled=1
+menu=1
+
+[gui]
+enabled=1
+
+[content]
+enabled=1
+```
+
+3. 可选安装[配置示例](examples/09_settings_c/)。在框架目录执行 `python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --plugin examples/09_settings_c --werror` 或使用配套示例包。将 `settings_demo.dll` 和它自己的 `content_packs` 一起放在 `binaries\V3ModFramework\plugins\settings_demo\`。该插件只演示界面和设置，不修改战局。
+4. 重启后打开“模组设置”。左侧每页四个原生插件，选择后可查看版本、作者、依赖、加载状态和选项。右侧每页四项。用加减键按步长调整，点击开关或枚举值可切换或展开选择。示例的“扩展页面”预览当前生效值。
+
+**保存规则**　“应用更改”一次保存各页待改项。“恢复此插件默认值”只重置所选插件的选项草稿。“关闭并取消”丢弃尚未应用的改动。“下次启动”与外部管理器共用 `[plugins]`。启停、重启标记项都要重启游戏，已禁用的 DLL 仍可在列表中重新启用，等它成功加载后才能编辑选项。菜单面向框架发现的原生 DLL。播放集和普通 Mod 仍由原启动器管理。
+
+**排查问题**　如果管理器或编辑器已改动配置，菜单拒绝覆盖不同的磁盘版本，请重启后再操作。菜单缺失时检查 `v3mf.log` 中 `menu=1`、`pack=v3mf.settings mounted=1` 和相应界面的 `overlay=1`。其他 Mod 提供完整替换界面时可能看不到入口。设 `menu=0` 并重启即可关闭两个入口，保留配置 API。内容包可能改变校验和，建议单机使用。详见[开发指南](docs/PLUGIN_DEVELOPER_GUIDE.md#插件配置与自定义页面)。
+
 ### 启用主菜单原生插件
 
 Steam Win64 `release/1.15.3` 的内置和独立宿主均可使用。GUI 服务和内容包默认关闭。在 `binaries\V3ModFramework\framework.ini` 合并以下设置，不需要 `[script]`、`[lifecycle]` 或调试模式。

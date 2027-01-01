@@ -178,6 +178,56 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
 
 排查时先看 `skip_reason` 和 `blocked_by`。预检缺少可用前置会返回 `missing_dependency`。若预检可加载，但上次启动因前置初始化失败而跳过，`last_reason` 为 `dependency_failed`，`last_blocked_by` 指向直接前置。测试时同时检查入口调用记录和模块是否已映射，避免在下游 DLL 初始化代码已经执行后才跳过入口。
 
+### 插件配置与自定义页面
+
+[启用方法与安装目录](../README.md#启用模组设置) · [C / C++ 接口](../sdk/v3mf_config.h) · [完整配置示例](../examples/09_settings_c/settings_demo.c) · [示例语言与页面](../examples/09_settings_c/content_packs/example.settings/)
+
+**最小接入**　在清单的能力列表中加入 `config`，由用户开启 `[config] enabled=1`。`all` 和 `*` 包含此权限。未声明的老插件和 V3NL 插件不自动获得权限。用 `v3mf_config_get(api)` 查询 `v3mf.config.v1`。取不到时可沿用原默认值。配置服务独立于菜单、脚本和玩家数据服务，不改变 `V3MF_API` 表。
+
+```c
+#include "v3mf_config.h"
+
+static const V3MF_Config *settings;
+static int32_t scale = 100;
+
+static void changed(const char *event, void *payload, void *user) {
+    (void)event; (void)payload; (void)user;
+    settings->get("scale", &scale);
+}
+
+/* 在 v3mf_plugin_load 内调用。标签键由插件随包提供。 */
+static int setup_settings(const V3MF_API *api) {
+    settings = v3mf_config_get(api);
+    if (!settings) return V3MF_OK;
+    V3MF_Option item = {
+        sizeof(V3MF_Option), V3MF_CONFIG_NUMBER, 0,
+        "scale", "MYMOD_SCALE", 100, 50, 200, 5, 2, 0, NULL
+    };
+    if (settings->define(&item) || settings->get("scale", &scale))
+        return V3MF_EFAIL;
+    return api->on_event(V3MF_EVENT_CONFIG_CHANGED, changed, NULL);
+}
+```
+
+**值的约定**　选项、标签和枚举键在 `define` 时复制。所有读写使用 `int32_t`，避免不同小数点习惯或浮点舍入影响存档外配置。数值控件按步长加减，枚举可点击当前值展开选择。自动页面无需插件编写 GUI。要让游戏解析标签，请随普通 Mod 或通过 `content` 挂载相应的 UTF-8 BOM 本地化文件。
+
+| 类型 | 值与校验 |
+|---|---|
+| `V3MF_CONFIG_BOOL` | 仅 0 或 1。 |
+| `V3MF_CONFIG_NUMBER` | `minimum < maximum`、`step > 0`。上界和默认值必须落在从下界起计算的步长网格。`decimals` 限 0 至 3。上例的 100 显示为 1.00，每次增减 0.05。 |
+| `V3MF_CONFIG_CHOICE` | `choices` 提供 2 至 8 个语言键，存储从 0 开始的索引。发布后保持原有顺序，新增项放在末尾。 |
+
+配置保存到框架目录的 `framework.ini` 中，每个插件独立使用 `[cfg.<插件 ID>]` 节。不要把设置写进游戏存档。ID 最长 123 字节。键长 1 至 48 字节，可用 ASCII 字母、数字、下划线和连字符，忽略大小写判重。语言键最长 95 字节，另允许点号。`disabled` 是宿主开关保留名。每个插件最多 32 项，进程最多 1024 项。无效的已存数值回退默认值并记录警告，不在加载时自动改写文件。
+
+**时序与通知**
+
+1. 在加载入口定义选项，随即可以 `get` 读取当前值。未标记的选项默认即时生效。需要重新构造 Hook 或初始化资源的选项声明 `V3MF_CONFIG_RESTART`，保存后 `get_saved` 返回下次启动值，`get` 保持本次运行值。
+2. 菜单跨页保留草稿。“应用更改”交由下次主线程轮询一次提交，写入成功才更新内存。每个有即时变化的插件收到一次 `config_changed` 事件，载荷为空，按键重读所需值。没有即时改动时不发送通知。`reload [id]` 保持原有 `config_reload` 通知语义。
+3. 在 `plugins_loaded` 之后的普通主线程任务中可用 `set(key, value)` 和 `reset(key)` 直接保存单项。配置窗口打开、插件正在初始化、变更通知、GUI 或脚本回调期间会拒绝直接写入。工作线程或未获授权的调用返回 `V3MF_EPERM`。插件只能访问自己的选项。禁用的 DLL 不加载，菜单仍提供下次启动开关。
+4. 对照 `V3MF_CONFIG_ECONFLICT` 检查外部编辑，重启后再操作。`V3MF_CONFIG_EIO` 时检查文件权限、磁盘空间、512 KiB 上限和配置内容。写入失败不会发送变更通知。`V3MF_EARG`、`V3MF_EEXIST`、`V3MF_EQUOTA` 分别提示参数、同插件重名或配额问题。
+
+**扩展页面**　需要额外展示内容时声明 `config gui content`。用 `register_bool` 注册调用 `settings->page_active()` 的可见性函数，控件根节点设置 `visible = "[自己的可见性函数]"`。在 `vfs_ready` 验证函数已发布后，调用 `request_page("包 ID", "V3MF控件类型")`。一个插件只能申请一个扩展页，空间为 600×226 逻辑像素。控件文件放在 `content_packs/<包 ID>/gui/<类型>.gui`。申请会同时排队该内容包，不要再重复申请。未提供页面时可只为翻译调用普通的 `request_pack`。`V3MFSettings` 名称前缀留给宿主。
+
 ### 原生 GUI 接口与本地化
 
 [启用选项与示例安装](../README.md#启用主菜单原生插件) · [C 和 C++ 共用头文件](../sdk/v3mf_gui.h) · [完整插件](../examples/07_gui_c/gui_demo.c) · [控件定义](../examples/07_gui_c/content_packs/example.gui/gui/V3MFDemoPanel.gui)

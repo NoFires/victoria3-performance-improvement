@@ -1,0 +1,588 @@
+types V3MFSettingsTypes {
+    type V3MFSettings = widget {
+        size = { 238 50 }
+        button_primary = {
+            name = "v3mf_settings_Open"
+            position = { 0 0 }
+            size = { 238 48 }
+            text = "V3MF_CFG_BUTTON"
+            onclick = "[V3MFSettingsOpen]"
+        }
+    }
+    type V3MFSettingsDialog = widget {
+        size = { 100% 100% }
+        parentanchor = center
+        filter_mouse = all
+        visible = "[V3MFSettingsVisible]"
+        state = {
+            name = _hide
+            on_start = "[V3MFSettingsCancel]"
+        }
+        background = { using = Background_Area_Dark }
+        widget = {
+            size = { 932 622 }
+            parentanchor = center
+            scale = "[ScaleToFitElementInside('(int32)1920', '(int32)1080')]"
+            using = Window_Background_Popup
+            text_single = {
+                position = { 28 23 }
+                size = { 510 28 }
+                autoresize = no
+                text = "V3MF_CFG_BUTTON"
+                align = left|nobaseline
+                default_format = "#gold"
+                using = fontsize_large
+                fontsize_min = 12
+            }
+            button_primary = {
+                name = "v3mf_settings_Cancel"
+                position = { 740 18 }
+                size = { 162 38 }
+                text = "V3MF_CFG_CANCEL"
+                shortcut = "close_window"
+                onclick = "[V3MFSettingsCancel]"
+            }
+            divider_gold = { position = { 23 69 } size = { 886 3 } }
+            widget = {
+                position = { 26 83 }
+                size = { 252 430 }
+                background = { using = Background_Area_Dark }
+                text_single = {
+                    position = { 16 12 }
+                    size = { 208 28 }
+                    autoresize = no
+                    text = "V3MF_CFG_PLUGINS"
+                    align = left|nobaseline
+                    default_format = "#gold"
+                    fontsize_min = 12
+                }
+                button_primary = {
+                    name = "v3mf_settings_Pick0"
+                    position = { 12 60 }
+                    size = { 228 52 }
+                    visible = "[V3MFSettingsExists0]"
+                    text = "[V3MFSettingsName0]"
+                    onclick = "[V3MFSettingsPick0]"
+                }
+                button_primary = {
+                    name = "v3mf_settings_Pick1"
+                    position = { 12 126 }
+                    size = { 228 52 }
+                    visible = "[V3MFSettingsExists1]"
+                    text = "[V3MFSettingsName1]"
+                    onclick = "[V3MFSettingsPick1]"
+                }
+                button_primary = {
+                    name = "v3mf_settings_Pick2"
+                    position = { 12 192 }
+                    size = { 228 52 }
+                    visible = "[V3MFSettingsExists2]"
+                    text = "[V3MFSettingsName2]"
+                    onclick = "[V3MFSettingsPick2]"
+                }
+                button_primary = {
+                    name = "v3mf_settings_Pick3"
+                    position = { 12 258 }
+                    size = { 228 52 }
+                    visible = "[V3MFSettingsExists3]"
+                    text = "[V3MFSettingsName3]"
+                    onclick = "[V3MFSettingsPick3]"
+                }
+                button_primary = {
+                    name = "v3mf_settings_Back"
+                    position = { 14 365 }
+                    size = { 48 38 }
+                    text = "V3MF_CFG_PREV"
+                    onclick = "[V3MFSettingsBack]"
+                }
+                text_single = {
+                    position = { 65 370 }
+                    size = { 122 28 }
+                    autoresize = no
+                    raw_text = "[V3MFSettingsIndex]"
+                    align = center|nobaseline
+                    fontsize_min = 12
+                }
+                button_primary = {
+                    name = "v3mf_settings_Forward"
+                    position = { 190 365 }
+                    size = { 48 38 }
+                    text = "V3MF_CFG_FWD"
+                    onclick = "[V3MFSettingsForward]"
+                }
+            }
+            widget = {
+                position = { 302 85 }
+                size = { 600 430 }
+                visible = "[V3MFSettingsDetails]"
+                text_single = {
+                    position = { 0 0 }
+                    size = { 358 28 }
+                    autoresize = no
+                    raw_text = "[V3MFSettingsTitle]"
+                    align = left|nobaseline
+                    default_format = "#gold"
+                    using = fontsize_large
+                    fontsize_min = 12
+                }
+                text_single = {
+                    position = { 372 0 }
+                    size = { 110 28 }
+                    autoresize = no
+                    text = "[V3MFSettingsLoad]"
+                    align = center|nobaseline
+                    default_format = "#gold"
+                    fontsize_min = 12
+                }
+                button_primary = {
+                    name = "v3mf_settings_Custom"
+                    position = { 486 -3 }
+                    size = { 114 38 }
+                    visible = "[V3MFSettingsMore]"
+                    text = "[V3MFSettingsTabs]"
+                    onclick = "[V3MFSettingsCustom]"
+                }
+                text_single = {
+                    position = { 0 35 }
+                    size = { 150 28 }
+                    autoresize = no
+                    text = "V3MF_CFG_ATTR"
+                    align = left|nobaseline
+                    default_format = "#gold"
+                    fontsize_min = 12
+                }
+                text_single = {
+                    position = { 148 35 }
+                    size = { 448 28 }
+                    autoresize = no
+                    raw_text = "[V3MFSettingsAuthor]"
+                    align = left|nobaseline
+                    fontsize_min = 12
+                }
+                text_single = {
+                    position = { 0 65 }
+                    size = { 150 28 }
+                    autoresize = no
+                    text = "V3MF_CFG_DEPS"
+                    align = left|nobaseline
+                    default_format = "#gold"
+                    fontsize_min = 12
+                }
+                text_single = {
+                    position = { 148 65 }
+                    size = { 448 28 }
+                    autoresize = no
+                    raw_text = "[V3MFSettingsDeps]"
+                    align = left|nobaseline
+                    fontsize_min = 12
+                }
+                text_single = {
+                    position = { 0 95 }
+                    size = { 591 28 }
+                    autoresize = no
+                    raw_text = "[V3MFSettingsInfo]"
+                    align = left|nobaseline
+                    fontsize_min = 12
+                }
+                divider_gold = { position = { 0 135 } size = { 599 3 } }
+                text_single = {
+                    position = { 0 149 }
+                    size = { 154 28 }
+                    autoresize = no
+                    text = "V3MF_CFG_NEXT"
+                    align = left|nobaseline
+                    default_format = "#gold"
+                    fontsize_min = 12
+                }
+                button_primary = {
+                    name = "v3mf_settings_Toggle"
+                    position = { 149 144 }
+                    size = { 115 38 }
+                    enabled = "[V3MFSettingsEditable]"
+                    text = "[V3MFSettingsEnabled]"
+                    onclick = "[V3MFSettingsToggle]"
+                }
+                widget = {
+                    position = { 0 0 }
+                    size = { 600 430 }
+                    visible = "[Not(V3MFSettingsExtra)]"
+                    button_primary = {
+                        name = "v3mf_settings_Up"
+                        position = { 438 144 }
+                        size = { 44 38 }
+                        text = "V3MF_CFG_PREV"
+                        onclick = "[V3MFSettingsUp]"
+                    }
+                    text_single = {
+                        position = { 480 149 }
+                        size = { 76 28 }
+                        autoresize = no
+                        raw_text = "[V3MFSettingsPages]"
+                        align = center|nobaseline
+                        fontsize_min = 12
+                    }
+                    button_primary = {
+                        name = "v3mf_settings_Down"
+                        position = { 556 144 }
+                        size = { 44 38 }
+                        text = "V3MF_CFG_FWD"
+                        onclick = "[V3MFSettingsDown]"
+                    }
+                    widget = {
+                        position = { 0 195 }
+                        size = { 600 53 }
+                        visible = "[V3MFSettingsRow0]"
+                        text_single = {
+                            position = { 0 11 }
+                            size = { 241 28 }
+                            autoresize = no
+                            text = "[V3MFSettingsLabel0]"
+                            align = left|nobaseline
+                            fontsize_min = 12
+                        }
+                        text_single = {
+                            position = { 239 11 }
+                            size = { 135 28 }
+                            autoresize = no
+                            visible = "[V3MFSettingsRestart0]"
+                            text = "V3MF_CFG_RESTART"
+                            align = left|nobaseline
+                            default_format = "#gold"
+                            fontsize_min = 12
+                        }
+                        button_primary = {
+                            name = "v3mf_settings_Minus0"
+                            position = { 374 5 }
+                            size = { 46 38 }
+                            text = "V3MF_CFG_LESS"
+                            onclick = "[V3MFSettingsMinus0]"
+                        }
+                        button_primary = {
+                            name = "v3mf_settings_Plus0"
+                            position = { 554 5 }
+                            size = { 46 38 }
+                            text = "V3MF_CFG_MORE"
+                            onclick = "[V3MFSettingsPlus0]"
+                        }
+                        text_single = {
+                            position = { 424 10 }
+                            size = { 126 28 }
+                            autoresize = no
+                            visible = "[V3MFSettingsNumber0]"
+                            raw_text = "[V3MFSettingsValue0]"
+                            align = center|nobaseline
+                            default_format = "#gold"
+                            fontsize_min = 12
+                        }
+                        button_primary = {
+                            name = "v3mf_settings_Edit0"
+                            position = { 423 5 }
+                            size = { 128 38 }
+                            visible = "[Not(V3MFSettingsNumber0)]"
+                            text = "[V3MFSettingsWord0]"
+                            onclick = "[V3MFSettingsEdit0]"
+                        }
+                    }
+                    widget = {
+                        position = { 0 251 }
+                        size = { 600 53 }
+                        visible = "[V3MFSettingsRow1]"
+                        text_single = {
+                            position = { 0 11 }
+                            size = { 241 28 }
+                            autoresize = no
+                            text = "[V3MFSettingsLabel1]"
+                            align = left|nobaseline
+                            fontsize_min = 12
+                        }
+                        text_single = {
+                            position = { 239 11 }
+                            size = { 135 28 }
+                            autoresize = no
+                            visible = "[V3MFSettingsRestart1]"
+                            text = "V3MF_CFG_RESTART"
+                            align = left|nobaseline
+                            default_format = "#gold"
+                            fontsize_min = 12
+                        }
+                        button_primary = {
+                            name = "v3mf_settings_Minus1"
+                            position = { 374 5 }
+                            size = { 46 38 }
+                            text = "V3MF_CFG_LESS"
+                            onclick = "[V3MFSettingsMinus1]"
+                        }
+                        button_primary = {
+                            name = "v3mf_settings_Plus1"
+                            position = { 554 5 }
+                            size = { 46 38 }
+                            text = "V3MF_CFG_MORE"
+                            onclick = "[V3MFSettingsPlus1]"
+                        }
+                        text_single = {
+                            position = { 424 10 }
+                            size = { 126 28 }
+                            autoresize = no
+                            visible = "[V3MFSettingsNumber1]"
+                            raw_text = "[V3MFSettingsValue1]"
+                            align = center|nobaseline
+                            default_format = "#gold"
+                            fontsize_min = 12
+                        }
+                        button_primary = {
+                            name = "v3mf_settings_Edit1"
+                            position = { 423 5 }
+                            size = { 128 38 }
+                            visible = "[Not(V3MFSettingsNumber1)]"
+                            text = "[V3MFSettingsWord1]"
+                            onclick = "[V3MFSettingsEdit1]"
+                        }
+                    }
+                    widget = {
+                        position = { 0 307 }
+                        size = { 600 53 }
+                        visible = "[V3MFSettingsRow2]"
+                        text_single = {
+                            position = { 0 11 }
+                            size = { 241 28 }
+                            autoresize = no
+                            text = "[V3MFSettingsLabel2]"
+                            align = left|nobaseline
+                            fontsize_min = 12
+                        }
+                        text_single = {
+                            position = { 239 11 }
+                            size = { 135 28 }
+                            autoresize = no
+                            visible = "[V3MFSettingsRestart2]"
+                            text = "V3MF_CFG_RESTART"
+                            align = left|nobaseline
+                            default_format = "#gold"
+                            fontsize_min = 12
+                        }
+                        button_primary = {
+                            name = "v3mf_settings_Minus2"
+                            position = { 374 5 }
+                            size = { 46 38 }
+                            text = "V3MF_CFG_LESS"
+                            onclick = "[V3MFSettingsMinus2]"
+                        }
+                        button_primary = {
+                            name = "v3mf_settings_Plus2"
+                            position = { 554 5 }
+                            size = { 46 38 }
+                            text = "V3MF_CFG_MORE"
+                            onclick = "[V3MFSettingsPlus2]"
+                        }
+                        text_single = {
+                            position = { 424 10 }
+                            size = { 126 28 }
+                            autoresize = no
+                            visible = "[V3MFSettingsNumber2]"
+                            raw_text = "[V3MFSettingsValue2]"
+                            align = center|nobaseline
+                            default_format = "#gold"
+                            fontsize_min = 12
+                        }
+                        button_primary = {
+                            name = "v3mf_settings_Edit2"
+                            position = { 423 5 }
+                            size = { 128 38 }
+                            visible = "[Not(V3MFSettingsNumber2)]"
+                            text = "[V3MFSettingsWord2]"
+                            onclick = "[V3MFSettingsEdit2]"
+                        }
+                    }
+                    widget = {
+                        position = { 0 363 }
+                        size = { 600 53 }
+                        visible = "[V3MFSettingsRow3]"
+                        text_single = {
+                            position = { 0 11 }
+                            size = { 241 28 }
+                            autoresize = no
+                            text = "[V3MFSettingsLabel3]"
+                            align = left|nobaseline
+                            fontsize_min = 12
+                        }
+                        text_single = {
+                            position = { 239 11 }
+                            size = { 135 28 }
+                            autoresize = no
+                            visible = "[V3MFSettingsRestart3]"
+                            text = "V3MF_CFG_RESTART"
+                            align = left|nobaseline
+                            default_format = "#gold"
+                            fontsize_min = 12
+                        }
+                        button_primary = {
+                            name = "v3mf_settings_Minus3"
+                            position = { 374 5 }
+                            size = { 46 38 }
+                            text = "V3MF_CFG_LESS"
+                            onclick = "[V3MFSettingsMinus3]"
+                        }
+                        button_primary = {
+                            name = "v3mf_settings_Plus3"
+                            position = { 554 5 }
+                            size = { 46 38 }
+                            text = "V3MF_CFG_MORE"
+                            onclick = "[V3MFSettingsPlus3]"
+                        }
+                        text_single = {
+                            position = { 424 10 }
+                            size = { 126 28 }
+                            autoresize = no
+                            visible = "[V3MFSettingsNumber3]"
+                            raw_text = "[V3MFSettingsValue3]"
+                            align = center|nobaseline
+                            default_format = "#gold"
+                            fontsize_min = 12
+                        }
+                        button_primary = {
+                            name = "v3mf_settings_Edit3"
+                            position = { 423 5 }
+                            size = { 128 38 }
+                            visible = "[Not(V3MFSettingsNumber3)]"
+                            text = "[V3MFSettingsWord3]"
+                            onclick = "[V3MFSettingsEdit3]"
+                        }
+                    }
+                }
+                widget = {
+                    position = { 0 194 }
+                    size = { 600 226 }
+                    visible = "[V3MFSettingsExtra]"
+                    block "config_pages" {}
+                }
+            }
+            text_single = {
+                position = { 316 362 }
+                size = { 525 28 }
+                autoresize = no
+                visible = "[V3MFSettingsEmpty]"
+                text = "V3MF_CFG_EMPTY"
+                align = center|nobaseline
+                fontsize_min = 12
+            }
+            divider_gold = { position = { 23 522 } size = { 886 3 } }
+            text_single = {
+                position = { 28 534 }
+                size = { 874 28 }
+                autoresize = no
+                text = "[V3MFSettingsStatus]"
+                align = left|nobaseline
+                default_format = "#gold"
+                fontsize_min = 12
+            }
+            button_primary = {
+                name = "v3mf_settings_Defaults"
+                position = { 28 565 }
+                size = { 239 38 }
+                enabled = "[V3MFSettingsDetails]"
+                text = "V3MF_CFG_DEFAULTS"
+                onclick = "[V3MFSettingsDefaults]"
+            }
+            button_primary = {
+                name = "v3mf_settings_Apply"
+                position = { 695 565 }
+                size = { 207 38 }
+                enabled = "[V3MFSettingsDetails]"
+                text = "V3MF_CFG_APPLY"
+                onclick = "[V3MFSettingsApply]"
+            }
+            widget = {
+                position = { 0 0 }
+                size = { 932 622 }
+                visible = "[V3MFSettingsList]"
+                filter_mouse = all
+                background = { using = Background_Area_Dark }
+                widget = {
+                    position = { 309 64 }
+                    size = { 314 490 }
+                    using = Window_Background_Popup
+                    text_single = {
+                        position = { 18 18 }
+                        size = { 278 28 }
+                        autoresize = no
+                        text = "V3MF_CFG_PICK"
+                        align = center|nobaseline
+                        default_format = "#gold"
+                        fontsize_min = 12
+                    }
+                    button_primary = {
+                        name = "v3mf_settings_Select0"
+                        position = { 26 58 }
+                        size = { 262 38 }
+                        visible = "[V3MFSettingsAvailable0]"
+                        text = "[V3MFSettingsChoice0]"
+                        onclick = "[V3MFSettingsSelect0]"
+                    }
+                    button_primary = {
+                        name = "v3mf_settings_Select1"
+                        position = { 26 104 }
+                        size = { 262 38 }
+                        visible = "[V3MFSettingsAvailable1]"
+                        text = "[V3MFSettingsChoice1]"
+                        onclick = "[V3MFSettingsSelect1]"
+                    }
+                    button_primary = {
+                        name = "v3mf_settings_Select2"
+                        position = { 26 150 }
+                        size = { 262 38 }
+                        visible = "[V3MFSettingsAvailable2]"
+                        text = "[V3MFSettingsChoice2]"
+                        onclick = "[V3MFSettingsSelect2]"
+                    }
+                    button_primary = {
+                        name = "v3mf_settings_Select3"
+                        position = { 26 196 }
+                        size = { 262 38 }
+                        visible = "[V3MFSettingsAvailable3]"
+                        text = "[V3MFSettingsChoice3]"
+                        onclick = "[V3MFSettingsSelect3]"
+                    }
+                    button_primary = {
+                        name = "v3mf_settings_Select4"
+                        position = { 26 242 }
+                        size = { 262 38 }
+                        visible = "[V3MFSettingsAvailable4]"
+                        text = "[V3MFSettingsChoice4]"
+                        onclick = "[V3MFSettingsSelect4]"
+                    }
+                    button_primary = {
+                        name = "v3mf_settings_Select5"
+                        position = { 26 288 }
+                        size = { 262 38 }
+                        visible = "[V3MFSettingsAvailable5]"
+                        text = "[V3MFSettingsChoice5]"
+                        onclick = "[V3MFSettingsSelect5]"
+                    }
+                    button_primary = {
+                        name = "v3mf_settings_Select6"
+                        position = { 26 334 }
+                        size = { 262 38 }
+                        visible = "[V3MFSettingsAvailable6]"
+                        text = "[V3MFSettingsChoice6]"
+                        onclick = "[V3MFSettingsSelect6]"
+                    }
+                    button_primary = {
+                        name = "v3mf_settings_Select7"
+                        position = { 26 380 }
+                        size = { 262 38 }
+                        visible = "[V3MFSettingsAvailable7]"
+                        text = "[V3MFSettingsChoice7]"
+                        onclick = "[V3MFSettingsSelect7]"
+                    }
+                    button_primary = {
+                        name = "v3mf_settings_Dismiss"
+                        position = { 78 435 }
+                        size = { 158 38 }
+                        text = "V3MF_CFG_BACK"
+                        onclick = "[V3MFSettingsDismiss]"
+                    }
+                }
+            }
+        }
+    }
+}
