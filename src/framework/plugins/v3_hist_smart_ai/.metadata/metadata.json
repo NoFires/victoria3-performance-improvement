@@ -1,0 +1,15 @@
+{
+  "name": "Victoria 3 Historical & Smart AI",
+  "id": "v3_hist_smart_ai",
+  "version": "0.5.0",
+  "supported_game_version": "1.15.*",
+  "short_description": "Historical & Smart AI Native Companion Plugin (V3ModFramework C++20, Singleplayer Only)",
+  "tags": [
+    "Gameplay",
+    "Utilities"
+  ],
+  "relationships": [],
+  "game_custom_data": {
+    "multiplayer_synchronized": false
+  }
+}

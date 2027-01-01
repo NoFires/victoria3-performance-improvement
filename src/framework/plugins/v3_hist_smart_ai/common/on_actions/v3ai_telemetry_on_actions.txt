@@ -1,0 +1,20 @@
+﻿# Victoria 3 Historical & Smart AI - Yearly Country Pulse Hook (UTF-8 BOM)
+# 严格遵守原版 _on_actions.md 规范：不直接向原版 on_yearly_pulse_country 追加 effect，
+# 且不使用任何 UI DataFunction（彻底清零 GameStateAccess 断言与跨年遍历耗时；年度宏观指标由 eval_harness 直接解析纯文本 .v3 存档）。
+
+# Root = Country
+on_yearly_pulse_country = {
+	on_actions = {
+		v3ai_on_yearly_country_snapshot
+	}
+}
+
+# Root = Country
+v3ai_on_yearly_country_snapshot = {
+	trigger = {
+		is_country_alive = yes
+		total_population > 0
+	}
+	effect = {
+	}
+}

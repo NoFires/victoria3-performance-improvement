@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "v3_hist_smart_ai",
+  "name": "Victoria 3 Historical & Smart AI",
+  "version": "0.5.0",
+  "author": "V3HistSmartAI",
+  "description": "Historical & Smart AI Native C++20 Plugin for Victoria 3 1.15.3 (Singleplayer Only)",
+  "dll": "v3_hist_smart_ai.dll",
+  "min_api_version": 1,
+  "game_builds": [
+    "release/1.15.3",
+    "release/1.15*"
+  ],
+  "dependencies": [],
+  "capabilities": [
+    "hook",
+    "script"
+  ],
+  "multiplayer_safe": false,
+  "require_build": false,
+  "dll_sha256": "bb035cd720c8728f3cfcb1b9b5f83cc932cc87af53be498e9603232e425c0fde"
+}
