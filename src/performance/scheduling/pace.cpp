@@ -10,6 +10,7 @@
 #include "features.hpp"
 #include "join_transfer.hpp"
 #include "pace.hpp"
+#include "task_selection.hpp"
 #include "session_reset.hpp"
 #include "../diag/mp_gui_diag.hpp"
 #include "../memory/low_mem_gfx.hpp"
@@ -104,39 +105,6 @@ long long qpc_now() noexcept {
 template<size_t N>
 bool matches(const unsigned char* base, size_t rva, const char (&bytes)[N]) noexcept {
     return std::memcmp(base + rva, bytes, N - 1) == 0;
-}
-
-unsigned read_pace_ms() noexcept {
-    wchar_t buf[32]{};
-    const DWORD len = GetEnvironmentVariableW(L"V3PERF_PACE_MS", buf, sizeof(buf) / sizeof(*buf));
-    if (!len || len >= sizeof(buf) / sizeof(*buf)) return kDefaultPaceMs;
-    if (std::wcsspn(buf, L"0123456789") != len) return kDefaultPaceMs;
-    wchar_t* end = nullptr;
-    const unsigned long long val = std::wcstoull(buf, &end, 10);
-    if (!end || *end) return kDefaultPaceMs;
-    return clamp_pace_ms(val);
-}
-
-unsigned read_pace_max_ms(unsigned base_ms) noexcept {
-    wchar_t buf[32]{};
-    const DWORD len = GetEnvironmentVariableW(L"V3PERF_PACE_MAX_MS", buf, sizeof(buf) / sizeof(*buf));
-    if (!len || len >= sizeof(buf) / sizeof(*buf)) return clamp_pace_max_ms(kDefaultPaceMaxMs, base_ms);
-    if (std::wcsspn(buf, L"0123456789") != len) return clamp_pace_max_ms(kDefaultPaceMaxMs, base_ms);
-    wchar_t* end = nullptr;
-    const unsigned long long val = std::wcstoull(buf, &end, 10);
-    if (!end || *end) return clamp_pace_max_ms(kDefaultPaceMaxMs, base_ms);
-    return clamp_pace_max_ms(val, base_ms);
-}
-
-unsigned read_mp_pace_ms() noexcept {
-    wchar_t buf[32]{};
-    const DWORD len = GetEnvironmentVariableW(L"V3PERF_MP_PACE_MS", buf, sizeof(buf) / sizeof(*buf));
-    if (!len || len >= sizeof(buf) / sizeof(*buf)) return kDefaultMpPaceMs;
-    if (std::wcsspn(buf, L"0123456789") != len) return kDefaultMpPaceMs;
-    wchar_t* end = nullptr;
-    const unsigned long long val = std::wcstoull(buf, &end, 10);
-    if (!end || *end) return kDefaultMpPaceMs;
-    return clamp_mp_pace_ms(val);
 }
 
 bool has_recent_foreground_input(uint32_t grace_ms = kSpInputGraceMs) noexcept {
@@ -637,7 +605,7 @@ void set_render_if_needed_observer(RenderIfNeededObserver fn) noexcept {
 }
 #endif
 
-bool prepare(unsigned char* base, uint64_t mode) {
+bool prepare(unsigned char* base, uint64_t mode, const V3PerfRenderingV1& policy) {
     image = base;
     active_mode = mode;
     mp_pace_ticks = 0;
@@ -669,9 +637,9 @@ bool prepare(unsigned char* base, uint64_t mode) {
         if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return false;
         hz = freq.QuadPart;
         self_pid = GetCurrentProcessId();
-        const unsigned pace_ms = read_pace_ms();
-        const unsigned pace_max_ms = read_pace_max_ms(pace_ms);
-        const unsigned mp_ms = read_mp_pace_ms();
+        const unsigned pace_ms = policy.pace_ms;
+        const unsigned pace_max_ms = policy.pace_max_ms;
+        const unsigned mp_ms = policy.mp_pace_ms;
         pace_ticks = (hz * static_cast<long long>(pace_ms)) / 1000LL;
         pace_max_ticks = (hz * static_cast<long long>(pace_max_ms)) / 1000LL;
         mp_pace_ticks = (hz * static_cast<long long>(mp_ms)) / 1000LL;

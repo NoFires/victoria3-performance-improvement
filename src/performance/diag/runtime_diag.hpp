@@ -41,8 +41,9 @@ inline std::atomic<bool> g_exit_logged{false};
 namespace fault_note {
 struct Image { const wchar_t* name; char id; uintptr_t base{}; uint32_t size{}; };
 inline Image images[] = {
-    {nullptr, 'E'}, {L"V3TaskQueue.dll", 'T'}, {L"V3Performance.dll", 'P'},
-    {L"V3Scheduler.dll", 'S'}, {L"V3Memory.dll", 'M'}, {L"version.dll", 'V'}
+    {nullptr, 'E'}, {L"V3TaskQueue.dll", 'T'}, {L"V3ModFramework.dll", 'F'},
+    {L"v3_scheduler.dll", 'S'}, {L"v3_memory.dll", 'M'}, {L"version.dll", 'V'},
+    {L"v3_simulation.dll", 'A'}, {L"v3_rendering.dll", 'R'}, {L"v3_diagnostics.dll", 'D'}
 };
 inline HANDLE file = INVALID_HANDLE_VALUE;
 inline SRWLOCK gate = SRWLOCK_INIT;

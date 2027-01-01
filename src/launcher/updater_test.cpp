@@ -192,14 +192,20 @@ void test_urls_proxies_and_json() {
       "tag_name": "v0.5.4",
       "assets": [
         {"name": "V3Performance-v0.5.4-win64-v3-1.15.2.zip", "browser_download_url": "https:\/\/github.com\/NoFires\/victoria3-performance-improvement\/releases\/download\/v0.5.4\/wrong.zip"},
-        {"name": "V3Performance-v0.5.4-win64-v3-1.15.3.zip", "browser_download_url": "https:\/\/github.com\/NoFires\/victoria3-performance-improvement\/releases\/download\/v0.5.4\/V3Performance-v0.5.4-win64-v3-1.15.3.zip"},
+        {"name": "V3Performance-v0.5.4-win64-v3-1.15.3-sdk.zip", "browser_download_url": "https:\/\/github.com\/NoFires\/victoria3-performance-improvement\/releases\/download\/v0.5.4\/V3Performance-v0.5.4-win64-v3-1.15.3-sdk.zip"},
         {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.5.4/SHA256SUMS.txt"}
       ]
     })";
     up::ReleaseMetadata meta{};
     assert(up::parse_release_metadata(json, "1.15.3", meta));
     assert(meta.tag_name == "v0.5.4");
-    assert(meta.zip_name == "V3Performance-v0.5.4-win64-v3-1.15.3.zip");
+    assert(meta.zip_name == "V3Performance-v0.5.4-win64-v3-1.15.3-sdk.zip");
+    // Old Play.exe selects only the exact legacy name and cannot install SDK packages.
+    const std::string legacy = "V3Performance-" + meta.tag_name + "-win64-v3-1.15.3.zip";
+    assert(json.find(legacy) == std::string::npos);
+    std::string old_json = json;
+    old_json.replace(old_json.find(meta.zip_name), meta.zip_name.size(), legacy);
+    assert(!up::parse_release_metadata(old_json, "1.15.3", meta));
     assert(!up::parse_release_metadata(json, "1.16.0", meta));  // Wrong game version rejected.
 }
 
@@ -246,6 +252,12 @@ void test_sha256_and_zip_and_rollback() {
     assert(!up::is_allowlisted_member("version_orig.dll"));
     assert(!up::is_allowlisted_member("V3Performance/chain_dll.txt"));
     assert(!up::is_allowlisted_member("V3Performance/update_config.txt"));
+    assert(!up::is_allowlisted_member("V3Performance/framework.ini"));
+    assert(!up::is_allowlisted_member("V3Performance/V3Performance.dll"));
+    assert(!up::is_allowlisted_member("V3Performance/V3Memory.dll"));
+    assert(!up::is_allowlisted_member("V3Performance/V3Scheduler.dll"));
+    assert(!up::is_allowlisted_member("V3Performance/plugins/v3_memory/config.ini"));
+    assert(!up::is_allowlisted_member("V3Performance/plugins/thirdparty/plugin.json"));
 
     // ZIP with allowlisted STORED file + raw RFC 1951 BTYPE=0, BTYPE=1 (fixed Huffman),
     // BTYPE=2 (dynamic Huffman), and non-allowlisted file (must be ignored!).
@@ -295,13 +307,20 @@ void test_sha256_and_zip_and_rollback() {
     const std::vector<unsigned char> good_zip = build_zip({
         {"version.dll", new_ver, {}, 0u, 0u, false},
         {"V3Performance/Play.exe", {'P', 'L', 'A', 'Y'}, {}, 0u, 0u, false},
-        {"V3Performance/V3Performance.dll", {'P', 'E', 'R', 'F'}, {}, 0u, 0u, false},
-        {"V3Performance/V3Memory.dll", new_mem, defl_hello, 8u, 0u, false},
+        {"V3Performance/plugins/v3_memory/v3_memory.dll", new_mem, defl_hello, 8u, 0u, false},
+        {"V3Performance/plugins/v3_memory/plugin.json", {'M'}, {}, 0u, 0u, false},
+        {"V3Performance/plugins/v3_scheduler/v3_scheduler.dll", fixed_raw, fixed_comp, 8u, 0u, false},
+        {"V3Performance/plugins/v3_scheduler/plugin.json", {'S'}, {}, 0u, 0u, false},
+        {"V3Performance/plugins/v3_simulation/v3_simulation.dll", {'S'}, {}, 0u, 0u, false},
+        {"V3Performance/plugins/v3_simulation/plugin.json", {'I'}, {}, 0u, 0u, false},
+        {"V3Performance/plugins/v3_rendering/v3_rendering.dll", {'R'}, {}, 0u, 0u, false},
+        {"V3Performance/plugins/v3_rendering/plugin.json", {'E'}, {}, 0u, 0u, false},
+        {"V3Performance/plugins/v3_diagnostics/v3_diagnostics.dll", {'D'}, {}, 0u, 0u, false},
+        {"V3Performance/plugins/v3_diagnostics/plugin.json", {'I'}, {}, 0u, 0u, false},
         {"V3Performance/V3ModFramework.dll", {'V', '3', 'M', 'F'}, {}, 0u, 0u, false},
         {"V3Performance/content_packs/v3mf.settings/gui/V3MFSettings.gui", {'G'}, {}, 0u, 0u, false},
         {"V3Performance/content_packs/v3mf.settings/localization/english/v3mf_settings_l_english.yml", {'E'}, {}, 0u, 0u, false},
         {"V3Performance/content_packs/v3mf.settings/localization/simp_chinese/v3mf_settings_l_simp_chinese.yml", {'C'}, {}, 0u, 0u, false},
-        {"V3Performance/V3Scheduler.dll", fixed_raw, fixed_comp, 8u, 0u, false},
         {"V3Performance/V3TaskQueue.dll", dyn_raw, dyn_comp, 8u, 0u, false},
         {utf8_cmd, {'@', 'e', 'c', 'h', 'o'}, {}, 0u, 0u, false},
         {"V3Performance/Setup_Steam_Launch.cmd", {'@', 'r', 'e', 'm'}, {}, 0u, 0u, false},
@@ -309,15 +328,19 @@ void test_sha256_and_zip_and_rollback() {
         {"V3Performance/chain_dll.txt", {'X'}, {}, 0u, 0u, false},
         {"version_orig.dll", {'X'}, {}, 0u, 0u, false},
         {"V3Performance/plugins/other.dll", {'X'}, {}, 0u, 0u, false},
+        {"V3Performance/plugins/other/plugin.json", {'X'}, {}, 0u, 0u, false},
+        {"V3Performance/plugins/v3_memory/config.ini", {'X'}, {}, 0u, 0u, false},
+        {"V3Performance/framework.ini", {'X'}, {}, 0u, 0u, false},
     });
     const std::filesystem::path zip_file = root / L"good.zip";
     write_bytes(zip_file, good_zip);
     std::vector<std::string> members;
     std::string err;
     assert(up::extract_allowlisted_zip(zip_file, staging, sums, members, err));
-    assert(members.size() == 13u);
+    assert(members.size() == 20u);
     assert(read_text(staging / L"V3Performance" / L"V3ModFramework.dll") == "V3MF");
-    assert(read_text(staging / L"V3Performance" / L"V3Scheduler.dll") == fixed_str);
+    assert(read_text(staging / L"V3Performance/plugins/v3_scheduler/v3_scheduler.dll") == fixed_str);
+    assert(read_text(staging / L"V3Performance/plugins/v3_memory/v3_memory.dll") == "Hello");
     assert(read_text(staging / L"V3Performance" / L"V3TaskQueue.dll") == dyn_str);
     assert(read_text(staging / L"V3Performance" / L"Setup_Steam_Launch.cmd") == "@rem");
     assert(read_text(staging / L"V3Performance" / L"setup_steam_launch.ps1") == "#ps1");
@@ -389,19 +412,25 @@ void test_sha256_and_zip_and_rollback() {
     write_bytes(zip_file, build_zip({{"version.dll", new_ver, {}, 0u, 0xdeadbeefu, true}}));
     assert(!up::extract_allowlisted_zip(zip_file, staging, "", members, err) && err == "zip_crc_mismatch");
 
-    // A v0.5.4 updater left nine files. A later standard update must restore the framework.
+    // A standard update must install missing plugin pairs and restore an absent host.
     write_bytes(zip_file, good_zip);
     assert(up::extract_allowlisted_zip(zip_file, staging, sums, members, err));
     const auto framework = play_dir / L"V3ModFramework.dll";
+    const auto is_new = [&](const std::filesystem::path& path) {
+        return path == framework || path.parent_path() == play_dir / L"plugins/v3_diagnostics";
+    };
     std::vector<std::pair<std::filesystem::path, std::string>> expected;
     for (const auto& member : members) {
         const std::filesystem::path rel = std::u8string(member.begin(), member.end());
-        if (bin / rel != framework) write_text(bin / rel, "OLD_" + member);
+        if (!is_new(bin / rel)) write_text(bin / rel, "OLD_" + member);
         expected.emplace_back(bin / rel, read_text(staging / rel));
     }
     write_text(play_dir / L"chain_dll.txt", "version_orig.dll\n");
     write_text(bin / L"version_orig.dll", "PARTNER");
     write_text(play_dir / L"plugins" / L"other.dll", "PLUGIN");
+    write_text(play_dir / L"plugins/other/plugin.json", "THIRD PARTY");
+    write_text(play_dir / L"plugins/v3_memory/config.ini", "PREFERENCES");
+    write_text(play_dir / L"framework.ini", "[plugins]\ndisabled=v3_rendering\n");
     const auto gui = play_dir / L"content_packs/v3mf.settings/gui/V3MFSettings.gui";
     const auto gui_text = read_text(gui);
     char gui_hash[65]{};
@@ -409,6 +438,13 @@ void test_sha256_and_zip_and_rollback() {
     const auto preserved = play_dir / (std::string("V3MFSettings.gui.") + gui_hash + ".bak");
     write_text(preserved, "USER");
     DWORD werr = 0;
+    auto partial = members;
+    partial.erase(partial.begin() + 3); // Missing v3_memory/plugin.json.
+    assert(!up::apply_staged_update(bin, staging, backup, partial, err, werr));
+    assert(err == "incomplete_standard_package" && !std::filesystem::exists(backup));
+    partial.push_back(partial.back());
+    assert(!up::apply_staged_update(bin, staging, backup, partial, err, werr));
+    assert(err == "incomplete_standard_package" && !std::filesystem::exists(backup));
     assert(!up::apply_staged_update(bin, staging, backup, members, err, werr));
     assert(err == "resource_backup_failed" && read_text(preserved) == "USER");
     assert(read_text(gui) == gui_text && !std::filesystem::exists(framework));
@@ -417,6 +453,9 @@ void test_sha256_and_zip_and_rollback() {
         assert(read_text(play_dir / L"chain_dll.txt") == "version_orig.dll\n");
         assert(read_text(bin / L"version_orig.dll") == "PARTNER");
         assert(read_text(play_dir / L"plugins" / L"other.dll") == "PLUGIN");
+        assert(read_text(play_dir / L"plugins/other/plugin.json") == "THIRD PARTY");
+        assert(read_text(play_dir / L"plugins/v3_memory/config.ini") == "PREFERENCES");
+        assert(read_text(play_dir / L"framework.ini") == "[plugins]\ndisabled=v3_rendering\n");
     };
 
     // Block the last replacement, after Play.exe was renamed and the framework was added.
@@ -428,8 +467,10 @@ void test_sha256_and_zip_and_rollback() {
     assert(err == "replace_file_failed");
     assert(!std::filesystem::exists(framework));
     assert(!std::filesystem::exists(play_dir / L"Play.exe.old"));
-    for (std::size_t i = 0; i < expected.size(); ++i)
-        if (expected[i].first != framework) assert(read_text(expected[i].first) == "OLD_" + members[i]);
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        if (is_new(expected[i].first)) assert(!std::filesystem::exists(expected[i].first));
+        else assert(read_text(expected[i].first) == "OLD_" + members[i]);
+    }
     check_partner();
 
     // Retry the same staged files without a second download.

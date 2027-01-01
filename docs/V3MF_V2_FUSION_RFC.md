@@ -17,7 +17,7 @@
 | 会话与服务 | [公开服务表](../src/framework/sdk/v3mf_services.h)由现有任务模块提供。重置先同步失效缓存，再投递带代次的主线程通知。故障服务对并发新查询立即不可见。 | 完成任务、内存、图形和地图等服务，解除对任务模块的依赖，验证停用官方优化后的可用性。 |
 | 菜单与示例 | 第三方原生候选触发菜单，禁用、隔离和初始化失败仍可查看原因。[独立调度示例](../src/framework/examples/11_dispatch_cpp/README.md)演示可编辑资源、配置、原生 GUI、重置和服务缺失降级。 | 真实鼠标、缩放、UI MOD 共存、图形覆盖层与地图线路。 |
 | 安装升级 | 新装内置版使用 `V3Performance`，旧数据根存在时保留原路径。已支持[同目录校验升级与跨目录隔离演练](CONTRIBUTING.md)。 | 旧安装的正式迁移和清理、更新器跨根切换、中断恢复及 Steam 实际启动。 |
-| 官方性能插件 | [迁移清单](V3MF_OFFICIAL_PLUGINS.md)记录现有开关、源码归属与统计布局。两套 MinHook 仍分别启停。 | 五个插件仍未完成公开 SDK 迁移。保留旧启动协调与全部联合验收条件。 |
+| 官方性能插件 | [五个插件](V3MF_OFFICIAL_PLUGINS.md)已接入公开 SDK，共享运行库执行高频代码和统一批处理。 | 两套 MinHook 仍分别启停。逐插件实机回退、性能和联机对照待验收。 |
 
 ## 1. 交付边界
 
@@ -27,7 +27,7 @@
 | 官方性能插件 | V3Performance 与框架永久一体分发，默认启用现有正式优化。允许按子系统保留独立 DLL。 | **全部使用公开 SDK 和标准插件入口**。同一能力对官方和第三方使用同一接口、版本、权限及回滚规则。禁止官方专用接口和绕过宿主的并行初始化路径。 |
 | 第三方原生插件 | 支持全局安装及随播放集加载的原生组件，独立安装、升级、启停和卸载。 | 第三方插件全部停用时，官方优化仍可用。框架只管理 V3MF 原生组件，普通工坊 MOD 的内容和播放集由游戏官方机制管理。 |
 
-本期迁移完成后，`V3ModFramework.dll` 是唯一宿主。将 `V3Performance.dll` 的引导协调职责移交框架，优化逻辑移入插件，移除原独立入口及其加载依赖。V3Performance 保留为官方性能插件的统称，本期也沿用它作为安装目录名。两个版本都不设 `plugins/V3Performance/` 总目录。
+开发分支由 `V3ModFramework.dll` 唯一负责插件发现和激活。移除 `V3Performance.dll` 独立入口后，`V3TaskQueue.dll` 保留游戏身份校验、共享执行、会话服务与采样循环。各插件通过公开服务提供策略和功能。V3Performance 保留为官方性能插件的统称，本期也沿用它作为安装目录名。两个版本都不设 `plugins/V3Performance/` 总目录。
 
 保持原版玩法规则、AI 决策、随机数顺序、存档兼容性和画面质量。高频路径避免新增锁、堆分配和重复服务查询。公共接口缺失时先补齐 SDK、文档与测试，再迁移调用方。第 4 节的全部模块和第 5 节的联合验收完成后，#33 才可进入主线审查。
 
@@ -35,7 +35,7 @@
 
 ### 2.1 两阶段启动与线程归属
 
-[引导入口](../src/bootstrap/version.cpp) 使用 `GetCommandLineW` IAT 和 `Local\V3PerfTasksReady_<pid>` 放行主线程，等待上限为 5000 ms。[内置引擎](../src/performance/engine.cpp) 在 `V3StartTasks` 返回成功后调用 `maybe_load_mod_framework()`，早期初始化返回后发出就绪信号。若超出等待上限，游戏可先行继续，不能保证资源枚举前已完成注册。直接从工作线程调用旧的 `v3mf_host_init_sync()` 会错误绑定主线程，不能用来实现早期加载。
+[引导入口](../src/bootstrap/version.cpp) 使用 `GetCommandLineW` IAT 和 `Local\V3PerfTasksReady_<pid>` 放行主线程，等待上限为 5000 ms。[内置引擎](../src/performance/engine.cpp) 校验 EXE 后发布启动参数，等待宿主完成早期插件加载，再按插件提交的策略调用 `V3StartTasks` 并放行。若超出等待上限，游戏可先行继续，不能保证资源枚举前已完成注册。直接从工作线程调用旧的 `v3mf_host_init_sync()` 会错误绑定主线程，不能用来实现早期加载。
 
 1. **早期阶段**。在 `signal_tasks_ready_event()` 之前加载宿主、传递 EXE 身份、准备公共服务并调用 `v3mf_host_init_early_sync()`。此时 `g_main_thread_id = 0`，`is_early_init_phase() == 1`。完成静态发现、授权和依赖排序，只加载声明 `V3MF_FLAG_EARLY_INIT` 且必需前置已就绪的插件。官方早期优化与 Pre-VFS 注册遵循同一规则。单插件早期初始化以低于 50 ms 为目标，不创建 D3D11 设备或窗口，不派发 `plugins_loaded`。
 2. **主线程阶段**。首次主线程 `hooked_peek_message_w` 原子绑定线程 ID，结束早期阶段，加载其余插件。GUI、配置和脚本注册完成后只派发一次 `plugins_loaded`。按 [启动事件](../src/framework/src/startup.c) 的窗口检查依次处理 `vfs_ready`、`content_ready` 和 `first_frame`，再分发主线程任务。错过窗口时跳过挂载并报告结果。首次轮询不代表 GUI 已就绪。
@@ -49,7 +49,7 @@
 | 项目 | 位置（`1b66b9f`） | 需求与契约 |
 |---|---|---|
 | 修复 `capabilities` 数组解析 Bug | `src/framework/src/host_core.c:791-792` | `parse_plugin_json` 在旧基线仅在 `*p == '"'` 时解析 `"capabilities"`，会静默丢弃 `["hook", "gfx"]` 等 JSON 数组写法（对比 `"dependencies"` 已支持数组与字符串）。须同时支持数组与逗号分隔字符串，并解析 `"gfx"` → `V3MF_CAP_GFX`。 |
-| API v2 向后兼容扩展 | [v3mf.h](../src/framework/include/v3mf.h)、`v3mf.hpp` | 已实现 `V3MF_API_VERSION = 2u`，兼容 `min_api_version: 1`。保留 v1 到 `unsubscribe_hook` 为止的全部字段及偏移，依次追加 `exe_sha256()`、`exe_size()`、`is_early_init_phase()`，调用前用 `V3MF_HAS` 检查。新增 `V3MF_FLAG_EARLY_INIT (1u << 2)` 和 `V3MF_MODE_BUNDLED_HOST = 5u`。 |
+| API v2 向后兼容扩展 | [v3mf.h](../src/framework/include/v3mf.h)、`v3mf.hpp` | 已实现 `V3MF_API_VERSION = 2u`，兼容 `min_api_version: 1`。保留 v1 到 `unsubscribe_hook` 为止的全部字段及偏移，依次追加 `exe_sha256()`、`exe_size()`、`is_early_init_phase()`、`get_service_from()`，调用前用 `V3MF_HAS` 检查。新增 `V3MF_FLAG_EARLY_INIT (1u << 2)` 和 `V3MF_MODE_BUNDLED_HOST = 5u`。 |
 | 图形权限 | [host_core.c](../src/framework/src/host_core.c) | 第 4–7 位已分配给 `CONTENT`、`GUI`、`DATA`、`CONFIG`。已为 `V3MF_CAP_GFX` 分配 `1u << 8`，仅显式声明时授权。空声明、`all`、`*` 和单独的 `content` 均不得授予图形权限。 |
 | 软依赖排序 | `host_core.c`、`v3mf_manager.py` | 两端统一解析 `optional_dependencies`。优先满足必需依赖，软依赖仅影响排序。缺失、失败或形成软环时不得阻断可独立加载的插件。 |
 | 安全钩子槽位与补丁日志扩容 | [safe_hook.c](../src/framework/src/safe_hook.c)、[hook_registry.c](../src/framework/src/hook_registry.c) | Safe 与 Raw 共用槽池，目标从 128 扩至 512，补丁日志从 256 扩至 512。共享表当前上限 1024，还需计入任务入口和撤销失败保留项。扩容时同步核对两端协议和满表回退，禁用时保留 trampoline。 |
@@ -93,7 +93,7 @@ V3MF_EXPORT int v3mf_host_init_early_sync(void);
 - **`v3mf_manager.py` 诊断与脚手架**：
   - `doctor D004` 复用能力门控导入校验、JSON 数组 `capabilities`、`min_api_version <= 2` 与 `V3MF_FLAG_EARLY_INIT`。
   - `doctor D002`/`D003` 覆盖 5 类老用户遗留代理与抢占风险：`binaries\v3mod_framework.dll` 抢占内置 `V3Performance\V3ModFramework.dll`、`V3Performance\chain_dll.txt` 自定义 `-ChainName`、`V3ModFramework\chain_dll.txt`、`version_orig.dll`、`.chain-install` / `plugins\V3PerformanceLoader.dll` 与 `V3ModFramework\plugins\` 旧重名残留。
-  - `new-mod` 增加 `--profile lite|heavy`。构建、安装、更新和卸载共用发行文件清单，只管理有明确归属的文件。开发分支白名单已从十项扩至十三项，含菜单 GUI 和中英文资源，不得整目录覆盖用户插件。
+  - `new-mod` 增加 `--profile lite|heavy`。构建、安装、更新和卸载共用发行文件清单，只管理有明确归属的文件。开发分支使用二十项白名单，含五组插件、菜单 GUI 和中英文资源，不得整目录覆盖用户插件。
 - **SDK 分发**。在 `source-sdk.zip` 中纳入公共头文件、`sdk/v3mf_services.h`、`cmake/V3mfSdkConfig.cmake`、示例和接口文档。使用发布包在独立目录构建官方插件和第三方示例，检查是否依赖未公开的宿主头文件或导出。
   - `build.ps1` 的 `$fwFiles` 已覆盖 `sdk/*.h` 和 `*.inc`，需补齐 `*.hpp` 并验证单改 `v3mf.hpp` 能触发 Ninja 重建。
 - 扩展 [SDK 兼容测试](../src/framework/tests/test_sdk_compat.c) 和 [管理器测试](../src/framework/tests/test_manager_py.py)，新增 `tests/test_services_abi.c`，覆盖两阶段主线程绑定、`capabilities` 数组与 `gfx` 授权、软排序、512 槽、服务撤销顺序、异步事件及 `doctor` 新检项。
@@ -118,7 +118,7 @@ V3MF_EXPORT int v3mf_host_init_early_sync(void);
 
 ### 3.2 模组设置的显示条件
 
-[配置服务](../src/framework/src/config.c) 在静态发现原生候选后决定是否注册菜单。当前官方性能 DLL 尚未进入插件扫描目录。迁入时须按发行清单排除官方插件，再按第三方候选决定是否显示。判断依据是**安装清单**，不能只统计加载成功的 DLL。不要为了显示菜单执行未经授权或已禁用的插件。
+[配置服务](../src/framework/src/config.c) 在静态发现原生候选后决定是否注册菜单。内置宿主按发行清单排除五个官方插件，只有第三方原生候选触发入口。判断依据是**安装清单**，不能只统计加载成功的 DLL。不要为了显示菜单执行未经授权或已禁用的插件。
 
 | 启动时的安装情况 | 主菜单与战局 Esc 菜单 | 验证要点 |
 |---|---|---|
@@ -197,6 +197,7 @@ binaries/
 └── V3Performance/
     ├── Play.exe
     ├── V3ModFramework.dll
+    ├── V3TaskQueue.dll
     ├── framework.ini
     ├── update_config.txt
     ├── logs/

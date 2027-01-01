@@ -215,6 +215,7 @@ def _build_min_pe64_dll(
     exports: list[str] | None = None,
     manifest_id: str | None = None,
     manifest_version: str = "1.0.0",
+    manifest_author: str = "TestAuthor",
     manifest_deps: str | None = None,
     manifest_caps: str = "hook",
     import_dll: str | None = None,
@@ -222,6 +223,7 @@ def _build_min_pe64_dll(
     manifest_struct_size: int = 72,
     manifest_flags: int = 0,
     manifest_builds: str | None = "*",
+    bundle: str | None = None,
     forwarded: bool = False,
 ) -> bytes:
     """Build a minimal deterministic PE32+ DLL image for offline manager/doctor tests."""
@@ -250,6 +252,8 @@ def _build_min_pe64_dll(
         buf[0x740:0x740 + len(import_dll)] = import_dll.encode("ascii")
 
     exp_names = list(exports or [])
+    if bundle is not None:
+        exp_names.append("v3mf_bundled_plugins_v1")
     if manifest_id is not None and "v3mf_plugin_manifest" not in exp_names:
         exp_names.append("v3mf_plugin_manifest")
     if not exp_names:
@@ -273,10 +277,12 @@ def _build_min_pe64_dll(
 
     # Optional V3MF_PluginManifest
     sym_rvas: dict[str, int] = {}
+    if bundle is not None:
+        sym_rvas["v3mf_bundled_plugins_v1"] = alloc_cstr(bundle) - image_base
     if manifest_id is not None:
         id_va = alloc_cstr(manifest_id)
         ver_va = alloc_cstr(manifest_version)
-        author_va = alloc_cstr("TestAuthor")
+        author_va = alloc_cstr(manifest_author)
         desc_va = alloc_cstr("Synthetic test plugin")
         builds_va = alloc_cstr(manifest_builds) if manifest_struct_size >= 56 else (0x180001000 if manifest_builds else 0)
         deps_va = alloc_cstr(manifest_deps) if manifest_struct_size >= 64 else (0x180001000 if manifest_deps else 0)
@@ -344,12 +350,124 @@ class TestV3MFHostParityAndDoctor(unittest.TestCase):
         v3p.mkdir(parents=True)
         (binaries / "victoria3.exe").write_bytes(_build_min_pe64_dll())
         (binaries / "version.dll").write_bytes(_build_min_pe64_dll())
-        (v3p / "V3Performance.dll").write_bytes(b"core")
+        (v3p / ("V3TaskQueue.dll" if bundled else "V3Performance.dll")).write_bytes(b"core")
         (v3p / "Play.exe").write_bytes(b"play")
         if bundled:
             (v3p / "V3ModFramework.dll").write_bytes(_build_min_pe64_dll(exports=["v3mf_get_api"]))
         (game / "caligula_branch.txt").write_text("release/1.15.3\n", encoding="utf-8")
         return game
+
+    def _official_game(self, root):
+        game = self._make_game(root)
+        core = game / "binaries/V3Performance"
+        table = "V3MF_BUNDLE_V1\n"
+        for name in ("v3_scheduler", "v3_memory", "v3_simulation", "v3_rendering", "v3_diagnostics"):
+            folder = core / "plugins" / name
+            folder.mkdir(parents=True)
+            dll = folder / (name + ".dll")
+            dll.write_bytes(_build_min_pe64_dll(exports=["v3mf_plugin_load"], manifest_id=name,
+                                               manifest_author="V3Performance", manifest_caps="",
+                                               manifest_min_api=2, manifest_flags=4))
+            digest = mgr._sha256_file(dll)
+            meta = folder / "plugin.json"
+            meta.write_text(json.dumps({"id": name, "dll": dll.name, "dll_sha256": digest}))
+            table += f"{name}\t{digest}\t{mgr._sha256_file(meta)}\n"
+        host = core / "V3ModFramework.dll"
+        host.write_bytes(_build_min_pe64_dll(exports=["v3mf_get_api", "v3mf_host_init_early_sync"],
+                                            bundle=table + "V3MF_BUNDLE_END\n"))
+        return game, core
+
+    @mock.patch.dict(os.environ, V3MF_FRAMEWORK_DIR="", V3PERF_TEST_TRACE="", V3PERF_MOD_FRAMEWORK="1")
+    def test_official_defaults_switches_and_quarantine(self):
+        with tempfile.TemporaryDirectory() as td:
+            game, core = self._official_game(Path(td))
+            listing = mgr.list_plugins(game)
+            self.assertEqual(set(listing["load_order"]),
+                             {"v3_scheduler", "v3_memory", "v3_simulation", "v3_rendering"})
+            self.assertFalse(listing["switches"]["menu"])
+            self.assertTrue(all(p["official"] and p["authorized"] for p in listing["plugins"]))
+            self.assertFalse((core / "trust").exists())
+            report = mgr.run_doctor(game, check_process=False)
+            self.assertEqual(next(c for c in report["checks"] if c["id"] == "D004")["status"], "OK")
+            mgr.toggle_plugin(game, "v3_diagnostics", True)
+            self.assertIn("v3_diagnostics", mgr.list_plugins(game)["load_order"])
+            mgr.toggle_plugin(game, "v3_diagnostics", False)
+            os.environ["V3PERF_TEST_TRACE"] = "1"
+            self.assertNotIn("v3_diagnostics", mgr.list_plugins(game)["load_order"])
+            p = next(p for p in listing["plugins"] if p["id"] == "v3_memory")
+            with self.assertRaises(ValueError):
+                mgr.plugin_decision(game, p["id"], "revoke-plugin", p["sha256"])
+            _, fault, _ = mgr._policy_files(core, p)
+            fault.parent.mkdir(exist_ok=True)
+            fault.write_bytes(b"event_handler\te0012345\n")
+            self.assertEqual(mgr.debug_plugin(game, p["id"])["selected"]["skip_reason"], "quarantined")
+            mgr.plugin_decision(game, p["id"], "clear-quarantine", p["sha256"])
+            self.assertIn(p["id"], mgr.list_plugins(game)["load_order"])
+
+    @mock.patch.dict(os.environ, V3MF_FRAMEWORK_DIR="", V3PERF_TEST_TRACE="", V3PERF_MOD_FRAMEWORK="1")
+    def test_bundled_benchmark_only_disables_third_party(self):
+        with tempfile.TemporaryDirectory() as td:
+            game, core = self._official_game(Path(td))
+            dll = core / "plugins/extra.dll"
+            dll.write_bytes(_build_min_pe64_dll(exports=["v3mf_plugin_load"], manifest_id="extra"))
+            mgr.plugin_decision(game, "extra", "trust-plugin", mgr._sha256_file(dll), allow="hook")
+            for trace, mode, general, extra in (("", "1", "1", True), ("", "0", "1", False),
+                                                 ("record", "", "1", False), ("record", "1", "1", True),
+                                                 ("", "1", "0", False)):
+                os.environ.update(V3PERF_TEST_TRACE=trace, V3PERF_MOD_FRAMEWORK=mode)
+                (core / "framework.ini").write_text(f"[general]\nenabled={general}\n")
+                plan = mgr.list_plugins(game)
+                self.assertIn("v3_scheduler", plan["load_order"])
+                self.assertEqual("extra" in plan["load_order"], extra)
+                self.assertEqual(plan["switches"]["menu"], extra)
+                self.assertEqual("v3_diagnostics" in plan["load_order"], bool(trace))
+
+    @mock.patch.dict(os.environ, V3MF_FRAMEWORK_DIR="", V3PERF_TEST_TRACE="", V3PERF_MOD_FRAMEWORK="1")
+    def test_official_identity_requires_host_entry_path_and_both_hashes(self):
+        with tempfile.TemporaryDirectory() as td:
+            game, core = self._official_game(Path(td))
+            folder = core / "plugins/v3_scheduler"
+            dll = folder / "v3_scheduler.dll"
+            copy = core / "plugins/z_same_id"
+            shutil.copytree(folder, copy)
+            listing = mgr.list_plugins(game)
+            self.assertIn("v3_scheduler", listing["load_order"])
+            self.assertEqual(listing["rejected"][0]["reason"], "bundle_mismatch")
+            self.assertFalse(listing["switches"]["menu"])
+            for file in (folder / "plugin.json", dll):
+                original = file.read_bytes()
+                file.write_bytes(original + b" ")
+                plan = mgr.list_plugins(game)
+                self.assertNotIn("v3_scheduler", plan["load_order"])
+                self.assertFalse(plan["switches"]["menu"])
+                self.assertEqual(len(plan["rejected"]), 2)
+                self.assertTrue(all(p["reason"] == "bundle_mismatch" for p in plan["rejected"]))
+                file.write_bytes(original)
+            report = mgr.run_doctor(game, check_process=False)
+            self.assertIn("bundle_mismatch", next(c for c in report["checks"] if c["id"] == "D004")["message"])
+            # A plain host, even with the table appended as unrelated bytes, grants nothing.
+            host = core / "V3ModFramework.dll"
+            host.write_bytes(_build_min_pe64_dll(exports=["v3mf_get_api"]) + host.read_bytes())
+            ordinary = mgr.list_plugins(game)
+            self.assertFalse(ordinary["load_order"])
+            self.assertTrue(ordinary["switches"]["menu"])
+            self.assertFalse(any(p["official"] for p in ordinary["plugins"]))
+
+    @mock.patch.dict(os.environ, V3MF_FRAMEWORK_DIR="", V3PERF_TEST_TRACE="", V3PERF_MOD_FRAMEWORK="1")
+    def test_bundled_plugins_reject_reparse_points_and_parent_metadata(self):
+        with tempfile.TemporaryDirectory() as td:
+            game, core = self._official_game(Path(td))
+            folder = core / "plugins/v3_memory"
+            dll, meta = folder / "v3_memory.dll", folder / "plugin.json"
+            real_stat = Path.lstat
+            for blocked in (core, core / "V3ModFramework.dll", folder.parent, folder, dll, meta):
+                def lstat(path):
+                    result = real_stat(path)
+                    return mock.Mock(st_mode=result.st_mode, st_file_attributes=0x400) if path == blocked else result
+                with mock.patch.object(Path, "lstat", lstat):
+                    self.assertNotIn("v3_memory", mgr.list_plugins(game)["load_order"], blocked)
+            (folder.parent / "plugin.json").write_text(json.dumps({"dll": "v3_memory/v3_memory.dll"}))
+            self.assertNotIn("v3_memory", mgr.list_plugins(game)["load_order"])
 
     def test_forwarded_entry_is_rejected_by_inventory_and_doctor(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1340,6 +1458,7 @@ class TestPluginDevelopment(unittest.TestCase):
             sdk = Path(td) / "V3ModFramework"
             for required in ("cmake/V3mfSdkConfig.cmake", "cmake/V3mfSdkManifest.cmake",
                              "include/v3mf.hpp", "sdk/v3mf_sdk.h", "sdk/v3mf_testkit.h", "sdk/v3mf_services.h",
+                             "sdk/v3mf_performance.h",
                              "examples/11_dispatch_cpp/native/plugin.json", "examples/11_dispatch_cpp/CMakeLists.txt",
                              "tools/v3mf_build.py", "tools/v3mf_manager.py", "docs/PLUGIN_DEVELOPER_GUIDE.md"):
                 self.assertTrue((sdk / required).is_file(), required)

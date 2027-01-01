@@ -50,9 +50,9 @@ Ninja 在 `.local/native/` 下按源码路径和编译选项复用对象文件�
 
 **插件开发工具**　修改 [SDK](../src/framework/sdk/v3mf_sdk.h)、测试夹具、工程模板或打包脚本时，先在 `src/framework/` 完成框架全量测试。Windows 下启动管理器测试子进程时也要传 `-X utf8`，父进程的命令行选项不会自动继承，重定向中文编译日志时可能触发 `UnicodeEncodeError`。再从解压后的 `*-author-sdk.zip` 独立运行[建项目、编译、静态检查、离线测试](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#工程模板与调试)。使用带空格和中文的目录，覆盖 C11、C++20、同名冲突、缺失服务和清单不匹配。分别用 `--profile lite` 和 `--profile heavy` 生成工程，检查解压后的 `V3MF::SDK` 只暴露公开头文件。两种构建均用 `--check-plugin` 核对成品，另在管理器 D004 确认单方声明 `gfx` 和动态运行库导入会被报告。调试符号可携带本机路径，不能进入发布包。测试真实插件时通过 `debug-plugin --dll` 确认选中副本的 SHA-256 和上次加载记录，避免误测旧文件。
 
-**升级前**先关闭游戏，将匹配已安装版本的 `dist` 或 `dist-plugin` 保存到构建目录外的 `$oldDist`。`$gameDir` 指向实际的 `binaries` 目录。构建并验证新版后，保持原入口类型，使用 `./deploy.ps1 -GameDir $gameDir -UpgradeFrom $oldDist`。插件入口另加 `-Plugin`，链式入口沿用原配置，无需再传 `-ChainName`。
+**升级前**先关闭游戏，将与当前安装匹配的 `dist` 或 `dist-plugin` 保存到构建目录外的 `$oldDist`。`$gameDir` 指向实际的 `binaries` 目录。开发版标准包名为 `V3Performance-<版本>-win64-v3-1.15.3-sdk.zip`。旧更新器仅识别 `-1.15.3.zip`，首次切换需手动升级。构建并验证新版后，保持原入口类型，使用 `./deploy.ps1 -GameDir $gameDir -UpgradeFrom $oldDist`。插件入口另加 `-Plugin`，链式入口沿用原配置，无需再传 `-ChainName`。
 
-脚本先按旧包逐项核对已安装文件的 SHA-256，发现本地改动或未确认的同名文件就停止。旧文件移到仓库的 `.local/removed-*`，新文件逐一校验后才启用入口。安装报错时尝试恢复旧文件。进程被强制终止时应先核对备份与安装目录，避免直接覆盖。卸载时保留匹配的构建产物，运行 `./deploy.ps1 -GameDir $gameDir -Uninstall`。用户配置、第三方插件和改过的菜单资源会留在原处。
+部署脚本识别 9、10、13 和 20 项布局，按旧包逐项核对已安装文件的 SHA-256。混合布局、被修改的旧 DLL 或未登记的同名插件文件会阻止升级。旧文件移到仓库的 `.local/removed-*`，新文件逐一校验后才启用入口。安装报错时尝试恢复旧文件。进程被强制终止时应先核对备份与安装目录，避免直接覆盖。卸载时保留匹配的构建产物，运行 `./deploy.ps1 -GameDir $gameDir -Uninstall`。用户配置、第三方插件和改过的菜单资源会留在原处。
 
 **跨目录升级演练**使用[只读脚本](../scripts/rehearse_upgrade.py)。把可信的新版 `SHA256SUMS.txt` 放到解压包根目录，与 `version.dll` 并列。旧标准包提供对应版本的原始校验清单，执行 `python -B scripts/rehearse_upgrade.py "$gameDir" "<新版解压目录>" --previous-sums "<旧版清单路径>"`。全新安装或只装了旧独立框架时省略 `--previous-sums`。旧独立及链式框架另需匹配的 `install_receipt.json` 和入口 DLL。旧插件入口、归属不明或同路径内容冲突时停止。
 
@@ -105,7 +105,11 @@ python -B -m tests.regressions 26 27 mp save
 
 自动更新仅接收白名单内的三份设置菜单资源。替换不同内容前，更新器把原件保存为 `V3Performance\<原文件名>.<原件 SHA256>.bak`。备份同名但内容不符时停止更新，保留双方。运行 `updater_test` 验证备份冲突、锁定后回滚和原包重试。旧版更新器不会补齐这三份资源。
 
-两个输出目录各有 13 个文件，入口不同，`V3Performance\` 内的 12 个文件相同，含 `content_packs\v3mf.settings\` 下的菜单界面、中英文文本。用 `V3Performance\Play.exe --licenses` 查看内嵌的项目、MinHook 和 V3ModFramework 许可。增量构建会清理两个输出目录中的旧版 `MinHook-LICENSE.txt`。卸载旧版时，若旧构建与安装目录中都有该文件，脚本会在移动任何文件前一并校验它。若只有安装目录中有该文件，脚本会保留它。
+开发分支的 `dist` 和 `dist-plugin` 各有 20 个文件。标准入口为 `version.dll`，可选入口为 `plugins\V3PerformanceLoader.dll`。`V3Performance\` 内的 19 个文件相同，包含 `Play.exe`、三个 Steam 脚本、`V3TaskQueue.dll`、`V3ModFramework.dll`、五组官方插件 DLL 与 `plugin.json`，以及 `content_packs\v3mf.settings\` 下的三个菜单资源。构建不再生成 `V3Performance.dll`、`V3Memory.dll` 或 `V3Scheduler.dll`。升级时仅将归属已确认的旧模块移入备份。
+
+两种入口都先加载共享运行时 `V3TaskQueue.dll` 完成校验，再通过 `V3ModFramework.dll` 按配置加载已启用的公开 SDK 插件。按[开发版插件设置](TROUBLESHOOTING.md#开发版插件设置)逐项核对启停，常规启动默认关闭诊断。`V3PERF_MOD_FRAMEWORK=0` 和 `[general] enabled=0` 只停用第三方原生插件。运行 `python -B -m unittest tests.test_release_archive tests.test_framework_upgrade` 和 `./tests/test_deploy.ps1` 检查打包、旧版迁移与回滚。离线结果不覆盖游戏内验证。
+
+用 `V3Performance\Play.exe --licenses` 查看内嵌的项目、MinHook 和 V3ModFramework 许可。增量构建会清理两个输出目录中的旧版 `MinHook-LICENSE.txt`。卸载旧版时，若旧构建与安装目录中都有该文件，脚本会在移动任何文件前一并校验它。若只有安装目录中有该文件，脚本会保留它。
 
 按上方步骤完成离线检查，跳过默认部署命令。保留同一次构建的两个输出目录，在游戏关闭时执行插件部署。
 

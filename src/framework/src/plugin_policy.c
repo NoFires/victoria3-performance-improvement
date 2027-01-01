@@ -52,6 +52,7 @@ const char *v3mf_policy_check(V3mfPolicy *p, const wchar_t *dir, const char *sou
     if (exists_or_inaccessible(path)) return "quarantined";
     if (!path_for(path, dir, p->path_key, sha, L"pending")) return "trust_invalid";
     if (exists_or_inaccessible(path)) return "quarantined";
+    if (p->bundled && !p->requested) return NULL;
     if (!path_for(path, dir, p->path_key, NULL, L"allow")) return "trust_invalid";
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                               FILE_FLAG_OPEN_REPARSE_POINT, NULL);
@@ -92,6 +93,15 @@ const char *v3mf_policy_check(V3mfPolicy *p, const wchar_t *dir, const char *sou
 HANDLE v3mf_policy_begin(const wchar_t *dir, const char *key, const char *sha) {
     wchar_t path[1024];
     if (!path_for(path, dir, key, sha, L"pending")) return INVALID_HANDLE_VALUE;
+    /* A fresh bundled install has no user grants yet. */
+    wchar_t *leaf = wcsrchr(path, L'\\');
+    *leaf = 0;
+    if (!CreateDirectoryW(path, NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
+        return INVALID_HANDLE_VALUE;
+    DWORD attrs = GetFileAttributesW(path);
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+        return INVALID_HANDLE_VALUE;
+    *leaf = L'\\';
     return CreateFileW(path, DELETE | GENERIC_WRITE, FILE_SHARE_READ, NULL,
                        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
 }

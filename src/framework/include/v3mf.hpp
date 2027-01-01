@@ -164,6 +164,12 @@ public:
     }
 
     template <typename ServiceT>
+    [[nodiscard]] const ServiceT *get_service_from(const char *id, const char *name) const noexcept {
+        if (!V3MF_HAS(api_, get_service_from)) return nullptr;
+        return static_cast<const ServiceT *>(api_->get_service_from(id, name));
+    }
+
+    template <typename ServiceT>
     [[nodiscard]] int register_service(const char *service_name, const ServiceT *table) const noexcept {
         if (!V3MF_HAS(api_, register_service)) return V3MF_EFAIL;
         return api_->register_service(service_name, static_cast<const void *>(table));

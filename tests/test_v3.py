@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import benchmark
 from benchmark_errors import ErrorHistory, read_errors
+from benchmark_package import MODULES
 import compare
 from tests import mock_startupinfo
 import v3
@@ -319,6 +320,13 @@ class MeasureTest(unittest.TestCase):
         self.assertEqual(compare.engine_proof(meta, [row])['migration_skipped'], 12)
         legacy = files | {str(Path('V3Performance/MinHook-LICENSE.txt')): 'c'*64}
         compare.engine_proof(meta | dict(files_verified=legacy), [row])
+        current = {str(path): 'a'*64 for path in MODULES}
+        compare.engine_proof(meta | dict(files_verified=current), [row])
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta | dict(files_verified=current | files), [row])
+        del current[str(Path('V3Performance/plugins/v3_simulation/plugin.json'))]
+        with self.assertRaises(ValueError):
+            compare.engine_proof(meta | dict(files_verified=current), [row])
         for wrong in (dict(files_verified=files | {'other.txt': 'c'*64}), dict(queue_sha256='b'*64), dict(files_verified={}),
                       dict(files_verified=files | {'version.dll': 'bad'})):
             with self.assertRaises(ValueError):

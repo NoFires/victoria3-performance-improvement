@@ -74,13 +74,18 @@ python -B -X utf8 tools/v3mf_manager.py debug-plugin my_first_mod --game-dir "<V
 
 ### API 版本与启动阶段
 
-Win64 的 `V3MF_API` 保留 v1 到 `unsubscribe_hook` 的 352 字节前缀。v2 只在表尾依次追加以下三个函数。仅检查版本号无法排除短表或空指针。C 使用 `V3MF_HAS(api, exe_size) ? api->exe_size() : 0`，C++20 的 `v3mf::Context` 同名方法已做检查。
+Win64 的 `V3MF_API` 保留 v1 到 `unsubscribe_hook` 的 352 字节前缀。v2 在表尾追加以下可选函数。仅检查版本号无法排除短表或空指针。C 使用 `V3MF_HAS(api, exe_size) ? api->exe_size() : 0`，C++20 的 `v3mf::Context` 同名方法已做检查。
 
 | 字段 | x64 偏移 | 返回值与有效期 |
 | --- | --- | --- |
 | `exe_sha256()` | 352 | EXE 文件的 SHA-256 摘要，由宿主持有的 64 个小写十六进制字符组成。不可用时返回空串。 |
 | `exe_size()` | 360 | 磁盘文件的字节数，类型为 `uint64_t`。不可用时返回 0。`image_size()` 表示映射后的大小。 |
 | `is_early_init_phase()` | 368 | 早期阶段为非零，主线程绑定后为 0。 |
+| `get_service_from(plugin_id, service_name)` | 376 | 仅返回指定插件当前注册的服务。服务不存在或提供者不符时返回 NULL。 |
+
+较早的 v2 宿主没有最后一项。使用前检查 `V3MF_HAS(api, get_service_from)`。离线 testkit 没有服务提供者信息，该槽位为空。
+
+官方插件使用[公开性能服务表](../sdk/v3mf_performance.h)。运行时校验游戏版本后，在早期加载前提供 `v3perf.boot.v1`。插件在 `v3mf_plugin_load` 读取启动参数，通过 `register_service` 注册只读服务表，所选功能位受 `requested` 限制。运行时按插件 ID 和服务名取表，核对表长与版本后应用策略。启动选择在重启后生效。采样时重新查询服务，撤销后不得继续使用旧指针。
 
 内置引导优先提供 EXE 身份。缺失时，宿主首次查询任一身份字段会流式读取当前 EXE 并缓存结果。避免在高频回调中首次查询。离线 testkit 的摘要始终为空，`v3mf_testkit_open_exe` 提供实际文件大小，`v3mf_testkit_open_mock` 返回大小 0，两者均模拟主线程已绑定。
 

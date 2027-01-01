@@ -4,15 +4,8 @@ from pathlib import Path
 import stat
 
 import v3
-
-
-MODULES = tuple(map(Path, (
-    'version.dll', 'V3Performance/Play.exe', 'V3Performance/V3Performance.dll',
-    'V3Performance/V3TaskQueue.dll', 'V3Performance/V3Memory.dll',
-    'V3Performance/V3Scheduler.dll',
-)))
-OPTIONAL_FRAMEWORK = Path('V3Performance/V3ModFramework.dll')
-LEGACY_NOTICE = Path('V3Performance/MinHook-LICENSE.txt')
+from benchmark_package import (LEGACY_DLLS, LEGACY_MODULES, LEGACY_NOTICE, MODULES,
+                               OPTIONAL_FRAMEWORK, PLUGIN_FILES, RETIRED_DLLS, RUNTIME)
 
 
 def resolve_exe(game_dir: Path | None) -> Path:
@@ -53,11 +46,19 @@ def _check_launch_token(folder):
         raise ValueError('检测到 V3Performance/.launch_armed，已取消基准测试以免误激活或消耗启动凭证')
 
 
+def runtime_files(folder):
+    if not any(_present(folder / name) for name in RETIRED_DLLS):
+        return RUNTIME
+    if any(_present(folder / name) for name in PLUGIN_FILES):
+        raise ValueError('检测到新旧性能模块混装，请完整部署同一构建')
+    return LEGACY_DLLS
+
+
 def diagnostic_build(exe: Path, *, require_snapshot=False) -> bool:
-    """Check the core import and task export together without loading game DLLs."""
+    """Read diagnostics in the shared runtime or in both DLLs of a legacy build."""
     folder = exe.parent / 'V3Performance'
-    core = (folder / 'V3Performance.dll').read_bytes()
     queue = (folder / 'V3TaskQueue.dll').read_bytes()
+    core = (folder / 'V3Performance.dll').read_bytes() if runtime_files(folder) == LEGACY_DLLS else queue
     entry = b'V3FlushDiagnostics\0'
     unified = entry in core
     if unified != (entry in queue):
@@ -83,15 +84,18 @@ def verify_install(exe: Path, *, tuned: bool) -> dict:
     _check_launch_token(folder)
     host = folder / 'version.dll'
     if not _present(host):
-        if tuned or any(_present(folder / path) for path in (*MODULES[1:], OPTIONAL_FRAMEWORK, LEGACY_NOTICE)):
+        if tuned or any(_present(folder / path) for path in (*MODULES[1:], *LEGACY_MODULES[1:], LEGACY_NOTICE)):
             raise ValueError('标准版安装不完整，缺少 version.dll')
         return {}
 
     dist = v3.ROOT / 'dist'
-    # Verify optional framework and legacy notice on both sides whenever either side has them.
+    # Reject mixed source builds even if the selected subset matches the installation.
+    runtime_files(dist / 'V3Performance')
     modules = MODULES
-    if _present(dist / OPTIONAL_FRAMEWORK) or _present(folder / OPTIONAL_FRAMEWORK):
-        modules = (*modules, OPTIONAL_FRAMEWORK)
+    if runtime_files(folder / 'V3Performance') == LEGACY_DLLS:
+        modules = LEGACY_MODULES
+        if _present(dist / OPTIONAL_FRAMEWORK) or _present(folder / OPTIONAL_FRAMEWORK):
+            modules = (*modules, OPTIONAL_FRAMEWORK)
     if _present(dist / LEGACY_NOTICE) or _present(folder / LEGACY_NOTICE):
         modules = (*modules, LEGACY_NOTICE)
     verified = {}

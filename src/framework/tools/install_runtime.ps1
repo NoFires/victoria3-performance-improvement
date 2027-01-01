@@ -67,14 +67,17 @@ function Show-FrameworkStatus {
     $v3pDir = Join-Path $bin 'V3Performance'
     $hasV3P = (Test-Path -LiteralPath (Join-Path $v3pDir 'V3Performance.dll')) -or (Test-Path -LiteralPath (Join-Path $v3pDir 'Play.exe'))
     $receiptPath = Join-Path $bin $ReceiptRel
+    $bundled = Test-Path -LiteralPath (Join-Path $v3pDir 'V3ModFramework.dll') -PathType Leaf
     $branchFile = Join-Path $TargetGameDir 'caligula_branch.txt'
     $ver = if (Test-Path -LiteralPath $branchFile) { (Get-Content -LiteralPath $branchFile -TotalCount 1).Trim() } else { 'unknown' }
 
     Write-Host "------------------------------------------------------------" -ForegroundColor Cyan
     Write-Host " 游戏目录       : $TargetGameDir"
     Write-Host " 游戏分支版本   : $ver"
-    Write-Host " V3Performance  : $(if ($hasV3P) { '已安装 (自动使用 chain_dll.txt 无损链式共存)' } else { '未检测到 (自动使用独立 version.dll 代理模式)' })"
-    if (Test-Path -LiteralPath $receiptPath) {
+    Write-Host " V3Performance  : $(if ($bundled) { '已安装 (内置宿主)' } elseif ($hasV3P) { '已安装 (自动使用 chain_dll.txt 无损链式共存)' } else { '未检测到 (自动使用独立 version.dll 代理模式)' })"
+    if ($bundled) {
+        Write-Host " V3ModFramework : 随性能包安装和更新" -ForegroundColor Green
+    } elseif (Test-Path -LiteralPath $receiptPath) {
         $rcp = Get-Content -LiteralPath $receiptPath -Raw -Encoding UTF8 | ConvertFrom-Json
         Write-Host " V3ModFramework : 已安装 (模式=$($rcp.mode), 时间=$($rcp.installed_at))" -ForegroundColor Green
     } else {
@@ -93,6 +96,10 @@ function Install-V3MF {
         throw "未找到 binaries 目录: $bin"
     }
     $fwDir = Join-Path $bin 'V3ModFramework'
+    if (Test-Path -LiteralPath (Join-Path $bin 'V3Performance\V3ModFramework.dll') -PathType Leaf) {
+        Write-Host "检测到内置宿主，请随性能包更新。已保留当前入口和配置。"
+        return
+    }
     $pluginsDir = Join-Path $fwDir 'plugins'
     New-Item -ItemType Directory -Force -Path $pluginsDir | Out-Null
 

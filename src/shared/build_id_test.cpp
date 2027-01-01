@@ -198,6 +198,9 @@ int main() {
         assert(!is_v3perf_module_name("version.dll", true));
         assert(is_v3perf_module_name("v3performanceloader.DLL", true));
         assert(is_v3perf_module_name("V3Performance.dll", true));
+        for (auto id : {"v3_scheduler.dll", "v3_memory.dll", "v3_simulation.dll",
+                        "v3_rendering.dll", "v3_diagnostics.dll"}) assert(is_v3perf_module_name(id));
+        assert(!is_v3perf_module_name("v3_third_party.dll"));
         assert(!is_v3perf_module_name("victoria3.exe"));
         assert(!is_v3perf_module_name("d3d11.dll"));
         assert(!is_v3perf_module_name(nullptr));

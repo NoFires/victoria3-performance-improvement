@@ -10,12 +10,12 @@ import re
 
 if __package__:
     from . import formation_compare
+    from .benchmark_package import LEGACY_DLLS, RUNTIME
     from .benchmark_threads import expected_workers
 else:
     import formation_compare
+    from benchmark_package import LEGACY_DLLS, RUNTIME
     from benchmark_threads import expected_workers
-
-DLLS = ('V3Performance.dll', 'V3Memory.dll', 'V3Scheduler.dll', 'V3TaskQueue.dll')
 
 COUNTERS = {13: 'waits', 34: 'frames', 39: 'yield_skips', 49: 'trade_treaty_hits', 50: 'trade_cap_hits'}
 COUNTERS.update(enumerate(('mc_states', 'mc_fallbacks', 'mc_moves', 'mc_ef070', 'gui_upd_skips', 'gui_upd_runs',
@@ -421,7 +421,7 @@ def endpoint(folder, role):
     if meta.get('exit_code') != 0:
         info['issues'].append('no_clean_exit')
     modules = meta.get('modules')
-    if (not isinstance(modules, dict) or modules.keys() != {'version.dll', *DLLS} or
+    if (not isinstance(modules, dict) or modules.keys() not in ({'version.dll', *RUNTIME}, {'version.dll', *LEGACY_DLLS}) or
             not all(isinstance(v, str) and re.fullmatch(r'[a-f0-9]{64}', v) for v in modules.values())):
         info['issues'].append('missing_module_hashes')
     if not info['workers']:

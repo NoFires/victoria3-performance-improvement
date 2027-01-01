@@ -366,6 +366,9 @@ typedef struct V3MF_API {
     const char *(*exe_sha256)(void); /* 64 lowercase hex digits or ""; host-owned */
     uint64_t (*exe_size)(void);      /* Bytes, or 0 if unavailable */
     int (*is_early_init_phase)(void); /* Nonzero during early initialization only */
+    /* Only returns a service published by this loaded plugin ID. No fallback
+     * to a different provider. Host services still use get_service. */
+    const void *(*get_service_from)(const char *plugin_id, const char *service_name);
 } V3MF_API;
 
 #define V3MF_HAS(api, field) \

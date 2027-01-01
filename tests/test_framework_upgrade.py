@@ -19,9 +19,21 @@ def put(path, data):
     return hashlib.sha256(data).hexdigest()
 
 
-def make_release(folder, root, sums):
-    lines = ['0' * 64 + '  release.zip']
-    for item in MEMBERS:
+RETIRED = ('V3Performance.dll', 'V3Memory.dll', 'V3Scheduler.dll')
+
+
+def make_release(folder, root, sums, *, previous_count=None):
+    members = list(MEMBERS)
+    if previous_count:
+        members = [name for name in members if '/plugins/' not in name]
+        members.extend('V3Performance/' + name for name in RETIRED)
+        if previous_count < 13:
+            members = [name for name in members if '/content_packs/' not in name]
+        if previous_count < 10:
+            members.remove('V3Performance/V3ModFramework.dll')
+        assert len(members) == previous_count
+    lines = ['0' * 64 + ('  release.zip' if previous_count else '  release-sdk.zip')]
+    for item in members:
         name = item.replace('V3Performance/', root + '/')
         digest = put(folder / name, name.encode())
         lines.append(f'{digest}  {name}')
@@ -107,15 +119,8 @@ class UpgradeRehearsalTest(unittest.TestCase):
         self.assertEqual((self.bin / 'plugins/unrelated.dll').read_bytes(), b'unrelated')
 
     def test_current_package_can_rehearse_an_old_nine_file_install(self):
-        make_release(self.bin, 'V3Performance', self.previous)
+        make_release(self.bin, 'V3Performance', self.previous, previous_count=9)
         make_release(self.package, 'V3Performance', self.sums)
-        old_lines = []
-        for line in self.previous.read_text(encoding='utf-8').splitlines():
-            if 'content_packs/' in line or line.endswith('/V3ModFramework.dll'):
-                (self.bin / line.split('  ')[1]).unlink()
-            else:
-                old_lines.append(line)
-        put(self.previous, '\n'.join(old_lines).encode())
         self.receipt('chain')
         put(self.old / 'chain_dll.txt', b'v3mod_framework.dll\n')
         with rehearse(self.bin, self.package, self.previous) as stage:
@@ -124,6 +129,34 @@ class UpgradeRehearsalTest(unittest.TestCase):
             self.assertFalse((stage / 'V3ModFramework').exists())
         self.assertFalse((self.old / 'V3ModFramework.dll').exists())
         self.assertTrue((self.legacy / 'install_receipt.json').exists())
+
+    def test_previous_layouts_replace_only_verified_legacy_modules(self):
+        self.assertEqual(len(MEMBERS), 20)
+        for count in (9, 10, 13):
+            with self.subTest(count=count):
+                make_release(self.bin, 'V3Performance', self.previous, previous_count=count)
+                put(self.old / 'plugins/v3_memory/preferences.ini', b'preserve')
+                with rehearse(self.bin, self.package, self.previous) as stage:
+                    target = stage / 'V3ModFramework'
+                    for name in RETIRED:
+                        self.assertFalse((target / name).exists())
+                        self.assertTrue((self.old / name).is_file())
+                    for name in MEMBERS:
+                        self.assertTrue((stage / name.replace('V3Performance/', 'V3ModFramework/')).is_file())
+                    self.assertEqual((target / 'plugins/v3_memory/preferences.ini').read_bytes(), b'preserve')
+        put(self.old / 'V3Scheduler.dll', b'changed')
+        with self.assertRaises(ValueError), rehearse(self.bin, self.package, self.previous):
+            self.fail('Claimed a modified legacy DLL')
+
+    def test_user_plugin_conflict_does_not_grant_ownership(self):
+        make_release(self.bin, 'V3Performance', self.previous, previous_count=13)
+        manifest = 'plugins/v3_rendering/plugin.json'
+        identical = (self.package / 'V3ModFramework' / manifest).read_bytes()
+        for content in [b'user plugin', identical]:
+            put(self.old / manifest, content)
+            with self.assertRaisesRegex(ValueError, 'conflict'), rehearse(self.bin, self.package, self.previous):
+                self.fail('Claimed an unowned plugin file')
+            self.assertEqual((self.old / manifest).read_bytes(), content)
 
     def test_incomplete_or_ambiguous_release_cannot_claim_user_files(self):
         lines = self.sums.read_text(encoding='utf-8').splitlines()

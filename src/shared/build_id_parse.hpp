@@ -145,6 +145,11 @@ inline bool is_v3perf_module_name(const char* basename, bool external_loader = f
            iequals_ascii(basename, "V3Scheduler.dll") ||
            iequals_ascii(basename, "V3Memory.dll") ||
            iequals_ascii(basename, "V3ModFramework.dll") ||
+           iequals_ascii(basename, "v3_scheduler.dll") ||
+           iequals_ascii(basename, "v3_memory.dll") ||
+           iequals_ascii(basename, "v3_simulation.dll") ||
+           iequals_ascii(basename, "v3_rendering.dll") ||
+           iequals_ascii(basename, "v3_diagnostics.dll") ||
            iequals_ascii(basename, external_loader ? "V3PerformanceLoader.dll" : "version.dll");
 }
 

@@ -62,6 +62,9 @@ class OfficialPluginsTest(unittest.TestCase):
     def test_engine_counter_layout(self):
         source = (PERFORMANCE / 'engine.cpp').read_text(encoding='utf-8')
         calls = re.findall(r'\b(\w+)\(counters(?:\s*\+\s*(\d+))?\);', source)
+        memory = (PERFORMANCE / 'plugins/v3_memory.cpp').read_text(encoding='utf-8')
+        self.assertIn('V3MemorySnapshot, V3CommitSnapshot', memory)
+        calls = [('V3CommitSnapshot' if name == 'commit' else name, off) for name, off in calls]
         rows = list(inventory('统计兼容'))
         self.assertEqual([(name, int(offset or 0)) for name, offset in calls],
                          [(name, int(start)) for name, start, _, _ in rows])

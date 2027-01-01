@@ -23,11 +23,18 @@ namespace {
 constexpr const char* kAllowlistedMembers[] = {
     "version.dll",
     "V3Performance/Play.exe",
-    "V3Performance/V3Performance.dll",
-    "V3Performance/V3Scheduler.dll",
     "V3Performance/V3TaskQueue.dll",
-    "V3Performance/V3Memory.dll",
     "V3Performance/V3ModFramework.dll",
+    "V3Performance/plugins/v3_scheduler/v3_scheduler.dll",
+    "V3Performance/plugins/v3_scheduler/plugin.json",
+    "V3Performance/plugins/v3_memory/v3_memory.dll",
+    "V3Performance/plugins/v3_memory/plugin.json",
+    "V3Performance/plugins/v3_simulation/v3_simulation.dll",
+    "V3Performance/plugins/v3_simulation/plugin.json",
+    "V3Performance/plugins/v3_rendering/v3_rendering.dll",
+    "V3Performance/plugins/v3_rendering/plugin.json",
+    "V3Performance/plugins/v3_diagnostics/v3_diagnostics.dll",
+    "V3Performance/plugins/v3_diagnostics/plugin.json",
     "V3Performance/content_packs/v3mf.settings/gui/V3MFSettings.gui",
     "V3Performance/content_packs/v3mf.settings/localization/english/v3mf_settings_l_english.yml",
     "V3Performance/content_packs/v3mf.settings/localization/simp_chinese/v3mf_settings_l_simp_chinese.yml",
@@ -1299,7 +1306,7 @@ bool parse_release_metadata(std::string_view json,
     }
     if (out.tag_name.empty()) return false;
     const std::string expected_zip =
-        "V3Performance-" + out.tag_name + "-win64-v3-" + std::string(game_version) + ".zip";
+        "V3Performance-" + out.tag_name + "-win64-v3-" + std::string(game_version) + "-sdk.zip";
     for (const auto& a : assets) {
         if (a.name == expected_zip) {
             out.zip_name = a.name;
@@ -1476,7 +1483,7 @@ bool extract_allowlisted_zip(const std::filesystem::path& zip_path,
             out_error = "zip_encrypted_entry";
             return false;
         }
-        if (uncomp_sz > kMaxEntryBytes || total_out + uncomp_sz > kMaxTotalExtractBytes) {
+        if (!uncomp_sz || uncomp_sz > kMaxEntryBytes || total_out + uncomp_sz > kMaxTotalExtractBytes) {
             out_error = "zip_size_limit";
             return false;
         }
@@ -1593,6 +1600,13 @@ bool apply_staged_update(const std::filesystem::path& bin_dir,
         }
     }
 
+    // Never combine a new host with missing or stale plugin DLL/manifest pairs.
+    for (const char* member : kAllowlistedMembers) {
+        if (std::count(members.begin(), members.end(), member) != 1) {
+            out_error = "incomplete_standard_package";
+            return false;
+        }
+    }
     std::error_code ec;
     std::filesystem::remove_all(backup_dir, ec);
     ec.clear();
@@ -1622,13 +1636,13 @@ bool apply_staged_update(const std::filesystem::path& bin_dir,
         const std::filesystem::path target = bin_dir / wrel;
         const std::filesystem::path backup = backup_dir / wrel;
         const bool resource = rel.starts_with("V3Performance/content_packs/");
-        if (resource) {
+        if (resource || rel.starts_with("V3Performance/plugins/")) {
             auto path = bin_dir;
             for (const auto& part : std::filesystem::path(wrel)) {
                 path /= part;
                 const auto attr = GetFileAttributesW(path.c_str());
                 if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
-                    out_error = "resource_path_redirected";
+                    out_error = resource ? "resource_path_redirected" : "plugin_path_redirected";
                     return false;
                 }
             }

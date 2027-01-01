@@ -1,13 +1,27 @@
 # 五个官方性能插件迁移清单
 
-按 [融合 RFC §4.1](V3MF_V2_FUSION_RFC.md) 划分迁移责任。下表记录旧实现的核对范围。每项完成须有实际的公开 SDK 入口、清单、行为对照与失败回退证据，且旧入口不再重复执行。源码归属或 DLL 已独立编译都不能证明迁移完成。
+按 [融合 RFC §4.1](V3MF_V2_FUSION_RFC.md) 划分迁移责任。五个插件都使用 `v3mf_plugin_manifest` 和 `v3mf_plugin_load`，通过[公开性能服务](../src/framework/sdk/v3mf_performance.h)提交策略。每个目录包含同名 DLL 和 `plugin.json`，启动时核对两者的 SHA-256、安装位置和导出身份。只对随包核验通过且不申请额外权限的文件使用内置授权。故障隔离、启停与回滚沿用宿主规则。
 
-在仓库根目录运行 `python -B -m unittest tests.test_official_plugins -v`。检查涵盖特性归属、构建限制、默认掩码、统计分段、源码单元和环境变量名。改动功能时同步维护下表。自动检查只比对静态清单，以下验收仍须分别执行。
+## 执行边界
+
+`V3TaskQueue.dll` 内的 [V3Run](../src/performance/engine.cpp) 校验游戏，发布只读启动参数与会话服务，由宿主依照清单启动插件。运行库按提供者 ID 读取已加载插件的服务，不采用其他同名服务。仅在启动时合并选择掩码，不能扩大原请求。切换插件需重启。运行时采样每次重新查询，服务消失后停止调用。
+
+| 插件 | 插件 DLL 内的工作 | 与共享运行库的关系 |
+|---|---|---|
+| [v3_scheduler](../src/performance/plugins/v3_scheduler.cpp) | 拓扑、线程发现、采样、退出恢复 | 引导只保留早期线程推荐，受同一开关控制 |
+| [v3_memory](../src/performance/plugins/v3_memory.cpp) | 分配器默认值、内存快照、提交统计、内存特性选择 | Play 与引导在创建进程和早期启动时保留必要的环境准备。跨线程对象池与资源缓存仍在运行库执行 |
+| [v3_simulation](../src/performance/plugins/v3_simulation.cpp) | 模拟特性选择、等待预算实测校准、玩家路径判定 | 队列、同步和各子系统的高频调用仍在运行库内部直接执行 |
+| [v3_rendering](../src/performance/plugins/v3_rendering.cpp) | 渲染特性、帧间隔、单机上限与联机节流策略 | 共享执行层按策略准备地图、场景和 GUI 路径 |
+| [v3_diagnostics](../src/performance/plugins/v3_diagnostics.cpp) | 诊断位选择、CSV 采样写入 | 计数器和内联观测点保留在生产代码旁，详细观测仍需要 TaskTiming 构建 |
+
+不再分发 `V3Performance.dll`、`V3Memory.dll` 和 `V3Scheduler.dll`。下方源码清单表示功能归属。模拟、渲染、内存和诊断的全部实现并未物理拆到各自 DLL。共享执行层保留一次性批量准备、同步会话失效和失败回退，仍须进行实机对照。
+
+在仓库根目录运行 `python -B -m unittest tests.test_official_plugins -v`。检查涵盖特性归属、构建限制、默认掩码、统计分段、源码单元和环境变量名。改动功能时同步维护下表。静态检查之外，两种构建后分别运行 `python -B -m unittest tests.bootstrap`。离线子进程加载实际发行 DLL，核对默认、按需、逐项禁用、第三方关闭和清单不匹配。以下实机验收仍须分别执行。
 
 ## 迁移与验证
 
-- [ ] **调度**。优先独立迁移 `V3Scheduler.dll` 的拓扑和工作线程策略。保留 [引导层](../src/bootstrap/version.cpp) 的早期线程推荐和运行中每秒一次的 `V3ScheduleSample`，首个样本建立基线。对照 `scheduler_test`、`topology_test` 和活动核心数，模拟拓扑不可用、线程退出与停止，验证 `V3ScheduleStop` 恢复线程提示。显式测试掩码默认停用采样，掩码包含 `mp_resync_guard` 且 `V3PERF_TEST_SCHEDULER=1` 时例外。
-- [ ] **内存**。先对齐 [Play](../src/launcher/play.cpp) 创建进程前的环境准备与 [V3Run](../src/performance/engine.cpp) 中 `V3ApplyMemoryDefaults`，按 `V3MemorySnapshot` 核对三个选项，再迁移当前编入 `V3TaskQueue.dll` 的缓存和存档路径。保留线程退出回调所需的模块寿命。用 `task_pool_test`、`mi_worker_collect_test`、`stream_save_test` 和 `vfs_neg_cache_test` 核对分配失败、工作线程休眠、换档、存档回读与缓存失效。联机禁用单机保存快路径，核对存档与进房压缩的共享入口。
+- [ ] **调度**。核对 `v3_scheduler.dll` 的拓扑和工作线程策略。保留 [引导层](../src/bootstrap/version.cpp) 的早期线程推荐和运行中每秒一次的 `V3ScheduleSample`，首个样本建立基线。对照 `scheduler_test`、`topology_test` 和活动核心数，模拟拓扑不可用、线程退出与停止，验证 `V3ScheduleStop` 恢复线程提示。显式测试掩码默认停用采样，掩码包含 `mp_resync_guard` 且 `V3PERF_TEST_SCHEDULER=1` 时例外。
+- [ ] **内存**。先对齐 [Play](../src/launcher/play.cpp) 创建进程前的环境准备与内存插件的 `V3ApplyMemoryDefaults`，按 `V3MemorySnapshot` 核对三个选项，再核对编入 `V3TaskQueue.dll` 的缓存和存档路径。保留线程退出回调所需的模块寿命。用 `task_pool_test`、`mi_worker_collect_test`、`stream_save_test` 和 `vfs_neg_cache_test` 核对分配失败、工作线程休眠、换档、存档回读与缓存失效。联机禁用单机保存快路径，核对存档与进房压缩的共享入口。
 - [ ] **模拟**。按任务同步、经济、人口、AI、军事、联机分批迁移，保留模块内直接调用。用 `queue_test`、`invest_priority_fast_test`、`migration_commit_test`、`ship_queue_batch_fast_test`、`join_transfer_test` 对照工作量与提交次序。分别验证单机、主机、客户端、热加入和重同步，检查决策、随机数消耗和首次失步。`queue_eval_fast` 下的投资优先级并行仍限单机，迁移提交写回后不得重放。联机的 `migration_direct_lookup` 回落至 `copy_slots`。
 - [ ] **渲染**。先迁移地图差量与场景优化，再一起接入节流、命令纪元和界面缓存。用 `marker_diff_test`、`diorama_opt_test`、`pace_test`、`military_cache_test`、`gui_update_fast_test` 验证拉近视角、输入、提示框、选择、命令和换档后立即恢复刷新。联机空闲节流与单机自适应策略分开验证。核对低内存纹理上传与节流协作。
 - [ ] **诊断**。详细计时与跟踪按需加载，保持 `V3_PROFILE` 限制。核对 `schedule_trace_test`、`weekly_trace_test`、`seed_trace_test` 和下述统计布局。与投资评分、编队和校验和路径共用的观察点只能有一个入口持有者。禁用诊断后，启动、插件加载和崩溃仍须留下可定位的日志。
@@ -20,7 +34,7 @@
 
 ### 统计兼容
 
-沿用 [engine.cpp](../src/performance/engine.cpp) 输出与 [compare.py](../scripts/compare.py) 的 `engine_proof`。运行 `python -B -m unittest tests.test_v3.MeasureTest.test_engine_proof` 检查解析器对历史格式的兼容性。新输出有任务掩码时共 75 列，前 8 列含进程、时间、基址、活动核心和内存快照，第 9 列为掩码。其余 66 个计数以 0 为起点。
+沿用[诊断插件](../src/performance/plugins/v3_diagnostics.cpp)输出与 [compare.py](../scripts/compare.py) 的 `engine_proof`。运行 `python -B -m unittest tests.test_v3.MeasureTest.test_engine_proof` 检查解析器对历史格式的兼容性。新输出有任务掩码时共 75 列，前 8 列含进程、时间、基址、活动核心和内存快照，第 9 列为掩码。其余 66 个计数以 0 为起点。
 
 | 导出 | 起点 | 长度 | 核对内容（导出内相对下标） |
 |---|---|---|---|
@@ -49,7 +63,12 @@
 | 目标 | 目录 | 源码单元 | 环境键 |
 |---|---|---|---|
 | `host` | . | engine | ACTIVATE_VIA MOD_FRAMEWORK NO_UPDATE TASK_TEST TEST_TRACE |
-| `host` | scheduling | features session_reset task_hooks | — |
+| `host` | scheduling | features session_reset task_hooks task_selection | — |
+| `v3_scheduler` | plugins | v3_scheduler | — |
+| `v3_memory` | plugins | v3_memory | — |
+| `v3_simulation` | plugins | v3_simulation | — |
+| `v3_rendering` | plugins | v3_rendering | — |
+| `v3_diagnostics` | plugins | v3_diagnostics | — |
 | `host` | diag | runtime_diag | FAULT_NOTE |
 | `v3_scheduler` | scheduling | worker topology | AUTO_TASKTHREADS TEST_SCHEDULER |
 | `v3_memory` | memory | options task_objects task_pool segment_reuse modifier_pool mi_worker_collect save_capacity stream_save low_mem_gfx tex_share tex_upload_pace mesh_share font_map_ro gui_anim_pool particle_pages token_lookup_fast vfs_neg_cache | DXGI_TRIM FONT_MAP_RO FORCE_TEX_STREAM GUI_ANIM_ARENA LOW_MEM MI_WORKER_COLLECT STREAM_SAVE TEX_SHARE TEX_STREAM_MB TEX_UPLOAD_BUDGET_MB TOKEN_LOOKUP_FAST VFS_NEG_CACHE VFS_NEG_CACHE_MODE |

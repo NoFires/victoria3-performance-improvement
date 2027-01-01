@@ -1,5 +1,6 @@
 // Offline unit tests for Play.exe CLI parsing, path resolution, and .launch_armed token logic.
 #include "play_env.hpp"
+#include "../shared/plugin_switch.hpp"
 #include "../performance/memory/options.hpp"
 #include "updater.hpp"
 
@@ -7,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 using namespace v3::play_launch;
@@ -196,6 +198,38 @@ int main() {
         assert(!can_apply_standard_update(loader));
         assert(DeleteFileW(loader));
         assert(can_apply_standard_update(loader));
+    }
+
+    // Bundled switches use host directory precedence and exact, case-insensitive IDs.
+    {
+        const auto root = std::filesystem::temp_directory_path() /
+                          ("v3_switch_test_" + std::to_string(GetCurrentProcessId()));
+        const auto perf = root / L"V3Performance";
+        const auto legacy = root / L"V3ModFramework";
+        assert(std::filesystem::create_directories(perf));
+        assert(SetEnvironmentVariableW(L"V3MF_FRAMEWORK_DIR", nullptr));
+        assert(v3::plugin_enabled(perf.wstring(), "v3_memory"));
+        assert(!v3::plugin_enabled(perf.wstring(), "v3_diagnostics"));
+        assert(v3::plugin_enabled_in_ini("[plugins]\nv3_diagnostics=1", "v3_diagnostics"));
+        assert(SetEnvironmentVariableW(L"V3PERF_TEST_TRACE", L"1"));
+        assert(v3::plugin_enabled(perf.wstring(), "v3_diagnostics"));
+        assert(SetEnvironmentVariableW(L"V3PERF_TEST_TRACE", nullptr));
+        std::ofstream(perf / L"framework.ini") << "\xEF\xBB\xBF[plugins]\nV3_Memory = OFF\n"
+            "disabled = v3_scheduler_extra;other\tv3_memory_ext, \n";
+        assert(!v3::plugin_enabled(perf.wstring(), "v3_memory"));
+        assert(v3::plugin_enabled(perf.wstring(), "v3_scheduler"));
+        assert(std::filesystem::create_directory(legacy));
+        std::ofstream(legacy / L"framework.ini") << "[general]\nenabled=0\n[plugins]\n"
+            "disabled=other;V3_SCHEDULER, third\nv3_scheduler=1\nv3_memory=0\nv3_memory=yes\n";
+        assert(SetEnvironmentVariableW(L"V3PERF_MOD_FRAMEWORK", L"0"));
+        assert(v3::plugin_enabled(perf.wstring(), "v3_memory"));
+        assert(!v3::plugin_enabled(perf.wstring() + L"\\", "v3_scheduler"));
+        assert(SetEnvironmentVariableW(L"V3MF_FRAMEWORK_DIR", perf.c_str()));
+        assert(!v3::plugin_enabled(perf.wstring(), "v3_memory"));
+        assert(v3::plugin_enabled(perf.wstring(), "v3_scheduler"));
+        assert(SetEnvironmentVariableW(L"V3MF_FRAMEWORK_DIR", nullptr));
+        assert(SetEnvironmentVariableW(L"V3PERF_MOD_FRAMEWORK", nullptr));
+        std::filesystem::remove_all(root);
     }
 
     // Unified (10, 100) mimalloc delay policy across standard and low-memory modes,

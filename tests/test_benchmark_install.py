@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from benchmark_install import resolve_exe, verify_install
+from benchmark_install import MODULES, resolve_exe, verify_install
+from tests.test_release_archive import MEMBERS
 import v3
 
 
@@ -49,6 +50,35 @@ class BenchmarkInstallTest(unittest.TestCase):
         self.assertEqual(verify_install(self.exe, tuned=False), {})
         with self.assertRaisesRegex(ValueError, 'version.dll'):
             verify_install(self.exe, tuned=True)
+
+    def test_official_plugin_layout(self):
+        dist = self.root / 'dist'
+        self.assertCountEqual([p.as_posix() for p in MODULES], MEMBERS)
+        for path in SHARED:
+            (dist / path).unlink()
+        for path in MODULES:
+            (dist / path).parent.mkdir(parents=True, exist_ok=True)
+            (dist / path).write_bytes(path.as_posix().encode())
+        self.install()
+        files = verify_install(self.exe, tuned=True)
+        self.assertEqual(len(files), 20)
+        self.assertEqual(len({v for k, v in files.items() if k.endswith('plugin.json')}), 5)
+        self.assertEqual(verify_install(self.exe, tuned=False), files)
+        for path in MODULES:
+            installed = self.folder / path
+            installed.unlink()
+            with self.subTest(missing=path), self.assertRaises(ValueError):
+                verify_install(self.exe, tuned=True)
+            installed.write_bytes(b'changed')
+            with self.subTest(changed=path), self.assertRaises(ValueError):
+                verify_install(self.exe, tuned=True)
+            shutil.copyfile(dist / path, installed)
+        for root in (dist, self.folder):
+            stale = root / 'V3Performance/V3Memory.dll'
+            stale.write_bytes(b'old')
+            with self.subTest(root=root), self.assertRaisesRegex(ValueError, '混装'):
+                verify_install(self.exe, tuned=True)
+            stale.unlink()
 
     def test_empty_or_foreign_entry_rejected_for_either_run(self):
         host = self.folder / HOST

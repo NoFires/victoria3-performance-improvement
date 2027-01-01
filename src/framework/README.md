@@ -25,7 +25,9 @@
 scan_enabled_mods=1
 ```
 
-此选项适用于播放集中所有已启用的 Mod。独立版和旧链式版默认开启扫描，可将值改为 `0` 关闭。框架日志位于 `v3mf.log`。如需停用内置框架，可在启动游戏的环境中设置 `V3PERF_MOD_FRAMEWORK=0`。
+此选项适用于播放集中所有已启用的 Mod。独立版和旧链式版默认开启扫描，可将值改为 `0` 关闭。框架日志位于 `v3mf.log`。内置版设置 `V3PERF_MOD_FRAMEWORK=0` 仅停用第三方插件。五个官方插件分别按 ID 开关，不触发模组设置菜单。
+
+性能包先构建五个插件 DLL，再用 `v3mf_build.py --host --bundled-plugins <dist/V3Performance/plugins>` 生成各自的 `plugin.json` 和配套宿主。宿主校验固定目录、ID、DLL 与清单文件的 SHA-256。即使只改了清单换行，也需重新构建配套宿主。独立构建省略此参数，不会按名称信任同名插件。
 
 ### 授权与解除隔离
 

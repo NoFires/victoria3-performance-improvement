@@ -169,17 +169,41 @@ if ($Plugin) {
 $entry = Join-Path $bin $bootstrap
 $steamCmd = (-join [char[]]@(0x8BBE,0x7F6E)) + 'Steam' + (-join [char[]]@(0x4E00,0x952E,0x542F,0x52A8)) + '.cmd'
 $framework = 'V3Performance\V3ModFramework.dll'
-$files = @($bootstrap, 'V3Performance\V3Performance.dll', 'V3Performance\V3Memory.dll',
-           'V3Performance\V3TaskQueue.dll', $framework,
-           'V3Performance\V3Scheduler.dll', 'V3Performance\Play.exe',
-           "V3Performance\$steamCmd", 'V3Performance\Setup_Steam_Launch.cmd',
-           'V3Performance\setup_steam_launch.ps1')
+$common = @($bootstrap, 'V3Performance\V3TaskQueue.dll', 'V3Performance\Play.exe',
+            "V3Performance\$steamCmd", 'V3Performance\Setup_Steam_Launch.cmd',
+            'V3Performance\setup_steam_launch.ps1')
+$retired = @('V3Performance\V3Performance.dll', 'V3Performance\V3Memory.dll', 'V3Performance\V3Scheduler.dll')
 
 $settings = 'V3Performance\content_packs\v3mf.settings'
 $assets = @("$settings\gui\V3MFSettings.gui",
             "$settings\localization\english\v3mf_settings_l_english.yml",
             "$settings\localization\simp_chinese\v3mf_settings_l_simp_chinese.yml")
-$dirs = @($core)
+$dirs = @($core, "$core\plugins")
+$official = @()
+foreach ($id in 'v3_scheduler','v3_memory','v3_simulation','v3_rendering','v3_diagnostics') {
+    $folder = "V3Performance\plugins\$id"
+    $dirs += Join-Path $bin $folder
+    $official += @("$folder\$id.dll", "$folder\plugin.json")
+}
+$files = $common + $framework + $official + $assets
+
+# Classify the trusted old distribution, never the contents of the live plugin tree.
+function Get-PreviousFiles([string]$Source) {
+    $expected = $files
+    if (Test-Path -LiteralPath (Join-Path $Source $retired[0])) {
+        $expected = $common + $retired
+        if (Test-Path -LiteralPath (Join-Path $Source $framework)) {
+            $expected += $framework
+            if (Test-Path -LiteralPath (Join-Path $Source $assets[0])) { $expected += $assets }
+        }
+    }
+    foreach ($file in ($files + $retired)) {
+        $present = Test-Path -LiteralPath (Join-Path $Source $file) -PathType Leaf
+        if ($present -ne ($file -in $expected)) { throw "Mixed or incomplete release layout: $file" }
+    }
+    return $expected
+}
+
 if ($Plugin) { $dirs += $plugins }
 $pack = Join-Path $bin $settings
 $dirs += @((Join-Path $core 'content_packs'), $pack, "$pack\gui", "$pack\localization",
@@ -190,6 +214,7 @@ foreach ($dir in $dirs) {
     else { $missing += $dir }
 }
 if ($Uninstall) {
+    $files = @(Get-PreviousFiles $release | Where-Object { $_ -notin $assets })
     # v0.5.4's updater skips the new framework when upgrading directly from nine files.
     if (!(Test-Path -LiteralPath (Join-Path $bin $framework))) {
         $files = @($files | Where-Object { $_ -ne $framework })
@@ -275,7 +300,6 @@ if ($Plugin) {
     }
     Write-Output 'The existing host must load plugins\V3PerformanceLoader.dll. Verify bootstrap=plugin_entry in this session.'
 }
-$files += $assets
 $hashes = @{}
 foreach ($file in $files) {
     $hashes[$file] = Get-DeploymentHash (Join-Path $release $file)
@@ -296,7 +320,7 @@ if ($UpgradeFrom) {
         }
     }
     $oldFiles = @()
-    foreach ($file in $files) {
+    foreach ($file in (Get-PreviousFiles $previous)) {
         $live = Join-Path $bin $file
         $old = Join-Path $previous $file
         if (($file -eq $framework -or $file -in $assets) -and !(Test-Path -LiteralPath $live)) { continue }
@@ -304,6 +328,11 @@ if ($UpgradeFrom) {
             throw "Different installed build, leaving files untouched: $live"
         }
         $oldFiles += $file
+    }
+    foreach ($file in $files) {
+        if ($file -notin $oldFiles -and (Test-Path -LiteralPath (Join-Path $bin $file))) {
+            throw "Different installed build, leaving files untouched: $file"
+        }
     }
 } elseif ($ChainName) {
     if (Test-Path -LiteralPath $core) {

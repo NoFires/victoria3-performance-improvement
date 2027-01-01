@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -307,7 +308,46 @@ def _collect_minhook_sources(repo_root: Path) -> list[Path]:
     return [p for p in candidates if p.exists()]
 
 
-def build_host(repo_root: Path, tc: Toolchain, werror: bool = False) -> bool:
+def _prepare_bundled_plugins(root: Path, obj_dir: Path) -> dict[str, tuple[str, str]]:
+    """Only the release build supplies DLLs. Never infer trust from an installed manifest."""
+    manifests = {}
+    hashes = {}
+    for plugin_id in mgr.BUNDLED_PLUGIN_IDS:
+        dll = root / plugin_id / (plugin_id + ".dll")
+        path = dll.with_name("plugin.json")
+        for item in (root.parent, root, dll.parent, dll):
+            attrs = item.lstat()
+            if stat.S_ISLNK(attrs.st_mode) or getattr(attrs, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ValueError(f"拒绝链接发行路径: {item}")
+        if path.is_symlink() or (path.exists() and path.stat().st_nlink > 1):
+            raise ValueError(f"拒绝写入链接清单: {path}")
+        info = mgr.parse_pe_summary(dll, plugin=True)
+        pe = info.get("manifest") or {}
+        errors = mgr.check_imports(info, None)
+        if "v3mf_plugin_load" not in info["exports"] or "V3NL_PluginInit" in info["exports"]:
+            errors.append("需要唯一的 v3mf_plugin_load 插件入口")
+        if not mgr.is_bundled_manifest(pe, plugin_id):
+            errors.append("官方插件导出清单不匹配")
+        if errors:
+            raise ValueError(f"{dll}: {', '.join(errors)}")
+        meta = dict(id=plugin_id, version=pe["version"], author=pe["author"], description=pe["description"] or "",
+                    dll=dll.name, dll_sha256=info["sha256"], min_api_version=2, early_init=True,
+                    game_builds=["*"], capabilities=[], dependencies=[], optional_dependencies=[])
+        data = (json.dumps(meta, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        manifests[path] = data
+        hashes[plugin_id] = info["sha256"], hashlib.sha256(data).hexdigest()
+
+    # Validate the complete set before updating any manifest. Write raw bytes to
+    # keep the hash identical on Windows and in Python's offline inspector.
+    for path, data in manifests.items():
+        path.write_bytes(data)
+    rows = (f"{name}\t{dll}\t{meta}\n" for name, (dll, meta) in hashes.items())
+    table = "V3MF_BUNDLE_V1\n" + "".join(rows) + "V3MF_BUNDLE_END\n"
+    (obj_dir / "v3mf_bundle_data.inc").write_text(json.dumps(table), encoding="ascii")
+    return hashes
+
+
+def build_host(repo_root: Path, tc: Toolchain, werror: bool = False, bundled_plugins: Path | None = None) -> bool:
     src_dir = repo_root / "src"
     if not src_dir.exists():
         print("[跳过] 未找到 src/ 目录，宿主核心尚未就绪。")
@@ -320,10 +360,12 @@ def build_host(repo_root: Path, tc: Toolchain, werror: bool = False) -> bool:
 
     mh_sources = _collect_minhook_sources(repo_root)
 
-    dist_dir = repo_root / "dist"
+    embed = bundled_plugins is not None
+    dist_dir = bundled_plugins.parent if embed else repo_root / "dist"
     dist_dir.mkdir(parents=True, exist_ok=True)
-    obj_dir = repo_root / ".local" / "build_host"
+    obj_dir = repo_root / ".local" / ("build_bundled_host" if embed else "build_host")
     obj_dir.mkdir(parents=True, exist_ok=True)
+    bundle = _prepare_bundled_plugins(bundled_plugins, obj_dir) if embed else None
 
     inc_flags = [
         "-I", str(repo_root / "include"),
@@ -367,7 +409,7 @@ def build_host(repo_root: Path, tc: Toolchain, werror: bool = False) -> bool:
 
     def_files = sorted(src_dir.glob("*.def"))
 
-    targets = [
+    targets = [("V3ModFramework.dll", "0", False)] if embed else [
         ("v3mod_framework.dll", "0", False),
         ("version.dll", "1", True),
     ]
@@ -384,13 +426,16 @@ def build_host(repo_root: Path, tc: Toolchain, werror: bool = False) -> bool:
     ]
 
     for dll_name, proxy_flag, expect_proxy in targets:
-        out_dll = dist_dir / dll_name
+        # Zig can name the import library after the first compilation unit.
+        # Keep all side products outside the player distribution.
+        out_dll = (obj_dir if embed else dist_dir) / dll_name
         cmd = [
             *tc.cc_cmd,
             *common_flags,
             *inc_flags,
             f"-DV3MF_BUILD_VERSION_PROXY={proxy_flag}",
             "-DV3MF_BUILDING_HOST=1",
+            *(["-DV3MF_EMBED_BUNDLE=1", "-I", str(obj_dir)] if embed else []),
             "-o", str(out_dll),
             *[str(p) for p in host_sources],
             *[str(o) for o in mh_objects],
@@ -411,6 +456,10 @@ def build_host(repo_root: Path, tc: Toolchain, werror: bool = False) -> bool:
             raise RuntimeError(f"PE 合规检查失败 ({dll_name}):\n  - {detail}")
 
         info = inspect_pe(out_dll)
+        if ("v3mf_bundled_plugins_v1" in info["exports"]) != embed or info["bundle"] != bundle:
+            raise RuntimeError(f"{dll_name} 官方插件身份表与构建选项不一致")
+        if embed:
+            shutil.copyfile(out_dll, dist_dir / dll_name)
         print(
             f"[通过] {out_dll.name}: 导出 {len(info['exports'])} 项，"
             f"导入 DLL={', '.join(info['imports'])}，SHA256={_sha256_file(out_dll)[:16]}..."
@@ -736,8 +785,9 @@ def run_tests(repo_root: Path, tc: Toolchain, werror: bool = False) -> bool:
         print(f"[通过] {test_src.name}")
         ran_any = True
 
-    py_test = tests_dir / "test_manager_py.py"
-    if py_test.is_file():
+    for py_test in (tests_dir / "test_manager_py.py", tests_dir / "test_bundled_plugins.py"):
+        if not py_test.is_file():
+            continue
         print(f"[运行] {py_test.name}")
         proc = subprocess.run([sys.executable, "-B", "-X", "utf8", str(py_test)], cwd=str(repo_root), check=False)
         if proc.returncode != 0:
@@ -757,9 +807,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--all", action="store_true", help="依次编译宿主、示例并运行测试")
     parser.add_argument("--host", action="store_true", help="仅编译 dist/v3mod_framework.dll 与 dist/version.dll")
+    parser.add_argument("--bundled-plugins", type=Path, help="配合 --host，在 plugins 下生成五份清单，仅构建同级 V3ModFramework.dll")
     parser.add_argument("--examples", action="store_true", help="编译 examples/ 下所有示例 DLL")
     parser.add_argument("--plugin", type=str, default=None, help="编译指定插件目录或源文件，并更新 plugin.json SHA-256")
-    parser.add_argument("--tests", action="store_true", help="编译并运行 tests/test_*.c 与 tests/test_manager_py.py")
+    parser.add_argument("--tests", action="store_true", help="运行原生测试、管理器和官方插件身份测试")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--check-project", "--check-plugin", type=Path, help="静态核对 plugin.json 和 DLL，输出 JSON，不执行插件")
     actions.add_argument("--test-plugin", type=Path, help="编译并运行可信工程的离线测试入口")
@@ -776,6 +827,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.game_exe and not args.test_plugin:
         parser.error("--game-exe 需要 --test-plugin")
+    if args.bundled_plugins is not None and (not args.host or args.all or args.check_cli or args.check_pe or args.no_update_manifest):
+        parser.error("--bundled-plugins 需要 --host 且必须生成发行清单")
     if args.check_project and any([args.all, args.plugin, args.check_cli, args.check_pe,
                                    args.host, args.examples, args.tests]):
         parser.error("--check-project 为只读检查，请与编译和其他操作分开执行")
@@ -835,7 +888,7 @@ def main(argv: list[str] | None = None) -> int:
             test_plugin(repo_root, tc, args.test_plugin or args.prepare_debug, run=bool(args.test_plugin),
                         werror=args.werror, game_exe=args.game_exe)
         if args.all or args.host:
-            build_host(repo_root, tc, werror=args.werror)
+            build_host(repo_root, tc, werror=args.werror, bundled_plugins=args.bundled_plugins)
         if args.all or args.examples:
             build_examples(repo_root, tc, werror=args.werror, update_manifest=update_manifest)
         if args.all or args.tests:

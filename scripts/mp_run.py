@@ -17,13 +17,13 @@ if __package__:
 import v3
 from benchmark import mod_digest
 from benchmark_config import DISPLAY_MODES, FPS_CAPS
-from benchmark_install import diagnostic_build
+from benchmark_install import diagnostic_build, runtime_files
 from benchmark_threads import (native_cpu_count, parse_cpu_sets_hybrid_taskthreads, parse_taskthreads, query_cpu_sets_raw,
                                recommended_hybrid_taskthreads, resolve_hybrid_taskthreads, worker_counts)
 if __package__:
-    from .mp_compare import DLLS, region_counters, valid_pop_trace, valid_witness
+    from .mp_compare import region_counters, valid_pop_trace, valid_witness
 else:
-    from mp_compare import DLLS, region_counters, valid_pop_trace, valid_witness
+    from mp_compare import region_counters, valid_pop_trace, valid_witness
 
 RESET = 1 << 62
 JOIN = 3 << 62
@@ -260,9 +260,9 @@ def check_modules(a):
     mod = a.exe.parent / 'V3Performance'
     if (mod / '.launch_armed').exists():
         raise ValueError('Unconsumed launch token, no test started')
-    paths = [a.exe.parent / 'version.dll', *(mod / name for name in DLLS)]
+    paths = [a.exe.parent / 'version.dll', *(mod / name for name in runtime_files(mod))]
     if not all(p.is_file() for p in paths):
-        raise ValueError('Expected a complete five-DLL installation, including proxy-only runs')
+        raise ValueError('Expected a complete runtime installation, including proxy-only runs')
     diagnostic_build(a.exe, require_snapshot=bool(a.mode))
     if a.region_order or a.pop_object_trace or a.infra_parallel:
         task = (mod / 'V3TaskQueue.dll').read_bytes()
@@ -292,7 +292,8 @@ def start(a, run):
     paths = check_modules(a)
     meta = prepare(a, run)
     meta['active'] = int(bool(a.mode))
-    meta['modules'] = {p.name: v3.digest(p) for p in paths if p.is_file()}
+    meta['modules'] = {p.name if p.parent == a.exe.parent else p.relative_to(mod).as_posix(): v3.digest(p)
+                       for p in paths}
     logs = (mod / 'v3perf_error.prev.log', mod / 'v3perf_error.log')
     offsets = {p.stat().st_ino: p.stat().st_size for p in logs if p.is_file()}
     desktop = None
@@ -329,7 +330,8 @@ def start(a, run):
                 if not a.mode and not ended and time.monotonic() >= audit:
                     audit = time.monotonic() + 10
                     try:
-                        sample = dict(proxy=in_use(paths[:1], pid), core=in_use(paths[1:], pid),
+                        sample = dict(proxy=in_use(paths[:1], pid),
+                                      core=in_use([p for p in paths[1:] if p.suffix == '.dll'], pid),
                                       token=(mod / '.launch_armed').exists(), trace=(run / 'engine.csv').exists(),
                                       exe=Path(win32process.GetModuleFileNameEx(process, 0)) == a.exe)
                     except (OSError, pywintypes.error):

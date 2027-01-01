@@ -1,5 +1,6 @@
 #include "../shared/build_id.hpp"
 #include "../shared/diag_log.hpp"
+#include "../shared/plugin_switch.hpp"
 #include "play_env.hpp"
 #include "../performance/memory/options.hpp"
 #include "updater.hpp"
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -345,7 +347,7 @@ void report_and_show(const std::wstring& log_dir,
 }
 
 bool prepare_child_env(const v3::play_launch::LaunchPaths& paths, v3::play_launch::LaunchMode mode) {
-    if (!v3::memory::prepare_environment()) {
+    if (v3::plugin_enabled(paths.play_dir.wstring(), "v3_memory") && !v3::memory::prepare_environment()) {
         const DWORD err = GetLastError();
         report_and_show(paths.play_dir.wstring(), "prepare_memory_failed", err, build_env_context(paths, mode),
                         L"初始化 mimalloc 内存环境变量失败。",
@@ -624,45 +626,58 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int show) {
         return 1;
     }
 
-    // Preflight optional modules when present, without changing the standard layout.
+    // Only check the bundled files. Third-party discovery and policy belong to the host.
     struct RequiredDll {
         std::filesystem::path file;
-        const char* label_utf8;
-        const wchar_t* label_w;
-        bool enabled = true;
+        std::string label_utf8;
+        std::wstring label_w;
+        const char* plugin_id = nullptr;
     };
-    const auto framework = paths.play_dir / L"V3ModFramework.dll";
-    const RequiredDll required_dlls[] = {
+    std::vector<RequiredDll> required_dlls = {
         {paths.version_dll, "binaries/version.dll", L"binaries\\version.dll"},
-        {paths.play_dir / L"V3Memory.dll", "V3Performance/V3Memory.dll", L"V3Performance\\V3Memory.dll"},
-        {paths.play_dir / L"V3Scheduler.dll", "V3Performance/V3Scheduler.dll", L"V3Performance\\V3Scheduler.dll"},
         {paths.play_dir / L"V3TaskQueue.dll", "V3Performance/V3TaskQueue.dll", L"V3Performance\\V3TaskQueue.dll"},
-        {paths.play_dir / L"V3Performance.dll", "V3Performance/V3Performance.dll", L"V3Performance\\V3Performance.dll"},
-        {framework, "V3Performance/V3ModFramework.dll", L"V3Performance\\V3ModFramework.dll",
-         !v3::play_launch::framework_disabled() && file_exists(framework.wstring())},
-        {plugin_loader, "plugins/V3PerformanceLoader.dll", L"plugins\\V3PerformanceLoader.dll",
-         file_exists(plugin_loader.wstring())},
+        {paths.play_dir / L"V3ModFramework.dll", "V3Performance/V3ModFramework.dll", L"V3Performance\\V3ModFramework.dll"},
     };
-    constexpr size_t count = sizeof(required_dlls) / sizeof(required_dlls[0]);
+    if (file_exists(plugin_loader.wstring()))
+        required_dlls.push_back({plugin_loader, "plugins/V3PerformanceLoader.dll", L"plugins\\V3PerformanceLoader.dll"});
+    const auto ini = v3::read_plugin_ini(paths.play_dir.wstring());
+    for (const auto id : {"v3_scheduler", "v3_memory", "v3_simulation", "v3_rendering", "v3_diagnostics"}) {
+        if (!v3::plugin_enabled_in_ini(ini, id)) continue;
+        const auto rel = std::filesystem::path("plugins") / id / (std::string(id) + ".dll");
+        required_dlls.push_back({paths.play_dir / rel, "V3Performance/" + rel.generic_string(),
+                                 L"V3Performance\\" + rel.wstring(), id});
+    }
     uint64_t ver_size = 0;
-    for (size_t i = 0; i < count; ++i) {
-        if (!required_dlls[i].enabled) continue;
-        const DllCheck dc = verify_dll_image(required_dlls[i].file);
+    for (size_t i = 0; i < required_dlls.size(); ++i) {
+        const auto& dll = required_dlls[i];
+        const DllCheck dc = verify_dll_image(dll.file);
         if (i == 0) ver_size = dc.size;
+        if (dll.plugin_id) {
+            const auto manifest = dll.file.parent_path() / L"plugin.json";
+            uint64_t size = 0;
+            DWORD err = 0;
+            if (!query_file_size(manifest.wstring(), size, err) || !size) {
+                report_and_show(paths.play_dir.wstring(), "plugin_manifest_missing", err,
+                                "plugin=" + std::string(dll.plugin_id) + "\n",
+                                L"缺少或损坏的官方插件清单，请重新完整解压补丁。\n" + manifest.wstring(),
+                                L"Missing or empty plugin manifest. Extract the complete archive.\n" + manifest.wstring());
+                return 1;
+            }
+        }
         if (!dc.ok) {
             std::string details = build_env_context(paths, parsed.mode);
-            details += format_dll_check(required_dlls[i].label_utf8, dc);
+            details += format_dll_check(dll.label_utf8.c_str(), dc);
             details += format_build_check(check);
             wchar_t err_hex[32]{};
             std::swprintf(err_hex, 32, L"0x%08lX", static_cast<unsigned long>(dc.win32_error));
             if (v3::play_launch::is_smart_app_control_error(static_cast<std::uint32_t>(dc.win32_error))) {
                 std::wstring zh =
-                    std::wstring(L"文件 ") + required_dlls[i].label_w +
+                    std::wstring(L"文件 ") + dll.label_w +
                     L" 被 Windows 应用控制策略拦截（Win32 " + err_hex +
                     L"）。\n请核对下载来源和同版本 SHA256SUMS.txt，查看 Windows 安全中心的保护历史记录。"
                     L"若仍无法启动，请反馈错误码和相关日志。";
                 std::wstring en =
-                    std::wstring(L"Windows application control blocked ") + required_dlls[i].label_w +
+                    std::wstring(L"Windows application control blocked ") + dll.label_w +
                     L" (Win32 " + err_hex +
                     L").\nVerify the download source and the release's SHA256SUMS.txt. Check Windows Security protection history. "
                     L"If the problem persists, report the error code and relevant log entries.";
@@ -671,14 +686,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int show) {
                 return 1;
             }
             std::wstring zh =
-                std::wstring(L"补丁关键文件异常或被拦截：") + required_dlls[i].label_w +
+                std::wstring(L"补丁关键文件异常或被拦截：") + dll.label_w +
                 L"\n（文件缺失、0 字节损坏、PE 结构无效，或被 Windows Defender / 360 / 火绒等安全软件隔离/阻止；Win32 错误 " +
                 err_hex + L"）\n\n解决方法：\n"
                 L"1. 请勿在压缩包预览窗口中直接双击运行；请使用 7-Zip 或 WinRAR 重新完整解压到 Victoria 3\\binaries\\ 目录。\n"
                 L"2. 核对同版本 SHA256SUMS.txt 并查看安全软件的保护历史记录。";
             std::wstring en =
                 std::wstring(L"Required patch DLL is missing, corrupted, or blocked: ") +
-                required_dlls[i].label_w + L" (Win32 error " + err_hex +
+                dll.label_w + L" (Win32 error " + err_hex +
                 L").\nThis is typically caused by incomplete archive extraction, running inside a zip preview, "
                 L"or antivirus quarantine (Windows Defender / 360 / Huorong).\n"
                 L"Check the release hashes in SHA256SUMS.txt and your protection history. Extract the full verified archive.";

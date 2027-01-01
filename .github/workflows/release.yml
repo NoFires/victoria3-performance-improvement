@@ -183,19 +183,17 @@ jobs:
             $tag = 'dev-' + '${{ github.sha }}'.Substring(0, 7)
           }
           if ($tag -notmatch '^[A-Za-z0-9._-]+$') { throw "Invalid archive tag" }
-          $zipName = "V3Performance-$tag-win64-v3-1.15.3.zip"
+          # Legacy updaters ignore nested plugins and would install a partial package.
+          $zipName = "V3Performance-$tag-win64-v3-1.15.3-sdk.zip"
           $py = @'
-          import hashlib, pathlib, sys, zipfile
+          import hashlib, json, pathlib, sys, zipfile
 
           zip_name = sys.argv[1]
           dist = pathlib.Path('dist')
           files = [
               'version.dll',
               'V3Performance/Play.exe',
-              'V3Performance/V3Performance.dll',
-              'V3Performance/V3Scheduler.dll',
               'V3Performance/V3TaskQueue.dll',
-              'V3Performance/V3Memory.dll',
               'V3Performance/V3ModFramework.dll',
               'V3Performance/content_packs/v3mf.settings/gui/V3MFSettings.gui',
               'V3Performance/content_packs/v3mf.settings/localization/english/v3mf_settings_l_english.yml',
@@ -204,6 +202,17 @@ jobs:
               'V3Performance/Setup_Steam_Launch.cmd',
               'V3Performance/setup_steam_launch.ps1',
           ]
+          def sha256(p: pathlib.Path) -> str:
+              return hashlib.sha256(p.read_bytes()).hexdigest()
+
+          for plugin in ('v3_scheduler', 'v3_memory', 'v3_simulation', 'v3_rendering', 'v3_diagnostics'):
+              root = f'V3Performance/plugins/{plugin}'
+              dll, manifest = f'{root}/{plugin}.dll', f'{root}/plugin.json'
+              info = json.loads((dist / manifest).read_text(encoding='utf-8-sig'))
+              if (info.get('id') != plugin or info.get('dll') != f'{plugin}.dll'
+                      or info.get('dll_sha256') != sha256(dist / dll)):
+                  raise ValueError(f'Invalid plugin identity or digest: {manifest}')
+              files.extend((dll, manifest))
           launcher = (dist / 'V3Performance/Play.exe').read_bytes()
           for notice in ('LICENSE', 'third_party/minhook/LICENSE.txt', 'src/framework/LICENSE'):
               if pathlib.Path(notice).read_bytes() not in launcher:
@@ -216,9 +225,6 @@ jobs:
                   src = dist / rel
                   assert src.is_file() and src.stat().st_size > 0, f'Missing or empty: {src}'
                   zf.write(src, arcname=rel)
-
-          def sha256(p: pathlib.Path) -> str:
-              return hashlib.sha256(p.read_bytes()).hexdigest()
 
           lines = [
               f'{sha256(zip_path)}  {zip_path.name}',
@@ -293,7 +299,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $zipName = "V3Performance-$tag-win64-v3-1.15.3.zip"
+          $zipName = "V3Performance-$tag-win64-v3-1.15.3-sdk.zip"
           $zipPath = "release_out/$zipName"
           $sumsPath = "release_out/SHA256SUMS.txt"
           $notesFile = "release_out/NOTES.md"

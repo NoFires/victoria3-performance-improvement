@@ -18,7 +18,7 @@
 
 ## 核对下载与安装
 
-先按[目录情况](../README.md#选哪一种)确认安装方式。以下 ZIP 校验示例仅适用于标准发布包。用过其他版本时，先按[原方式卸载](../README.md#升级与卸载)，勿用标准包覆盖。
+先按[目录情况](../README.md#选哪一种)确认安装方式。以下 ZIP 校验示例适用于 `v0.5.7` 标准发布包。已有安装时，先按[升级与卸载](../README.md#升级与卸载)核对旧文件的来源。
 
 > [!WARNING]
 > Chrome 提示[“检测到病毒”或“病毒扫描失败”](https://support.google.com/chrome/answer/2898334?hl=zh-Hans)时，先暂停安装，保留安全防护。按下载时间查看 Windows 安全中心的“保护历史记录”或第三方杀毒软件的日志。反馈时附上补丁版本、Chrome 提示原文、安全软件名称及记录中的威胁名称和文件名，隐去个人路径。
@@ -32,9 +32,27 @@
   ```
 
 - 将输出的 `Hash` 与校验文件中 **ZIP 文件名对应的一行** 比较，忽略大小写。若不一致，停止安装并重新下载。校验文件也列出了各个 DLL 的哈希值，切勿用 ZIP 的哈希值核对 DLL。
-- `v0.5.7` 标准包共 **10 个文件**。`binaries\` 下应并列放置 `victoria3.exe`、`version.dll` 和 `V3Performance\`（含 `Play.exe`、4 个核心优化 DLL、统一原生 Mod 框架宿主 `V3ModFramework.dll`、`设置Steam一键启动.cmd`、`Setup_Steam_Launch.cmd`、`setup_steam_launch.ps1`）。如果其他插件已占用 `version.dll`，请勿覆盖。目录结构见[安装与使用](../README.md#安装与使用)。
-- **开发分支**标准包共 **13 个文件**。若从 `v0.5.x` 升级，旧更新器会漏装设置资源。请手动安装完整包，核对 `V3Performance\content_packs\v3mf.settings\` 下的 GUI、英文和简体中文文件。保留旧配置、插件和用户数据。
-- **开发分支未显示设置菜单**　启动时识别到第三方原生插件才会默认显示菜单，即使全部停用或加载失败也可查看。普通工坊 Mod 和官方性能插件不会触发入口。新装从 `binaries\V3Performance\` 读取 `framework.ini` 和 `v3mf.log`，已有 `binaries\V3ModFramework\` 时沿用旧目录。显式设置的 `V3MF_FRAMEWORK_DIR` 优先，菜单资源也随该目录。检查 `[config] menu=0`、相关服务开关和[菜单日志](../src/framework/README.md#启用模组设置)。
+- **已发布的 `v0.5.7`**　标准包共 **10 个文件**。`victoria3.exe`、`version.dll` 和 `V3Performance\` 应在同一目录。勿覆盖第三方 `version.dll`。详见[标准版](../README.md#标准版)。
+- **开发版（未发布）**　标准包共 **20 个文件**，文件名以 `-1.15.3-sdk.zip` 结尾。旧更新器只识别 `-1.15.3.zip`，首次切换要[手动升级](../README.md#升级与卸载)。保留旧配置、授权、第三方插件、用户数据及备份。不要混用不同构建的 DLL 和清单。
+
+## 开发版插件设置
+
+`version.dll` 或可选入口 `plugins\V3PerformanceLoader.dll` 加载共享运行时 `V3TaskQueue.dll`。运行时完成校验并启动宿主 `V3ModFramework.dll`，宿主再通过公开 SDK 加载插件。`session_active` 只确认运行时已启动，每个插件的结果请查 `v3mf.log` 和 `plugins.last.tsv`。
+
+新装默认在 `binaries\V3Performance\` 读取 `framework.ini`，已有 `binaries\V3ModFramework\` 时继续使用旧目录。退出游戏后合并以下设置，重启生效。`1` 启用，`0` 禁用，下面是普通启动的默认值。
+
+```ini
+[plugins]
+v3_scheduler=1
+v3_memory=1
+v3_simulation=1
+v3_rendering=1
+v3_diagnostics=0
+```
+
+- **停用第三方插件**　设置 `V3PERF_MOD_FRAMEWORK=0` 或在 `[general]` 下写 `enabled=0`。宿主和官方插件继续运行。要单独停用调度、内存、模拟、渲染或诊断，请修改上方对应 ID。若已设为 `1` 仍未加载，检查 `[plugins]` 的 `disabled` 列表和日志中的跳过原因。诊断按需开启。
+- **缺少插件或清单**　出现 `plugin_manifest_missing` 或 `bundle_mismatch` 时，核对 `V3Performance\plugins\<ID>\` 下的 `<ID>.dll` 和 `plugin.json` 是否来自同一次构建。用同版完整包修复，保留各目录内的配置和用户文件。
+- **没有模组设置**　启动时识别到第三方原生插件才显示。逐个停用或加载失败的插件仍可触发入口。仅装官方插件或普通工坊 Mod 时隐藏。检查第三方插件总开关、`[config] menu=0` 和[菜单日志](../src/framework/README.md#启用模组设置)。菜单界面及中英文文本位于 `V3Performance\content_packs\v3mf.settings\`。显式设置 `V3MF_FRAMEWORK_DIR` 会同时改变配置和菜单资源的根目录。
 
 ## 自动更新、Steam 一键启动与画面防撕裂
 
@@ -73,7 +91,7 @@
 | `size_mismatch` 或 `sha256_mismatch` | 游戏 EXE 与补丁支持的版本不符。核对 Steam 分支、游戏版本及修改 EXE 的插件。 |
 | `open_failed` 或 `hash_failed` | 检查游戏文件的读取权限及占用情况。关闭游戏和占用文件的程序后重试。 |
 | `smart_app_control_blocked` 或 `0xc0e90002` | 查看 Windows 安全中心的保护历史记录，核对来源和文件哈希。仍被拦截时保留系统防护，记录文件名和错误码并反馈。 |
-| `dll_corrupt_or_blocked`、`load_v3performance_failed` 或 `missing_v3run_export` | 查看 `dll_name`、`dll_subreason` 和 `dll_win32_error`（如有），检查缺失、隔离或混用不同版本的文件。标准版请在游戏目录外核对原包；插件版用匹配构建修复。 |
+| `dll_corrupt_or_blocked`、`load_v3taskqueue_failed`、`plugin_manifest_missing` 或 `missing_v3run_export` | 查看 `dll_name`、`dll_subreason` 和 `dll_win32_error`（如有），检查缺失、隔离或混用不同版本的文件。标准版请在游戏目录外核对原包；插件版用匹配构建修复。 |
 | `chain_config_invalid`、`partner_missing` 或 `partner_load_failed` | 检查 `V3Performance\chain_dll.txt` 是否为 UTF-8 单行安全 `.dll` 文件名（无路径、`..` 或保留名），以及对应 DLL 是否存在且兼容 x64。转发失败不会阻断 `V3Performance` 加载。 |
 | `receipt_invalid`（旧版链式安装） | 若目录中残留旧版 `V3Performance\.chain-install`，请先用旧版链式包卸载恢复原件，再改用新版标准包。 |
 | `armed_token_invalid_or_expired` | 关闭启动器，重新运行 `Play.exe` 并在 15 分钟内进入游戏。 |
@@ -143,7 +161,7 @@
 
 ## 原生 Mod 框架发现与 `doctor` 诊断（`D001..D014`）
 
-内置统一宿主 `V3Performance\V3ModFramework.dll`（可通过 `V3PERF_MOD_FRAMEWORK=0` 关闭，基准 `record` 模式自动跳过）按以下固定优先级扫描（最大目录深度 `1`，插件 ID 不区分大小写）：
+内置宿主 `V3Performance\V3ModFramework.dll` 按以下优先级扫描插件，最大目录深度为 `1`，插件 ID 不区分大小写。开发版的基准 `record` 模式默认跳过第三方插件。
 
 1. `binaries\V3Performance\plugins\`（**最高优先级**，同名覆盖旧目录）
 2. `V3MF_FRAMEWORK_DIR\plugins\`（显式设置框架目录时）

@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from benchmark_package import LEGACY_DLLS, RUNTIME
 import formation_compare as formation
 import mp_run as run
 import mp_compare as report
@@ -25,7 +26,7 @@ class MPTests(unittest.TestCase):
         mod = self.base / 'V3Performance'
         mod.mkdir()
         (self.base / 'version.dll').write_bytes(b'proxy')
-        for name in run.DLLS:
+        for name in LEGACY_DLLS:
             (mod / name).write_bytes(b'production')
         a = run.parse(['client', '--mode', '0'])
         a.exe = self.base / 'victoria3.exe'
@@ -86,10 +87,10 @@ class MPTests(unittest.TestCase):
         (self.base / 'version.dll').touch()
         mod = self.base / 'V3Performance'
         mod.mkdir()
-        for name in run.DLLS:
-            (mod / name).touch()
+        for name in RUNTIME:
+            (mod / name).parent.mkdir(parents=True, exist_ok=True)
+            (mod / name).write_bytes(name.encode())
         entry = b'V3FlushDiagnostics\0'
-        (mod / 'V3Performance.dll').write_bytes(entry + b'mp_snapshot\0')
         queue = mod / 'V3TaskQueue.dll'
         queue.write_bytes(entry + b'valuation,3,')
         a = run.parse(['client', '--exe', str(exe), '--room', 'Test', '--mode', str(run.RESET),
@@ -100,12 +101,18 @@ class MPTests(unittest.TestCase):
         win['win32process'].GetExitCodeProcess.return_value = 0
         with patch.dict(run.sys.modules, win), patch.object(run.v3, 'check_game'), \
                 patch.object(run, 'subprocess'), patch.object(run, 'ctypes'), redirect_stdout(StringIO()) as out:
+            with self.assertRaisesRegex(ValueError, 'MP snapshots'):
+                run.start(a, self.client)
+            queue.write_bytes(queue.read_bytes() + b'mp_snapshot\0')
             with self.assertRaisesRegex(ValueError, 'infrastructure'):
                 run.start(a, self.client)
             win['win32process'].CreateProcess.assert_not_called()
             queue.write_bytes(queue.read_bytes() + b'[diag_infra_parallel]')
             run.start(a, self.client)
         self.assertTrue(json.loads(out.getvalue())['infra_parallel'])
+        modules = json.loads((self.client / 'pid.json').read_text())['modules']
+        self.assertEqual(modules.keys(), {'version.dll', *RUNTIME})
+        self.assertEqual(len({v for k, v in modules.items() if k.endswith('plugin.json')}), 5)
 
     def test_check_resync_never_requests_full_reload(self):
         args = ['host', '--room', 'Test', '--new-game', '--mode', str(run.RESET)]
@@ -467,7 +474,7 @@ class MPTests(unittest.TestCase):
             host = p == self.host
             meta = dict(role='host' if host else 'client', pid=7, mode=mode, exit_code=0, cpus=16,
                         test_scheduler=0, taskthreads=15, workers=dict(normal=12, below_normal=6),
-                        mod_hashes=[], modules={k: '0' * 64 for k in ('version.dll', *run.DLLS)},
+                        mod_hashes=[], modules={k: '0' * 64 for k in ('version.dll', *RUNTIME)},
                         delay=120 if host else None)
             run.save_json(p / 'pid.json', meta)
             native = ('Number of required players: 2\nStart delay (s): 120\nHosting Game...\n'
@@ -502,12 +509,22 @@ class MPTests(unittest.TestCase):
                           f'tasks_slow=1 role={2 if host else 1} h=12 span_ms=100..2200 wall_ms=2100.0 n=3 lost=0']
             (p / 'diagnostics.log').write_text('\n'.join(lines) + '\n')
 
+    def test_archived_five_dll_pair(self):
+        self.pair()
+        for p in (self.host, self.client):
+            path = p / 'pid.json'
+            files = {k: '0' * 64 for k in ('version.dll', *LEGACY_DLLS)}
+            run.save_json(path, dict(json.loads(path.read_text()), modules=files))
+        self.assertEqual(report.compare(self.host, self.client)['status'], 'observed')
+
     def test_identical_invalid_module_manifests_do_not_verify(self):
         self.pair()
-        files = {'version.dll': 'a'*64, **{dll: 'b'*64 for dll in run.DLLS}}
+        files = {'version.dll': 'a'*64, **{name: 'b'*64 for name in RUNTIME}}
         wrong = dict(files)
         wrong['Play.exe'] = wrong.pop('V3TaskQueue.dll')
-        for modules in (wrong, {**files, 'version.dll': None}, list(files)):
+        partial = dict(files)
+        del partial['plugins/v3_memory/plugin.json']
+        for modules in (wrong, partial, {**files, 'V3Memory.dll': 'a'*64}, {**files, 'version.dll': None}, list(files)):
             with self.subTest(modules=modules):
                 for p in (self.host, self.client):
                     path = p / 'pid.json'

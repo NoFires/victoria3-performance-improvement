@@ -13,6 +13,7 @@ typedef struct {
     char path_key[65];
     uint32_t requested;
     uint32_t granted;
+    int bundled; /* Matched the host's immutable release table, never read from JSON. */
 } V3mfPolicy;
 
 void v3mf_policy_key(V3mfPolicy *policy, const wchar_t *file);

@@ -18,7 +18,7 @@ When using [built-in chain forwarding](../../README.en.md#chain-forwarding), fin
 
 ## Verify the download and installation
 
-[Identify your installation](../../README.en.md#choose-one-installation) first. This ZIP example applies only to the standard release. [Remove a prior installation](../../README.en.md#upgrading-and-uninstalling) using its original method before switching.
+[Identify your installation](../../README.en.md#choose-one-installation) first. The ZIP example below uses the standard `v0.5.7` release. For an existing installation, review the [upgrade instructions](../../README.en.md#upgrading-and-uninstalling) before moving any files.
 
 - Close the game. Download the Windows ZIP and `SHA256SUMS.txt` from the [same release](https://github.com/NoFires/victoria3-performance-improvement/releases). Open PowerShell in the download folder and substitute the actual filename below.
 
@@ -27,9 +27,27 @@ When using [built-in chain forwarding](../../README.en.md#chain-forwarding), fin
   ```
 
 - Compare `Hash` with the line for **that ZIP filename** in the checksum file, ignoring case. If they differ, stop and download the archive again. Each DLL has its own checksum in the same file.
-- The `v0.5.7` standard archive contains **10 files**. Check that `victoria3.exe`, `version.dll` and the `V3Performance\` folder (containing `Play.exe`, the four core DLLs, `V3ModFramework.dll`, `Setup_Steam_Launch.cmd`, `设置Steam一键启动.cmd`, and `setup_steam_launch.ps1`) sit directly inside `binaries\`. Do not overwrite another plugin's `version.dll`. See the [installation instructions](../../README.en.md) for the folder layout.
-- **Development builds** contain **13 files**. Older `v0.5.x` updaters skip the settings resources. Install the complete archive manually and check for the GUI file and both English and Simplified Chinese language files under `V3Performance\content_packs\v3mf.settings\`. Preserve existing settings, plugins and user data.
-- **Missing mod settings in development builds.** Startup must detect a third-party native plugin. Disabled or failed plugins still count. Ordinary Workshop mods and official performance plugins alone leave the menu hidden. Check `framework.ini` and `v3mf.log` in `binaries\V3Performance\` for fresh installs or `binaries\V3ModFramework\` if that directory already exists. `V3MF_FRAMEWORK_DIR` overrides both the configuration and settings resource locations. Check for `[config] menu=0` or disabled configuration, GUI or content services.
+- **Released version `v0.5.7`.** The [standard package](../../README.en.md#standard-package) contains **10 files**. Check that `victoria3.exe`, `version.dll` and `V3Performance\` sit directly inside `binaries\`. Preserve any third-party `version.dll`.
+- **Development build (unreleased).** The **20-file** player package ends in `-1.15.3-sdk.zip`. Older updaters expect `-1.15.3.zip`, so [upgrade manually](../../README.en.md#upgrading-and-uninstalling) the first time. Keep settings, approvals, third-party plugins, user data and backups. Use the DLLs and manifests from one build.
+
+## Development plugin settings
+
+`version.dll` or the optional `plugins\V3PerformanceLoader.dll` entry loads the shared runtime `V3TaskQueue.dll`. The runtime verifies the game build and starts `V3ModFramework.dll`. The host then loads the plugins through the public SDK. A `session_active` record confirms runtime startup. Check `v3mf.log` and `plugins.last.tsv` for the status of individual plugins.
+
+Fresh installs read `framework.ini` from `binaries\V3Performance\`. Existing installs keep using `binaries\V3ModFramework\` if present. Close the game, merge the settings below and restart. Use `1` to enable a plugin or `0` to disable it. These are the normal startup defaults.
+
+```ini
+[plugins]
+v3_scheduler=1
+v3_memory=1
+v3_simulation=1
+v3_rendering=1
+v3_diagnostics=0
+```
+
+- **Disable third-party plugins.** Set `V3PERF_MOD_FRAMEWORK=0` or put `enabled=0` under `[general]`. The host and official plugins stay active. Control scheduling, memory, simulation, rendering and diagnostics individually using the IDs above. If an enabled plugin still fails to load, check the `disabled` list under `[plugins]` and review the log. Enable diagnostics only when needed.
+- **Missing or mismatched files.** For `plugin_manifest_missing` or `bundle_mismatch`, verify that `<ID>.dll` and `plugin.json` in `V3Performance\plugins\<ID>\` come from the same build. Repair the package while preserving user files and settings in each folder.
+- **Missing mod settings.** The menu appears when startup detects a third-party native plugin. Individually disabled or failed plugins still count. Official plugins and ordinary Workshop mods alone leave it hidden. Check whether third-party plugins are disabled globally, whether `[config] menu=0` is set and whether the GUI and both language files exist under `V3Performance\content_packs\v3mf.settings\`. Setting `V3MF_FRAMEWORK_DIR` overrides both configuration and menu resource locations.
 
 ## Auto-updater, Steam one-click setup and screen tearing
 
@@ -62,7 +80,7 @@ When filing a multiplayer report, attach `V3Performance\v3perf_error.log` from *
 | `size_mismatch` or `sha256_mismatch` | The game executable differs from the supported build. Check the Steam branch, game version and plugins that modify the executable. |
 | `open_failed` or `hash_failed` | Check read permissions. Close the game and any programs holding the file open, then retry. |
 | `smart_app_control_blocked` or `0xc0e90002` | Review Protection History in Windows Security. Verify the download source and checksums. If the block persists, leave protection enabled and report the filename and error code. |
-| `dll_corrupt_or_blocked`, `load_v3performance_failed` or `missing_v3run_export` | Check `dll_name`, `dll_subreason` and `dll_win32_error` if present. Look for missing, quarantined or mixed-version files. Verify the standard ZIP outside the game directory. Repair the plugin entry with its matching build. |
+| `dll_corrupt_or_blocked`, `load_v3taskqueue_failed`, `plugin_manifest_missing` or `missing_v3run_export` | Check `dll_name`, `dll_subreason` and `dll_win32_error` if present. Look for missing, quarantined or mixed-version files. Verify the standard ZIP outside the game directory. Repair the plugin entry with its matching build. |
 | `chain_config_invalid`, `partner_missing` or `partner_load_failed` | Verify `V3Performance\chain_dll.txt` contains a single UTF-8 `.dll` filename without paths, `..` or reserved names, and confirm the target x64 DLL exists and loads. Chain errors do not block `V3Performance`. |
 | `receipt_invalid` (legacy chain install) | If an older `V3Performance\.chain-install` remains, uninstall with that older chain package first before switching to the unified standard release. |
 | `armed_token_invalid_or_expired` | Close the launcher, run `Play.exe` again and enter the game within 15 minutes. |

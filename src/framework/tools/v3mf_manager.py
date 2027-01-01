@@ -28,6 +28,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -46,6 +47,7 @@ HOST_API_VERSION = 2
 HOST_MANIFEST_SIZE = 72  # sizeof(V3MF_PluginManifest) on x64, checked in pe_inspect.c
 V3MF_FLAG_REQUIRE_BUILD = 1
 V3MF_FLAG_EARLY_INIT = 1 << 2
+BUNDLED_PLUGIN_IDS = ("v3_scheduler", "v3_memory", "v3_simulation", "v3_rendering", "v3_diagnostics")
 FOREIGN_PROXY_NAMES = (
     "dinput8.dll",
     "dxgi.dll",
@@ -215,6 +217,29 @@ def check_imports(info: dict[str, Any], meta: dict[str, Any] | None, *, strict: 
     return errors
 
 
+def is_bundled_manifest(pe: dict[str, Any], plugin_id: str) -> bool:
+    """The release builder and the manager enforce the host's exact manifest contract."""
+    required = dict(id=plugin_id, version="1.0.0", author="V3Performance", game_builds="*",
+                    flags=V3MF_FLAG_EARLY_INIT, min_api_version=2, struct_size=HOST_MANIFEST_SIZE)
+    return (plugin_id in BUNDLED_PLUGIN_IDS and all(pe.get(key) == value for key, value in required.items())
+            and not pe.get("dependencies") and not pe.get("capabilities"))
+
+
+def _parse_bundle_table(data: bytes, offset: int | None) -> dict[str, tuple[str, str]]:
+    """Read only the fixed-size data export. An invalid table grants nothing."""
+    if offset is None or not data.startswith(b"V3MF_BUNDLE_V1\n", offset):
+        return {}
+    offset += len(b"V3MF_BUNDLE_V1\n")
+    table = {}
+    for name in BUNDLED_PLUGIN_IDS:
+        row = re.compile(name.encode() + rb"\t([0-9a-f]{64})\t([0-9a-f]{64})\n").match(data, offset)
+        if not row:
+            return {}
+        table[name] = row[1].decode(), row[2].decode()
+        offset = row.end()
+    return table if data.startswith(b"V3MF_BUNDLE_END\n\0", offset) else {}
+
+
 def parse_pe_summary(pe_path: Path, *, plugin: bool = False) -> dict[str, Any]:
     """解析 PE64 的 Build ID、导出列表与可选的 v3mf_plugin_manifest。"""
     if plugin and pe_path.stat().st_size > 128 * 1024 * 1024:
@@ -310,6 +335,12 @@ def parse_pe_summary(pe_path: Path, *, plugin: bool = False) -> dict[str, Any]:
                                 raise ValueError(f"宿主拒绝转发导出 {name}")
                             exports[name] = sym_rva
 
+    bundle = None
+    if not plugin and "v3mf_bundled_plugins_v1" in exports:
+        sym = exports["v3mf_bundled_plugins_v1"]
+        bundle = {}
+        if machine == 0x8664 and flags & 0x2000 and not exp_rva <= sym < exp_rva + exp_size:
+            bundle = _parse_bundle_table(data, _rva_to_offset(sym, sections, data_len))
     manifest: dict[str, Any] | None = None
     if "v3mf_plugin_manifest" in exports:
         m_off = _rva_to_offset(exports["v3mf_plugin_manifest"], sections, data_len)
@@ -376,6 +407,7 @@ def parse_pe_summary(pe_path: Path, *, plugin: bool = False) -> dict[str, Any]:
         "imports": imports,
         "exports": list(exports.keys()),
         "manifest": manifest,
+        "bundle": bundle,
     }
 
 
@@ -533,7 +565,7 @@ def detect_v3performance(game_dir: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         invalid_chain = True
     return {
-        "installed": has_dll or has_play,
+        "installed": has_dll or has_play or (v3p_dir / "V3TaskQueue.dll").is_file(),
         "bundled": (v3p_dir / "V3ModFramework.dll").is_file(),
         "dir": str(v3p_dir),
         "has_v3p_dll": has_dll,
@@ -950,23 +982,26 @@ def _open_sqlite_readonly(db_path: Path) -> tuple[sqlite3.Connection, tempfile.T
         return conn, tmp
 
 
-def _json_object(path: Path, limit: int, issues: list[str]) -> dict[str, Any]:
+def _json_object(path: Path, limit: int, issues: list[str]) -> tuple[dict[str, Any], bytes]:
+    """Retain the exact bytes parsed so release identity never depends on a second read."""
     try:
         if not path.is_file():
-            return {}
-        if path.stat().st_size > limit:
+            return {}, b""
+        with path.open("rb") as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
             raise ValueError("文件超过宿主大小上限")
-        obj = json.loads(path.read_text(encoding="utf-8-sig"))
+        obj = json.loads(raw.decode("utf-8-sig"))
         if isinstance(obj, dict):
-            return obj
+            return obj, raw
         raise ValueError("需要 JSON 对象")
     except (OSError, ValueError, RecursionError) as exc:
         issues.append(f"无法解析 {path}，{exc}")
-        return {}
+        return {}, b""
 
 
 def _enabled_mod_paths(user_dir: Path, issues: list[str]) -> list[str]:
-    data = _json_object(user_dir / "content_load.json", 8 * 1024 * 1024, issues)
+    data, _ = _json_object(user_dir / "content_load.json", 8 * 1024 * 1024, issues)
     paths = []
     items = data.get("enabledMods")
     if isinstance(items, list):
@@ -1020,7 +1055,7 @@ def list_mods(user_dir: Path) -> dict[str, Any]:
                 native_dlls: list[str] = []
                 if isinstance(dir_path, str) and dir_path:
                     native_dir = user_dir / dir_path / "native"
-                    native_dlls = [dll.name for dll, _ in _scan_directory(native_dir, [])
+                    native_dlls = [dll.name for dll, _, _ in _scan_directory(native_dir, [])
                                    if dll.suffix.lower() == ".dll"]
                 result["enabled_mods"].append({
                     "id": mod_id,
@@ -1103,6 +1138,8 @@ _REASONS = {
     "quarantined": "已隔离", "guard_unavailable": "无法建立启动保护",
     "gfx_not_granted": "图形权限未授予",
     "invalid_capabilities": "权限声明无效", "trusted": "已授权",
+    "official": "官方发行清单已验证", "bundle_mismatch": "与官方发行清单不符",
+    "framework_disabled": "第三方插件已关闭",
 }
 
 
@@ -1116,7 +1153,7 @@ def _plan_plugins(plugins: list[dict[str, Any]], *, early: bool = True) -> tuple
                  blocked_by="", planned_phase=None)
         if not reason:
             active[p["id"].lower()] = p
-        elif reason not in ("disabled", "file_disabled", "host_disabled"):
+        elif reason not in ("disabled", "file_disabled", "host_disabled", "framework_disabled"):
             issues.append(f"{p['id']} {_REASONS.get(reason, reason)}")
 
     while True:
@@ -1167,7 +1204,7 @@ def _scan_directory(folder: Path, issues: list[str], *, child: bool = False, see
     """复用 Windows 目录枚举顺序。先处理清单点名的文件，再扫描散装文件和一层子目录。"""
     if not folder.is_dir():
         return
-    meta = _json_object(folder / "plugin.json", 256 * 1024, issues)
+    meta, raw = _json_object(folder / "plugin.json", 256 * 1024, issues)
     rel = meta.get("dll")
     target = None
     if isinstance(rel, str) and rel:
@@ -1176,17 +1213,17 @@ def _scan_directory(folder: Path, issues: list[str], *, child: bool = False, see
         else:
             target = folder / rel.replace("\\", "/")
             if target != seen and target.suffix.lower() == ".dll" and target.is_file():
-                yield target, meta
+                yield target, meta, raw if target.parent == folder else b""
             elif not target.is_file():
                 issues.append(f"清单指定的 DLL 不存在 {target}")
-        meta = {}
+        meta, raw = {}, b""
     try:
         for path in folder.iterdir():
             if path.is_dir():
                 if not child:
                     yield from _scan_directory(path, issues, child=True, seen=target)
             elif path != seen and path != target and path.name.lower().endswith((".dll", ".dll.disabled")):
-                yield path, meta
+                yield path, meta, raw
     except OSError as exc:
         issues.append(f"无法枚举 {folder}，{exc}")
 
@@ -1313,6 +1350,8 @@ def _inspect_plugin_candidate(
         "disabled_reason": disabled_reason,
         "requested_capabilities": requested,
         "has_pe_manifest": pe_manifest is not None,
+        "has_bundle_manifest": has_v3mf_load and not has_v3nl_init and is_bundled_manifest(manifest, pid),
+        "official": False,
         "manifest_struct_size": manifest_struct_size,
         "has_v3mf_load": has_v3mf_load,
         "has_v3nl_init": has_v3nl_init,
@@ -1326,17 +1365,42 @@ def _inspect_plugin_candidate(
     }
 
 
-def _select_plugins(roots: list[tuple[str, Path]], issues: list[str]):
+def _matches_bundle(dll: Path, p: dict[str, Any], raw: bytes,
+                    hashes: tuple[str, str] | None) -> bool:
+    if not raw or not p["has_bundle_manifest"] or (p["sha256"], hashlib.sha256(raw).hexdigest()) != hashes:
+        return False
+    folder = dll.parent
+    core = folder.parent.parent
+    manifest = folder / "plugin.json"
+    try:
+        for path in (core, core / "V3ModFramework.dll", folder.parent, folder, dll, manifest):
+            attrs = path.lstat()
+            if stat.S_ISLNK(attrs.st_mode) or getattr(attrs, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return False
+        return True
+    except OSError:
+        return False
+
+
+def _select_plugins(roots: list[tuple[str, Path]], issues: list[str], primary: Path | None = None,
+                    bundle: dict[str, tuple[str, str]] | None = None):
     winners, shadowed, rejected, inactive = {}, [], [], []
+    reserved = {primary / name / f"{name}.dll": name for name in BUNDLED_PLUGIN_IDS} if primary else {}
     sequence = 0
     for source, folder in roots:
-        for dll, meta in _scan_directory(folder, issues):
+        for dll, meta, raw in _scan_directory(folder, issues):
             p = _inspect_plugin_candidate(dll, meta, source, issues)
             key = p["id"].lower()
             reason = p["disabled_reason"]
             if reason == "file_disabled":
                 inactive.append(p)
                 continue
+            if bundle is not None and (key in BUNDLED_PLUGIN_IDS or dll in reserved):
+                p["official"] = (not reason and source == "primary" and reserved.get(dll) == key and
+                                 _matches_bundle(dll, p, raw, bundle.get(key)))
+                if not p["official"]:
+                    reason = "bundle_mismatch"
+                    p.update(enabled=False, disabled_reason=reason)
             if reason:
                 if reason == "sha256_mismatch":
                     issues.append(f"SHA-256 不匹配，已拒绝 {dll}")
@@ -1408,6 +1472,9 @@ def _load_policy(fw_dir: Path, p: dict[str, Any], build: str | None) -> str:
         return "unknown_build"
     if not p["id"] or re.search(r"[\t\r\n\x00]", p["id"]) or len(p["id"].encode()) >= 128:
         return "trust_invalid"
+    if p["official"] and not p["requested_capabilities"]:
+        p["authorized"] = True
+        return "official"
     try:
         if allow.is_symlink():
             return "trust_invalid"
@@ -1461,6 +1528,8 @@ def plugin_decision(game_dir: Path, plugin_id: str, action: str, sha256: str, *,
     if len(matches) != 1:
         raise ValueError("找不到可操作的候选插件，请先检查目录、文件和清单")
     p = matches[0]
+    if p["official"] and action != "clear-quarantine":
+        raise ValueError("官方插件按发行清单授权，请用插件开关启停")
     if p["sha256"] != sha256.lower() or (reviewed and any(
             p[key] != reviewed[key] for key in ("id", "host_source", "path_key", "build_id",
                                                 "requested_capabilities", "quarantine"))):
@@ -1535,15 +1604,25 @@ def list_plugins(game_dir: Path, user_dir: Path | None = None, *, bundled: bool 
 
     issues: list[str] = []
     ini = _read_ini(fw_dir / "framework.ini")
-    host_enabled = _bool_value(ini.get(("general", "enabled"), ""))
-    if bundled and os.environ.get("V3PERF_MOD_FRAMEWORK") == "0":
-        host_enabled = False
+    host = {}
+    if bundled and bundled_host.is_file():
+        try:
+            host = parse_pe_summary(bundled_host)
+        except (OSError, ValueError, struct.error) as exc:
+            issues.append(f"无法解析宿主 PE {exc}")
+    bundle = host.get("bundle")
+    recording = bool(os.environ.get("V3PERF_TEST_TRACE"))
+    third_party = _bool_value(ini.get(("general", "enabled"), ""))
+    if bundled:
+        mode = os.environ.get("V3PERF_MOD_FRAMEWORK")
+        third_party = third_party and mode != "0" and (bundle is None or not recording or mode == "1")
+    host_enabled = bundle is not None or third_party
     scan = _bool_value(ini.get(("discovery", "scan_enabled_mods"), ""), not bundled)
     if scan:
         ud = user_dir or find_user_dir()
         for path in _enabled_mod_paths(ud, issues):
             roots.append(("mod", ud / path.replace("\\", "/") / "native"))
-    plugins, shadowed, rejected = _select_plugins(roots, issues)
+    plugins, shadowed, rejected = _select_plugins(roots, issues, primary, bundle)
     disabled = {x.lower() for x in _split_deps(ini.get(("plugins", "disabled")))}
     try:
         with (fw_dir / ".crash_guard").open("rb") as guard:
@@ -1557,12 +1636,13 @@ def list_plugins(game_dir: Path, user_dir: Path | None = None, *, bundled: bool 
     for p in plugins:
         key = p["id"].lower()
         p["trust"] = _load_policy(fw_dir, p, build_id)
-        key_enabled = _bool_value(ini.get(("plugins", key), ""))
+        default_on = not (p["official"] and key == "v3_diagnostics") or recording
+        key_enabled = _bool_value(ini.get(("plugins", key), ""), default_on)
         p["configured_enabled"] = key not in disabled and key_enabled
         if p["disabled_reason"] == "file_disabled":
             reason, detail = "file_disabled", "file_disabled"
-        elif not host_enabled:
-            reason, detail = "host_disabled", "framework_disabled"
+        elif not third_party and not p["official"]:
+            reason = detail = "framework_disabled"
         elif key == crash_id.lower():
             reason = detail = "crash_guard"
         elif not p["configured_enabled"]:
@@ -1584,12 +1664,12 @@ def list_plugins(game_dir: Path, user_dir: Path | None = None, *, bundled: bool 
         p["last_state"], p["last_reason"], p["last_blocked_by"] = history.get(
             (p["host_source"], p["sha256"], _path_key(p["dll_path"]), key), (None, "", ""))
 
-    early_missing = bundled and any(p["early_init"] for p in plugins) and not _dll_has_v3mf_api(
-        bundled_host, "v3mf_host_init_early_sync")
+    early_missing = (bundled and any(p["early_init"] for p in plugins)
+                     and "v3mf_host_init_early_sync" not in host.get("exports", []))
     load_order, dag_issues = _plan_plugins(plugins, early=bundled and not early_missing)
     # Disabled or untrusted native candidates still need the menu. Files ending
     # in .dll.disabled and rejected DLLs do not receive an order_index.
-    installed = any("order_index" in p for p in plugins)
+    installed = third_party and any("order_index" in p and not p["official"] for p in plugins)
     config = _bool_value(ini.get(("config", "enabled"), ""), installed)
     menu = installed and config and _bool_value(ini.get(("config", "menu"), ""))
     menu = menu and all(_bool_value(ini.get((key, "enabled"), "")) for key in ("content", "gui"))
@@ -1608,6 +1688,7 @@ def list_plugins(game_dir: Path, user_dir: Path | None = None, *, bundled: bool 
         "overridden": shadowed,
         "plugins_dirs": [{"source": name, "path": str(path)} for name, path in roots],
         "bundled": bundled, "early_export_missing": early_missing, "host_enabled": host_enabled,
+        "third_party_enabled": third_party, "bundle_present": bundle is not None,
         "scan_enabled_mods": scan, "switches": switches,
         # Public inventory includes rejected DLLs. Only selected candidates enter the DAG.
         "plugins": plugins + rejected, "shadowed": shadowed, "rejected": rejected,
@@ -1646,7 +1727,7 @@ def debug_plugin(game_dir: Path, plugin_id: str, *, user_dir: Path | None = None
               "switches": switches, "copies": copies, "selected": None}
     if selected:
         summary = {k: selected[k] for k in (
-            "host_source", "sha256", "trust", "requested_capabilities", "granted_capabilities",
+            "host_source", "official", "sha256", "trust", "requested_capabilities", "granted_capabilities",
             "min_api_version", "early_init", "planned_phase", "optional_dependencies",
             "quarantine", "predicted_status", "skip_reason", "blocked_by", "last_state",
             "last_reason", "last_blocked_by")}
@@ -1693,7 +1774,7 @@ def toggle_plugin(game_dir: Path, plugin_id: str, enable: bool) -> dict[str, Any
         value = ini.get(("plugins", "disabled"), "")
     else:
         _set_ini_key(ini_path, "plugins", "disabled", value)
-    if enable and key != "disabled" and not _bool_value(ini.get(("plugins", key), "")):
+    if enable and key != "disabled" and (key == "v3_diagnostics" or not _bool_value(ini.get(("plugins", key), ""))):
         _set_ini_key(ini_path, "plugins", plugin_id, "1")
     return {"ok": True, "plugin_id": plugin_id, "enabled": enable, "disabled_list": value}
 
@@ -1842,7 +1923,13 @@ def run_doctor(
     # D004: plugin manifests & hashes
     manifest_problems: list[str] = []
     manifest_warns: list[str] = []
+    if listing["bundle_present"]:
+        missing = set(BUNDLED_PLUGIN_IDS) - {p["id"] for p in plugins if p["official"]}
+        if missing:
+            manifest_problems.append("missing or invalid bundled plugins: " + ", ".join(sorted(missing)))
     for p in plugins:
+        if p["disabled_reason"] == "bundle_mismatch":
+            manifest_problems.append(f"{p['id']}: bundle_mismatch")
         if p["pe_error"]:
             manifest_problems.append(f"{p['id']}: PE error")
         elif p["disabled_reason"] == "missing_entrypoint":
@@ -1883,6 +1970,7 @@ def run_doctor(
     v3nl_cnt = sum(1 for p in plugins if p["has_v3nl_init"] and not p["has_v3mf_load"])
     add("D005", "plugin_inventory", "OK",
         f"disk_only total={len(plugins)} enabled={len(plugins)-disabled_cnt} "
+        f"official={sum(p['official'] for p in plugins)} third_party_enabled={int(listing['third_party_enabled'])} "
         f"disabled={disabled_cnt} overridden={len(listing['overridden'])} "
         f"v3nl_compat={v3nl_cnt} menu={int(listing['switches']['menu'])} sources={by_src}",
         "Offline scan checks disk only; verify runtime loading in v3perf_error.log / console.")
@@ -1958,7 +2046,7 @@ def run_doctor(
 
     active = {p["id"].lower(): p for p in plugins if "order_index" in p}
     waiting = [f"{p['id']} ({p['trust']})" for p in active.values()
-               if p["configured_enabled"] and not p["authorized"]]
+               if p["configured_enabled"] and not p["authorized"] and p["skip_reason"] != "framework_disabled"]
     add("D013", "plugin_trust", "WARN" if waiting else "OK",
         ", ".join(waiting) or "No active DLLs awaiting a trust decision",
         "Review the selected DLL, game build and capabilities before granting access." if waiting else "")
@@ -1996,7 +2084,7 @@ def run_doctor(
         "plugins": _redact_obj({
             "load_order": listing["load_order"],
             "plugins": [{k: p.get(k) for k in (
-                "id", "host_source", "sha256", "trust", "requested_capabilities", "granted_capabilities",
+                "id", "host_source", "official", "sha256", "trust", "requested_capabilities", "granted_capabilities",
                 "quarantine", "skip_reason", "blocked_by", "last_state", "last_reason", "last_blocked_by",
                 "disabled_reason", "min_api_version", "early_init", "planned_phase")} for p in plugins],
         }),
@@ -2794,7 +2882,10 @@ def launch_gui() -> int:
         game_when_scanned = gdir_str
         mod_scan.set(data["scan_enabled_mods"])
         mode = "内置" if data["bundled"] else "独立 / 链式"
-        summary.set(f"{mode}框架{'已启用' if data['host_enabled'] else '已关闭'}    "
+        state = "已启用" if data["host_enabled"] else "已关闭"
+        if data["bundle_present"] and not data["third_party_enabled"]:
+            state = "仅启用官方插件"
+        summary.set(f"{mode}框架{state}    "
                     f"预计加载 {len(data['load_order'])} / {len(data['plugins'])}    "
                     f"同名覆盖 {len(data['shadowed'])}    拒绝 {len(data['rejected'])}    "
                     "双击查看文件、依赖和原因。更改在重启游戏后生效。")
@@ -2924,7 +3015,8 @@ def launch_gui() -> int:
         for label, action in (("授权所选权限", "trust-plugin"), ("撤销授权", "revoke-plugin"),
                               ("解除隔离", "clear-quarantine")):
             button = ttk.Button(buttons, text=label, command=lambda a=action: decide(a))
-            if (action == "clear-quarantine" and not p["quarantine"]) or (
+            if (p["official"] and action != "clear-quarantine") or (
+                    action == "clear-quarantine" and not p["quarantine"]) or (
                     action == "trust-plugin" and p["trust"] in ("unknown_build", "invalid_capabilities")):
                 button.state(["disabled"])
             button.pack(side="left", padx=(0, 6))

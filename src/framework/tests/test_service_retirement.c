@@ -37,6 +37,9 @@ int v3mf_startup_reserved(const char *name) { (void)name; return 0; }
 
 static DWORD WINAPI read_services(void *expected) {
     assert(api_get_service("test.a.one") == expected);
+    assert(api_get_service_from("TEST.A", "test.a.one") == expected);
+    assert(!api_get_service_from("test.b", "test.a.one"));
+    assert(!api_get_service_from(NULL, "test.a.one"));
     assert(api_get_service("test.a.two") == expected);
     assert(api_get_service("test.b") == expected);
     assert(api_get_service("test.independent") == &g_plugins[2]);

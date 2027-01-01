@@ -18,12 +18,16 @@ RECEIPT = Path(FRAMEWORK) / 'install_receipt.json'
 CHAIN = Path(CURRENT) / 'chain_dll.txt'
 # Keep the historical standard layouts explicit. A checksum alone does not
 # confer ownership of an arbitrary player file under the same directory.
-BASE = {'Play.exe', 'V3Performance.dll', 'V3Memory.dll', 'V3TaskQueue.dll', 'V3Scheduler.dll',
-        '设置Steam一键启动.cmd', 'Setup_Steam_Launch.cmd', 'setup_steam_launch.ps1'}
+RETIRED = {'V3Performance.dll', 'V3Memory.dll', 'V3Scheduler.dll'}
+BASE = RETIRED | {'Play.exe', 'V3TaskQueue.dll', '设置Steam一键启动.cmd',
+                  'Setup_Steam_Launch.cmd', 'setup_steam_launch.ps1'}
 WITH_HOST = BASE | {'V3ModFramework.dll'}
-FULL = WITH_HOST | {'content_packs/v3mf.settings/gui/V3MFSettings.gui',
-                    'content_packs/v3mf.settings/localization/english/v3mf_settings_l_english.yml',
-                    'content_packs/v3mf.settings/localization/simp_chinese/v3mf_settings_l_simp_chinese.yml'}
+WITH_MENU = WITH_HOST | {'content_packs/v3mf.settings/gui/V3MFSettings.gui',
+                         'content_packs/v3mf.settings/localization/english/v3mf_settings_l_english.yml',
+                         'content_packs/v3mf.settings/localization/simp_chinese/v3mf_settings_l_simp_chinese.yml'}
+OFFICIAL = ('v3_scheduler', 'v3_memory', 'v3_simulation', 'v3_rendering', 'v3_diagnostics')
+FULL = (WITH_MENU - RETIRED) | {f'plugins/{plugin}/{file}' for plugin in OFFICIAL
+                               for file in ('plugin.json', plugin + '.dll')}
 RESERVED = {name.lower() for name in WITH_HOST} | {
     'version.dll', 'v3mod_framework.dll', 'v3performanceloader.dll', 'steam_api64.dll'}
 
@@ -53,14 +57,14 @@ def _manifest(sums, *, historical=False):
             continue
         if name != 'version.dll':
             folder, _, relative = name.partition('/')
-            if folder not in (CURRENT, FRAMEWORK) or (root and folder != root) or relative not in FULL:
+            if folder not in (CURRENT, FRAMEWORK) or (root and folder != root) or relative not in FULL | RETIRED:
                 raise ValueError(f'Invalid release path: {name}')
             root = folder
             members.add(relative)
         if Path(name) in files:
             raise ValueError(f'Duplicate release path: {name}')
         files[Path(name)] = digest.lower()
-    layouts = (BASE, WITH_HOST, FULL) if historical and root == CURRENT else (FULL,)
+    layouts = (BASE, WITH_HOST, WITH_MENU, FULL) if historical and root == CURRENT else (FULL,)
     if ENTRY not in files or members not in layouts:
         raise ValueError('Incomplete standard release')
     return root, files
@@ -122,15 +126,17 @@ def _copy(source, destination, digest):
         raise ValueError(f'Checksum mismatch: {source}')
 
 
-def _preserve(source, destination, managed):
+def _preserve(source, destination, managed, incoming):
     _regular(source, directory=True)
     destination.mkdir(exist_ok=True)
     for item in source.iterdir():
         if item in managed:
             continue
         target = destination / item.name
+        if target in incoming:
+            raise ValueError(f'Unowned release file conflict: {item}')
         if item.is_dir():
-            _preserve(item, target, managed)
+            _preserve(item, target, managed, incoming)
         else:
             _copy(item, target, _digest(item))
 
@@ -173,10 +179,11 @@ def rehearse(binaries, package, previous_sums=None):
         if partner:
             with (stage / root / 'chain_dll.txt').open('x', encoding='utf-8') as stream:
                 stream.write(partner + '\n')
+        incoming = {stage / name for name in release}
         if previous:
-            _preserve(binaries / previous, stage / root, managed)
+            _preserve(binaries / previous, stage / root, managed, incoming)
         if legacy:
-            _preserve(binaries / FRAMEWORK, stage / root, managed)
+            _preserve(binaries / FRAMEWORK, stage / root, managed, incoming)
         _check_chain(binaries, stage / root / 'chain_dll.txt')
         yield stage
 

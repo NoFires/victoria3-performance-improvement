@@ -89,6 +89,7 @@ static int stub_event(const char *e, v3mf_event_fn fn, void *u) {
 static int stub_emit(const char *e, void *d) { (void)e; (void)d; return 0; }
 static int stub_reg_svc(const char *n, const void *t) { (void)n; (void)t; return V3MF_OK; }
 static int stub_unreg_svc(const char *n) { (void)n; return V3MF_OK; }
+static const void *stub_get_svc_from(const char *id, const char *n) { (void)id; (void)n; return NULL; }
 static const void *stub_get_svc(const char *n) { (void)n; return NULL; }
 static int stub_query_hook(const void *target, V3MF_HookInfo *info) {
     (void)target; (void)info; return V3MF_ENOTFOUND;
@@ -163,6 +164,7 @@ static V3MF_API make_full_api(void) {
     api.exe_sha256         = stub_exe_sha256;
     api.exe_size           = stub_exe_size;
     api.is_early_init_phase = stub_early;
+    api.get_service_from   = stub_get_svc_from;
     return api;
 }
 
@@ -225,9 +227,11 @@ static void test_api_forward_and_backward_compat(void) {
     EXPECT(!V3MF_HAS(&truncated, exe_sha256), "partial digest slot rejected");
     truncated.struct_size = (uint32_t)offsetof(V3MF_API, is_early_init_phase) - 1;
     EXPECT(!V3MF_HAS(&truncated, exe_size), "partial file size slot rejected");
-    truncated.struct_size = (uint32_t)sizeof(V3MF_API) - 1;
+    truncated.struct_size = (uint32_t)offsetof(V3MF_API, get_service_from) - 1;
     EXPECT(V3MF_HAS(&truncated, exe_size) && truncated.exe_size() > UINT32_MAX, "64-bit file size");
-    EXPECT(!V3MF_HAS(&truncated, is_early_init_phase), "partial final v2 slot rejected");
+    EXPECT(!V3MF_HAS(&truncated, is_early_init_phase), "partial early phase slot rejected");
+    truncated.struct_size = (uint32_t)offsetof(V3MF_API, get_service_from);
+    EXPECT(!V3MF_HAS(&truncated, get_service_from), "older v2 host has no provider lookup");
     EXPECT(V3MF_HAS(&full, is_early_init_phase) && full.is_early_init_phase(), "full v2 table available");
 
     truncated = full;
