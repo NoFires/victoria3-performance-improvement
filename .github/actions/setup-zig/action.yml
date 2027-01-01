@@ -1,0 +1,23 @@
+name: Set up Zig
+description: Reuse the Windows Zig toolchain and standard library across CI builds.
+runs:
+  using: composite
+  steps:
+    - name: Restore Zig and its compiler cache
+      id: zig
+      if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')
+      uses: actions/cache@v4
+      with:
+        path: |
+          ${{ runner.temp }}/py_zig
+          ${{ runner.temp }}/zig-cache
+        key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/actions/setup-zig/action.yml') }}
+    - shell: pwsh
+      run: |
+        $target = Join-Path $env:RUNNER_TEMP py_zig
+        if ('${{ steps.zig.outputs.cache-hit }}' -ne 'true') {
+          python -m pip install --quiet --target $target ziglang==0.17.1
+          if ($LASTEXITCODE) { throw 'Zig installation failed' }
+        }
+        "PYTHONPATH=$target" >> $env:GITHUB_ENV
+        "ZIG_GLOBAL_CACHE_DIR=$env:RUNNER_TEMP\zig-cache" >> $env:GITHUB_ENV

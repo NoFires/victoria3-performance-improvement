@@ -6,6 +6,7 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main, feat/v3mf-v2-platform]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   workflow_dispatch:
     inputs:
       tag:
@@ -14,47 +15,41 @@ on:
         default: ''
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref == 'refs/heads/feat/v3mf-v2-platform' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/feat/v3mf-v2-platform') }}
 
 permissions:
   contents: read
 
 jobs:
   docs:
-    name: Docs and metadata
+    # Only the reviewed merge tree may supply this required main check.
+    name: ${{ (github.ref == 'refs/heads/feat/v3mf-v2-platform' || github.event.pull_request.draft) && 'Development checks' || 'Docs and metadata' }}
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     outputs:
       scope: ${{ steps.changes.outputs.scope }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 32
           persist-credentials: false
+      - name: Select checks
+        id: changes
+        env:
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+        run: python3 -B scripts/ci_scope.py
       - uses: actions/setup-python@v5
+        if: steps.changes.outputs.scope != 'defer'
         with:
           python-version: '3.12'
-      - name: Select PR checks
-        id: changes
-        if: github.event_name == 'pull_request'
-        shell: python
-        run: |
-          import os, subprocess
-
-          # Compare the test merge to its base parent. Count both paths of a rename.
-          diff = subprocess.check_output(['git', 'diff', '--no-renames', '--name-only', '-z', 'HEAD^1', 'HEAD'])
-          paths = [p for p in diff.split(b'\0') if p and not p.endswith(b'.md')]
-          scope = 'all'
-          if not paths:
-              scope = 'docs'
-          elif all(p.endswith(b'.py') and not p.startswith(b'src/framework/') and
-                   p not in (b'tests/bootstrap.py', b'tests/chain.py') for p in paths):
-              scope = 'python'
-          print('PR checks:', scope)
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              print('scope=' + scope, file=output)
       - run: python -m pip install -r scripts/docs-requirements.txt
+        if: steps.changes.outputs.scope != 'defer'
       - name: Check documentation and release metadata
+        if: steps.changes.outputs.scope != 'defer'
         run: |
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             python -B scripts/check_docs.py --tag "$GITHUB_REF_NAME"
@@ -65,7 +60,7 @@ jobs:
   tests:
     name: Python and deployment tests
     needs: docs
-    if: needs.docs.outputs.scope != 'docs'
+    if: needs.docs.outputs.scope != 'docs' && needs.docs.outputs.scope != 'defer'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -80,10 +75,26 @@ jobs:
       - name: Check standard, chain and plugin deployment using fixtures
         run: ./tests/test_deploy.ps1
 
-  win64:
-    name: Win64 (${{ matrix.build }})
+  framework:
+    name: Framework and SDK
     needs: docs
-    if: needs.docs.outputs.scope != 'docs' && needs.docs.outputs.scope != 'python'
+    if: needs.docs.outputs.scope == 'all' || needs.docs.outputs.scope == 'framework'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/setup-zig
+      - name: Build host, examples and run framework tests
+        run: python -B -X utf8 src/framework/tools/v3mf_build.py --all --no-update-manifest --werror
+
+  win64:
+    name: ${{ matrix.build == 'Standard' && 'Standard native build' || 'Win64 (TaskTiming)' }}
+    needs: docs
+    if: needs.docs.outputs.scope == 'all'
     strategy:
       fail-fast: false
       matrix:
@@ -106,7 +117,7 @@ jobs:
 
       - name: Identify UCRT64 packages for the compiler cache
         id: toolchain
-        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')
         shell: msys2 {0}
         run: |
           set -euo pipefail
@@ -125,7 +136,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install --quiet ziglang
+      - uses: ./.github/actions/setup-zig
 
       - name: Build and run native tests
         shell: pwsh
@@ -153,9 +164,6 @@ jobs:
       - name: Verify both loader layouts, embedded notices and built-in chain forwarding
         if: matrix.build == 'Standard'
         run: python -B -m unittest tests.bootstrap tests.chain
-      - name: Build V3ModFramework examples and test the host built by build.ps1
-        if: matrix.build == 'Standard'
-        run: python -B -X utf8 src/framework/tools/v3mf_build.py --examples --tests --no-update-manifest --werror
       - name: Verify both loader layouts and embedded notices
         if: matrix.build == 'TaskTiming'
         run: python -B -m unittest tests.bootstrap
@@ -231,16 +239,36 @@ jobs:
             release_out/${{ steps.package.outputs.zip_name }}
             release_out/SHA256SUMS.txt
 
-      - name: Save UCRT64 compiler cache after successful main builds
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+      - name: Save UCRT64 compiler cache after successful branch builds
+        if: github.event_name == 'push' && github.ref_type == 'branch' && steps.ccache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/ccache
           key: ${{ steps.ccache.outputs.cache-primary-key }}
 
+  # Keep the existing required status even when the SDK runs on its own runner.
+  standard:
+    name: ${{ needs.docs.outputs.scope == 'defer' && 'Covered by companion run' || 'Win64 (Standard)' }}
+    needs: [docs, win64, framework]
+    if: always() && needs.docs.outputs.scope != 'defer'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all selected builds to pass
+        env:
+          SCOPE: ${{ needs.docs.outputs.scope }}
+          DOCS: ${{ needs.docs.result }}
+          NATIVE: ${{ needs.win64.result }}
+          SDK: ${{ needs.framework.result }}
+        run: |
+          test "$DOCS" = success
+          case "$SCOPE:$NATIVE:$SDK" in
+            all:success:success|framework:skipped:success|python:skipped:skipped|docs:skipped:skipped) exit 0 ;;
+            *) echo "::error::Unexpected build results $SCOPE:$NATIVE:$SDK"; exit 1 ;;
+          esac
+
   publish:
     name: Publish version tag
-    needs: [tests, win64]
+    needs: [tests, standard]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
