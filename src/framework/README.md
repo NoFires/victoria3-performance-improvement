@@ -74,6 +74,25 @@ python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --plugin .local/mods/my_fi
 
 如果要随 Mod 分发，请按[安装插件](#安装插件)一节启用扫描。测试播放集开关前先移走全局副本，同一 ID 的全局插件优先。API 与测试示例见[插件开发者指南](docs/PLUGIN_DEVELOPER_GUIDE.md)。如需读取 V3P 已开放的统计，可参考[只读订阅示例](examples/03_hook_stats_c/hook_stats.c)，通过名称查找计数器，避免重复接管游戏入口。
 
+### 启用主菜单原生插件
+
+Steam Win64 `release/1.15.3` 的内置和独立宿主均可使用。GUI 服务和内容包默认关闭。在 `binaries\V3ModFramework\framework.ini` 合并以下设置，不需要 `[script]`、`[lifecycle]` 或调试模式。
+
+```ini
+[gui]
+enabled=1
+
+[content]
+enabled=1
+```
+
+1. 在框架目录执行 `python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --plugin examples/07_gui_c --werror`。已取得示例压缩包时可跳过编译。
+2. 把 [示例](examples/07_gui_c/)的 `gui_demo.dll` 和同级 `content_packs` 目录一起放进 `binaries\V3ModFramework\plugins\demo\`。标准包也可放进 `binaries\V3Performance\plugins\demo\`。只安装一份。插件自己申请内容包，无需设置全局 `packs`。
+3. 重启进入主菜单。点击右上角“发送测试信号”或使用主菜单上的 Home 快捷键。面板应显示“原生插件已响应”，再次激活即可重置。示例仅改变插件内存中的状态，提供简体中文和英语。检查 `v3mf.log` 中的 `menu mounted=1`、`click=1 reply=1`、`click=2 reply=0`。
+4. 将 `[gui] enabled` 设为 `0` 并重启即可停用。若还需要其他原生 GUI 插件，仅在管理器中禁用 `example.gui`。已生成的菜单缓存在框架目录的 `generated` 下，禁用后不会因缓存存在而自动挂载。不要将缓存随 Mod 发布。
+
+若日志显示挂载成功却看不到面板，检查游戏的 `error.log` 和其他 Mod 是否也提供 `gui/frontend/frontend_main.gui`。内容包可能影响游戏校验和，建议单机使用。详见[原生 GUI 接口与本地化](docs/PLUGIN_DEVELOPER_GUIDE.md#原生-gui-接口与本地化)。
+
 ### 启用启动事件与内容包
 
 仅在 Steam Win64 `release/1.15.3` 上用可信内容做单机测试。保持框架启用。在 `binaries\V3ModFramework\framework.ini` 中添加或更新以下配置，重启生效。内置版和独立版默认都关闭。

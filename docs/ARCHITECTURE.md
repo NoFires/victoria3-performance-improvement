@@ -109,6 +109,12 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 
 [启动模块](../src/framework/src/startup.c)复用宿主主线程消息轮询、服务查询和事件总线，无需新增引擎挂钩。脚本关键词发布和 `plugins_loaded` 完成后，宿主检查 VFS 搜索路径，在 `vfs_ready` 回调结束后封闭申请队列，再次检查路径并按序挂载。`content_ready` 提供本轮结果，`first_frame` 在首轮主线程任务和逐帧回调前发出。错过窗口时跳过 `vfs_ready`，其他两个事件仍可报告失败。详见[接口约定](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#启动事件与内容包)和[挂载窗口验证](ENGINE_RE_NOTES.md#212-启动阶段与内容包挂载)。
 
+### 原生 GUI 绑定与菜单生成
+
+可选的 [GUI 服务](../src/framework/sdk/v3mf_gui.h)在插件发现前核对构建、注册窗口及 13 处基础签名和 6 处文本签名。主线程在插件加载后、`plugins_loaded` 前将无参动作、布尔查询和 UTF-8 文本查询交给游戏。每个函数对应一个固定的宿主回调，静态槽保存所属 DLL 和用户数据。回调期间恢复插件身份，异常触发宿主回滚。引擎可能继续持有函数地址，已禁用槽永久保留，后续动作忽略，查询返回假或空串。服务不增加 Hook 或 `V3MF_API` 表项。
+
+普通 Mod 的 GUI 可直接引用已注册函数。需要由宿主装入主菜单、市场或州面板时，再启用内容包。`vfs_ready` 阶段，宿主核对 `gui` 和 `content` 权限，按插件目录申请内容包和控件。仅成功挂载的包参与[合成界面](../src/framework/src/gui_menu.h)。每个目标分别检查完整文件冲突、原版摘要和插入位置，按目标生成独立缓存，在同一批次末尾挂载并统一刷新。`content_ready` 后分别查询目录和目标结果。语言文件由游戏按当前语言读取。详见[主菜单验证](ENGINE_RE_NOTES.md#213-原生-gui-绑定与本地化)。
+
 ### 游戏生命周期事件
 
 在 `[general] enabled=1` 且 `[lifecycle] enabled=1` 时，[宿主](../src/framework/src/host_core.c)在加载插件前启动[只读观察器](../src/framework/src/lifecycle.c)。两个入口共用上述登记机制。构建或签名不符就跳过，第二处安装失败时撤销第一处。插件通过 `v3mf.lifecycle.v1` 判断能力，沿用 v1 事件总线订阅。没有新增 `V3MF_API` 表项。

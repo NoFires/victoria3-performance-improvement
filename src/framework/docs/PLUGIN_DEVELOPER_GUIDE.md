@@ -13,6 +13,20 @@
 
 框架读取插件的 `v3mf_plugin_manifest` 和 `plugin.json`，按依赖关系排列加载顺序，并兼容导出 `V3NL_PluginInit` 的旧插件。完整示例见 [C 插件](../examples/01_hello_tick_c/) 和 [C++ 插件与 Paradox Mod](../examples/02_mod_with_dll_cpp/)。
 
+### 扩展插件、服务还是宿主
+
+| 想实现的功能 | 从哪里开始 | 怎么验证 |
+|---|---|---|
+| 单个插件的统计或命令 | 从 [C 示例](../examples/01_hello_tick_c/hello_tick.c) 的 `v3mf_plugin_load` 读起。用 `register_command` 注册宿主命令 | 查看 `v3mf.log` 中的 `loaded plugin`。用宿主的 `exec_capture` 检查 `api->print` 输出。命令不会自动出现在游戏控制台 |
+| 主菜单按钮和状态文字 | 用 [GUI 服务](#原生-gui-接口与本地化)注册动作和只读查询，再申请带语言文件的菜单包 | 在主菜单验证发送和重置、切换语言、禁用后的重启回退 |
+| 在多个插件间共享能力 | 参照 [C++ 示例](../examples/02_mod_with_dll_cpp/native/mod_companion.cpp)。事件通知订阅者，服务提供可查询的函数表 | 分别检查服务存在、依赖缺失、初始化失败和版本不匹配。示例只检查脚本文件是否存在，不执行脚本 |
+| 让所有插件观察游戏加载 | 先指定唯一的事件发布者。用现有 `on_event` 和 `emit_event` 分发，自定义事件名带前缀和版本 | 内置事件包括 `plugins_loaded`、`config_reload`、`plugin_faulted` 和 `process_exit`。`plugins_loaded` 表示插件加载阶段结束。读档、存档和切换地图需要另行接入游戏 |
+| 增加通用宿主能力 | 在源码树的 `include/v3mf.h` 中向 `V3MF_API` 尾部追加字段，在 `src/host_core.c` 的 `populate_api_table` 中赋值。按需同步 C++ 封装和离线测试接口 | 保持既有字段偏移，用 `V3MF_HAS` 兼容短表或空指针。在 `tests/test_abi_and_sdk.c` 中验证新旧边界，另测初始化失败和回滚 |
+
+标准包的加载顺序见 `src/performance/engine.cpp`。性能模块先准备，随后加载宿主 DLL，宿主通常在首次拦截到 `PeekMessageW` 时初始化插件。要观察更早的启动阶段，可在已有性能模块中记录有界的只读数据，待宿主就绪后再提供查询。V3MF 和 V3TaskQueue 使用同一份入口登记表。设置了 `V3PERF_TEST_TRACE` 时内置宿主默认跳过，需在游戏子进程环境中同时指定 `V3PERF_MOD_FRAMEWORK=1`。标准基准会清除父进程的 `V3PERF_*` 变量。
+
+插件清单要与二进制一致。宿主的最低 API 版本和强制构建匹配取自 DLL 导出的清单。需要限制版本时用 `V3MF_PLUGIN_MANIFEST_EX` 并设置 `V3MF_FLAG_REQUIRE_BUILD`。当前宿主读取 JSON 时仅识别字符串形式的 `capabilities`，示例 JSON 使用数组，因此应在导出清单中显式声明能力。未读到能力声明时保留原有 Hook、补丁和命令权限，不授予脚本、GUI 或内容包申请权限。只加载可信 DLL。用 `--no-update-manifest` 测试构建后，分发前再用 `--plugin` 重新生成匹配的 `dll_sha256`。
+
 ### 读取 V3P 统计
 
 [可编译的 C 示例](../examples/03_hook_stats_c/hook_stats.c)按名称查找造船队列缓存命中次数，不依赖游戏地址。运行 `python -B tools/v3mf_build.py --bootstrap-zig --plugin examples/03_hook_stats_c` 后，仅在测试目录的插件文件夹放入 `hook_stats.dll`。在 `v3mf.log` 中检查首个样本和退出查询，再与同一进程的 `[ship_queue_batch] hits` 核对。
@@ -163,6 +177,41 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
 宿主扫描插件根目录及一层子目录。`plugin.json` 的 `dll` 可明确指定安全的相对路径，只有被点名的文件使用这份清单。未指定时，清单用于同目录的 DLL。导出清单的 ID 优先，其次为 JSON 的 ID，最后由文件名派生。同一 ID 只保留一个候选，选定后若初始化失败，不会改用低优先级副本。详见[发现规则和管理器输出](../README.md#检查插件加载结果)。
 
 排查时先看 `skip_reason` 和 `blocked_by`。预检缺少可用前置会返回 `missing_dependency`。若预检可加载，但上次启动因前置初始化失败而跳过，`last_reason` 为 `dependency_failed`，`last_blocked_by` 指向直接前置。测试时同时检查入口调用记录和模块是否已映射，避免在下游 DLL 初始化代码已经执行后才跳过入口。
+
+### 原生 GUI 接口与本地化
+
+[启用选项与示例安装](../README.md#启用主菜单原生插件) · [C 和 C++ 共用头文件](../sdk/v3mf_gui.h) · [完整插件](../examples/07_gui_c/gui_demo.c) · [控件定义](../examples/07_gui_c/content_packs/example.gui/gui/V3MFDemoPanel.gui)
+
+**选择接口**　已有普通 Mod 的 GUI 文件时，只需开启 `[gui] enabled=1` 并在插件清单中声明 `gui`。游戏可以在数据绑定表达式中直接调用无参数全局函数，无需战局、玩家国家或原生脚本服务。若需要宿主把插件的控件加进主菜单，同时开启 `[content] enabled=1` 并声明 `"gui content"`。`all` 和 `*` 包含这两个权限，未声明权限的旧插件不能注册。
+
+**注册时序**
+
+1. 在 `v3mf_plugin_load` 调用 `v3mf_gui_get(api)` 获取 `v3mf.gui.v1`。返回空时保留其他功能，避免挂载引用缺失函数的界面。宿主检查游戏构建和 GUI 注册窗口。此服务不会改变 `V3MF_API` v1 的大小。
+2. 用 `register_action(name, fn, user)` 注册 `void fn(void *)`，用 `register_bool(name, fn, user)` 注册 `int fn(void *)`。成功表示已排队。名称为 `V3MF` 加至少一个 ASCII 字母、数字或下划线，总长最多 63 字节。加入自己的插件前缀。动作、布尔和文本函数共享名称空间，忽略大小写判重，调用时保留声明大小写。每个插件最多 16 项，整个进程最多 64 个槽，包括已撤回的申请。
+3. 在 `plugins_loaded` 或 `vfs_ready` 用 `is_registered(name)` 检查发布结果。若使用菜单包，只在 `vfs_ready` 回调内调用 `request_menu_pack("example.gui", "V3MFDemoPanel")`。它同时申请对应目录，不能再用 `request_pack` 重复申请。该方法检查控件文件存在，定义语法和本地化键仍由游戏解析。
+4. 在 `content_ready` 调用 `menu_mounted("example.gui")`。返回 1 表示内容包和生成的菜单都已挂载，0 表示至少一项未挂载。`V3MF_Content.mounted` 只检查包目录，事件计数不把派生菜单额外算作一个内容包。`first_frame` 不保证控件已经创建。
+
+**控件与语言文件**　目录相对 DLL。控件的类型名和文件名必须一致，也按 `V3MF` 前缀命名。使用有明确尺寸的独立控件。多个插件共用右上角的竖向容器，按申请顺序排列，避免使用全屏遮罩。当前没有滚动或分页，控件总高度需适合目标分辨率。
+
+```text
+content_packs/example.gui/
+  gui/V3MFDemoPanel.gui
+  localization/simp_chinese/v3mf_demo_l_simp_chinese.yml
+  localization/english/v3mf_demo_l_english.yml
+```
+
+使用带 BOM 的 UTF-8 语言文件，首行为 `l_simp_chinese:` 或 `l_english:`。保持语言间的键一致，键名带插件前缀。按钮通过 `onclick = "[V3MFDemoSend]"` 调用 C 函数。`text = "[SelectLocalization(V3MFDemoHasReply, 'V3MF_DEMO_REPLY', 'V3MF_DEMO_IDLE')]"` 根据布尔查询选择语言键，状态保存在插件内。示例仅在主菜单按钮上复用 `center_capital`（默认 Home），不重写全局快捷键。自行制作插件时请移除示例快捷键或避免冲突。
+
+**线程和失败处理**　绑定回调只在主线程执行。`user` 必须在插件有效期内一直可用。动作可修改插件自身状态，耗时操作应移出回调。布尔和文本查询可能每帧多次执行，只读取缓存值，不做 I/O、发命令或改变战局。重入及非主线程调用不分发到插件，布尔查询回落为假，文本查询返回空串。回调异常时宿主执行插件故障回滚，已交给游戏的函数地址继续由宿主持有。已挂载界面需重启才能移除。
+
+| 返回码 | 处理方法 |
+|---|---|
+| `V3MF_EPERM` | 在主线程和有效插件回调内操作，检查权限、服务开关以及回调地址是否属于当前 DLL。 |
+| `V3MF_EARG` / `V3MF_ENOTFOUND` | 检查函数名、控件名、包 ID 和 `gui/<控件名>.gui`。 |
+| `V3MF_EEXIST` / `V3MF_EQUOTA` | 更换冲突的名字，合并重复注册，检查绑定或内容包数量。 |
+| `V3MF_EBUSY` | 仅在入口注册，在 `vfs_ready` 申请菜单包，在 `content_ready` 后查询。 |
+
+**覆盖与回退**　主菜单入口只对已知的 1.15.3 原版主菜单生成副本，保存在框架目录 `generated/menu-<摘要>/`。同批已有内容包提供 `gui/frontend/frontend_main.gui`、菜单源文件不符或缓存不可校验时，跳过合成菜单。其他已挂载资源仍然有效。后加载的 DLC 或播放集 Mod 仍可覆盖菜单。不要发布生成的游戏文件，也不要把挂载成功当成控件已经显示的证据。开启插件后应实查语言、按钮和状态变化。
 
 ### 启动事件与内容包
 
