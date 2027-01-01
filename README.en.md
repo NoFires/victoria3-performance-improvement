@@ -182,7 +182,7 @@ See the [full troubleshooting guide](docs/en/TROUBLESHOOTING.md). To [report a p
 
 **Will Speed 5 make the interface less responsive?**
 
-After the first four game days, idle single-player Speed 5 normally renders every 50 ms, up to 150 ms during heavy ticks. Static interface data refreshes once per game day. Input, opening a panel, pausing or returning to speeds 1–4 restores normal refresh behavior. In `v0.5.0`, idle Speed-5 multiplayer adds wall-clock `50 ms` (20 Hz) render and UI-walk pacing (`V3PERF_MP_PACE_MS`, `0` disables or `[25, 100]` ms) without touching network polling, waking in `<1 ms` on input or command changes. From `v0.5.6`, both modes run the full widget traversal whenever a tooltip is open.
+After the first four game days, idle single-player Speed 5 normally renders every 50 ms, up to 150 ms during heavy ticks. Static interface data refreshes once per game day. Input, opening a panel, pausing or returning to speeds 1–4 restores normal refresh behavior. In `v0.5.0`, idle Speed-5 multiplayer adds wall-clock `50 ms` (20 Hz) render and UI-walk pacing (`V3PERF_MP_PACE_MS`, `0` disables or `[25, 100]` ms) without touching network polling, waking in `<1 ms` on input or command changes. The published `v0.5.6` refreshes all widgets while a tooltip is open. The current source can skip repeat walks within the same tick when tooltip and simulation state remain stable.
 
 | Variable | What it controls | Range | Default |
 |---|---|---|---|

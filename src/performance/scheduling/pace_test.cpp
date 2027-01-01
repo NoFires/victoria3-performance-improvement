@@ -24,6 +24,20 @@ static void test_late_completion_after_reset() {
 int main() {
     using namespace v3::pace;
     test_late_completion_after_reset();
+    std::atomic<uint64_t> activity{ActivityScope::step};
+    const auto start = activity.load();
+    {
+        ActivityScope outer(activity);
+        const auto first = activity.load();
+        assert(ActivityScope::busy(first));
+        {
+            ActivityScope nested(activity);
+            activity.fetch_add(ActivityScope::step); // Session reset during a command.
+            assert(ActivityScope::busy(activity.load()));
+        }
+        assert(activity.load() != first && ActivityScope::busy(activity.load()));
+    }
+    assert(activity.load() != start && !ActivityScope::busy(activity.load()));
     assert(settled_game_phase(4ULL | (6ULL << 32)));
     for (uint64_t next : {0ULL, 1ULL, 2ULL, 3ULL, 4ULL, 5ULL, 7ULL, 0xffffffffULL})
         assert(!settled_game_phase(4ULL | (next << 32)));

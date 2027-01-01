@@ -586,6 +586,7 @@ struct DiagState {
 
     // GUI update counters
     std::atomic<std::uint64_t> gui_skips{};
+    std::atomic<std::uint64_t> gui_tip_skips{}, gui_tip_frames{};
     std::atomic<std::uint64_t> gui_runs{};
     std::atomic<std::uint32_t> gui_tooltip_max{0};
     std::atomic<std::uint64_t> gui_dirty_150{};
@@ -1213,8 +1214,13 @@ struct DiagState {
         }
     }
 
-    void on_gui_update_sample(std::uint32_t tooltip_cnt, bool dirty_150,
+    void on_gui_update_sample(std::uint32_t before, std::uint32_t after, bool dirty_150,
                               bool focus_same, bool recent_input, bool skipped) noexcept {
+        const auto tooltip_cnt = before > after ? before : after;
+        if (before) {
+            gui_tip_frames.fetch_add(1, std::memory_order_relaxed);
+            if (skipped) gui_tip_skips.fetch_add(1, std::memory_order_relaxed);
+        }
         cur_tooltip_cnt.store(tooltip_cnt, std::memory_order_relaxed);
         cur_dirty_150.store(dirty_150 ? 1u : 0u, std::memory_order_relaxed);
         atomic_max_u32(gui_tooltip_max, tooltip_cnt);
@@ -1596,7 +1602,7 @@ struct DiagState {
                  qpc_to_ms(sess_cmd_qpc_max.load(std::memory_order_relaxed), freq));
 
         const std::uint64_t f_run = frames_in_game_running.load(std::memory_order_relaxed);
-        w.printf("[diag_gui_pace] spd1..5=%llu,%llu,%llu,%llu,%llu paused=%llu menu=%llu armed=%llu/%llu inp=%llu/%llu grace_tr=%llu gui_skip=%llu gui_run=%llu tt_max=%u dirty150=%llu focus_chg=%llu\n",
+        w.printf("[diag_gui_pace] spd1..5=%llu,%llu,%llu,%llu,%llu paused=%llu menu=%llu armed=%llu/%llu inp=%llu/%llu grace_tr=%llu gui_skip=%llu gui_run=%llu tt_max=%u dirty150=%llu focus_chg=%llu tt_skip=%llu/%llu\n",
                  static_cast<unsigned long long>(frames_speed[0].load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(frames_speed[1].load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(frames_speed[2].load(std::memory_order_relaxed)),
@@ -1613,7 +1619,9 @@ struct DiagState {
                  static_cast<unsigned long long>(gui_runs.load(std::memory_order_relaxed)),
                  gui_tooltip_max.load(std::memory_order_relaxed),
                  static_cast<unsigned long long>(gui_dirty_150.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(gui_focus_chg.load(std::memory_order_relaxed)));
+                 static_cast<unsigned long long>(gui_focus_chg.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(gui_tip_skips.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(gui_tip_frames.load(std::memory_order_relaxed)));
 
         // MP section
         OosReport snap_oos{};
@@ -1919,7 +1927,7 @@ void on_graphics_sample(std::int64_t now_qpc, std::int64_t qpf,
                         bool recent_input, bool pacing_armed,
                         bool past_startup_grace, std::int64_t gfx_qpc_dur,
                         GraphicsRawFlags raw_flags) noexcept;
-void on_gui_update_sample(std::uint32_t tooltip_cnt, bool dirty_150,
+void on_gui_update_sample(std::uint32_t before, std::uint32_t after, bool dirty_150,
                           bool focus_same, bool recent_input, bool skipped) noexcept;
 void on_mp_click_drop(std::uint32_t cmd_id, std::int32_t tick_hours) noexcept;
 void on_mp_astar_bypass() noexcept;

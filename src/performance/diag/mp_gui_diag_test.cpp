@@ -80,7 +80,7 @@ void test_first14_top8_and_paused_exclusion() {
         t += ms_to_qpc(run_ms * 0.5);
         qev_tot += ms_to_qpc(run_ms * 0.2);
         st.on_inv_score_167(ms_to_qpc(run_ms * 0.1));
-        st.on_gui_update_sample(static_cast<std::uint32_t>(d), d == 7, true, false, true);
+        st.on_gui_update_sample(d, d, d == 7, true, false, true);
         st.on_graphics_sample(t, kQpf, true, true, 4, 0, hours + 12, false, true, d > 4, ms_to_qpc(15.0), qev_tot);
 
         if (d == 7) {
@@ -99,6 +99,7 @@ void test_first14_top8_and_paused_exclusion() {
         st.on_graphics_sample(t, kQpf, true, true, 4, 0, hours, false, true, d > 4, ms_to_qpc(10.0), qev_tot);
     }
 
+    assert(st.gui_tip_skips == 18 && st.gui_tip_frames == 18);
     assert(st.days_completed == 18);
     assert(st.first_14_count == 14);
     assert(st.top_8_count == 8);
@@ -498,12 +499,16 @@ void test_freeze_rate_limit_and_formatter_bounds() {
     assert(st.click_drops[0].cmd_id == 0x1234u);
     st.astar_mp_bypass.store(311);
     st.on_disconnect(DisconKind::SteamP2PFail, 4, 76561198012345678ULL, t1, kQpf);
+    st.on_gui_update_sample(0, 1, false, true, false, true);
+    st.on_gui_update_sample(1, 1, false, true, false, false);
+    st.on_gui_update_sample(2, 2, false, true, false, true);
     const std::size_t n = st.format_summary(buf, sizeof(buf), false, t1, kQpf, qev);
     assert(n > 100 && n < sizeof(buf));
     assert(std::strstr(buf, "[diag_runtime]") != nullptr);
     assert(std::strstr(buf, "last_h=0 gen=0\n") != nullptr);
     assert(std::strstr(buf, "[diag_qev_inv]") != nullptr);
     assert(std::strstr(buf, "[diag_gui_pace]") != nullptr);
+    assert(std::strstr(buf, "tt_skip=1/2") != nullptr);
     assert(std::strstr(buf, "[diag_mp]") != nullptr);
     assert(std::strstr(buf, "click_drops=1 system_no_serial=48 ") != nullptr);
     assert(std::strstr(buf, "astar_mp_bypass=311 snapshot_ok=1") != nullptr);

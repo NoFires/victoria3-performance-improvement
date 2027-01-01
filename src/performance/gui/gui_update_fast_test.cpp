@@ -15,6 +15,11 @@
 namespace {
 alignas(8) unsigned char game[0x5c9d6dc], app[0x610], logic[0x158], pause_state[0x21];
 alignas(8) unsigned char gui[0x700], sub[0x158];
+alignas(8) unsigned char tips[8][32];
+uint32_t versions[16];
+uint64_t epoch = 42 * (1ULL << 16);
+uint64_t waits = 0;
+unsigned mp_ms = 50;
 uintptr_t caller;
 long long now = 1;
 }
@@ -29,16 +34,21 @@ long long now = 1;
 
 MH_STATUS WINAPI MH_CreateHook(void*, void*, void**) { return MH_ERROR_NOT_INITIALIZED; }
 MH_STATUS WINAPI MH_RemoveHook(void*) { return MH_ERROR_NOT_INITIALIZED; }
-uint64_t v3::pace::command_epoch() noexcept { return 42; }
-unsigned v3::pace::mp_pace_ms() noexcept { return 50; }
-void v3::mp_gui_diag::on_gui_update_sample(uint32_t, bool, bool, bool, bool) noexcept {}
+uint64_t v3::pace::command_epoch() noexcept { return epoch; }
+uint64_t v3::pace::command_wait_epoch() noexcept { return waits; }
+unsigned v3::pace::mp_pace_ms() noexcept { return mp_ms; }
+void v3::mp_gui_diag::on_gui_update_sample(uint32_t, uint32_t, bool, bool, bool, bool) noexcept {}
 
 namespace {
 using namespace v3::gui_update_fast;
 
-enum class Change { none, before_walk, between_walks, after_walks, close, reenter };
+enum class Change { none, before_walk, between_walks, after_walks, close, reenter,
+                    replace, transient, command, version, refocus, change_session,
+                    pause, slow, new_stamp, cleanup, change_root, resume };
 Change change;
 unsigned walks;
+
+int WINAPI native_clear() { return 17; }
 
 void WINAPI native_walk(void*, void*, uint16_t, void**) { ++walks; }
 
@@ -49,13 +59,28 @@ void WINAPI native_update(unsigned char* ctx) {
         on_update_ctx(ctx);
     }
     if (change == Change::before_walk) store<uint32_t>(ctx + 0x1c4, 1);
+    if (change == Change::pause) pause_state[0x20] = 1;
+    if (change == Change::slow) store<int32_t>(logic + 0x70, 3);
+    if (change == Change::new_stamp) store<uint16_t>(ctx + 0x4bc, load<uint16_t>(ctx + 0x4bc) + 1);
     caller = 0x38cfe8b;
     on_walk_root(nullptr, nullptr, 0, nullptr);
     if (change == Change::between_walks) store<uint32_t>(ctx + 0x1c4, 1);
+    if (change == Change::replace) ++tips[0][8];
+    if (change == Change::transient) store<uint32_t>(ctx + 0x1c4, 1);
+    if (change == Change::command) epoch += v3::pace::ActivityScope::step;
+    if (change == Change::resume) waits += v3::pace::ActivityScope::step - 1;
+    if (change == Change::version) ++versions[12];
+    if (change == Change::cleanup) assert(on_clear_registry() == 17);
+    if (change == Change::change_root) store<uintptr_t>(ctx + 0xd8, load<uintptr_t>(ctx + 0xd8) + 1);
+    if (change == Change::change_session) ++v3::session_reset::g_session_gen;
     caller = 0x38cfeae;
     on_walk_root(nullptr, nullptr, 0, nullptr);
     if (change == Change::after_walks) store<uint32_t>(ctx + 0x1c4, 1);
-    if (change == Change::close) store<uint32_t>(ctx + 0x1c4, 0);
+    if (change == Change::close || change == Change::transient) store<uint32_t>(ctx + 0x1c4, 0);
+    if (change == Change::refocus) {
+        store<uintptr_t>(ctx + 0x110, 7);
+        store<uintptr_t>(ctx + 0x698, 7);
+    }
 }
 
 void frame(unsigned expected, bool cacheable, Change event = Change::none) {
@@ -72,8 +97,8 @@ void frame(unsigned expected, bool cacheable, Change event = Change::none) {
                      pause_state[0x20], load<uintptr_t>(gui + 0x110) != 0);
     }
     assert(walks == expected && tl_cache.valid == cacheable);
-    assert(!tl_in_update_ctx && !tl_skip_ctx);
-    const int visits = event == Change::reenter ? 2 : (walks != 0);
+    assert(!current);
+    const int visits = event == Change::reenter || event == Change::new_stamp ? 2 : (walks != 0);
     assert(load<uint16_t>(gui + 0x4bc) == static_cast<uint16_t>(stamp + visits));
 }
 
@@ -81,6 +106,7 @@ void check_widget_lifetime() {
     image = game;
     orig_update_ctx = native_update;
     orig_walk_root = native_walk;
+    orig_clear_registry = native_clear;
     hz = 1000;
     game[0x5c9d6db] = 1;
     store(game + 0x5c70d70, app);
@@ -88,6 +114,15 @@ void check_widget_lifetime() {
     store<uint64_t>(app + 0x588, 4ULL | (6ULL << 32));
     store(app + 0x608, logic);
     store(gui + 0x448, sub);
+    store(gui + 0x1b8, tips);
+    store<int32_t>(gui + 0x1c0, 8);
+    store(logic + 0x108, versions);
+    store<int32_t>(logic + 0x110, 16);
+    store<int32_t>(logic + 0x114, 16);
+    for (auto& tip : tips) {
+        store<uintptr_t>(tip, 1);
+        store<uintptr_t>(tip + 8, 2);
+    }
     store<int32_t>(logic + 0x70, 4);
     for (unsigned role = 0; role <= 2; ++role) {
         game[0x5c9d578] = static_cast<uint8_t>(role);
@@ -102,16 +137,96 @@ void check_widget_lifetime() {
             frame(0, true);
             store(logic + 8, date);
             store<uint32_t>(gui + 0x1c4, 1);
+            frame(2, true);
+            frame(0, true);
+            // Keep the same tooltip open across expiration. Never skip the first
+            // frame after a simulation, binding or widget identity change.
+            store(logic + 8, date + v3::pace::kHoursPerTick);
+            frame(2, true);
+            frame(0, true);
+            epoch += v3::pace::ActivityScope::step;
+            frame(2, true);
+            assert(on_clear_registry() == 17);
+            frame(2, true);
+            frame(0, true);
+            {
+                v3::pace::ActivityScope busy(registry_epoch);
+                frame(2, false);
+            }
+            ++epoch;
             frame(2, false);
+            // A single command parked on the world lock is quiescent. Different
+            // waits across frames still require equal versions and command identity.
+            ++waits;
+            frame(2, true);
+            waits += 2 * v3::pace::ActivityScope::step;
+            frame(0, true);
+            ++versions[1];
+            frame(2, true);
+            ++epoch;
             frame(2, false);
+            --epoch;
+            frame(2, true);
+            frame(1, false, Change::resume);
+            frame(2, false);
+            --epoch;
+            frame(2, true);
+            orig_clear_registry = nullptr;
+            frame(2, false);
+            orig_clear_registry = native_clear;
+            frame(2, true);
+            ++versions[13];
+            frame(2, true);
+            ++tips[0][0];
+            frame(2, true);
+            frame(0, true);
+            for (auto event : {Change::replace, Change::command, Change::version,
+                               Change::cleanup, Change::change_root}) {
+                frame(1, false, event);
+                frame(2, true);
+            }
+            for (auto event : {Change::pause, Change::slow, Change::new_stamp}) {
+                frame(2, false, event);
+                pause_state[0x20] = 0;
+                store<int32_t>(logic + 0x70, 4);
+                frame(2, true);
+            }
+            if (role) {
+                mp_ms = 0;
+                const auto before = tl_bindings.versions[0];
+                ++versions[0];
+                frame(2, false);
+                assert(tl_bindings.versions[0] == before);
+                mp_ms = 50;
+                frame(2, true);
+            }
+            store<uint32_t>(gui + 0x1c4, 8);
+            frame(2, true);
+            frame(0, true);
+            ++tips[6][8]; // Interior entry changes without changing stack depth or top.
+            frame(2, true);
+            store<uint32_t>(gui + 0x1c4, 9);
+            frame(2, false);
+            store<uint32_t>(gui + 0x1c4, 1);
+            frame(2, true);
+            frame(0, false, Change::refocus);
+            frame(2, true);
+            store<uintptr_t>(gui + 0x110, 0);
+            store<uintptr_t>(gui + 0x698, 0);
+            frame(2, true);
+            store<int32_t>(logic + 0x114, 17);
+            frame(2, false);
+            store<int32_t>(logic + 0x114, 16);
             frame(2, false, Change::close);
+            frame(2, false, Change::transient);
             frame(2, true);
             frame(0, true);
             for (auto event : {Change::before_walk, Change::between_walks, Change::after_walks}) {
                 frame(event == Change::before_walk ? 2 : event == Change::between_walks ? 1 : 0,
                       false, event);
-                frame(2, false);
-                frame(2, false, Change::close);
+                frame(2, true);
+                frame(0, true);
+                frame(0, false, Change::close);
                 frame(2, true);
             }
             // Start every combination with a reusable idle frame. Only uninterrupted
@@ -123,7 +238,9 @@ void check_widget_lifetime() {
                     store<uintptr_t>(gui + 0x110, flags & 2u);
                     store<uint32_t>(gui + 0x1c4, flags >> 2);
                     const bool idle = speed == 4 && flags == 0;
-                    frame(idle ? 0 : 2, idle);
+                    const bool stable = speed == 4 && (flags & 3u) == 0;
+                    frame(idle ? 0 : 2, stable);
+                    if (stable) frame(0, true);
                     store<int32_t>(logic + 0x70, 4);
                     pause_state[0x20] = 0;
                     store<uintptr_t>(gui + 0x110, 0);
@@ -133,6 +250,10 @@ void check_widget_lifetime() {
                 }
             }
             frame(4, false, Change::reenter);
+            frame(2, false);
+            store(logic + 8, date + v3::pace::kHoursPerTick + v3::pace::kStartupWarmupHours);
+            frame(2, true);
+            frame(1, false, Change::change_session);
         }
     }
 }
@@ -161,14 +282,14 @@ struct SimHarness {
             else ++ran;
         }
         if (skip && skipped == 2u) {
-            if (post.tt_cnt != 0u) cache.invalidate();
+            if (post.tt_cnt != pre.tt_cnt) cache.invalidate();
             ctx.stamp = old_stamp;
             ++skips;
             return true;
         }
         ++runs;
-        if (!skip && pre.tt_cnt == 0u && should_record_after_run(post, ran, pre.tick_date)) {
-            cache.record(post.gui_ctx, post.tick_date);
+        if (!skip && should_record_after_run(pre, post, ran)) {
+            cache.record(post);
         } else {
             cache.invalidate();
         }
@@ -205,7 +326,7 @@ int main() {
     // Cold cache never skips
     GuiUpdateCache c{};
     assert(!should_skip_widget_walk(base, c));
-    c.record(base.gui_ctx, base.tick_date);
+    c.record(base);
     assert(should_skip_widget_walk(base, c));
 
     // Every single guard must block skipping when violated
@@ -244,12 +365,12 @@ int main() {
     assert(!should_skip_widget_walk(t, c, 4u));
 
     // should_record_after_run guards
-    assert(should_record_after_run(base, 2u, base.tick_date));
-    assert(!should_record_after_run(base, 1u, base.tick_date));
-    assert(!should_record_after_run(base, 0u, base.tick_date));
-    assert(!should_record_after_run(base, 2u, base.tick_date - 1));
+    assert(should_record_after_run(base, base, 2u));
+    assert(!should_record_after_run(base, base, 1u));
+    assert(!should_record_after_run(base, base, 0u));
+    assert(!should_record_after_run(base, t, 2u));
     t = base; t.recent_input = true;
-    assert(!should_record_after_run(t, 2u, base.tick_date));
+    assert(!should_record_after_run(base, t, 2u));
 
     // Stateful harness: U1a stamp preservation (#80a), intra-tick skip, instant invalidation
     SimHarness h{};
@@ -294,7 +415,7 @@ int main() {
     auto t4 = tnext; t4.tick_date += 4 * kH;
     assert(!h.step(ctx, t4, t4, 4u));
     assert(ctx.stamp == 47);
-    assert(h.cache.last_tick_date == t4.tick_date);
+    assert(h.cache.last.tick_date == t4.tick_date);
 
     // Dirty flag set before call, cleared by 0x38cfe00 during run: runs full walk, re-arms cleanly
     auto dirty_pre = t4; dirty_pre.dirty_150 = true;
@@ -413,12 +534,15 @@ int main() {
         };
         GuiUpdateCache mc{};
         assert(!should_skip_widget_walk_mp(mp_base, mc, mp50));
-        assert(should_record_after_run_mp(mp_base, 2u, 1u, 11u));
-        assert(!should_record_after_run_mp(mp_base, 1u, 1u, 11u));
-        assert(!should_record_after_run_mp(mp_base, 2u, 2u, 11u));
-        assert(!should_record_after_run_mp(mp_base, 2u, 1u, 10u));
-        mc.record(mp_base.gui_ctx, mp_base.tick_date, mp_base.mp_role,
-                  mp_base.tt_cnt, mp_base.cmd_epoch, mp_base.now_qpc);
+        assert(should_record_after_run(mp_base, mp_base, 2u));
+        assert(!should_record_after_run(mp_base, mp_base, 1u));
+        auto changed = mp_base;
+        changed.mp_role = 2u;
+        assert(!should_record_after_run(mp_base, changed, 2u));
+        changed = mp_base;
+        ++changed.cmd_epoch;
+        assert(!should_record_after_run(mp_base, changed, 2u));
+        mc.record(mp_base);
 
         // Within 50ms wall-clock window skips even when tick_date advances across a full game day!
         auto mt = mp_base;
@@ -429,7 +553,8 @@ int main() {
         auto sp_probe = base;
         assert(!should_skip_widget_walk(sp_probe, mc, 4u));
         GuiUpdateCache sc{};
-        sc.record(mp_base.gui_ctx, mp_base.tick_date);
+        auto single = base; single.gui_ctx = mp_base.gui_ctx;
+        sc.record(single);
         assert(!should_skip_widget_walk_mp(mt, sc, mp50));
 
         // Exact 50ms boundary runs full walk.
@@ -457,15 +582,17 @@ int main() {
 
         // Host role=2 works identically when recorded with role=2.
         auto host_in = mp_base; host_in.mp_role = 2u;
-        mc.record(host_in.gui_ctx, host_in.tick_date, 2u, host_in.tt_cnt, host_in.cmd_epoch, host_in.now_qpc);
+        mc.record(host_in);
         host_in.now_qpc += 20 * ms;
         assert(should_skip_widget_walk_mp(host_in, mc, mp50));
         for (uint8_t role : {1u, 2u}) {
             auto tip = mp_base; tip.mp_role = role; tip.tt_cnt = 1u;
-            mc.record(tip.gui_ctx, tip.tick_date, role, tip.tt_cnt, tip.cmd_epoch, tip.now_qpc);
+            tip.cmd_epoch = v3::pace::ActivityScope::step;
+            mc.record(tip);
             tip.now_qpc += ms;
+            assert(should_skip_widget_walk_mp(tip, mc, mp50));
+            tip.tick_date += kH;
             assert(!should_skip_widget_walk_mp(tip, mc, mp50));
-            assert(!should_record_after_run_mp(tip, 2u, role, tip.cmd_epoch));
         }
         mc.invalidate();
         assert(!should_skip_widget_walk_mp(host_in, mc, mp50));

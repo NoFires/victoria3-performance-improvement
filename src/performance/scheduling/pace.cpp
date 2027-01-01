@@ -64,7 +64,17 @@ std::atomic<long long> last_dispatch_qpc{};
 std::atomic<long long> last_render_qpc_atomic{};
 std::atomic<long long> effective_pace_ticks_atomic{};
 std::atomic<unsigned> mp_pace_ms_atomic{0};
-std::atomic<uint64_t> cmd_epoch{1};
+std::atomic<uint64_t> cmd_epoch{ActivityScope::step};
+std::atomic<uint64_t> cmd_wait_epoch{};
+thread_local unsigned command_depth = 0;
+VoidFn orig_world_access = nullptr;
+
+void WINAPI on_world_access() {
+    if (command_depth != 1) return orig_world_access();
+    ActivityScope waiting(cmd_wait_epoch);
+    orig_world_access();
+}
+
 std::atomic<unsigned long long> dispatch_seq{};
 std::atomic<unsigned long long> completed_seq{};
 std::atomic<bool> last_pending{};
@@ -243,9 +253,14 @@ void WINAPI on_command(void* cmd, unsigned id, int nested) {
     mp_gui_diag::WeekScope week(mp_gui_diag::week_slot(active_mode, mp_role, id, nested, cmd_tick_hours,
                                                      mp_gui_diag::week_task.image_size != 0));
 #endif
-    cmd_epoch.fetch_add(1, std::memory_order_release);
-    orig_command(cmd, id, nested);
-    cmd_epoch.fetch_add(1, std::memory_order_release);
+    {
+        ActivityScope active(cmd_epoch);
+        struct CommandDepth {
+            CommandDepth() { ++command_depth; }
+            ~CommandDepth() { --command_depth; }
+        } depth;
+        orig_command(cmd, id, nested);
+    }
 #ifdef V3_PROFILE
     if (week.slot >= 0)
         week.finish(cmd_tick_hours, session == session_reset::generation() &&
@@ -578,7 +593,7 @@ unsigned char* WINAPI short_label_begin(unsigned char* p, unsigned char enabled,
 
 void reset_session() noexcept {
     // The graphics thread resets non-atomic frame history on its next entry.
-    cmd_epoch.fetch_add(1, std::memory_order_release);
+    cmd_epoch.fetch_add(ActivityScope::step, std::memory_order_release);
     last_dispatch_qpc.store(0, std::memory_order_release);
     disarm_frame();
     // Keep sequence numbers unique across sessions, retire the old dispatches.
@@ -588,6 +603,10 @@ void reset_session() noexcept {
 
 uint64_t command_epoch() noexcept {
     return cmd_epoch.load(std::memory_order_acquire);
+}
+
+uint64_t command_wait_epoch() noexcept {
+    return cmd_wait_epoch.load(std::memory_order_acquire);
 }
 
 unsigned mp_pace_ms() noexcept {
@@ -645,6 +664,12 @@ bool prepare(unsigned char* base, uint64_t mode) {
             MH_CreateHook(base + 0x6c2360, reinterpret_cast<void*>(on_sleep),
                           reinterpret_cast<void**>(&orig_sleep)) != MH_OK) return false;
     }
+    // Without this optional observer, commands always block live GUI reuse.
+    if ((mode & feature::gui_update_skip) &&
+        matches(base, 0x36af660, "\x40\x53\x48\x83\xec\x20\x48\x8d\x0d\xeb\xdd\xd9\x01\xff\x15\xd5\x01\xec\x00\x48\x8d\x0d\x26\xda") &&
+        MH_CreateHook(base + 0x36af660, reinterpret_cast<void*>(on_world_access),
+                      reinterpret_cast<void**>(&orig_world_access)) != MH_OK)
+        orig_world_access = nullptr;
     if (mode & feature::smart_pace) {
         LARGE_INTEGER freq;
         if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return false;

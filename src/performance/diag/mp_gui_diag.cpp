@@ -623,9 +623,9 @@ void on_graphics_sample(std::int64_t now_qpc, std::int64_t qpf,
                                recent_input, pacing_armed, past_startup_grace, gfx_u, qev_qpc);
 }
 
-void on_gui_update_sample(std::uint32_t tooltip_cnt, bool dirty_150,
+void on_gui_update_sample(std::uint32_t before, std::uint32_t after, bool dirty_150,
                           bool focus_same, bool recent_input, bool skipped) noexcept {
-    g_state.on_gui_update_sample(tooltip_cnt, dirty_150, focus_same, recent_input, skipped);
+    g_state.on_gui_update_sample(before, after, dirty_150, focus_same, recent_input, skipped);
 }
 
 void on_mp_click_drop(std::uint32_t cmd_id, std::int32_t tick_hours) noexcept {

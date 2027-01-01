@@ -5,6 +5,20 @@
 
 namespace v3::pace {
 
+// One atomic read covers both the generation and up to 65535 concurrent/nested calls.
+struct ActivityScope {
+    static constexpr uint64_t step = 1ULL << 16;
+    static constexpr unsigned depth(uint64_t stamp) noexcept { return stamp & (step - 1); }
+    static constexpr bool busy(uint64_t stamp) noexcept { return depth(stamp) != 0; }
+
+    std::atomic<uint64_t>& stamp;
+    explicit ActivityScope(std::atomic<uint64_t>& value) noexcept : stamp(value) {
+        stamp.fetch_add(step + 1, std::memory_order_acq_rel);
+    }
+    ActivityScope(const ActivityScope&) = delete;
+    ~ActivityScope() { stamp.fetch_add(step - 1, std::memory_order_release); }
+};
+
 // A delayed completion must never undo a newer completion or a session reset.
 inline void complete_through(std::atomic<unsigned long long>& completed,
                              unsigned long long seq) noexcept {
@@ -280,6 +294,7 @@ constexpr int64_t qpc_10mhz_to_ns(int64_t qpc) noexcept {
 }
 
 uint64_t command_epoch() noexcept;
+uint64_t command_wait_epoch() noexcept;
 unsigned mp_pace_ms() noexcept;
 unsigned long long fast_skip_count() noexcept;
 bool is_past_startup_grace() noexcept;
