@@ -49,9 +49,13 @@ try {
 
     $steamCmd = (-join [char[]]@(0x8BBE,0x7F6E)) + 'Steam' + (-join [char[]]@(0x4E00,0x952E,0x542F,0x52A8)) + '.cmd'
     $modules = @('Play.exe','V3Performance.dll','V3Memory.dll','V3TaskQueue.dll','V3ModFramework.dll','V3Scheduler.dll',$steamCmd,'Setup_Steam_Launch.cmd','setup_steam_launch.ps1')
+    $settings = 'content_packs\v3mf.settings'
+    $assets = @("$settings\gui\V3MFSettings.gui",
+                "$settings\localization\english\v3mf_settings_l_english.yml",
+                "$settings\localization\simp_chinese\v3mf_settings_l_simp_chinese.yml")
     $notice = Join-Path $core 'MinHook-LICENSE.txt'
     foreach ($dist in 'dist','dist-plugin') {
-        foreach ($file in $modules) { Write-Fixture (Join-Path $root "$dist\V3Performance\$file") "$dist/$file" }
+        foreach ($file in ($modules + $assets)) { Write-Fixture (Join-Path $root "$dist\V3Performance\$file") "$dist/$file" }
     }
     Write-Fixture (Join-Path $root 'dist\version.dll') 'normal'
     Write-Fixture (Join-Path $root 'dist-plugin\plugins\V3PerformanceLoader.dll') 'plugin'
@@ -96,8 +100,8 @@ try {
 
     & $deploy -GameDir $game -Plugin
     Assert-Fixture ([IO.File]::ReadAllText($loader) -eq 'plugin') 'Wrong plugin entry'
-    Assert-Fixture (@(Get-ChildItem -LiteralPath $core).Count -eq $modules.Count) 'Unexpected plugin files'
-    foreach ($file in $modules) {
+    Assert-Fixture (@(Get-ChildItem -LiteralPath $core -File -Recurse).Count -eq ($modules + $assets).Count) 'Unexpected plugin files'
+    foreach ($file in ($modules + $assets)) {
         Assert-Fixture ([IO.File]::ReadAllText((Join-Path $core $file)) -eq "dist-plugin/$file") "Wrong $file"
     }
     Write-Fixture $other 'unrelated'
@@ -105,7 +109,7 @@ try {
     $livePlay = Join-Path $core 'Play.exe'
     Write-Fixture $livePlay 'changed'
     Assert-Rejected { & $deploy -GameDir $bin -Plugin -Uninstall } 'Different installed build'
-    Assert-Fixture ((Test-Path -LiteralPath $loader) -and @(Get-ChildItem -LiteralPath $core).Count -eq $modules.Count) 'Partial uninstall'
+    Assert-Fixture ((Test-Path -LiteralPath $loader) -and @(Get-ChildItem -LiteralPath $core -File -Recurse).Count -eq ($modules + $assets).Count) 'Partial uninstall'
     Write-Fixture $livePlay 'dist-plugin/Play.exe'
     # Allow hash verification but block the last move to exercise rollback on Windows.
     $locked = [IO.File]::Open($livePlay, 'Open', 'Read', 'Read')
@@ -114,7 +118,7 @@ try {
         try { & $deploy -GameDir $bin -Plugin -Uninstall } catch { $rejected = $true }
         Assert-Fixture $rejected 'Uninstalled a locked file'
     } finally { $locked.Dispose() }
-    Assert-Fixture ((Test-Path -LiteralPath $loader) -and @(Get-ChildItem -LiteralPath $core).Count -eq $modules.Count) 'Rollback failed'
+    Assert-Fixture ((Test-Path -LiteralPath $loader) -and @(Get-ChildItem -LiteralPath $core -File -Recurse).Count -eq ($modules + $assets).Count) 'Rollback failed'
     Assert-OtherFiles
     & $deploy -GameDir $bin -Plugin -Uninstall
     Assert-OtherFiles
@@ -138,7 +142,10 @@ try {
     & $deploy -GameDir $game
     Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'normal') 'Wrong standard entry'
     Assert-Fixture ([IO.File]::ReadAllText($livePlay) -eq 'dist/Play.exe') 'Wrong standard module'
-    Assert-Fixture (@(Get-ChildItem -LiteralPath $core).Count -eq $modules.Count) 'Unexpected standard files'
+    Assert-Fixture (@(Get-ChildItem -LiteralPath $core -File -Recurse).Count -eq ($modules + $assets).Count) 'Unexpected standard files'
+    foreach ($file in $assets) {
+        Assert-Fixture ([IO.File]::ReadAllText((Join-Path $core $file)) -eq "dist/$file") "Wrong $file"
+    }
     & $deploy -GameDir $bin -Uninstall
     Assert-Fixture (!(Test-Path -LiteralPath $version) -and !(Test-Path -LiteralPath $core)) 'Standard files left behind'
     Assert-Fixture ([IO.File]::ReadAllText($other) -eq 'unrelated') 'Unrelated plugin removed'
@@ -171,7 +178,7 @@ try {
     Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'normal') 'Wrong chained standard entry'
     Assert-Fixture ([IO.File]::ReadAllText($versionOrig) -eq 'external') 'Wrong renamed version_orig.dll'
     Assert-Fixture (!(Test-Path -LiteralPath $chainCfg)) 'chain_dll.txt should not be written for version_orig.dll'
-    Assert-Fixture (@(Get-ChildItem -LiteralPath $core).Count -eq $modules.Count) 'Unexpected chain files'
+    Assert-Fixture (@(Get-ChildItem -LiteralPath $core -File -Recurse).Count -eq ($modules + $assets).Count) 'Unexpected chain files'
     & $deploy -GameDir $bin -Uninstall
     Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'external') 'version_orig.dll not restored'
     Assert-Fixture (!(Test-Path -LiteralPath $versionOrig) -and !(Test-Path -LiteralPath $core)) 'Chain files left behind'
@@ -222,6 +229,89 @@ try {
     Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'external') 'Explicit custom partner not restored'
     Assert-Fixture (!(Test-Path -LiteralPath $customPartner) -and !(Test-Path -LiteralPath $chainCfg) -and !(Test-Path -LiteralPath $core)) 'Explicit custom chain leftovers'
     Remove-Item -LiteralPath $version
+
+    # Standard upgrades retain the partner. An older framework in the chain
+    # would initialize a second host, so it must be migrated separately.
+    $receipt = Join-Path $bin 'V3ModFramework\install_receipt.json'
+    $previous = Join-Path $root 'previous-chain'
+    Copy-Item -LiteralPath (Join-Path $root 'dist') -Destination $previous -Recurse
+    Write-Fixture $version 'external'
+    & $deploy -GameDir $bin -ChainName 'custom_third.dll'
+    Write-Fixture $receipt 'unknown'
+    Assert-Rejected { & $deploy -GameDir $bin -UpgradeFrom $previous } 'legacy framework'
+    [IO.File]::Delete($receipt)
+    $oldData = Join-Path $bin 'V3ModFramework\framework.ini'
+    Write-Fixture $oldData 'preserve old data'
+    Write-Fixture $chainCfg 'v3mod_framework.dll'
+    Assert-Rejected { & $deploy -GameDir $bin -UpgradeFrom $previous } 'reserved filename'
+    Write-Fixture $chainCfg 'missing.dll'
+    Assert-Rejected { & $deploy -GameDir $bin -UpgradeFrom $previous } 'Chain target missing'
+    Write-Fixture $chainCfg 'custom_third.dll'
+    Assert-Rejected { & $deploy -GameDir $bin -UpgradeFrom "$bin\" } 'previous release folder'
+    Assert-Rejected { & $deployFail -GameDir $bin -UpgradeFrom $previous } 'injected commit failure'
+    Assert-Fixture ([IO.File]::ReadAllText($chainCfg) -eq 'custom_third.dll') 'Lost chain during rollback'
+    & $deploy -GameDir $bin -UpgradeFrom $previous
+    Assert-Fixture ([IO.File]::ReadAllText($customPartner) -eq 'external') 'Lost chain partner during upgrade'
+    Assert-Fixture ([IO.File]::ReadAllText($oldData) -eq 'preserve old data') 'Changed legacy user data'
+    [IO.File]::Delete($oldData)
+    [IO.Directory]::Delete([IO.Path]::GetDirectoryName($receipt), $false)
+    & $deploy -GameDir $bin -Uninstall
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'external') 'Lost upgraded chain on uninstall'
+    Remove-Item -LiteralPath $version
+
+    # Upgrade only files verified against a matching old release. Stage the entry last.
+    foreach ($dist in 'dist','dist-plugin') {
+        $plugin = $dist -eq 'dist-plugin'
+        $entry = if ($plugin) { $loader } else { $version }
+        $old = Join-Path $root "old-$dist"
+        $oldEntry = if ($plugin) { 'plugins\V3PerformanceLoader.dll' } else { 'version.dll' }
+        $originalEntry = if ($plugin) { 'plugin' } else { 'normal' }
+        if ($plugin) { Write-Fixture $version 'external' }
+        & $deploy -GameDir $bin -Plugin:$plugin
+        Copy-Item -LiteralPath (Join-Path $root $dist) -Destination $old -Recurse
+        Write-Fixture (Join-Path $root "$dist\$oldEntry") 'new entry'
+        Write-Fixture (Join-Path $root "$dist\V3Performance\Play.exe") 'new play'
+        $custom = Join-Path $core 'plugins\v3_unrelated\plugin.json'
+        $ini = Join-Path $core 'framework.ini'
+        $extra = Join-Path $core "$settings\gui\custom.gui"
+        $gui = Join-Path $core $assets[0]
+        Write-Fixture $custom 'third-party'
+        Write-Fixture $ini 'user settings'
+        Write-Fixture $extra 'player resource'
+        Write-Fixture $gui 'player edit'
+        Assert-Rejected { & $deploy -GameDir $bin -Plugin:$plugin -UpgradeFrom $old } 'Different installed build'
+        Assert-Fixture ([IO.File]::ReadAllText($entry) -eq $originalEntry) 'Entry moved before asset verification'
+        Assert-Fixture ([IO.File]::ReadAllText($gui) -eq 'player edit') 'Changed resource overwritten'
+        Write-Fixture $gui "$dist/$($assets[0])"
+        Assert-Rejected { & $deployFail -GameDir $bin -Plugin:$plugin -UpgradeFrom $old } 'injected commit failure'
+        Assert-Fixture ([IO.File]::ReadAllText($entry) -eq $originalEntry) 'Upgrade entry not restored'
+        foreach ($file in ($modules + $assets)) {
+            Assert-Fixture ([IO.File]::ReadAllText((Join-Path $core $file)) -eq "$dist/$file") "Rollback lost $file"
+        }
+        # An old release without bundled menu assets must not claim existing files.
+        foreach ($file in $assets) { [IO.File]::Delete((Join-Path $old "V3Performance\$file")) }
+        Assert-Rejected { & $deploy -GameDir $bin -Plugin:$plugin -UpgradeFrom $old } 'Different installed build'
+        foreach ($file in $assets) { [IO.File]::Delete((Join-Path $core $file)) }
+        & $deploy -GameDir $bin -Plugin:$plugin -UpgradeFrom $old
+        Assert-Fixture ([IO.File]::ReadAllText($entry) -eq 'new entry') 'Upgrade entry missing'
+        Assert-Fixture ([IO.File]::ReadAllText($livePlay) -eq 'new play') 'Upgrade module missing'
+        Assert-Fixture ([IO.File]::ReadAllText($gui) -eq "$dist/$($assets[0])") 'Upgrade resource missing'
+        Write-Fixture $gui 'player edit'
+        & $deploy -GameDir $bin -Plugin:$plugin -Uninstall
+        Assert-Fixture ([IO.File]::ReadAllText($gui) -eq 'player edit') 'Uninstall removed modified content'
+        Assert-Fixture ([IO.File]::ReadAllText($custom) -eq 'third-party') 'Uninstall removed third-party plugin'
+        Assert-Fixture ([IO.File]::ReadAllText($ini) -eq 'user settings') 'Uninstall removed settings'
+        Assert-Fixture ([IO.File]::ReadAllText($extra) -eq 'player resource') 'Uninstall removed unrelated content'
+        Assert-Fixture (!(Test-Path -LiteralPath (Join-Path $core $assets[1]))) 'Managed resource remained'
+        if ($plugin) { Assert-OtherFiles; [IO.File]::Delete($version) }
+        Write-Fixture (Join-Path $root "$dist\$oldEntry") $originalEntry
+        Write-Fixture (Join-Path $root "$dist\V3Performance\Play.exe") "$dist/Play.exe"
+        foreach ($file in ($gui,$custom,$ini,$extra)) { [IO.File]::Delete($file) }
+        foreach ($dir in ("$settings\gui",$settings,'content_packs','plugins\v3_unrelated','plugins')) {
+            [IO.Directory]::Delete((Join-Path $core $dir), $false)
+        }
+        [IO.Directory]::Delete($core, $false)
+    }
 
     # Legacy packages had a seventh file. Verify it before moving even the entry.
     foreach ($dist in 'dist','dist-plugin') {
