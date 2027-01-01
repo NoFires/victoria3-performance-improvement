@@ -311,6 +311,13 @@ static int run_child_discovery(const char *host_dll) {
         EXPECT(!api->get_service(V3MF_LIFECYCLE_SERVICE) &&
                api->register_service("V3MF.LIFECYCLE.V1", api) == V3MF_EPERM,
                "child: cannot publish a fake host lifecycle service when disabled");
+        EXPECT(!api->get_service(V3MF_CONTENT_SERVICE) &&
+               api->register_service("V3MF.CONTENT.V1", api) == V3MF_EPERM,
+               "child: reserved content service cannot be spoofed");
+        EXPECT(api->emit_event("VfS_ReAdY", NULL) == V3MF_EPERM &&
+               api->emit_event(V3MF_EVENT_CONTENT_READY, NULL) == V3MF_EPERM &&
+               api->emit_event(V3MF_EVENT_FIRST_FRAME, NULL) == V3MF_EPERM,
+               "child: startup events are host-only");
         EXPECT(api->emit_event("LoAd_Transition_begin", NULL) == V3MF_EPERM &&
                api->emit_event(V3MF_EVENT_LOAD_TRANSITION, NULL) == V3MF_EPERM &&
                api->emit_event(V3MF_EVENT_SAVE_BEGIN, NULL) == V3MF_EPERM &&

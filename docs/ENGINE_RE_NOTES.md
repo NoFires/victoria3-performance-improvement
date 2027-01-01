@@ -488,6 +488,20 @@ foreach ($year in 1894, 1902) {
 
 ---
 
+### 2.12 启动阶段与内容包挂载
+
+Steam Win64 `release/1.15.3`（`6b0d428d-612f000`）单机下，宿主首次截获 `PeekMessageW` 时基础目录已挂载。此时再观察 VFS 初始化入口 `0x3E3EA90` 已错过初始化。后续工作线程仍会挂载 DLC。不要按固定帧数猜测窗口，也不要重放初始化。[启动模块](../src/framework/src/startup.c)在脚本发布和 `plugins_loaded` 后检查实际搜索路径，在插件回调返回后、首个写操作前再检查一次。
+
+| 核对目标 | RVA 与判断 |
+| --- | --- |
+| 上下文及搜索路径 | `0x3E43B90` 返回上下文，偏移 `+0x28` 为以空指针结束的 UTF-8 路径数组。只接受游戏安装根下依次为 `game`、`platform_specific_game_data`、`jomini`、`clausewitz` 的四项，允许末尾再有当前用户目录。多出其他挂载、读取失败或顺序不符均跳过。 |
+| 挂载及优先级 | 对照 `MountData`（`0x3E3E5A0`）中的 `0x3E3E6A7` 调用序列，以空指针、UTF-8 绝对目录、空指针调用 `0x3E25E30`。`0x3E25F5E` 处将新节点插入表头。因此同一虚拟路径由后挂载的包优先提供。后续 DLC 或 Mod 仍可能覆盖。 |
+| 刷新 | 对照 `0x3E3EA1D` 调用和 `0x3E3D9A7` 写入上下文的指令。一批目录至少成功一个时调用一次 `0x3E3D950` 刷新搜索路径缓存。上述七处各检查 24 字节，换构建须重新核实。 |
+
+**复验方法**　使用[示例插件](../src/framework/examples/06_content_c/content_demo.c)，保持 `[startup]` 和 `[script]` 启用。全局包先提供同路径 `common/scripted_triggers/v3mf_pack_demo.txt`，内容为 `v3mf_pack_probe = { always = no }`。插件包再提供调用原生 Trigger 的版本。两文件均使用带 BOM 的 UTF-8，缺少 BOM 会触发游戏解析器诊断。检查三个启动事件在主线程各出现一次且顺序正确，进入战局核对 `pack trigger=1 native_calls=1 rc=0`。只看挂载返回值无法确认脚本实际加载。关闭 `[content]` 并重启后应无挂载、无回调。另在全局列表插入不存在的目录，核对失败计数和其余包的回调。
+
+**验证范围**　独立宿主使用同一输入存档、插件和设置，仅切换 `[content] enabled`。1836 年 3 月 1 日起连续 120 天各取得 481 个时间点，7 月 1 日自动存档经 `benchmark.state_digest` 归一化后相同，`benchmark_errors.read_errors` 按条目和次数比对无增减。标准包缺目录用例中三项申请成功两项、失败一项，包内脚本仍能调用原生 Trigger。示例只读取国家作用域，结果不代表其他内容包不会改变玩法、校验和或联机同步。GUI 和本地化的验证见下节。
+
 ## 3. 已核实陷阱与排除路线（Pitfalls & Ruled-Out Routes）
 
 1. **mimalloc 超大块双重取整（`0x4404A20` / `0x4408FA0`）**：

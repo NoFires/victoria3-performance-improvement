@@ -105,6 +105,10 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 - **释放时机**。创建失败撤销预留。任务批量禁用后仍保留入口，成功移除或反初始化后才释放。框架最后一个订阅撤销并成功停钩后释放入口，复用保留的跳板前重新登记。停钩或补丁还原失败保留冲突保护。
 - **扩展方式**。新增 V3P 观察点时用 `v3_hook_counter` 绑定已有原子统计，不在游戏函数里调用插件。主线程按需采样，插件使用[只读接口](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#读取-v3p-统计)。新增写入口请沿用现有五个 MinHook 链接包装所覆盖的调用，新增 API 或编译路径需另测登记与撤销。
 
+### 游戏启动与内容包
+
+[启动模块](../src/framework/src/startup.c)复用宿主主线程消息轮询、服务查询和事件总线，无需新增引擎挂钩。脚本关键词发布和 `plugins_loaded` 完成后，宿主检查 VFS 搜索路径，在 `vfs_ready` 回调结束后封闭申请队列，再次检查路径并按序挂载。`content_ready` 提供本轮结果，`first_frame` 在首轮主线程任务和逐帧回调前发出。错过窗口时跳过 `vfs_ready`，其他两个事件仍可报告失败。详见[接口约定](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#启动事件与内容包)和[挂载窗口验证](ENGINE_RE_NOTES.md#212-启动阶段与内容包挂载)。
+
 ### 游戏生命周期事件
 
 在 `[general] enabled=1` 且 `[lifecycle] enabled=1` 时，[宿主](../src/framework/src/host_core.c)在加载插件前启动[只读观察器](../src/framework/src/lifecycle.c)。两个入口共用上述登记机制。构建或签名不符就跳过，第二处安装失败时撤销第一处。插件通过 `v3mf.lifecycle.v1` 判断能力，沿用 v1 事件总线订阅。没有新增 `V3MF_API` 表项。

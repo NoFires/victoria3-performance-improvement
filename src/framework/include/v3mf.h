@@ -69,6 +69,37 @@ extern "C" {
 #define V3MF_EVENT_PROCESS_EXIT   "process_exit"   /* Emitted once when RtlExitUserProcess begins; data = const int32_t* exit_code */
 #define V3MF_EVENT_PLUGIN_FAULTED "plugin_faulted" /* Emitted when a plugin faults and is disabled; data = const V3MF_PluginFaultInfo* */
 
+/* Optional startup observations, emitted once on the host thread before its
+ * first on_frame callbacks. VFS_READY means the base roots were verified.
+ * CONTENT_READY reports the result, including failures or a missed window.
+ * FIRST_FRAME marks the first host poll, not a rendered frame. */
+#define V3MF_EVENT_VFS_READY      "vfs_ready"
+#define V3MF_EVENT_CONTENT_READY  "content_ready"
+#define V3MF_EVENT_FIRST_FRAME    "first_frame"
+#define V3MF_CONTENT_SERVICE      "v3mf.content.v1"
+#define V3MF_CONTENT_MAX_PACKS    64u
+
+typedef struct V3MF_StartupEvent {
+    uint32_t struct_size;
+    uint32_t sequence;       /* Starts at 1, process local. */
+    uint32_t thread_id;
+    uint32_t vfs_ready;      /* Base VFS observed before DLC / playset mounts. */
+    uint32_t requested;
+    uint32_t mounted;
+    uint32_t failed;         /* Count of failed or skipped requests after closing registration. */
+    uint32_t content_enabled;
+} V3MF_StartupEvent;
+
+typedef struct V3MF_Content {
+    uint32_t struct_size;
+    uint32_t version;
+    /* Queue <DLL directory>/content_packs/<id> until vfs_ready returns.
+     * V3MF_OK means queued. Require the content capability on the main thread.
+     * Check mounted() from content_ready or later for the actual result. */
+    int (*request_pack)(const char *id);
+    int (*mounted)(const char *id); /* 1 mounted, 0 absent, negative error if busy or invalid. */
+} V3MF_Content;
+
 /* Optional [lifecycle] enabled=1. The host queues snapshots from engine threads
  * and delivers them on the main thread. Both edges may arrive on one frame.
  * The load_transition event is the END of a state change, including menu/exit.
@@ -189,7 +220,7 @@ typedef struct V3MF_PluginManifest {
     const char *description;     /* Short one-line summary */
     const char *game_builds;     /* ';'-separated build filters, e.g. "release/1.15.3;release/1.15*" or "*" */
     const char *dependencies;    /* ';'/','-separated required plugin IDs loaded before this plugin, or NULL */
-    const char *capabilities;    /* "hook patch exec script" subset, NULL retains hook/patch/exec */
+    const char *capabilities;    /* "hook patch exec script content" subset, NULL retains hook/patch/exec */
 } V3MF_PluginManifest;
 
 #define V3MF_PLUGIN_MANIFEST_EX(id_, ver_, author_, desc_, builds_, deps_, caps_, flags_, min_api_) \

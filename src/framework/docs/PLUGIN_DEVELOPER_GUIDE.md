@@ -134,7 +134,8 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
    - `hook_safe` 转发 16 个整数参数槽（`RCX, RDX, R8, R9` 和 12 个栈槽）及浮点参数（`XMM0..XMM3`）。同一目标最多允许 8 个订阅者。修改参数或跳过原函数会影响其他订阅者。
 3. **坚持 Fail-Closed（宁可不生效，绝不盲猜地址）**：不要把 `exe + 0x123456` 硬编码写死在插件里。使用 `V3mfAnchor` 先验证字符串、XREF 与函数头特征字节；一旦游戏更新导致匹配失败，返回非 `0`，宿主会回滚经框架安装的挂钩和补丁，撤销命令、帧回调、事件及服务注册，并在 `v3mf.log` 中记录原因。已入队的 `run_on_main` 任务和插件自建线程不在上述清理范围内。
 4. **注意线程边界**：
-   - `v3mf_plugin_load`、`on_frame`、`run_on_main` 与 `V3MF_EVENT_PLUGINS_LOADED` 保证运行在**游戏主线程**；
+   - 宿主记录首次初始化的线程为主线程。在该线程的首次 `PeekMessageW` 轮询先处理可选启动事件。每轮再依次分发生命周期事件、处理 `run_on_main` 队列、调用 `on_frame`。一次回调对应一次消息轮询，不能据此计算渲染帧率或游戏 tick 数。投递时需检查返回值，保持 `user` 的生命周期直到任务执行结束。
+   - `emit_event` 在发送线程同步调用订阅者，传入的 `data` 没有自动复制。异步处理前自行复制需要的字段，避免持有引擎锁时分发事件。
    - `hook_safe` 的 `pre`/`post` 回调运行在调用该引擎函数的线程上（经常是后台并行 Tick 工作线程！），务必使用原子操作（如 `InterlockedIncrement64`）保护共享变量，切勿在高频热路径钩子里加慢速全局锁或做磁盘 I/O；
    - `exec_command` 和 `exec_capture` 在调用线程执行命令。需要主线程操作时用 `run_on_main` 投递。`reload [id]` 会广播 `config_reload`，订阅方检查可选的 ID 并重读自己的配置。更换插件 DLL 后需重启进程。
 5. **多人联机安全**：任何会改变游戏模拟状态、随机数推进次数或并行分片顺序的插件，**严禁**添加 `V3MF_FLAG_MULTIPLAYER_SAFE` 标志，以免引发联机 OOS（失步）。
@@ -162,6 +163,25 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
 宿主扫描插件根目录及一层子目录。`plugin.json` 的 `dll` 可明确指定安全的相对路径，只有被点名的文件使用这份清单。未指定时，清单用于同目录的 DLL。导出清单的 ID 优先，其次为 JSON 的 ID，最后由文件名派生。同一 ID 只保留一个候选，选定后若初始化失败，不会改用低优先级副本。详见[发现规则和管理器输出](../README.md#检查插件加载结果)。
 
 排查时先看 `skip_reason` 和 `blocked_by`。预检缺少可用前置会返回 `missing_dependency`。若预检可加载，但上次启动因前置初始化失败而跳过，`last_reason` 为 `dependency_failed`，`last_blocked_by` 指向直接前置。测试时同时检查入口调用记录和模块是否已映射，避免在下游 DLL 初始化代码已经执行后才跳过入口。
+
+### 启动事件与内容包
+
+[启动配置与示例](../README.md#启用启动事件与内容包)适用于独立和内置宿主。`[startup] enabled=1` 开启只读启动通知。`[content] enabled=1` 同时开启通知和挂载服务。两项均关闭时保留原有 `plugins_loaded`。无需开启 `[lifecycle]` 或扫描播放集。
+
+在 `v3mf_plugin_load` 中用 `api->on_event` 订阅。脚本关键词也要在插件入口注册。宿主完成插件初始化并尝试发布原生 GUI 绑定和脚本关键词后发送原有的 `plugins_loaded`。以下新通知只在主线程首次消息轮询分发一次，每个订阅者收到一份仅在回调内有效的 `V3MF_StartupEvent`。检查 `struct_size`，按 `sequence` 判断顺序。事件名和服务名均由宿主保留。
+
+| 事件常量 | 事件名 | 可做的事 |
+|---|---|---|
+| `V3MF_EVENT_VFS_READY` | `vfs_ready` | 基础搜索路径已验证。可完成资源生成后申请挂载，或检查脚本关键词是否已注册。没有确认窗口时跳过本事件。 |
+| `V3MF_EVENT_CONTENT_READY` | `content_ready` | 已关闭申请并完成本轮尝试。检查 `vfs_ready`、`requested`、`mounted`、`failed`，按 ID 查询各包。失败不会阻塞其他包。 |
+| `V3MF_EVENT_FIRST_FRAME` | `first_frame` | 框架即将处理第一轮主线程任务和帧回调。此时可能尚未渲染首帧、加载世界或创建 GUI。 |
+
+**申请内容包**　导出清单的能力字符串声明 `content`，需要自定义脚本时用 `content script`。`all` 和 `*` 也包含此权限。用 `V3MF_HAS(api, get_service)` 检查表长，再查询 `api->get_service(V3MF_CONTENT_SERVICE)`。服务名为 `v3mf.content.v1`，返回 `const V3MF_Content *`。检查非空、`struct_size` 和 `version == 1`。在入口或 `vfs_ready` 主线程回调中调用 `request_pack("example.content")`，宿主只接受 DLL 同级 `content_packs/example.content/`。示例见[完整代码](../examples/06_content_c/content_demo.c)。普通文件包直接写在全局列表即可，无需 DLL 或脚本服务。
+
+- 包 ID 为 1 至 63 字节，允许 ASCII 字母、数字、点、下划线和短横线。不能以点或下划线开头，不能以点结尾。拒绝盘符、分隔符、路径跳转、缺失目录和包目录或其直接父目录上的重解析点。只加载可信目录。
+- 最多接受 64 个包。全局 `packs` 最长 510 字节，按配置顺序先申请，再按插件实际申请顺序加入队列。同一 ID 忽略大小写，第一次成功申请保留。`V3MF_EEXIST` 表示重复，`V3MF_ENOTFOUND` 表示目录不可用，`V3MF_EPERM` 表示权限或线程不符，`V3MF_EBUSY` 表示窗口已关闭或结果尚不可用。
+- `request_pack` 返回 0 只表示排队成功。已排队的插件在队列封闭前失败或回滚时撤回其申请。主动申请被拒应直接检查返回码。`failed` 统计配置拒绝与已排队但未挂载的项。`content_ready` 起可在主线程调用 `mounted(id)`，1 为已挂载，0 为未挂载。挂载成功也不能保证脚本解析成功。
+- 每个目录挂到虚拟根，后挂载的同路径文件优先，随后游戏加载的 DLC 或播放集仍可覆盖。仅保证搜索路径顺序，各类游戏数据库的合并行为由引擎决定。已挂载资源可能被引擎持有，故障后不热卸载。停用或改序需要重启。内容可能影响校验和与玩法，未验证联机同步。
 
 ### 游戏生命周期事件
 

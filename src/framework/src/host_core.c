@@ -32,6 +32,7 @@
 #include "hook_registry.h"
 #include "script.h"
 #include "lifecycle.h"
+#include "startup.h"
 
 #if !defined(V3MF_BUILD_VERSION_PROXY)
 #define V3MF_BUILD_VERSION_PROXY 0
@@ -53,7 +54,8 @@
 #define V3MF_CAP_PATCH  (1u << 1)
 #define V3MF_CAP_EXEC   (1u << 2)
 #define V3MF_CAP_SCRIPT (1u << 3)
-#define V3MF_CAP_ALL    (V3MF_CAP_HOOK | V3MF_CAP_PATCH | V3MF_CAP_EXEC | V3MF_CAP_SCRIPT)
+#define V3MF_CAP_CONTENT (1u << 4)
+#define V3MF_CAP_ALL    (V3MF_CAP_HOOK | V3MF_CAP_PATCH | V3MF_CAP_EXEC | V3MF_CAP_SCRIPT | V3MF_CAP_CONTENT)
 
 #define V3MF_PLUGIN_LOADED   1
 #define V3MF_PLUGIN_FAILED   2
@@ -407,6 +409,7 @@ static HMODULE active_caller(uint32_t capability) {
 }
 
 static HMODULE script_caller(void) { return active_caller(V3MF_CAP_SCRIPT); }
+static HMODULE content_caller(void) { return active_caller(V3MF_CAP_CONTENT); }
 
 static void owner_id_str(HMODULE owner, char *out, size_t cap) {
     if (!out || cap == 0) return;
@@ -598,6 +601,7 @@ static uint32_t parse_capabilities(const char *caps) {
         else if (v3mf_ascii_ieq(tok, "patch"))  mask |= V3MF_CAP_PATCH;
         else if (v3mf_ascii_ieq(tok, "exec"))   mask |= V3MF_CAP_EXEC;
         else if (v3mf_ascii_ieq(tok, "script")) mask |= V3MF_CAP_SCRIPT;
+        else if (v3mf_ascii_ieq(tok, "content")) mask |= V3MF_CAP_CONTENT;
         else if (v3mf_ascii_ieq(tok, "all") || strcmp(tok, "*") == 0) mask |= V3MF_CAP_ALL;
     }
     return mask;
@@ -928,12 +932,15 @@ static void host_emit_event(const char *event_name, void *data) {
     ReleaseSRWLockShared(&g_event_lock);
 
     const int lifecycle = v3mf_lifecycle_reserved(event_name);
+    const int startup = v3mf_startup_reserved(event_name);
     for (int i = 0; i < count; ++i) {
         if (!snap[i].fn) continue;
         V3MF_LifecycleEvent copy;
+        V3MF_StartupEvent phase;
+        if (startup) phase = *(const V3MF_StartupEvent *)data;
         if (lifecycle) copy = *(const V3MF_LifecycleEvent *)data;
         if (invoke_event_seh(snap[i].owner, snap[i].fn, event_name,
-                             lifecycle ? (void *)&copy : data, snap[i].user)) {
+                             lifecycle ? (void *)&copy : startup ? (void *)&phase : data, snap[i].user)) {
             /* This owner's registrations have just been rolled back. */
             for (int j = i + 1; j < count; ++j)
                 if (snap[j].owner == snap[i].owner) snap[j].fn = NULL;
@@ -943,6 +950,7 @@ static void host_emit_event(const char *event_name, void *data) {
 
 static void unregister_all_host_resources_for_owner(HMODULE owner) {
     if (!owner) return;
+    v3mf_startup_cancel(owner);
     v3mf_script_disable(owner);
 
     AcquireSRWLockExclusive(&g_cmd_lock);
@@ -1447,7 +1455,7 @@ static int api_unsubscribe_hook(const void *target, v3mf_event_fn fn, void *user
 
 static int api_emit_event(const char *event_name, void *data) {
     if (!event_name || event_name[0] == '\0') return V3MF_EARG;
-    if (v3mf_lifecycle_reserved(event_name)) return V3MF_EPERM;
+    if (v3mf_lifecycle_reserved(event_name) || v3mf_startup_reserved(event_name)) return V3MF_EPERM;
     host_emit_event(event_name, data);
     return V3MF_OK;
 }
@@ -1455,6 +1463,7 @@ static int api_emit_event(const char *event_name, void *data) {
 static int api_register_service(const char *service_name, const void *service_table) {
     if (!service_name || service_name[0] == '\0' || !service_table) return V3MF_EARG;
     if (v3mf_ascii_ieq(service_name, V3MF_SCRIPT_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_CONTENT_SERVICE) ||
         v3mf_ascii_ieq(service_name, V3MF_LIFECYCLE_SERVICE)) return V3MF_EPERM;
     HMODULE owner = resolve_caller_owner(__builtin_return_address(0));
     if (owner) {
@@ -1527,6 +1536,7 @@ static int api_unregister_service(const char *service_name) {
 
 static const void *api_get_service(const char *service_name) {
     if (!service_name || service_name[0] == '\0') return NULL;
+    if (v3mf_ascii_ieq(service_name, V3MF_CONTENT_SERVICE)) return v3mf_content_service();
     if (v3mf_ascii_ieq(service_name, V3MF_SCRIPT_SERVICE)) return v3mf_script_service();
     if (v3mf_ascii_ieq(service_name, V3MF_LIFECYCLE_SERVICE)) return v3mf_lifecycle_service();
     const void *tbl = NULL;
@@ -1774,7 +1784,7 @@ static void register_candidate(V3mfCandidate *cands, int *cand_count, int *order
     } else if (pj && pj->valid && pj->capabilities[0] != '\0') {
         c.capabilities = parse_capabilities(pj->capabilities);
     } else {
-        c.capabilities = V3MF_CAP_ALL & ~(V3MF_CAP_SCRIPT); /* explicit opt-in */
+        c.capabilities = V3MF_CAP_ALL & ~(V3MF_CAP_SCRIPT | V3MF_CAP_CONTENT); /* explicit opt-in */
     }
 
     if (pe.has_manifest && pe.dependencies[0] != '\0') {
@@ -2634,6 +2644,7 @@ static BOOL WINAPI host_init_once_cb(INIT_ONCE *once, PVOID param, PVOID *ctx) {
             v3mf_lifecycle_start(&g_api, host_emit_event);
         int scripting = v3mf_ini_get_bool(g_ini_text, g_ini_len, "script", "enabled", 0);
         if (scripting) v3mf_script_start(&g_api, script_caller, owner_swap_tls);
+        v3mf_startup_init(&g_api, content_caller, g_ini_text, g_ini_len);
         discover_and_load_plugins();
         if (scripting) v3mf_script_publish();
     } else {
@@ -2662,6 +2673,14 @@ V3MF_EXPORT int v3mf_host_init_sync(void) {
 static BOOL WINAPI hooked_peek_message_w(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax, UINT wRemoveMsg) {
     v3mf_host_init_sync();
     if (GetCurrentThreadId() == g_main_thread_id) {
+        static int startup_poll;
+        if (startup_poll != 2) {
+            if (startup_poll) return g_orig_peek_message_w ?
+                g_orig_peek_message_w(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg) : FALSE;
+            startup_poll = 1;
+            v3mf_startup_poll(host_emit_event);
+            startup_poll = 2;
+        }
         v3mf_lifecycle_drain();
         drain_main_queue_and_frames();
     }

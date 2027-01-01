@@ -74,6 +74,22 @@ python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --plugin .local/mods/my_fi
 
 如果要随 Mod 分发，请按[安装插件](#安装插件)一节启用扫描。测试播放集开关前先移走全局副本，同一 ID 的全局插件优先。API 与测试示例见[插件开发者指南](docs/PLUGIN_DEVELOPER_GUIDE.md)。如需读取 V3P 已开放的统计，可参考[只读订阅示例](examples/03_hook_stats_c/hook_stats.c)，通过名称查找计数器，避免重复接管游戏入口。
 
+### 启用启动事件与内容包
+
+仅在 Steam Win64 `release/1.15.3` 上用可信内容做单机测试。保持框架启用。在 `binaries\V3ModFramework\framework.ini` 中添加或更新以下配置，重启生效。内置版和独立版默认都关闭。
+
+```ini
+[content]
+enabled=1
+packs=base_pack,patch_pack
+```
+
+把内容放在 `binaries\V3ModFramework\content_packs\<包名>\` 下，包内直接使用游戏相对目录，例如 `patch_pack\common\scripted_triggers\demo.txt`。按 `packs` 从左到右挂载，同一路径后挂载的文件优先。没有列出的全局目录不会自动挂载。若只用插件提供的包，可省略 `packs`。如只需观察启动顺序，可关闭 `[content]` 并启用 `[startup] enabled=1`。
+
+**验证示例**　另开启 `[script] enabled=1`，在本目录运行 `python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --plugin examples/06_content_c --werror`。将示例的 `content_demo.dll` 和同级 `content_packs` 目录一起放进 `binaries\V3ModFramework\plugins\demo\`，或标准包的 `binaries\V3Performance\plugins\demo\`。任选其一。示例会在原生 Trigger 注册成功后申请自己的包，无需把 `example.content` 写进全局配置。
+
+进入有玩家国家的单机存档，查看 `v3mf.log` 中的 `vfs_ready`、`pack=example.content mounted=1`、`content_ready`、`first_frame` 和 `pack trigger=1 native_calls=1 rc=0`。若只收到后两项启动事件且 `vfs=0`，请核对构建、用户目录和挂载时机。禁用 `[content]` 并重启后，包不再挂载。框架不修改播放集、原版资源或游戏写入目录。详见[启动顺序和接口](docs/PLUGIN_DEVELOPER_GUIDE.md#启动事件与内容包)。
+
 ### 启用游戏生命周期事件
 
 需要在读档时清理缓存或记录保存耗时的插件，可以订阅框架内置的四个事件。此功能默认关闭，适用于 Steam Win64 `release/1.15.3`，独立版可单独使用。保持框架启用，在 `binaries\V3ModFramework\framework.ini` 中添加或更新以下配置，然后重启游戏。
