@@ -131,6 +131,23 @@ typedef int       (*fn_eval_batch_t)(const V3AiCandidateInput *, size_t, double 
 typedef void      (*fn_get_tel_t)(V3AiTelemetrySummary *);
 typedef void      (*fn_reset_tel_t)(void);
 
+typedef struct ModelReload {
+    fn_load_weights_buf_t load;
+    const void *original;
+    const void *modified;
+    size_t size;
+} ModelReload;
+
+static DWORD WINAPI reload_models(void *arg) {
+    const ModelReload *ctx = (const ModelReload *)arg;
+    /* A period of three changes the weights even when the eight-slot ring wraps. */
+    for (int i = 0; i < 384; ++i) {
+        if (ctx->load(i % 3 == 2 ? ctx->modified : ctx->original, ctx->size) != V3MF_OK)
+            return 1;
+    }
+    return 0;
+}
+
 #define LOAD_SYM(hmod, dst, name)                                     \
     do {                                                              \
         FARPROC raw_ = GetProcAddress((hmod), (name));                \
@@ -658,6 +675,40 @@ int main(int argc, char **argv) {
         printf("  GBDT output score = %.6f (expected 155.000000)\n", s_gbdt);
         EXPECT_TRUE(fabs(s_gbdt - 155.0) < 1e-3 && r_gbdt == V3AI_REASON_NEURAL_GBDT,
                     "GBDT ensemble traversal matches ground truth ((1.30 + 0.25) * 100 = 155.0)");
+
+        /* One batch must keep its model while another thread publishes many generations. */
+        {
+            enum { N = 8192 };
+            static V3AiCandidateInput inputs[N];
+            static double scores[N];
+            static int32_t reasons[N];
+            for (int i = 0; i < N; ++i) inputs[i] = base_in;
+            uint8_t modified[sizeof(gbdt_blob)];
+            memcpy(modified, gbdt_blob, sizeof(modified));
+            hdr.output_bias = 0.20f;
+            memcpy(modified, &hdr, sizeof(hdr));
+            ModelReload ctx = {load_wbuf, gbdt_blob, modified, sizeof(gbdt_blob)};
+            HANDLE writer = CreateThread(NULL, 0, reload_models, &ctx, 0, NULL);
+            EXPECT_TRUE(writer != NULL, "start concurrent model reloads");
+            if (writer) {
+                int consistent = 1;
+                do {
+                    if (batch_fn(inputs, N, scores, reasons) != V3MF_OK ||
+                        !(fabs(scores[0] - 155.0) < 1e-3 || fabs(scores[0] - 175.0) < 1e-3))
+                        consistent = 0;
+                    for (int i = 0; i < N; ++i) {
+                        if (scores[i] != scores[0] || reasons[i] != V3AI_REASON_NEURAL_GBDT)
+                            consistent = 0;
+                    }
+                } while (WaitForSingleObject(writer, 0) == WAIT_TIMEOUT);
+                DWORD rc = 1;
+                EXPECT_TRUE(GetExitCodeThread(writer, &rc) && rc == 0, "reload during batch succeeds");
+                CloseHandle(writer);
+                EXPECT_TRUE(consistent, "a batch keeps one complete model across concurrent ring wraps");
+                EXPECT_TRUE(fabs(eval_fn(&base_in, &r_gbdt) - 175.0) < 1e-3 && r_gbdt == V3AI_REASON_NEURAL_GBDT,
+                            "the next evaluation sees the final published model");
+            }
+        }
 
         /* Also verify the packaged champion `weights/v3ai_model.bin` (6,016 B GBDT_RESIDUAL) directly via C ABI */
         const char *pkg_wpath = find_packaged_weights_bin();

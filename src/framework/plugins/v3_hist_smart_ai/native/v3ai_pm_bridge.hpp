@@ -76,6 +76,7 @@ constexpr size_t   kOffPmOutputBundle    = 0x0098u;
 constexpr size_t   kOffPmCompiledModsPtr = 0x05A0u;
 
 constexpr size_t   kOffBundleAmountsPtr  = 0x0008u;
+constexpr size_t   kOffBundleAmountsLen  = 0x0014u;
 constexpr size_t   kOffBundleBitset      = 0x0020u;
 
 constexpr size_t   kOffModNodeInline     = 0x0010u;
@@ -262,6 +263,7 @@ struct PmSnapshotAdapter {
     PmQueryCountryFn query_country;
     PmQueryStateFn   query_state;
     PmQueryGoodFn    query_good;
+    const uint8_t   *mp_role_flag = nullptr; /* Only offline adapters omit the live flag. */
 };
 
 /* ============================================================================
@@ -362,7 +364,7 @@ inline bool rebuild_pm_read_std_string(
     return true;
 }
 
-inline void rebuild_pm_decode_bundle(
+inline bool rebuild_pm_decode_bundle(
     PageValidTlb &tlb,
     const uint8_t *bundle_ptr,
     const PmStaticCatalog &lut,
@@ -370,35 +372,27 @@ inline void rebuild_pm_decode_bundle(
     uint8_t &out_count
 ) noexcept {
     out_count = 0u;
-    if (!bundle_ptr || lut.goods_count == 0u) return;
+    if (!bundle_ptr || lut.goods_count == 0u) return false;
 
     uint8_t hdr[0x30u] = {0};
-    if (!snapshot_read_bytes(tlb, bundle_ptr, hdr, sizeof(hdr), alignof(void *), false)) return;
+    if (!snapshot_read_bytes(tlb, bundle_ptr, hdr, sizeof(hdr), alignof(void *), false)) return false;
 
-    const int64_t *amounts_ptr = nullptr;
-    uint64_t bitset[2] = {0ULL, 0ULL};
-    std::memcpy(&amounts_ptr, hdr + kOffBundleAmountsPtr, sizeof(amounts_ptr));
-    std::memcpy(bitset,       hdr + kOffBundleBitset,     sizeof(bitset));
-    if (!amounts_ptr || (bitset[0] == 0ULL && bitset[1] == 0ULL)) return;
-
-    const uint32_t n_goods = (lut.goods_count <= kMaxGoodsCatalog) ? lut.goods_count : kMaxGoodsCatalog;
-    int64_t amounts_fp5[kMaxGoodsCatalog] = {0};
-    if (!snapshot_read_bytes(tlb, amounts_ptr, amounts_fp5, n_goods * sizeof(int64_t), alignof(int64_t), false)) {
-        return;
-    }
+    int64_t amounts_fp5[kMaxGoodsCatalog];
+    if (!snapshot_decode_goods_map_header(tlb, hdr, nullptr, amounts_fp5)) return false;
 
     uint8_t cnt = 0u;
-    for (uint32_t g = 0u; g < n_goods && cnt < kPmMaxSparseIo; ++g) {
-        const uint64_t word = bitset[g >> 6u];
-        if (((word >> (g & 63u)) & 1ULL) != 0ULL && amounts_fp5[g] > 0LL) {
-            out_list[cnt].good_idx       = static_cast<uint16_t>(g);
-            out_list[cnt].is_local       = lut.good_is_local[g];
-            out_list[cnt].amount_per_lvl = static_cast<float>(amounts_fp5[g]) / static_cast<float>(kFixedScale);
-            out_list[cnt].base_price     = lut.good_base_price[g];
-            ++cnt;
-        }
+    for (uint32_t g = 0u; g < kMaxGoodsCatalog; ++g) {
+        const int64_t raw = amounts_fp5[g];
+        if (raw == 0) continue;
+        if (g >= lut.goods_count || cnt == kPmMaxSparseIo || lut.good_base_price[g] <= 0.0f) return false;
+        /* A stored amount must identify one FP5 value when comparing group members. */
+        if (raw < 0 || raw >= (1LL << 53)) return false;
+        const float units = static_cast<float>(raw) / static_cast<float>(kFixedScale);
+        if (static_cast<int64_t>(static_cast<double>(units) * kFixedScale + 0.5) != raw) return false;
+        out_list[cnt++] = {static_cast<uint16_t>(g), lut.good_is_local[g], units, lut.good_base_price[g]};
     }
     out_count = cnt;
+    return true;
 }
 
 inline bool rebuild_pm_catalog_snapshot_from_dbs(
@@ -440,8 +434,8 @@ inline bool rebuild_pm_catalog_snapshot_from_dbs(
         int16_t base_p  = 20;
         if (!snapshot_read_pod(tlb, good_ptrs[i] + kOffEntrySeqIdx, &seq_idx, false)) continue;
         if (seq_idx < 0 || static_cast<uint32_t>(seq_idx) >= kMaxGoodsCatalog) continue;
-        (void)snapshot_read_pod(tlb, good_ptrs[i] + kOffGoodFlags,     &flags,  false);
-        (void)snapshot_read_pod(tlb, good_ptrs[i] + kOffGoodBasePrice, &base_p, false);
+        if (!snapshot_read_pod(tlb, good_ptrs[i] + kOffGoodFlags,     &flags,  false) ||
+            !snapshot_read_pod(tlb, good_ptrs[i] + kOffGoodBasePrice, &base_p, false)) continue;
         lut.good_is_local[seq_idx]   = ((flags & 0x01u) != 0u) ? 1u : 0u;
         lut.good_base_price[seq_idx] = (base_p > 0) ? static_cast<float>(base_p) : 20.0f;
     }
@@ -549,9 +543,7 @@ inline bool rebuild_pm_catalog_snapshot_from_dbs(
                 !pm_arr_ptr || pm_cnt <= 0) {
                 continue;
             }
-            if (static_cast<uint32_t>(pm_cnt) > kPmMaxGroupMembers) {
-                pm_cnt = static_cast<int32_t>(kPmMaxGroupMembers);
-            }
+            if (static_cast<uint32_t>(pm_cnt) > kPmMaxGroupMembers) continue;
             const uint8_t *pm_ptrs[kPmMaxGroupMembers] = {nullptr};
             if (!snapshot_read_bytes(
                     tlb, pm_arr_ptr, pm_ptrs,
@@ -573,13 +565,16 @@ inline bool rebuild_pm_catalog_snapshot_from_dbs(
 
                 if (!pm_ptr_map_find(lut.pm_ptr_map, kPmPtrHashSlotsPms, pm_key, pm_lut_id)) {
                     if (lut.pm_count >= kPmMaxCatalogPms) continue;
-                    pm_lut_id = static_cast<uint16_t>(lut.pm_count++);
+                    pm_lut_id = static_cast<uint16_t>(lut.pm_count);
                     PmCatalogEntry &pe = lut.pms[pm_lut_id];
                     pe.pm_ptr = pm_key;
-                    (void)snapshot_read_pod(tlb, pm_ptr + kOffEntrySeqIdx,    &pe.pm_seq_idx,    false);
-                    (void)snapshot_read_pod(tlb, pm_ptr + kOffPmOverrideKind, &pe.override_kind, false);
-                    rebuild_pm_decode_bundle(tlb, pm_ptr + kOffPmInputBundle,  lut, pe.inputs,  pe.input_count);
-                    rebuild_pm_decode_bundle(tlb, pm_ptr + kOffPmOutputBundle, lut, pe.outputs, pe.output_count);
+                    if (!snapshot_read_pod(tlb, pm_ptr + kOffEntrySeqIdx,    &pe.pm_seq_idx,    false) ||
+                        !snapshot_read_pod(tlb, pm_ptr + kOffPmOverrideKind, &pe.override_kind, false) ||
+                        !rebuild_pm_decode_bundle(tlb, pm_ptr + kOffPmInputBundle,  lut, pe.inputs,  pe.input_count) ||
+                        !rebuild_pm_decode_bundle(tlb, pm_ptr + kOffPmOutputBundle, lut, pe.outputs, pe.output_count)) {
+                        continue;
+                    }
+                    ++lut.pm_count;
 
                     for (uint8_t k = 0u; k < pe.input_count; ++k) {
                         pe.input_value_per_lvl += pe.inputs[k].amount_per_lvl * pe.inputs[k].base_price;
@@ -647,6 +642,8 @@ inline bool rebuild_pm_catalog_snapshot_from_dbs(
                     pmg_entry.member_lut_ids[pmg_entry.member_count++] = pm_lut_id;
                 }
             }
+            /* Missing members could hide a different current consumption level. */
+            if (pmg_entry.member_count != pm_cnt) pmg_entry.member_count = 0u;
         }
     }
 
@@ -711,7 +708,8 @@ inline bool hot_pm_catalog_ready(
 ) noexcept {
     if (__atomic_load_n(&lut.ready, __ATOMIC_ACQUIRE) != 0) return true;
     if (!allow_refresh || !refresh_try_acquire(sc)) return false;
-    const bool ok = rebuild_pm_catalog_snapshot(rt, tlb, lut);
+    const bool ok = __atomic_load_n(&lut.ready, __ATOMIC_ACQUIRE) != 0 ||
+                    rebuild_pm_catalog_snapshot(rt, tlb, lut);
     refresh_release(sc);
     return ok;
 }
@@ -726,6 +724,21 @@ inline float pm_find_good_amount(const PmGoodAmount *list, uint8_t count, uint16
         if (list[i].good_idx == good_idx) return list[i].amount_per_lvl;
     }
     return 0.0f;
+}
+
+inline bool pm_query_orders(const PmSnapshotAdapter &adapter, uint32_t market_id, uint32_t state_id,
+                            const PmGoodAmount &good, PmGoodView &view) noexcept {
+    return adapter.query_good(adapter.user_ctx, market_id, state_id, good.good_idx,
+                              static_cast<uint8_t>(good.is_local), view) &&
+           view.valid && view.has_exact_orders &&
+           std::isfinite(view.buy_orders) && view.buy_orders >= 0.0f &&
+           std::isfinite(view.sell_orders) && view.sell_orders >= 0.0f &&
+           view.price_rel >= -0.75f && view.price_rel <= 0.75f;
+}
+
+inline bool pm_write_score(const PmSnapshotAdapter &adapter, void *dst, int64_t score) noexcept {
+    if (adapter.mp_role_flag && __atomic_load_n(adapter.mp_role_flag, __ATOMIC_ACQUIRE) != 0u) return false;
+    return hot_out_param_write_pod<int64_t>(dst, 0u, score);
 }
 
 /*
@@ -808,6 +821,20 @@ inline PmEvalDecisionKind eval_pm_score_with_adapter(
     uint16_t pmg_id     = 0u;
     if (!pm_ptr_map_find(lut.pm_ptr_map,  kPmPtrHashSlotsPms,  pm_key,  eval_pm_id)) return kPmDecUnchanged;
     if (!pm_ptr_map_find(lut.pmg_ptr_map, kPmPtrHashSlotsPmgs, pmg_key, pmg_id))     return kPmDecUnchanged;
+    if (is_cand > 1u || pmg_id >= lut.pmg_count || eval_pm_id >= lut.pm_count) return kPmDecUnchanged;
+    const PmgCatalogEntry &ge = lut.pmgs[pmg_id];
+    if (ge.member_count < 2u || ge.member_count > kPmMaxGroupMembers ||
+        ge.baseline_lut_id >= lut.pm_count || eval_pm_id == ge.baseline_lut_id) {
+        return kPmDecUnchanged;
+    }
+    bool found = false, has_floor = false;
+    for (uint8_t m = 0u; m < ge.member_count; ++m) {
+        const uint16_t id = ge.member_lut_ids[m];
+        if (id >= lut.pm_count) return kPmDecUnchanged;
+        if (id == eval_pm_id) found = true;
+        if (id == ge.baseline_lut_id) has_floor = true;
+    }
+    if (!found || !has_floor) return kPmDecUnchanged;
 
     /* Stage 2: First-level fixed-offset reads of engine-passed `out_score`, `country`, and `building` */
     int64_t raw_score = 0LL;
@@ -845,15 +872,11 @@ inline PmEvalDecisionKind eval_pm_score_with_adapter(
 
     if (counters) InterlockedIncrement64(&counters->eval_calls);
 
-    const PmgCatalogEntry &ge      = lut.pmgs[pmg_id];
     const PmCatalogEntry  &cand_pe = lut.pms[eval_pm_id];
     const PmCatalogEntry  &base_pe = lut.pms[ge.baseline_lut_id];
 
     /* ---- Branch A: Currently Active PM (`is_cand == 0`) self-rescue damping under input starvation ---- */
     if (is_cand == 0u) {
-        if (ge.member_count <= 1u || cand_pe.input_count == 0u || &cand_pe == &base_pe) {
-            return kPmDecUnchanged;
-        }
         bool starved = false;
         for (uint8_t k = 0u; k < cand_pe.input_count; ++k) {
             const float base_amt = pm_find_good_amount(base_pe.inputs, base_pe.input_count, cand_pe.inputs[k].good_idx);
@@ -861,15 +884,9 @@ inline PmEvalDecisionKind eval_pm_score_with_adapter(
                 continue; /* Only damp if switching down to the floor PM would actually shed this input */
             }
             PmGoodView gv{};
-            if (adapter.query_good(
-                    adapter.user_ctx, c_view.market_id, state_id,
-                    cand_pe.inputs[k].good_idx, static_cast<uint8_t>(cand_pe.inputs[k].is_local), gv) && gv.valid) {
-                if ((gv.has_exact_orders != 0u && gv.sell_orders <= 0.05f) ||
-                    gv.price_rel >= params.active_starved_price_rel) {
-                    starved = true;
-                    break;
-                }
-            }
+            if (!pm_query_orders(adapter, c_view.market_id, state_id, cand_pe.inputs[k], gv))
+                return kPmDecUnchanged;
+            if (gv.sell_orders <= 0.05f || gv.price_rel >= params.active_starved_price_rel) starved = true;
         }
         if (!starved) return kPmDecUnchanged;
 
@@ -878,7 +895,7 @@ inline PmEvalDecisionKind eval_pm_score_with_adapter(
         );
         if (new_score == raw_score) return kPmDecUnchanged;
         if (write_out_score) {
-            (void)hot_out_param_write_pod<int64_t>(out_score_ptr, 0u, new_score);
+            if (!pm_write_score(adapter, out_score_ptr, new_score)) return kPmDecUnchanged;
             if (counters) InterlockedIncrement64(&counters->active_starved_damps);
         } else if (counters) {
             InterlockedIncrement64(&counters->shadow_evals);
@@ -887,11 +904,6 @@ inline PmEvalDecisionKind eval_pm_score_with_adapter(
     }
 
     /* ---- Branch B: Candidate PM (`is_cand != 0`) ---- */
-    if (&cand_pe == &base_pe) {
-        /* Down-shifting to the group's lowest-input floor PM is always allowed unimpeded */
-        return kPmDecUnchanged;
-    }
-
     PmStateView s_view{};
     if (!adapter.query_state(adapter.user_ctx, state_id, s_view) || !s_view.valid) {
         return kPmDecUnchanged;
@@ -906,19 +918,29 @@ inline PmEvalDecisionKind eval_pm_score_with_adapter(
     /* Gate A: Upstream supply & post-switch market shock (`delta_per_lvl * building_level`) */
     for (uint8_t k = 0u; k < cand_pe.input_count; ++k) {
         const uint16_t g_idx = cand_pe.inputs[k].good_idx;
-        const float delta_per_lvl = cand_pe.inputs[k].amount_per_lvl -
-                                    pm_find_good_amount(base_pe.inputs, base_pe.input_count, g_idx);
-        if (delta_per_lvl <= 0.01f) continue;
-        has_increased_input = true;
-
-        PmGoodView gv{};
-        if (!adapter.query_good(
-                adapter.user_ctx, c_view.market_id, state_id,
-                g_idx, static_cast<uint8_t>(cand_pe.inputs[k].is_local), gv) || !gv.valid) {
-            continue;
+        /* The buy book includes existing consumption. The hook does not identify
+         * the current method when scoring a candidate. Only use the floor amount
+         * if every possible predecessor consumes exactly that amount. */
+        const float base_amt = pm_find_good_amount(base_pe.inputs, base_pe.input_count, g_idx);
+        for (uint8_t m = 0u; m < ge.member_count; ++m) {
+            const uint16_t id = ge.member_lut_ids[m];
+            if (id == eval_pm_id || id == ge.baseline_lut_id) continue;
+            const auto &other = lut.pms[id];
+            if (pm_find_good_amount(other.inputs, other.input_count, g_idx) != base_amt)
+                return kPmDecUnchanged;
         }
 
-        if (gv.has_exact_orders != 0u && gv.sell_orders <= 0.05f) {
+        PmGoodView gv{};
+        if (!pm_query_orders(adapter, c_view.market_id, state_id, cand_pe.inputs[k], gv))
+            return kPmDecUnchanged;
+        const float delta_per_lvl = cand_pe.inputs[k].amount_per_lvl - base_amt;
+        if (delta_per_lvl <= 0.01f) {
+            if (gv.sell_orders <= 0.05f) max_added_rel = 0.75f;
+            else if (gv.price_rel > max_added_rel) max_added_rel = gv.price_rel;
+            continue;
+        }
+        has_increased_input = true;
+        if (gv.sell_orders <= 0.05f) {
             mult        *= params.zero_supply_mult;
             penalty_fp5 += 800LL * kFixedScale;
             max_added_rel = 0.75f;
@@ -927,20 +949,9 @@ inline PmEvalDecisionKind eval_pm_score_with_adapter(
         }
 
         float eff_rel = gv.price_rel;
-        if (gv.has_exact_orders != 0u && gv.sell_orders > 0.05f) {
-            const float post_ratio = (gv.buy_orders + delta_per_lvl * lvl_f) / gv.sell_orders;
-            const float proj_rel   = v3ai_clampf((post_ratio - 1.0f) * 0.75f, -0.75f, 0.75f);
-            if (proj_rel > eff_rel) eff_rel = proj_rel;
-        } else {
-            /* Conservative batch-size shock fallback when only quantized relative price is cached */
-            const float scale_bump = v3ai_clampf((delta_per_lvl * lvl_f) * 0.0012f, 0.0f, 0.28f);
-            if (eff_rel >= 0.72f) {
-                /* At +72%..+75% price cap without exact sell orders, treat as near-zero supply shortage */
-                eff_rel = 0.75f;
-            } else {
-                eff_rel = v3ai_clampf(eff_rel + scale_bump, -0.75f, 0.75f);
-            }
-        }
+        const float post_ratio = (gv.buy_orders + delta_per_lvl * lvl_f) / gv.sell_orders;
+        const float proj_rel   = v3ai_clampf((post_ratio - 1.0f) * 0.75f, -0.75f, 0.75f);
+        if (proj_rel > eff_rel) eff_rel = proj_rel;
 
         if (cand_pe.inputs[k].is_local == 0u && s_view.market_access < 0.85f && eff_rel > 0.0f) {
             eff_rel = v3ai_clampf(eff_rel + (0.85f - s_view.market_access) * 0.50f, -0.75f, 0.75f);
@@ -1038,12 +1049,10 @@ inline PmEvalDecisionKind eval_pm_score_with_adapter(
                                 pm_find_good_amount(base_pe.outputs, base_pe.output_count, g_idx);
             if (d_out <= 0.5f) continue;
             PmGoodView gv{};
-            if (adapter.query_good(
-                    adapter.user_ctx, c_view.market_id, state_id,
-                    g_idx, static_cast<uint8_t>(cand_pe.outputs[k].is_local), gv) && gv.valid) {
-                if (gv.price_rel >= params.scarce_output_relief_thresh && gv.price_rel > best_scarce_out_rel) {
-                    best_scarce_out_rel = gv.price_rel;
-                }
+            if (!pm_query_orders(adapter, c_view.market_id, state_id, cand_pe.outputs[k], gv))
+                return kPmDecUnchanged;
+            if (gv.price_rel >= params.scarce_output_relief_thresh && gv.price_rel > best_scarce_out_rel) {
+                best_scarce_out_rel = gv.price_rel;
             }
         }
         if (best_scarce_out_rel >= params.scarce_output_relief_thresh && max_added_rel < 0.15f) {
@@ -1064,7 +1073,8 @@ inline PmEvalDecisionKind eval_pm_score_with_adapter(
     if (new_score == raw_score) return kPmDecUnchanged;
 
     if (write_out_score) {
-        if (hot_out_param_write_pod<int64_t>(out_score_ptr, 0u, new_score) && counters) {
+        if (!pm_write_score(adapter, out_score_ptr, new_score)) return kPmDecUnchanged;
+        if (counters) {
             switch (reason) {
                 case kPmDecSupplyShortageDamp:
                     InterlockedIncrement64(&counters->cand_supply_damps);
@@ -1153,7 +1163,7 @@ inline bool live_pm_query_good(
 ) noexcept {
     const auto *ctx = static_cast<const LivePmSimBridgeCtx *>(raw_ctx);
     if (!ctx || !ctx->rt || !ctx->tlb || !ctx->db_cat || !ctx->sim_cache) return false;
-    if (good_idx >= kMaxGoodsCatalog) return false;
+    if (good_idx >= kMaxGoodsCatalog || good_idx >= ctx->db_cat->n_indexed_goods) return false;
 
     std::memset(&out, 0, sizeof(out));
     if (is_local != 0u) {
@@ -1162,7 +1172,7 @@ inline bool live_pm_query_good(
                                 ctx->epoch, state_id, ctx->allow_refresh, stc) || stc.is_valid == 0u) {
             return false;
         }
-        out.valid = 1u;
+        if (!stc.has_local_orders) return false;
         if (static_cast<int16_t>(good_idx) == ctx->db_cat->core_good_idx[V3AI_GOOD_TRANSPORTATION]) {
             out.has_exact_orders = stc.has_local_orders;
             out.buy_orders       = stc.local_transp_buy;
@@ -1174,8 +1184,9 @@ inline bool live_pm_query_good(
             out.sell_orders      = stc.local_elec_sell;
             out.price_rel        = stc.local_elec_price_rel;
         } else {
-            out.price_rel = 0.0f;
+            return false;
         }
+        out.valid = 1u;
         return true;
     }
 
@@ -1184,6 +1195,7 @@ inline bool live_pm_query_good(
                              ctx->epoch, market_id, ctx->allow_refresh, mc) || mc.is_valid == 0u) {
         return false;
     }
+    if (!mc.has_exact_orders) return false;
     out.valid            = 1u;
     out.has_exact_orders = mc.has_exact_orders;
     out.buy_orders       = mc.good_buy_units[good_idx];
@@ -1194,8 +1206,7 @@ inline bool live_pm_query_good(
 
 /*
  * Drop-in live `post` handler for `[Hook 8] ai.pm.eval_pm_score`:
- * - Checks UI tooltip bypass BEFORE touching `PmStaticCatalog` or `PageValidTlb` clock!
- * - Zero syscalls on every worker thread that does not acquire `refresh_lock`.
+ * - Checks UI tooltip bypass before touching the catalog or simulation epoch.
  */
 inline PmEvalDecisionKind eval_pm_score_live_post(
     V3MF_HookCall *call,
@@ -1204,7 +1215,6 @@ inline PmEvalDecisionKind eval_pm_score_live_post(
     EngineDbCatalog &db_cat,
     EngineSimCache &sim_cache,
     PmStaticCatalog &pm_lut,
-    uint64_t epoch_interval_ms,
     const PmPolicyParams &params,
     bool exempt_human,
     bool allow_refresh,
@@ -1216,11 +1226,13 @@ inline PmEvalDecisionKind eval_pm_score_live_post(
         if (counters) InterlockedIncrement64(&counters->tooltip_bypasses);
         return kPmDecUnchanged;
     }
-    if (!rt.bound) return kPmDecUnchanged;
+    if (!rt.bound || !rt.mp_role_flag_ptr ||
+        __atomic_load_n(rt.mp_role_flag_ptr, __ATOMIC_ACQUIRE) != 0u) return kPmDecUnchanged;
+    const uint32_t epoch = simulation_epoch(tlb, rt.global_app_slot);
+    if (epoch == 0u) return kPmDecUnchanged;
     if (!hot_db_catalog_ready(rt, tlb, db_cat, sim_cache, allow_refresh)) return kPmDecUnchanged;
     if (!hot_pm_catalog_ready(rt, tlb, sim_cache, pm_lut, allow_refresh)) return kPmDecUnchanged;
 
-    const uint32_t epoch = page_tlb_current_or_advance_epoch(tlb, epoch_interval_ms);
     LivePmSimBridgeCtx bridge_ctx{
         &rt, &tlb, &db_cat, &sim_cache, epoch, allow_refresh
     };
@@ -1228,7 +1240,8 @@ inline PmEvalDecisionKind eval_pm_score_live_post(
         &bridge_ctx,
         &live_pm_query_country,
         &live_pm_query_state,
-        &live_pm_query_good
+        &live_pm_query_good,
+        rt.mp_role_flag_ptr
     };
     return eval_pm_score_with_adapter(
         call, pm_lut, adapter, params, exempt_human, write_out_score, counters

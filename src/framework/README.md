@@ -59,9 +59,9 @@ python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --plugin .local/mods/my_fi
 
 ## 可选原生插件与研究工具链
 
-仓库在 `src/framework/` 下附带了独立的单机原生 AI 插件源码与配套离线蒸馏工具链（**不打入 `V3Performance` 默认 10 文件发布包**，默认安装性能补丁不会改变任何原版玩法与模拟规则）：
+[Historical & Smart AI](plugins/v3_hist_smart_ai/README.md) 是可单独安装的单机玩法插件，支持 1.15.3。它会改变 AI 的投资、财政和生产方式决策。性能补丁的标准包不含此插件。
 
-- **[`plugins/v3_hist_smart_ai/`](plugins/v3_hist_smart_ai/README.md)**（Victoria 3 Historical & Smart AI `v0.5.0`）：面向 `1.15.3` 的单机 C++20 原生 AI 经济规划、生产方式（PM）防断链门控与 24 棵定长残差 GBDT 内联推理插件，与 `V3Performance v0.5.5` 零冲突共存（联机自动旁路，零外部 DLL 依赖）。编译、两种挂载方式与控制台命令见[插件说明](plugins/v3_hist_smart_ai/README.md)，完整评测记录见[实验账本](plugins/v3_hist_smart_ai/EXPERIMENT_LOG.md)。
+- 已有框架时选择 `plugin` 包。全新安装可用自带框架的 `standalone` 包。参见[安装与停用说明](plugins/v3_hist_smart_ai/INSTALL.md)。
 - **`trainer/`**：纯 Python + NumPy 离线五大病灶遥测诊断器（`telemetry_analyzer.py`）、CMA-ES / 坐标搜索 `.ini` 超参优化器（`hyperparam_optimizer.py`）、反事实优势加权 MLP/GBDT 蒸馏导出器（`distill_mlp_gbdt.py`）与端到端测试（`test_trainer_pipeline.py`）。二进制权重契约见 [`V3AI` v1 权重格式说明](trainer/weights_format.md)。
 
 ## 源码目录

@@ -8,8 +8,7 @@
   "dll": "v3_hist_smart_ai.dll",
   "min_api_version": 1,
   "game_builds": [
-    "release/1.15.3",
-    "release/1.15*"
+    "release/1.15.3"
   ],
   "dependencies": [],
   "capabilities": [
@@ -17,6 +16,6 @@
     "script"
   ],
   "multiplayer_safe": false,
-  "require_build": false,
+  "require_build": true,
   "dll_sha256": "bb035cd720c8728f3cfcb1b9b5f83cc932cc87af53be498e9603232e425c0fde"
 }

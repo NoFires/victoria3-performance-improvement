@@ -1,0 +1,43 @@
+name: Historical & Smart AI
+
+on:
+  push:
+    branches: [ai/v3-hist-smart-ai]
+    tags: ['ai-v*']
+  pull_request:
+    branches: [ai/v3-hist-smart-ai]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        working-directory: src/framework/plugins/v3_hist_smart_ai
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check AI tag against plugin version
+        if: github.ref_type == 'tag'
+        run: |
+          $version = (Get-Content native/plugin.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_NAME -cne "ai-v$version") { throw "Expected ai-v$version" }
+      - run: python -m pip install ziglang numpy
+      - run: python -B ../../tools/v3mf_build.py --host --no-update-manifest --werror
+      - run: python -B tools/run_offline_tests.py --werror
+      - run: python -B ../../trainer/test_trainer_pipeline.py
+      - run: python -B tests/test_package_ai.py
+      - run: python -B tools/package_ai.py
+      - uses: actions/upload-artifact@v6
+        with:
+          name: v3-hist-smart-ai-win64
+          path: src/framework/release_out/v3_hist_smart_ai/*.zip
+          if-no-files-found: error

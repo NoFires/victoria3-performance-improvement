@@ -53,7 +53,6 @@ constexpr uint32_t kStateCacheSlots     = 4096u;
 constexpr uint32_t kStateCacheMask      = kStateCacheSlots - 1u;
 constexpr uint32_t kCountryPtrLutSlots  = 4096u;
 constexpr uint32_t kCountryPtrLutMask   = kCountryPtrLutSlots - 1u;
-constexpr uint32_t kInstRefreshEpochs   = 4u; /* Laws & ruling IGs refresh every 4 snapshot epochs (~6 s) */
 
 constexpr uint32_t kInvalidHandle       = 0xFFFFFFFFu;
 constexpr uint32_t kHandleIndexMask     = (1u << 24u) - 1u; /* 24-bit pool slot mask without RVA-range hex */
@@ -233,7 +232,7 @@ struct alignas(64) EngineDbCatalog {
 };
 
 /* ============================================================================
- * Lock-Free `.bss` SeqLock Simulation Caches (Zero Heap, Zero Locks, < 50ns Hit)
+ * Single-writer sequence counters with atomic payload words in static storage.
  * ============================================================================ */
 
 struct CountryCachePayload {
@@ -258,10 +257,13 @@ struct CountryCachePayload {
     BudgetSnapshot budget; /* Full fiscal snapshot captured during the single-thread refresh */
 };
 
-struct alignas(64) CountryCacheSlot {
-    volatile uint64_t   seq;
-    CountryCachePayload data;
+template <typename Payload>
+struct alignas(64) SnapshotSlot {
+    static constexpr size_t kWords = (sizeof(Payload) + sizeof(uint64_t) - 1u) / sizeof(uint64_t);
+    uint64_t seq;
+    uint64_t words[kWords];
 };
+using CountryCacheSlot = SnapshotSlot<CountryCachePayload>;
 
 struct MarketCachePayload {
     uint32_t epoch;
@@ -276,10 +278,7 @@ struct MarketCachePayload {
     float    good_sell_units[kMaxGoodsCatalog];  /* Exact market sell orders in units (FP5 / 100000.0f) */
 };
 
-struct alignas(64) MarketCacheSlot {
-    volatile uint64_t  seq;
-    MarketCachePayload data;
-};
+using MarketCacheSlot = SnapshotSlot<MarketCachePayload>;
 
 struct StateCachePayload {
     uint32_t epoch;
@@ -305,10 +304,7 @@ struct StateCachePayload {
     float    local_elec_sell;
 };
 
-struct alignas(64) StateCacheSlot {
-    volatile uint64_t seq;
-    StateCachePayload data;
-};
+using StateCacheSlot = SnapshotSlot<StateCachePayload>;
 
 constexpr uint32_t kMaxCachedCtrlSlots = 1024u;
 
@@ -358,8 +354,8 @@ struct alignas(64) EngineSimCache {
     volatile uintptr_t             strat_keys[kCountryPtrLutSlots];
     volatile uint64_t              strat_vals[kCountryPtrLutSlots];  /* (1 << 32) | country_id */
 
-    /* Coastal state ids learned from valid `building_port` candidates (stores state_id + 1) */
-    volatile uint32_t              coastal_state_ids[kStateCacheSlots];
+    /* Pack epoch and state ID together so a new save cannot inherit a previous coastal flag. */
+    volatile uint64_t              coastal_state_ids[kStateCacheSlots];
 
     /* Per-country per-epoch failed-bid cooldowns (#68 / #87): stops re-triggering engine eval when queue stalls */
     alignas(64) volatile uint64_t  gov_unblock_cooldown[kCountryCacheSlots];
@@ -432,8 +428,14 @@ inline int16_t lookup_lawtype_ptr_lut(const EngineDbCatalog &cat, const void *pt
     return -1;
 }
 
-inline void clear_db_catalog(EngineDbCatalog &cat) noexcept {
-    std::memset(&cat, 0, sizeof(cat));
+inline void clear_db_catalog(EngineDbCatalog &cat, bool initializing = false) noexcept {
+    // A lazy build owns init_busy, and other workers may already be polling ready.
+    if (!initializing) {
+        cat.ready = 0;
+        cat.init_busy = 0;
+    }
+    constexpr auto offset = offsetof(EngineDbCatalog, cached_goods_db_ptr);
+    std::memset(reinterpret_cast<uint8_t *>(&cat) + offset, 0, sizeof(cat) - offset);
     for (uint32_t i = 0; i < V3AI_CORE_GOODS_COUNT; ++i) cat.core_good_idx[i] = -1;
     cat.idx_grain = cat.idx_fish = cat.idx_fabric = cat.idx_clothes = -1;
     cat.idx_groceries = cat.idx_furniture = cat.idx_glass = cat.idx_fertilizer = -1;
@@ -1281,7 +1283,7 @@ inline bool refresh_db_catalog_snapshot(
         return false;
     }
 
-    clear_db_catalog(cat);
+    clear_db_catalog(cat, true);
     cat.cached_goods_db_ptr = goods_db;
     cat.n_indexed_goods     = (static_cast<uint32_t>(n_goods) < kMaxGoodsCatalog)
                             ? static_cast<uint32_t>(n_goods) : kMaxGoodsCatalog;
@@ -1425,48 +1427,45 @@ inline float price_rel_from_orders(int64_t buy, int64_t sell) noexcept {
 }
 
 /* Decode a pre-read 0x50-byte `CGoodsMap` header with optional 128-bit `interest_mask` filter (#77) */
-inline void snapshot_decode_goods_map_header(
+inline bool snapshot_decode_goods_map_header(
     PageValidTlb &tlb,
     const uint8_t *hdr_0x50,
     const uint64_t interest_mask[2],
     int64_t out_orders[kMaxGoodsCatalog]
 ) noexcept {
     std::memset(out_orders, 0, sizeof(int64_t) * kMaxGoodsCatalog);
-    if (!hdr_0x50) return;
+    if (!hdr_0x50) return false;
 
+    int32_t cap = 0;
+    std::memcpy(&cap, hdr_0x50 + 0x14u, sizeof(cap));
+    if (cap < 0) return false;
     uint64_t bitset[2] = {0ULL, 0ULL};
     std::memcpy(bitset, hdr_0x50 + 0x20u, sizeof(bitset));
     if (interest_mask) {
         bitset[0] &= interest_mask[0];
         bitset[1] &= interest_mask[1];
     }
-    if ((bitset[0] | bitset[1]) == 0ULL) return;
+    if ((bitset[0] | bitset[1]) == 0ULL) return true;
 
-    int32_t cap = 0;
     const int64_t *vals = nullptr;
-    std::memcpy(&cap,  hdr_0x50 + 0x14u, sizeof(int32_t));
     std::memcpy(&vals, hdr_0x50 + 0x08u, sizeof(vals));
-    if (cap <= 0 || !vals) return;
+    if (!vals) return false;
 
-    const uint32_t max_n = (static_cast<uint32_t>(cap) < kMaxGoodsCatalog)
-                         ? static_cast<uint32_t>(cap) : kMaxGoodsCatalog;
-    uint32_t highest_needed = 0u;
-    for (uint32_t g = 0u; g < max_n; ++g) {
-        if (((bitset[g >> 6u] >> (g & 63u)) & 1ULL) != 0ULL) {
-            highest_needed = g + 1u;
-        }
-    }
-    if (highest_needed == 0u) return;
+    // Only an absent bit proves a zero order. Never truncate a nonempty map.
+    const uint32_t highest_needed = bitset[1] ? 128u - __builtin_clzll(bitset[1])
+                                              : 64u - __builtin_clzll(bitset[0]);
+    if (highest_needed > static_cast<uint32_t>(cap)) return false;
 
     int64_t raw_vals[kMaxGoodsCatalog];
     if (!snapshot_read_bytes(tlb, vals, raw_vals, static_cast<size_t>(highest_needed) * sizeof(int64_t), alignof(int64_t), false)) {
-        return;
+        return false;
     }
     for (uint32_t g = 0u; g < highest_needed; ++g) {
         if (((bitset[g >> 6u] >> (g & 63u)) & 1ULL) != 0ULL) {
             out_orders[g] = raw_vals[g];
         }
     }
+    return true;
 }
 
 /* Read one sparse-pool header `(slots_base [+0x20], pool_cap [+0x2C])` in 2 syscalls once per epoch */
@@ -1743,20 +1742,22 @@ inline uint32_t ptr_lut_lookup(const volatile uintptr_t *keys, const volatile ui
     return kInvalidHandle;
 }
 
-inline void mark_state_coastal(EngineSimCache &sc, uint32_t state_id) noexcept {
-    if (state_id == kInvalidHandle) return;
-    __atomic_store_n(&sc.coastal_state_ids[state_id & kStateCacheMask], state_id + 1u, __ATOMIC_RELEASE);
+inline void mark_state_coastal(EngineSimCache &sc, uint32_t state_id, uint32_t epoch) noexcept {
+    if (!epoch || state_id == kInvalidHandle) return;
+    const uint64_t key = (static_cast<uint64_t>(epoch) << 32u) | state_id;
+    __atomic_store_n(&sc.coastal_state_ids[state_id & kStateCacheMask], key, __ATOMIC_RELEASE);
 }
 
-inline bool is_state_known_coastal(const EngineSimCache &sc, uint32_t state_id) noexcept {
-    if (state_id == kInvalidHandle) return false;
-    return __atomic_load_n(&sc.coastal_state_ids[state_id & kStateCacheMask], __ATOMIC_ACQUIRE) == state_id + 1u;
+inline bool is_state_known_coastal(const EngineSimCache &sc, uint32_t state_id, uint32_t epoch) noexcept {
+    if (!epoch || state_id == kInvalidHandle) return false;
+    const uint64_t key = (static_cast<uint64_t>(epoch) << 32u) | state_id;
+    return __atomic_load_n(&sc.coastal_state_ids[state_id & kStateCacheMask], __ATOMIC_ACQUIRE) == key;
 }
 
 /*
  * Lock-free O(1) per-epoch failed-bid cooldown (#68):
  * Packs `(uint64_t(epoch) << 32) | (uint32_t(q_len & 0xFFFF) << 16) | uint32_t(attempts & 0xFFFF)`.
- * Allows up to `max_attempts` overrides per 2.5s epoch while `cur_q_len` fails to grow; immediately resets
+ * Allows up to `max_attempts` overrides per simulation week while `cur_q_len` fails to grow; immediately resets
  * if a building successfully enters the queue (`cur_q_len > prev_q`) or when a new epoch begins.
  */
 inline bool hot_check_queue_unblock_cooldown(
@@ -1769,32 +1770,23 @@ inline bool hot_check_queue_unblock_cooldown(
     if (!cooldown_arr || country_id == kInvalidHandle) return false;
     const uint32_t slot = country_id & kCountryCacheMask;
     const uint32_t clamped_q = (cur_q_len < 0) ? 0u : ((cur_q_len > 32767) ? 32767u : static_cast<uint32_t>(cur_q_len));
-    const uint64_t prev = __atomic_load_n(&cooldown_arr[slot], __ATOMIC_RELAXED);
-    const uint32_t prev_ep    = static_cast<uint32_t>(prev >> 32u);
-    const uint32_t prev_q     = static_cast<uint32_t>((prev >> 16u) & 0xFFFFu);
-    const uint32_t prev_tries = static_cast<uint32_t>(prev & 0xFFFFu);
-
-    if (prev_ep != epoch || clamped_q > prev_q) {
+    uint64_t prev = __atomic_load_n(&cooldown_arr[slot], __ATOMIC_RELAXED);
+    do {
+        const auto prev_ep = static_cast<uint32_t>(prev >> 32u);
+        const auto prev_q = static_cast<uint32_t>((prev >> 16u) & 0xFFFFu);
+        const bool reset = prev_ep != epoch || clamped_q > prev_q;
+        const auto tries = reset ? 0u : static_cast<uint32_t>(prev & 0xFFFFu);
+        if (tries >= max_attempts) return false;
         const uint64_t next = (static_cast<uint64_t>(epoch) << 32u) |
-                              (static_cast<uint64_t>(clamped_q) << 16u) | 1ULL;
-        __atomic_store_n(&cooldown_arr[slot], next, __ATOMIC_RELAXED);
-        return true;
-    }
-    if (prev_tries >= max_attempts) {
-        return false;
-    }
-    const uint64_t next = (static_cast<uint64_t>(epoch) << 32u) |
-                          (static_cast<uint64_t>(prev_q) << 16u) |
-                          static_cast<uint64_t>(prev_tries + 1u);
-    __atomic_store_n(&cooldown_arr[slot], next, __ATOMIC_RELAXED);
-    return true;
+                              (static_cast<uint64_t>(reset ? clamped_q : prev_q) << 16u) |
+                              (tries + 1u);
+        if (__atomic_compare_exchange_n(&cooldown_arr[slot], &prev, next, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return true;
+    } while (true);
 }
 
 /* ============================================================================
- * Single-Thread Snapshot Refresh Token (CAS) + Stale-While-Revalidate SeqLock Slots
- * - Hot paths: pure `.bss` reads (~5-40 ns), zero kernel syscalls.
- * - At most ONE thread process-wide rebuilds a stale entry at any moment (global `refresh_lock`);
- *   every other worker continues with the last published snapshot with zero waiting.
+ * At most one worker rebuilds an entry at a time. Other workers use current snapshots or fall back.
  * ============================================================================ */
 
 inline bool refresh_try_acquire(EngineSimCache &sc) noexcept {
@@ -1807,30 +1799,37 @@ inline void refresh_release(EngineSimCache &sc) noexcept {
     InterlockedExchange(&sc.refresh_lock, 0);
 }
 
-template <typename SlotT, typename PayloadT>
-inline bool seqlock_read_slot(SlotT &slot, PayloadT &out) noexcept {
+// Checking seq twice cannot make racing memcpy calls safe. Both sides transfer atomic words.
+template <typename T>
+inline bool seqlock_read_slot(const SnapshotSlot<T> &slot, T &out) noexcept {
+    uint64_t words[SnapshotSlot<T>::kWords];
     for (int attempt = 0; attempt < 3; ++attempt) {
         const uint64_t s1 = __atomic_load_n(&slot.seq, __ATOMIC_ACQUIRE);
         if ((s1 & 1ULL) != 0ULL) continue;
-        std::memcpy(&out, const_cast<const PayloadT *>(&slot.data), sizeof(PayloadT));
+        for (size_t i = 0; i < slot.kWords; ++i) {
+            words[i] = __atomic_load_n(&slot.words[i], __ATOMIC_RELAXED);
+        }
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        const uint64_t s2 = __atomic_load_n(&slot.seq, __ATOMIC_ACQUIRE);
+        const uint64_t s2 = __atomic_load_n(&slot.seq, __ATOMIC_RELAXED);
         if (s1 == s2) {
+            std::memcpy(&out, words, sizeof(T));
             return true;
         }
     }
     return false;
 }
 
-template <typename SlotT, typename PayloadT>
-inline void seqlock_publish_slot(SlotT &slot, const PayloadT &val) noexcept {
+template <typename T>
+inline void seqlock_publish_slot(SnapshotSlot<T> &slot, const T &val) noexcept {
+    uint64_t words[SnapshotSlot<T>::kWords]{};
+    std::memcpy(words, &val, sizeof(T));
     const uint64_t s0 = __atomic_load_n(&slot.seq, __ATOMIC_RELAXED);
-    const uint64_t s_even = (s0 & 1ULL) ? (s0 + 1ULL) : s0;
-    __atomic_store_n(&slot.seq, s_even + 1ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&slot.seq, s0 + 1ULL, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    std::memcpy(&slot.data, &val, sizeof(PayloadT));
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_store_n(&slot.seq, s_even + 2ULL, __ATOMIC_RELEASE);
+    for (size_t i = 0; i < slot.kWords; ++i) {
+        __atomic_store_n(&slot.words[i], words[i], __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&slot.seq, s0 + 2ULL, __ATOMIC_RELEASE);
 }
 
 /*
@@ -1845,7 +1844,6 @@ inline bool rebuild_country_snapshot_entry(
     EngineSimCache &sc,
     uint32_t epoch,
     uint32_t country_id,
-    const CountryCachePayload *stale,
     CountryCachePayload &built
 ) noexcept {
     std::memset(&built, 0, sizeof(built));
@@ -1854,14 +1852,8 @@ inline bool rebuild_country_snapshot_entry(
     if (!meta.country_slots) return false;
 
     const uint32_t cid_idx = country_id & kHandleIndexMask;
-    bool is_human = true;
-    if (meta.ctrl_valid) {
-        if (cid_idx >= meta.ctrl_cap) {
-            is_human = false;
-        } else if (cid_idx < kMaxCachedCtrlSlots) {
-            is_human = (meta.ctrl_human_flags[cid_idx] != 0u);
-        }
-    }
+    if (!meta.ctrl_valid || (cid_idx < meta.ctrl_cap && cid_idx >= kMaxCachedCtrlSlots)) return false;
+    const bool is_human = cid_idx < meta.ctrl_cap && meta.ctrl_human_flags[cid_idx] != 0u;
 
     const uint8_t *country_ptr = snapshot_resolve_cached_pool(tlb, meta.country_slots, meta.country_cap, country_id);
     if (!country_ptr) return false;
@@ -1874,18 +1866,6 @@ inline bool rebuild_country_snapshot_entry(
     uint32_t verify_cid = kInvalidHandle;
     std::memcpy(&verify_cid, cbuf + 0x0018u, sizeof(uint32_t));
     if (verify_cid != country_id) return false;
-
-    /* Fast skip for human-controlled countries: no need to decode budget or ECS laws/IGs */
-    if (is_human) {
-        built.epoch       = epoch;
-        built.country_id  = country_id;
-        built.market_id   = kInvalidHandle;
-        built.country_ptr = reinterpret_cast<uintptr_t>(country_ptr);
-        built.is_valid    = 1u;
-        built.is_human    = 1u;
-        ptr_lut_insert(sc.cptr_keys, sc.cptr_vals, built.country_ptr, country_id);
-        return true;
-    }
 
     uint32_t market_id = kInvalidHandle;
     int64_t  lit_100k  = 30000LL;
@@ -1952,21 +1932,13 @@ inline bool rebuild_country_snapshot_entry(
     built.market_id   = market_id;
     built.country_ptr = reinterpret_cast<uintptr_t>(country_ptr);
     built.is_valid    = 1u;
-    built.is_human    = 0u;
+    built.is_human    = is_human ? 1u : 0u;
     built.in_default  = bsnap.in_default;
     built.budget      = bsnap;
 
-    if (stale && stale->is_valid != 0u && stale->country_id == country_id &&
-        (epoch - stale->inst_epoch) < kInstRefreshEpochs) {
-        built.econ_law_code  = stale->econ_law_code;
-        built.land_law_code  = stale->land_law_code;
-        built.trade_law_code = stale->trade_law_code;
-        built.gov_ig_mask    = stale->gov_ig_mask;
-        built.inst_epoch     = stale->inst_epoch;
-    } else {
-        snapshot_extract_country_institutions(tlb, cat, meta, country_id, built);
-        built.inst_epoch = epoch;
-    }
+    // A reused country ID can belong to another save after epoch invalidation.
+    snapshot_extract_country_institutions(tlb, cat, meta, country_id, built);
+    built.inst_epoch = epoch;
 
     built.literacy_rate = v3ai_clampf(static_cast<float>(lit_100k) / 100000.0f, 0.0f, 1.0f);
     if (bsnap.credit_limit_100k > kFixedScale) {
@@ -2005,10 +1977,7 @@ inline bool rebuild_market_snapshot_entry(
     const SnapshotEpochMeta &meta = sc.refresh_meta;
     built.epoch     = epoch;
     built.market_id = market_id;
-    if (!meta.market_slots) {
-        built.is_valid = 1u;
-        return true;
-    }
+    if (!meta.market_slots) return false;
 
     const uint8_t *cand_mkt = snapshot_resolve_cached_pool(tlb, meta.market_slots, meta.market_cap, market_id);
     if (!cand_mkt) return false;
@@ -2024,12 +1993,12 @@ inline bool rebuild_market_snapshot_entry(
         return false;
     }
 
-    built.is_valid         = 1u;
-    built.has_exact_orders = 1u;
     int64_t buy_orders[kMaxGoodsCatalog];
     int64_t sell_orders[kMaxGoodsCatalog];
-    snapshot_decode_goods_map_header(tlb, mkt_hdrs + 0x00u, nullptr, buy_orders);
-    snapshot_decode_goods_map_header(tlb, mkt_hdrs + 0x50u, nullptr, sell_orders);
+    if (!snapshot_decode_goods_map_header(tlb, mkt_hdrs + 0x00u, nullptr, buy_orders) ||
+        !snapshot_decode_goods_map_header(tlb, mkt_hdrs + 0x50u, nullptr, sell_orders)) return false;
+    built.is_valid         = 1u;
+    built.has_exact_orders = 1u;
 
     const uint32_t n = (cat.n_indexed_goods > 0u && cat.n_indexed_goods <= kMaxGoodsCatalog)
                      ? cat.n_indexed_goods : kMaxGoodsCatalog;
@@ -2093,7 +2062,6 @@ inline bool rebuild_state_snapshot_entry(
 
     built.epoch         = epoch;
     built.state_id      = state_id;
-    built.is_valid      = 1u;
     built.market_access = v3ai_clampf(static_cast<float>(mkt_acc_100k) / 100000.0f, 0.0f, 1.0f);
 
     const int64_t emp_pop   = (labor_triplet[0] > 0) ? labor_triplet[0] : 0LL;
@@ -2163,12 +2131,13 @@ inline bool rebuild_state_snapshot_entry(
 
     int64_t st_buy[kMaxGoodsCatalog];
     int64_t st_sell[kMaxGoodsCatalog];
-    snapshot_decode_goods_map_header(tlb, sbuf + 0x0080u, buy_mask,  st_buy);
-    snapshot_decode_goods_map_header(tlb, sbuf + 0x00D0u, sell_mask, st_sell);
+    if (!snapshot_decode_goods_map_header(tlb, sbuf + 0x0080u, buy_mask,  st_buy) ||
+        !snapshot_decode_goods_map_header(tlb, sbuf + 0x00D0u, sell_mask, st_sell)) return false;
 
     if ((gi_coal >= 0 && st_sell[gi_coal] > 0) || (gi_iron >= 0 && st_sell[gi_iron] > 0)) {
         built.has_local_coal_or_iron = 1u;
     }
+    built.is_valid = 1u;
     built.has_local_orders = 1u;
     if (gi_transp >= 0 && static_cast<uint32_t>(gi_transp) < kMaxGoodsCatalog) {
         built.local_transp_buy       = (st_buy[gi_transp]  > 0LL) ? (static_cast<float>(st_buy[gi_transp])  / 100000.0f) : 0.0f;
@@ -2183,112 +2152,72 @@ inline bool rebuild_state_snapshot_entry(
     return true;
 }
 
-/*
- * Hot-path cache getters with negative-cache fast reject (#77):
- * - Zero syscalls on every path that does not own the refresh token.
- * - Failed rebuilds publish a negative cache entry for the current epoch so invalid handles are never re-probed.
- */
+/* Successful and failed lookups are valid only for the exact handle and current epoch. */
+template <typename T, typename Rebuild>
+inline bool get_snapshot(
+    PageValidTlb &tlb, EngineSimCache &sc, SnapshotSlot<T> &slot, uint32_t T::*key,
+    uint32_t epoch, uint32_t id, bool allow_refresh, T &out, Rebuild rebuild
+) noexcept {
+    const auto current = [&] {
+        return static_cast<uint32_t>(__atomic_load_n(&tlb.epoch, __ATOMIC_ACQUIRE)) == epoch;
+    };
+    if (!epoch || id == kInvalidHandle || !current()) return false;
+    T snap;
+    const auto cached = [&] {
+        return seqlock_read_slot(slot, snap) && snap.epoch == epoch && snap.*key == id &&
+               (snap.is_valid || snap.neg_cached);
+    };
+    if (!cached()) {
+        if (!allow_refresh || !refresh_try_acquire(sc)) return false;
+        // Another worker might have completed this refresh since our first read.
+        if (!current()) {
+            refresh_release(sc);
+            return false;
+        }
+        if (!cached()) {
+            if (!rebuild(snap)) {
+                snap = {};
+                snap.epoch = epoch;
+                snap.*key = id;
+                snap.neg_cached = 1u;
+            }
+            if (current()) seqlock_publish_slot(slot, snap);
+        }
+        refresh_release(sc);
+    }
+    if (!current() || !snap.is_valid) return false;
+    out = snap;
+    return true;
+}
+
 inline bool get_country_snapshot(
     const ResolvedEngineBindings &rt, PageValidTlb &tlb, EngineDbCatalog &cat, EngineSimCache &sc,
     uint32_t epoch, uint32_t country_id, bool allow_refresh, CountryCachePayload &out
 ) noexcept {
-    if (country_id == kInvalidHandle) return false;
-    CountryCacheSlot &slot = sc.countries[country_id & kCountryCacheMask];
-    CountryCachePayload snap{};
-    const bool slot_ok = seqlock_read_slot(slot, snap) && snap.country_id == country_id;
-    const bool have_valid = slot_ok && snap.is_valid != 0u;
-    if (slot_ok && snap.epoch == epoch) {
-        if (have_valid) { out = snap; return true; }
-        if (snap.neg_cached != 0u) return false;
-    }
-    if (!allow_refresh || !refresh_try_acquire(sc)) {
-        if (have_valid) { out = snap; return true; }
-        return false;
-    }
-    CountryCachePayload built{};
-    const bool ok = rebuild_country_snapshot_entry(rt, tlb, cat, sc, epoch, country_id, have_valid ? &snap : nullptr, built);
-    if (ok) {
-        seqlock_publish_slot(slot, built);
-    } else if (!have_valid) {
-        CountryCachePayload neg{};
-        neg.epoch      = epoch;
-        neg.country_id = country_id;
-        neg.neg_cached = 1u;
-        seqlock_publish_slot(slot, neg);
-    }
-    refresh_release(sc);
-    if (ok) { out = built; return true; }
-    if (have_valid) { out = snap; return true; }
-    return false;
+    return get_snapshot(tlb, sc, sc.countries[country_id & kCountryCacheMask], &CountryCachePayload::country_id,
+                        epoch, country_id, allow_refresh, out, [&](CountryCachePayload &snap) {
+        return rebuild_country_snapshot_entry(rt, tlb, cat, sc, epoch, country_id, snap);
+    });
 }
 
 inline bool get_market_snapshot(
     const ResolvedEngineBindings &rt, PageValidTlb &tlb, const EngineDbCatalog &cat, EngineSimCache &sc,
     uint32_t epoch, uint32_t market_id, bool allow_refresh, MarketCachePayload &out
 ) noexcept {
-    std::memset(&out, 0, sizeof(out));
-    if (market_id == kInvalidHandle) return true;
-    MarketCacheSlot &slot = sc.markets[market_id & kMarketCacheMask];
-    MarketCachePayload snap{};
-    const bool slot_ok = seqlock_read_slot(slot, snap) && snap.market_id == market_id;
-    const bool have_valid = slot_ok && snap.is_valid != 0u;
-    if (slot_ok && snap.epoch == epoch) {
-        if (have_valid) { out = snap; return true; }
-        if (snap.neg_cached != 0u) return false;
-    }
-    if (!allow_refresh || !refresh_try_acquire(sc)) {
-        if (have_valid) { out = snap; return true; }
-        return false;
-    }
-    MarketCachePayload built{};
-    const bool ok = rebuild_market_snapshot_entry(rt, tlb, cat, sc, epoch, market_id, built);
-    if (ok) {
-        seqlock_publish_slot(slot, built);
-    } else if (!have_valid) {
-        MarketCachePayload neg{};
-        neg.epoch      = epoch;
-        neg.market_id  = market_id;
-        neg.neg_cached = 1u;
-        seqlock_publish_slot(slot, neg);
-    }
-    refresh_release(sc);
-    if (ok) { out = built; return true; }
-    if (have_valid) { out = snap; return true; }
-    return false;
+    return get_snapshot(tlb, sc, sc.markets[market_id & kMarketCacheMask], &MarketCachePayload::market_id,
+                        epoch, market_id, allow_refresh, out, [&](MarketCachePayload &snap) {
+        return rebuild_market_snapshot_entry(rt, tlb, cat, sc, epoch, market_id, snap);
+    });
 }
 
 inline bool get_state_snapshot(
     const ResolvedEngineBindings &rt, PageValidTlb &tlb, const EngineDbCatalog &cat, EngineSimCache &sc,
     uint32_t epoch, uint32_t state_id, bool allow_refresh, StateCachePayload &out
 ) noexcept {
-    if (state_id == kInvalidHandle) return false;
-    StateCacheSlot &slot = sc.states[state_id & kStateCacheMask];
-    StateCachePayload snap{};
-    const bool slot_ok = seqlock_read_slot(slot, snap) && snap.state_id == state_id;
-    const bool have_valid = slot_ok && snap.is_valid != 0u;
-    if (slot_ok && snap.epoch == epoch) {
-        if (have_valid) { out = snap; return true; }
-        if (snap.neg_cached != 0u) return false;
-    }
-    if (!allow_refresh || !refresh_try_acquire(sc)) {
-        if (have_valid) { out = snap; return true; }
-        return false;
-    }
-    StateCachePayload built{};
-    const bool ok = rebuild_state_snapshot_entry(rt, tlb, cat, sc, epoch, state_id, built);
-    if (ok) {
-        seqlock_publish_slot(slot, built);
-    } else if (!have_valid) {
-        StateCachePayload neg{};
-        neg.epoch      = epoch;
-        neg.state_id   = state_id;
-        neg.neg_cached = 1u;
-        seqlock_publish_slot(slot, neg);
-    }
-    refresh_release(sc);
-    if (ok) { out = built; return true; }
-    if (have_valid) { out = snap; return true; }
-    return false;
+    return get_snapshot(tlb, sc, sc.states[state_id & kStateCacheMask], &StateCachePayload::state_id,
+                        epoch, state_id, allow_refresh, out, [&](StateCachePayload &snap) {
+        return rebuild_state_snapshot_entry(rt, tlb, cat, sc, epoch, state_id, snap);
+    });
 }
 
 /* Non-blocking DB catalog gate for hot paths: only the refresh-token owner may build the catalog */
@@ -2328,7 +2257,6 @@ inline bool extract_live_building_candidate_fast(
     PageValidTlb &tlb,
     EngineDbCatalog &cat,
     EngineSimCache &sc,
-    uint64_t epoch_interval_ms,
     const void *cand_ptr,
     bool exempt_human,
     bool allow_refresh,
@@ -2394,13 +2322,10 @@ inline bool extract_live_building_candidate_fast(
     const uint8_t enough_wf_queue  = cb[0x76u];
     std::memcpy(&pool_mode,        cb + 0x84u, sizeof(int32_t));
 
-    if (bm.category == V3AI_BLDG_INFRA_PORT) {
-        /* A valid port candidate proves the target state is coastal (#37 is_coastal_state fix) */
-        mark_state_coastal(sc, best_state_id);
-    }
-
-    const uint32_t epoch = page_tlb_current_or_advance_epoch(tlb, epoch_interval_ms);
+    const uint32_t epoch = simulation_epoch(tlb, rt.global_app_slot);
+    if (!epoch) return false;
     if (out_raw_score) *out_raw_score = raw_score;
+    if (bm.category == V3AI_BLDG_INFRA_PORT) mark_state_coastal(sc, best_state_id, epoch);
 
     CountryCachePayload cc{};
     if (!get_country_snapshot(rt, tlb, cat, sc, epoch, country_id, allow_refresh, cc)) {
@@ -2417,9 +2342,7 @@ inline bool extract_live_building_candidate_fast(
     }
 
     MarketCachePayload mc{};
-    if (!get_market_snapshot(rt, tlb, cat, sc, epoch, cc.market_id, allow_refresh, mc)) {
-        std::memset(&mc, 0, sizeof(mc));
-    }
+    if (!get_market_snapshot(rt, tlb, cat, sc, epoch, cc.market_id, allow_refresh, mc)) return false;
 
     std::memset(&out_in, 0, sizeof(out_in));
     out_in.vanilla_score         = static_cast<double>(raw_score) / static_cast<double>(kFixedScale);
@@ -2434,7 +2357,7 @@ inline bool extract_live_building_candidate_fast(
     out_in.gov_ig_mask           = cc.gov_ig_mask;
     out_in.building_category     = bm.category;
     out_in.state_is_incorporated = 1u;
-    out_in.state_is_coastal      = (bm.category == V3AI_BLDG_INFRA_PORT || is_state_known_coastal(sc, best_state_id)) ? 1u : 0u;
+    out_in.state_is_coastal      = (bm.category == V3AI_BLDG_INFRA_PORT || is_state_known_coastal(sc, best_state_id, epoch)) ? 1u : 0u;
 
     out_in.literacy_rate            = cc.literacy_rate;
     out_in.scaled_debt_ratio        = (pool_mode == 1 && cc.in_default == 0u)

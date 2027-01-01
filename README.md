@@ -2,6 +2,8 @@
 
 # V3 Performance
 
+**AI 独立分支** · [单机 AI 插件说明](src/framework/plugins/v3_hist_smart_ai/README.md) · [选择安装包](src/framework/plugins/v3_hist_smart_ai/INSTALL.md)
+
 **简体中文** | [English](README.en.md)
 
 **《维多利亚 3》性能优化补丁与统一原生 Mod 框架**

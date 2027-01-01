@@ -2,6 +2,8 @@
 
 # V3 Performance
 
+**AI development branch** · [Single-player AI plugin](src/framework/plugins/v3_hist_smart_ai/README.md) · [Installation](src/framework/plugins/v3_hist_smart_ai/INSTALL.md)
+
 [简体中文](README.md) | **English**
 
 **Performance patch and native mod framework for Victoria 3**

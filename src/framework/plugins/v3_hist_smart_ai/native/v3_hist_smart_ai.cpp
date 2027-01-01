@@ -43,17 +43,17 @@
 
 /*
  * Static Plugin Manifest inspected directly from disk PE before LoadLibraryW.
- * CRITICAL: `flags` MUST be V3MF_FLAG_NONE (never V3MF_FLAG_MULTIPLAYER_SAFE).
+ * Require the supported build and leave multiplayer safety undeclared.
  */
 V3MF_PLUGIN_MANIFEST_EX(
     "v3_hist_smart_ai",
     "0.5.0",
     "V3HistSmartAI",
     "Historical & Smart AI Native C++20 Plugin for Victoria 3 1.15.3 (Singleplayer Only)",
-    "release/1.15.3;release/1.15*",
+    "release/1.15.3",
     nullptr,
     "hook script",
-    V3MF_FLAG_NONE,
+    V3MF_FLAG_REQUIRE_BUILD,
     V3MF_API_VERSION
 );
 
@@ -114,11 +114,10 @@ struct PluginGlobalState {
 
     char                         plugin_dir_utf8[kMaxPathBuf];
     char                         mod_root_utf8[kMaxPathBuf];
-    char                         self_dll_dir_utf8[kMaxPathBuf];
-    char                         self_parent_dir_utf8[kMaxPathBuf];
 
-    /* Lock-free 8-slot generational ring index (`0..7`) for zero-tear concurrent reloads */
+    /* Readers pin a generation; the single writer only reuses unpinned inactive slots. */
     volatile LONG                active_slot_idx;
+    volatile LONG                slot_readers[kConfigSlotCount];
     volatile LONG64              reload_generation;
     volatile LONG                mode_override;
     volatile LONG                reload_busy;
@@ -207,9 +206,34 @@ void ensure_initialized() noexcept {
     g_st.initialized   = true;
 }
 
-inline const RuntimeConfigSlot &active_config_slot() noexcept {
-    const LONG idx = __atomic_load_n(&g_st.active_slot_idx, __ATOMIC_ACQUIRE) & kConfigSlotMask;
-    return g_st.slots[idx];
+class ConfigRead {
+    LONG idx;
+public:
+    ConfigRead() noexcept {
+        /* Pin first, then recheck publication before touching the data. A stale
+         * reader racing a writer's zero-count check must retry or see its new publication. */
+        for (;;) {
+            idx = __atomic_load_n(&g_st.active_slot_idx, __ATOMIC_SEQ_CST);
+            __atomic_add_fetch(&g_st.slot_readers[idx], 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&g_st.active_slot_idx, __ATOMIC_SEQ_CST) == idx) return;
+            __atomic_sub_fetch(&g_st.slot_readers[idx], 1, __ATOMIC_SEQ_CST);
+        }
+    }
+    ~ConfigRead() { __atomic_sub_fetch(&g_st.slot_readers[idx], 1, __ATOMIC_SEQ_CST); }
+    ConfigRead(const ConfigRead &) = delete;
+    ConfigRead &operator=(const ConfigRead &) = delete;
+    const RuntimeConfigSlot &get() const noexcept { return g_st.slots[idx]; }
+};
+
+bool begin_reload(LONG &cur_idx, LONG &next_idx) noexcept {
+    if (InterlockedCompareExchange(&g_st.reload_busy, 1, 0) != 0) return false;
+    cur_idx = __atomic_load_n(&g_st.active_slot_idx, __ATOMIC_SEQ_CST);
+    for (LONG offset = 1; offset < kConfigSlotCount; ++offset) {
+        next_idx = (cur_idx + offset) & kConfigSlotMask;
+        if (__atomic_load_n(&g_st.slot_readers[next_idx], __ATOMIC_SEQ_CST) == 0) return true;
+    }
+    InterlockedExchange(&g_st.reload_busy, 0);
+    return false;
 }
 
 void compute_parent_dir(const char *dir_utf8, char *out_buf, size_t out_cap) noexcept {
@@ -357,8 +381,8 @@ void parse_ini_into_slot(const char *text, size_t len, RuntimeConfigSlot &slot) 
     p.local_resource_endowment_boost = ini_get_f32(text, len, "history", "local_resource_endowment_boost", p.local_resource_endowment_boost, 0.5f, 3.0f);
 
     v3ai::PmPolicyParams &pm = slot.pm_policy;
-    const int gen_pm_on = v3mf_ini_get_bool(text, len, "general", "enable_pm_eval", 1);
-    pm.enable_pm_eval               = (v3mf_ini_get_bool(text, len, "pm", "enable_pm_eval", gen_pm_on) != 0);
+    const int legacy_pm = v3mf_ini_get_bool(text, len, "pm", "enable_pm_eval", 1);
+    pm.enable_pm_eval               = (v3mf_ini_get_bool(text, len, "general", "enable_pm_eval", legacy_pm) != 0);
     pm.zero_supply_mult             = ini_get_f32(text, len, "pm", "zero_supply_mult", pm.zero_supply_mult, 0.01f, 1.0f);
     pm.severe_shortage_thresh       = ini_get_f32(text, len, "pm", "severe_shortage_thresh", pm.severe_shortage_thresh, 0.10f, 0.75f);
     pm.severe_shortage_mult         = ini_get_f32(text, len, "pm", "severe_shortage_mult", pm.severe_shortage_mult, 0.02f, 1.0f);
@@ -419,89 +443,62 @@ inline uint8_t read_live_mp_role_safe() noexcept {
 
 bool reload_from_disk(bool clear_mode_override) noexcept {
     ensure_initialized();
-    if (InterlockedCompareExchange(&g_st.reload_busy, 1, 0) != 0) {
-        return false;
-    }
+    LONG cur_idx, next_idx;
+    if (!begin_reload(cur_idx, next_idx)) return false;
 
     (void)v3ai::page_tlb_advance_epoch(g_st.page_tlb);
 
-    const LONG cur_idx  = __atomic_load_n(&g_st.active_slot_idx, __ATOMIC_ACQUIRE) & kConfigSlotMask;
-    const LONG next_idx = (cur_idx + 1) & kConfigSlotMask;
     RuntimeConfigSlot &next_slot = g_st.slots[next_idx];
     init_default_slot(next_slot);
     next_slot.generation = static_cast<uint64_t>(InterlockedIncrement64(&g_st.reload_generation));
 
-    const char *base_dirs[4] = {
-        g_st.mod_root_utf8,
-        g_st.plugin_dir_utf8,
-        g_st.self_parent_dir_utf8,
-        g_st.self_dll_dir_utf8
-    };
-
-    char ini_candidates[4][kMaxPathBuf];
-    for (int i = 0; i < 4; ++i) {
-        ini_candidates[i][0] = '\0';
-        if (base_dirs[i] && base_dirs[i][0] != '\0') {
-            std::snprintf(ini_candidates[i], kMaxPathBuf, "%sv3_hist_smart_ai.ini", base_dirs[i]);
-        }
+    // Only a playset Mod may keep its settings one level above native/.
+    const char *root = g_st.plugin_dir_utf8;
+    char path[kMaxPathBuf];
+    if (g_st.mod_root_utf8[0]) {
+        std::snprintf(path, sizeof(path), "%sv3_hist_smart_ai.ini", g_st.mod_root_utf8);
+        if (file_exists_utf8(path)) root = g_st.mod_root_utf8;
     }
-
     size_t ini_len = 0;
-    bool loaded_ini = false;
-    for (int i = 0; i < 4; ++i) {
-        if (ini_candidates[i][0] != '\0' &&
-            read_file_bounded_utf8(ini_candidates[i], g_st.reload_ini_buf, kMaxIniBytes - 1u, &ini_len) == V3MF_OK) {
-            g_st.reload_ini_buf[ini_len] = '\0';
-            parse_ini_into_slot(g_st.reload_ini_buf, ini_len, next_slot);
-            next_slot.generation = static_cast<uint64_t>(g_st.reload_generation);
-            loaded_ini = true;
-            break;
-        }
+    const int ini_size = std::snprintf(path, sizeof(path), "%sv3_hist_smart_ai.ini", root);
+    const bool loaded_ini = *root && ini_size > 0 && static_cast<size_t>(ini_size) < sizeof(path) &&
+        read_file_bounded_utf8(path, g_st.reload_ini_buf, kMaxIniBytes - 1u, &ini_len) == V3MF_OK;
+    if (loaded_ini) {
+        g_st.reload_ini_buf[ini_len] = '\0';
+        parse_ini_into_slot(g_st.reload_ini_buf, ini_len, next_slot);
+        next_slot.generation = static_cast<uint64_t>(g_st.reload_generation);
     }
 
-    if (v3mf_path_is_safe_rel(next_slot.weights_rel_path)) {
-        char bin_candidates[4][kMaxPathBuf];
-        for (int i = 0; i < 4; ++i) {
-            bin_candidates[i][0] = '\0';
-            if (base_dirs[i] && base_dirs[i][0] != '\0') {
-                std::snprintf(bin_candidates[i], kMaxPathBuf, "%s%s", base_dirs[i], next_slot.weights_rel_path);
-            }
-        }
-
-        size_t bin_len = 0;
-        bool found_bin = false;
-        for (int i = 0; i < 4; ++i) {
-            if (bin_candidates[i][0] != '\0' &&
-                read_file_bounded_utf8(bin_candidates[i], g_st.reload_bin_buf, kMaxBinBytes, &bin_len) == V3MF_OK) {
-                found_bin = true;
-                char err_msg[128] = {0};
-                if (v3ai::load_model_from_bytes(g_st.reload_bin_buf, bin_len, next_slot.model, err_msg, sizeof(err_msg)) == V3MF_OK) {
-                    std::snprintf(next_slot.weights_status_msg, sizeof(next_slot.weights_status_msg),
-                                  "OK (type=%u dim=%u crc=0x%08x)",
-                                  next_slot.model.model_type, next_slot.model.feature_dim, next_slot.model.payload_crc32);
-                } else {
-                    std::snprintf(next_slot.weights_status_msg, sizeof(next_slot.weights_status_msg),
-                                  "REJECTED (%s) -> fallback=%s", err_msg, mode_to_name(next_slot.neural_fallback_mode));
-                    if (g_st.api && V3MF_HAS(g_st.api, log)) {
-                        g_st.api->log(V3MF_LOG_WARN, kTag, "weights CRC/validation failed: %s; auto-falling back to %s",
-                                      err_msg, mode_to_name(next_slot.neural_fallback_mode));
-                    }
-                }
-                break;
-            }
-        }
-        if (!found_bin) {
+    size_t bin_len = 0;
+    const int bin_size = std::snprintf(path, sizeof(path), "%s%s", root, next_slot.weights_rel_path);
+    if (*root && bin_size > 0 && static_cast<size_t>(bin_size) < sizeof(path) &&
+        v3mf_path_is_safe_rel(next_slot.weights_rel_path) &&
+        read_file_bounded_utf8(path, g_st.reload_bin_buf, kMaxBinBytes, &bin_len) == V3MF_OK) {
+        char err_msg[128] = {0};
+        if (v3ai::load_model_from_bytes(g_st.reload_bin_buf, bin_len, next_slot.model, err_msg, sizeof(err_msg)) == V3MF_OK) {
             std::snprintf(next_slot.weights_status_msg, sizeof(next_slot.weights_status_msg),
-                          "optional file absent (%s) -> fallback=%s",
-                          next_slot.weights_rel_path, mode_to_name(next_slot.neural_fallback_mode));
+                          "OK (type=%u dim=%u crc=0x%08x)",
+                          next_slot.model.model_type, next_slot.model.feature_dim, next_slot.model.payload_crc32);
+        } else {
+            std::snprintf(next_slot.weights_status_msg, sizeof(next_slot.weights_status_msg),
+                          "REJECTED (%s) -> fallback=%s", err_msg, mode_to_name(next_slot.neural_fallback_mode));
+            if (g_st.api && V3MF_HAS(g_st.api, log)) {
+                g_st.api->log(V3MF_LOG_WARN, kTag, "weights CRC/validation failed: %s; auto-falling back to %s",
+                              err_msg, mode_to_name(next_slot.neural_fallback_mode));
+            }
         }
+    } else {
+        std::snprintf(next_slot.weights_status_msg, sizeof(next_slot.weights_status_msg),
+                      "optional file absent (%s) -> fallback=%s",
+                      next_slot.weights_rel_path, mode_to_name(next_slot.neural_fallback_mode));
     }
 
     if (clear_mode_override) {
         __atomic_store_n(&g_st.mode_override, -1, __ATOMIC_RELEASE);
     }
 
-    __atomic_store_n(&g_st.active_slot_idx, next_idx, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_st.active_slot_idx, next_idx, __ATOMIC_SEQ_CST);
+    const ConfigRead log_view; /* Keep next_slot live across the host callback. */
     InterlockedExchange(&g_st.reload_busy, 0);
 
     if (g_st.api && V3MF_HAS(g_st.api, log)) {
@@ -517,7 +514,8 @@ bool reload_from_disk(bool clear_mode_override) noexcept {
 }
 
 /* ---- Core Hot-Path Decision Kernel (zero-syscall, shared by live 0x166afe0 hook & exported C ABI) ---- */
-double evaluate_candidate_core(const V3AiCandidateInput *in_ptr, uint8_t live_mp, int32_t *out_reason) noexcept {
+double evaluate_candidate_core(const V3AiCandidateInput *in_ptr, uint8_t live_mp, int32_t *out_reason,
+                               const RuntimeConfigSlot &cfg) noexcept {
     if (!in_ptr) {
         InterlockedIncrement64(&g_st.telemetry.fail_closed_fallbacks);
         if (out_reason) *out_reason = V3AI_REASON_FAIL_CLOSED;
@@ -537,8 +535,6 @@ double evaluate_candidate_core(const V3AiCandidateInput *in_ptr, uint8_t live_mp
         if (out_reason) *out_reason = V3AI_REASON_MP_BYPASS;
         return base_score;
     }
-
-    const RuntimeConfigSlot &cfg = active_config_slot();
 
     if (cfg.exempt_human_player && in.is_human_player != 0u) {
         InterlockedIncrement64(&g_st.telemetry.human_exempt_calls);
@@ -622,10 +618,9 @@ double evaluate_candidate_core(const V3AiCandidateInput *in_ptr, uint8_t live_mp
 }
 
 /* ============================================================================
- * 6 Zero-Collision `hook_safe` Live Engine Callbacks (v0.3.1)
+ * Live engine callbacks
  * HOT-PATH IRON LAWS (#43 / #45):
- *  - 0 kernel syscalls (no `v3mf_safe_mem_read` / `ReadProcessMemory` / `VirtualQuery`) on any hook path,
- *    except inside the single-thread `refresh_*` / `rebuild_*` / `*snapshot*` functions (CAS token).
+ *  - Resolve the game clock and ownership through checked snapshot reads.
  *  - Only first-level fixed-offset reads of objects the engine passed as arguments; all second-level data
  *    comes from POD `.bss` snapshots; stored engine pointers are compared by value, never dereferenced.
  *  - Only output parameters / return values are modified (`cand + 0x38` score slot, SRET buffer, `ret`).
@@ -646,7 +641,9 @@ inline bool hot_mode_is_intervening(int eff_mode) noexcept {
     return eff_mode == V3AI_MODE_PLANNER || eff_mode == V3AI_MODE_NEURAL;
 }
 
-constexpr uint64_t kSnapshotEpochMs = 7500ULL;
+inline bool may_write() noexcept {
+    return !hot_is_shutting_down() && read_live_mp_role_hot() == 0u;
+}
 
 /*
  * [Hook 1] `ai.econ.eval_building_cand` (post):
@@ -659,12 +656,13 @@ void on_eval_building_cand_post(V3MF_HookCall *call) {
         return;
     }
 
-    const RuntimeConfigSlot &cfg = active_config_slot();
+    const ConfigRead view;
+    const RuntimeConfigSlot &cfg = view.get();
     const int eff_mode = get_effective_mode(cfg);
     if (eff_mode == V3AI_MODE_VANILLA) {
         return;
     }
-    const bool allow_refresh = hot_mode_is_intervening(eff_mode);
+    const bool intervening = hot_mode_is_intervening(eff_mode);
 
     void *cand_ptr     = reinterpret_cast<void *>(call->args[0]);
     bool arg_invalid   = false;
@@ -672,8 +670,8 @@ void on_eval_building_cand_post(V3MF_HookCall *call) {
     int64_t raw_score  = 0LL;
     V3AiCandidateInput in{};
     if (!v3ai::extract_live_building_candidate_fast(
-            g_st.rt, g_st.page_tlb, g_st.db_catalog, g_st.sim_cache, kSnapshotEpochMs,
-            cand_ptr, cfg.exempt_human_player, allow_refresh,
+            g_st.rt, g_st.page_tlb, g_st.db_catalog, g_st.sim_cache,
+            cand_ptr, cfg.exempt_human_player, true,
             &arg_invalid, &human_skipped, &raw_score, in)) {
         if (arg_invalid) {
             InterlockedIncrement64(&g_st.telemetry.fail_closed_fallbacks);
@@ -684,8 +682,8 @@ void on_eval_building_cand_post(V3MF_HookCall *call) {
     }
 
     int32_t reason = 0;
-    const double new_score_f64 = evaluate_candidate_core(&in, 0u, &reason);
-    if (!allow_refresh || !std::isfinite(new_score_f64)) {
+    const double new_score_f64 = evaluate_candidate_core(&in, read_live_mp_role_hot(), &reason, cfg);
+    if (!intervening || reason == V3AI_REASON_MP_BYPASS || !std::isfinite(new_score_f64)) {
         return;
     }
 
@@ -697,7 +695,7 @@ void on_eval_building_cand_post(V3MF_HookCall *call) {
     } else if (scaled_f64 > 1.0) {
         new_fixed = static_cast<int64_t>(scaled_f64);
     }
-    if (new_fixed != raw_score) {
+    if (new_fixed != raw_score && may_write()) {
         (void)v3ai::hot_out_param_write_pod<int64_t>(cand_ptr, 0x38u, new_fixed);
     }
 }
@@ -715,7 +713,8 @@ void on_is_budget_healthy_post(V3MF_HookCall *call) {
     if (call->args[3] != 0ULL || (static_cast<uint8_t>(call->args[1]) != 0u)) return; /* UI tooltip / custom income */
     if (read_live_mp_role_hot() != 0u) return;
 
-    const RuntimeConfigSlot &cfg = active_config_slot();
+    const ConfigRead view;
+    const RuntimeConfigSlot &cfg = view.get();
     if (!hot_mode_is_intervening(get_effective_mode(cfg))) return;
 
     const uintptr_t budget_val = static_cast<uintptr_t>(call->args[0]);
@@ -727,7 +726,8 @@ void on_is_budget_healthy_post(V3MF_HookCall *call) {
     /* Non-production callers returning false need zero work and must never steal cooldown tickets (#87) */
     if (!from_gov_prod_queue && (old_ret & 0xFFULL) == 0ULL) return;
 
-    const uint32_t epoch = v3ai::page_tlb_current_or_advance_epoch(g_st.page_tlb, kSnapshotEpochMs);
+    const uint32_t epoch = v3ai::simulation_epoch(g_st.page_tlb, g_st.rt.global_app_slot);
+    if (!epoch) return;
     uint32_t cid = v3ai::kInvalidHandle;
     v3ai::CountryCachePayload cc{};
     if (!v3ai::hot_resolve_serial_country_snapshot(
@@ -745,6 +745,7 @@ void on_is_budget_healthy_post(V3MF_HookCall *call) {
         if (snap.in_default != 0u ||
             (snap.debt_ratio_100k > 72000LL && snap.int_burden_100k > 24000LL) ||
             snap.debt_ratio_100k > 80000LL) {
+            if (!may_write()) return;
             call->ret = (old_ret & ~0xFFULL);
             InterlockedIncrement64(&g_st.fiscal_debt_brakes);
         }
@@ -758,7 +759,7 @@ void on_is_budget_healthy_post(V3MF_HookCall *call) {
             new_ret = 0ULL;
         }
     }
-    if (new_ret != (old_ret & 0xFFULL)) {
+    if (new_ret != (old_ret & 0xFFULL) && may_write()) {
         call->ret = (old_ret & ~0xFFULL) | (new_ret & 0xFFULL);
         if (new_ret != 0ULL) {
             InterlockedIncrement64(&g_st.fiscal_healthy_unblocks);
@@ -778,14 +779,16 @@ void on_can_queue_prod_building_post(V3MF_HookCall *call) {
     if ((call->ret & 0xFFULL) != 0ULL) return;
     if (read_live_mp_role_hot() != 0u) return;
 
-    const RuntimeConfigSlot &cfg = active_config_slot();
+    const ConfigRead view;
+    const RuntimeConfigSlot &cfg = view.get();
     if (!hot_mode_is_intervening(get_effective_mode(cfg))) return;
 
     const void *country_arg = reinterpret_cast<const void *>(call->args[0]);
     const auto is_private   = static_cast<int32_t>(call->args[1]);
     const uintptr_t country_val = reinterpret_cast<uintptr_t>(country_arg);
 
-    const uint32_t epoch = v3ai::page_tlb_current_or_advance_epoch(g_st.page_tlb, kSnapshotEpochMs);
+    const uint32_t epoch = v3ai::simulation_epoch(g_st.page_tlb, g_st.rt.global_app_slot);
+    if (!epoch) return;
     uint32_t cid = v3ai::kInvalidHandle;
     v3ai::CountryCachePayload cc{};
     if (!v3ai::hot_resolve_serial_country_snapshot(
@@ -828,7 +831,7 @@ void on_can_queue_prod_building_post(V3MF_HookCall *call) {
         }
     }
 
-    if (allow_more) {
+    if (allow_more && may_write()) {
         call->ret = (call->ret & ~0xFFULL) | 1ULL;
         InterlockedIncrement64(&g_st.queue_depth_unblocks);
     }
@@ -845,7 +848,8 @@ void on_get_predicted_gold_reserves_frac_post(V3MF_HookCall *call) {
     if (!v3ai::is_caller_gov_queue_prod_action(g_st.rt, call->return_address)) return;
     if (read_live_mp_role_hot() != 0u) return;
 
-    const RuntimeConfigSlot &cfg = active_config_slot();
+    const ConfigRead view;
+    const RuntimeConfigSlot &cfg = view.get();
     if (!hot_mode_is_intervening(get_effective_mode(cfg))) return;
 
     void *out_frac_ptr = reinterpret_cast<void *>(call->args[1]);
@@ -858,7 +862,8 @@ void on_get_predicted_gold_reserves_frac_post(V3MF_HookCall *call) {
     if (budget_val < 0x1310u + v3ai::kMinUserAddr) return;
     const uintptr_t country_val = budget_val - 0x1310u;
 
-    const uint32_t epoch = v3ai::page_tlb_current_or_advance_epoch(g_st.page_tlb, kSnapshotEpochMs);
+    const uint32_t epoch = v3ai::simulation_epoch(g_st.page_tlb, g_st.rt.global_app_slot);
+    if (!epoch) return;
     uint32_t cid = v3ai::kInvalidHandle;
     v3ai::CountryCachePayload cc{};
     if (!v3ai::hot_resolve_serial_country_snapshot(
@@ -894,7 +899,7 @@ void on_get_predicted_gold_reserves_frac_post(V3MF_HookCall *call) {
     if (allow_floor &&
         v3ai::hot_check_queue_unblock_cooldown(
             g_st.sim_cache.gold_frac_unblock_cooldown, cid, epoch, snap.gov_queue_len, 4u)) {
-        if (v3ai::hot_out_param_write_pod<int64_t>(out_frac_ptr, 0u, 10000LL)) {
+        if (may_write() && v3ai::hot_out_param_write_pod<int64_t>(out_frac_ptr, 0u, 10000LL)) {
             InterlockedIncrement64(&g_st.gold_reserve_gate_unblocks);
         }
     }
@@ -912,7 +917,8 @@ void on_eval_construction_sector_post(V3MF_HookCall *call) {
     if (!call || hot_is_shutting_down()) return;
     if (read_live_mp_role_hot() != 0u) return;
 
-    const RuntimeConfigSlot &cfg = active_config_slot();
+    const ConfigRead view;
+    const RuntimeConfigSlot &cfg = view.get();
     if (!hot_mode_is_intervening(get_effective_mode(cfg))) return;
 
     if (static_cast<int32_t>(call->args[3]) != 1) return;
@@ -927,7 +933,8 @@ void on_eval_construction_sector_post(V3MF_HookCall *call) {
     if (!v3ai::hot_arg_read_pod(strategy, 0x50u, &cid) || cid == v3ai::kInvalidHandle) return;
     v3ai::ptr_lut_insert(g_st.sim_cache.strat_keys, g_st.sim_cache.strat_vals, reinterpret_cast<uintptr_t>(strategy), cid);
 
-    const uint32_t epoch = v3ai::page_tlb_current_or_advance_epoch(g_st.page_tlb, kSnapshotEpochMs);
+    const uint32_t epoch = v3ai::simulation_epoch(g_st.page_tlb, g_st.rt.global_app_slot);
+    if (!epoch) return;
     if (!v3ai::hot_db_catalog_ready(g_st.rt, g_st.page_tlb, g_st.db_catalog, g_st.sim_cache, true)) return;
 
     v3ai::CountryCachePayload cc{};
@@ -979,7 +986,7 @@ void on_eval_construction_sector_post(V3MF_HookCall *call) {
         }
     }
 
-    if (mutated && v3ai::hot_out_param_write_pod(out_res_ptr, 0u, res)) {
+    if (mutated && may_write() && v3ai::hot_out_param_write_pod(out_res_ptr, 0u, res)) {
         InterlockedIncrement64(&g_st.cs_spending_mods);
     }
 }
@@ -989,8 +996,12 @@ inline bool hot_action_country_snapshot(const void *action_arg, bool exempt_huma
     uintptr_t strategy_val = 0u;
     if (!v3ai::hot_arg_read_pod(action_arg, 0x10u, &strategy_val) || strategy_val == 0u) return false;
     const uint32_t cid = v3ai::ptr_lut_lookup(g_st.sim_cache.strat_keys, g_st.sim_cache.strat_vals, strategy_val);
-    if (cid == v3ai::kInvalidHandle) return false;
-    const uint32_t epoch = v3ai::page_tlb_current_or_advance_epoch(g_st.page_tlb, kSnapshotEpochMs);
+    uint32_t live_cid = v3ai::kInvalidHandle;
+    if (cid == v3ai::kInvalidHandle || !v3ai::hot_arg_range_ok(reinterpret_cast<const void *>(strategy_val), 0x50u, sizeof(live_cid), 4u) ||
+        !v3ai::snapshot_read_pod(g_st.page_tlb, reinterpret_cast<const void *>(strategy_val + 0x50u), &live_cid) ||
+        live_cid != cid) return false;
+    const uint32_t epoch = v3ai::simulation_epoch(g_st.page_tlb, g_st.rt.global_app_slot);
+    if (!epoch) return false;
     if (!v3ai::get_country_snapshot(g_st.rt, g_st.page_tlb, g_st.db_catalog, g_st.sim_cache, epoch, cid, true, cc)) return false;
     if (exempt_human && cc.is_human != 0u) return false;
     return true;
@@ -1004,7 +1015,8 @@ void on_change_tax_level_pre(V3MF_HookCall *call) {
     if (!call || hot_is_shutting_down()) return;
     if (read_live_mp_role_hot() != 0u) return;
 
-    const RuntimeConfigSlot &cfg = active_config_slot();
+    const ConfigRead view;
+    const RuntimeConfigSlot &cfg = view.get();
     if (!hot_mode_is_intervening(get_effective_mode(cfg))) return;
 
     v3ai::CountryCachePayload cc{};
@@ -1016,6 +1028,7 @@ void on_change_tax_level_pre(V3MF_HookCall *call) {
         (s.reg_income_100k * 100LL) < (s.tot_expenses_100k * 105LL) &&
         s.debt_ratio_100k < 48000LL &&
         (s.debt_principal_100k > 0LL || s.gold_reserves_100k < s.tot_expenses_100k * 40LL)) {
+        if (!may_write()) return;
         call->skip_original = 1;
         InterlockedIncrement64(&g_st.tax_drop_blocks);
     }
@@ -1029,7 +1042,8 @@ void on_pause_construction_pre(V3MF_HookCall *call) {
     if (!call || hot_is_shutting_down()) return;
     if (read_live_mp_role_hot() != 0u) return;
 
-    const RuntimeConfigSlot &cfg = active_config_slot();
+    const ConfigRead view;
+    const RuntimeConfigSlot &cfg = view.get();
     if (!hot_mode_is_intervening(get_effective_mode(cfg))) return;
 
     v3ai::CountryCachePayload cc{};
@@ -1039,6 +1053,7 @@ void on_pause_construction_pre(V3MF_HookCall *call) {
     if (s.is_paused == 0u && s.in_default == 0u &&
         s.debt_ratio_100k >= 39000LL && s.debt_ratio_100k < 55000LL &&
         s.int_burden_100k < 20000LL) {
+        if (!may_write()) return;
         call->skip_original = 1;
         InterlockedIncrement64(&g_st.pause_softened);
     }
@@ -1056,7 +1071,8 @@ void on_eval_pm_score_post(V3MF_HookCall *call) {
     if (!call || hot_is_shutting_down()) return;
     if (read_live_mp_role_hot() != 0u) return;
 
-    const RuntimeConfigSlot &cfg = active_config_slot();
+    const ConfigRead view;
+    const RuntimeConfigSlot &cfg = view.get();
     if (!cfg.pm_policy.enable_pm_eval) return;
 
     const int eff_mode = get_effective_mode(cfg);
@@ -1070,10 +1086,9 @@ void on_eval_pm_score_post(V3MF_HookCall *call) {
         g_st.db_catalog,
         g_st.sim_cache,
         g_st.pm_catalog,
-        kSnapshotEpochMs,
         cfg.pm_policy,
         cfg.exempt_human_player,
-        intervening, /* allow_refresh: 0 kernel syscalls in cold shadow runs */
+        true, /* Shadow also needs a populated catalog and snapshots. */
         intervening, /* write_out_score: strictly false in shadow mode (#96 rule 1) */
         &g_st.pm_telemetry
     );
@@ -1090,7 +1105,8 @@ void on_eval_pm_score_post(V3MF_HookCall *call) {
 void cmd_v3ai_status(const char * /*args*/, void * /*user*/) {
     if (!g_st.api || !V3MF_HAS(g_st.api, print)) return;
 
-    const RuntimeConfigSlot &cfg = active_config_slot();
+    const ConfigRead view;
+    const RuntimeConfigSlot &cfg = view.get();
     V3AiTelemetrySummary sum{};
     v3ai_get_telemetry_summary(&sum);
 
@@ -1149,7 +1165,8 @@ void cmd_v3ai_mode(const char *args, void * /*user*/) {
     if (!g_st.api || !V3MF_HAS(g_st.api, print)) return;
 
     if (!args || args[0] == '\0') {
-        const RuntimeConfigSlot &cfg = active_config_slot();
+        const ConfigRead view;
+        const RuntimeConfigSlot &cfg = view.get();
         g_st.api->print("[%s] current mode=%s (effective=%s). Usage: v3ai.mode <vanilla|shadow|planner|neural>",
                         kTag, mode_to_name(get_requested_mode(cfg)), mode_to_name(get_effective_mode(cfg)));
         return;
@@ -1162,7 +1179,8 @@ void cmd_v3ai_mode(const char *args, void * /*user*/) {
     }
 
     v3ai_set_mode(parsed);
-    const RuntimeConfigSlot &cfg = active_config_slot();
+    const ConfigRead view;
+    const RuntimeConfigSlot &cfg = view.get();
     g_st.api->print("[%s] switched mode -> requested=%s, effective=%s (zero-restart hot-swap)",
                     kTag, mode_to_name(parsed), mode_to_name(get_effective_mode(cfg)));
 }
@@ -1170,7 +1188,8 @@ void cmd_v3ai_mode(const char *args, void * /*user*/) {
 void cmd_v3ai_reload_on_main(void * /*user*/) {
     const bool ok = reload_from_disk(false);
     if (g_st.api && V3MF_HAS(g_st.api, print)) {
-        const RuntimeConfigSlot &cfg = active_config_slot();
+        const ConfigRead view;
+        const RuntimeConfigSlot &cfg = view.get();
         g_st.api->print("[%s] reload %s [gen=%llu]: requested=%s effective=%s weights=%s",
                         kTag, ok ? "OK" : "BUSY",
                         static_cast<unsigned long long>(cfg.generation),
@@ -1261,7 +1280,14 @@ void on_host_config_reload(const char * /*event_name*/, void *data, void * /*use
 
 void on_host_process_exit(const char * /*event_name*/, void * /*data*/, void * /*user*/) {
     /* Quiesce all hooks immediately upon `RtlExitUserProcess` so teardown touches 0 engine memory */
-    __atomic_store_n(&g_st.shutting_down, 1, __ATOMIC_RELEASE);
+    if (InterlockedExchange(&g_st.shutting_down, 1) || !g_st.api || !V3MF_HAS(g_st.api, log)) return;
+    g_st.api->log(V3MF_LOG_INFO, kTag, "session: shadow=%lld neural=%lld planner=%lld pm=%lld queue=%lld mp_bypass=%lld",
+                  __atomic_load_n(&g_st.telemetry.shadow_evals, __ATOMIC_RELAXED),
+                  __atomic_load_n(&g_st.telemetry.neural_inferences, __ATOMIC_RELAXED),
+                  __atomic_load_n(&g_st.telemetry.planner_interventions, __ATOMIC_RELAXED),
+                  __atomic_load_n(&g_st.pm_telemetry.eval_calls, __ATOMIC_RELAXED),
+                  __atomic_load_n(&g_st.queue_depth_unblocks, __ATOMIC_RELAXED),
+                  __atomic_load_n(&g_st.telemetry.mp_bypass_calls, __ATOMIC_RELAXED));
 }
 
 constexpr V3AiServiceTableV1 kServiceTableV1 = {
@@ -1328,17 +1354,15 @@ V3MF_EXPORT int v3ai_get_mode(void) {
     if (!g_st.initialized) {
         return V3AI_MODE_PLANNER;
     }
-    return get_effective_mode(active_config_slot());
+    const ConfigRead view;
+    return get_effective_mode(view.get());
 }
 
 V3MF_EXPORT int v3ai_load_ini_text(const char *ini_utf8, size_t len) {
     if (!ini_utf8 && len > 0) return V3MF_EARG;
     ensure_initialized();
-    if (InterlockedCompareExchange(&g_st.reload_busy, 1, 0) != 0) {
-        return V3MF_EBUSY;
-    }
-    const LONG cur_idx  = __atomic_load_n(&g_st.active_slot_idx, __ATOMIC_ACQUIRE) & kConfigSlotMask;
-    const LONG next_idx = (cur_idx + 1) & kConfigSlotMask;
+    LONG cur_idx, next_idx;
+    if (!begin_reload(cur_idx, next_idx)) return V3MF_EBUSY;
     RuntimeConfigSlot &next_slot = g_st.slots[next_idx];
     parse_ini_into_slot(ini_utf8, len, next_slot);
     next_slot.generation = static_cast<uint64_t>(InterlockedIncrement64(&g_st.reload_generation));
@@ -1348,7 +1372,7 @@ V3MF_EXPORT int v3ai_load_ini_text(const char *ini_utf8, size_t len) {
                       "OK (retained in-memory crc=0x%08x)", next_slot.model.payload_crc32);
     }
     __atomic_store_n(&g_st.mode_override, -1, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_st.active_slot_idx, next_idx, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_st.active_slot_idx, next_idx, __ATOMIC_SEQ_CST);
     InterlockedExchange(&g_st.reload_busy, 0);
     return V3MF_OK;
 }
@@ -1356,11 +1380,8 @@ V3MF_EXPORT int v3ai_load_ini_text(const char *ini_utf8, size_t len) {
 V3MF_EXPORT int v3ai_load_weights_buffer(const void *buf, size_t len) {
     if (!buf || len == 0) return V3MF_EARG;
     ensure_initialized();
-    if (InterlockedCompareExchange(&g_st.reload_busy, 1, 0) != 0) {
-        return V3MF_EBUSY;
-    }
-    const LONG cur_idx  = __atomic_load_n(&g_st.active_slot_idx, __ATOMIC_ACQUIRE) & kConfigSlotMask;
-    const LONG next_idx = (cur_idx + 1) & kConfigSlotMask;
+    LONG cur_idx, next_idx;
+    if (!begin_reload(cur_idx, next_idx)) return V3MF_EBUSY;
     g_st.slots[next_idx] = g_st.slots[cur_idx];
     g_st.slots[next_idx].generation = static_cast<uint64_t>(InterlockedIncrement64(&g_st.reload_generation));
 
@@ -1380,7 +1401,7 @@ V3MF_EXPORT int v3ai_load_weights_buffer(const void *buf, size_t len) {
                       "REJECTED (%s)", err_msg);
     }
 
-    __atomic_store_n(&g_st.active_slot_idx, next_idx, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_st.active_slot_idx, next_idx, __ATOMIC_SEQ_CST);
     InterlockedExchange(&g_st.reload_busy, 0);
     return rc;
 }
@@ -1388,9 +1409,8 @@ V3MF_EXPORT int v3ai_load_weights_buffer(const void *buf, size_t len) {
 V3MF_EXPORT int v3ai_load_weights_file(const char *path_utf8) {
     if (!path_utf8 || path_utf8[0] == '\0') return V3MF_EARG;
     ensure_initialized();
-    if (InterlockedCompareExchange(&g_st.reload_busy, 1, 0) != 0) {
-        return V3MF_EBUSY;
-    }
+    LONG cur_idx, next_idx;
+    if (!begin_reload(cur_idx, next_idx)) return V3MF_EBUSY;
 
     size_t got = 0;
     const int rrc = read_file_bounded_utf8(path_utf8, g_st.reload_bin_buf, kMaxBinBytes, &got);
@@ -1399,8 +1419,6 @@ V3MF_EXPORT int v3ai_load_weights_file(const char *path_utf8) {
         return rrc;
     }
 
-    const LONG cur_idx  = __atomic_load_n(&g_st.active_slot_idx, __ATOMIC_ACQUIRE) & kConfigSlotMask;
-    const LONG next_idx = (cur_idx + 1) & kConfigSlotMask;
     g_st.slots[next_idx] = g_st.slots[cur_idx];
     g_st.slots[next_idx].generation = static_cast<uint64_t>(InterlockedIncrement64(&g_st.reload_generation));
 
@@ -1420,7 +1438,7 @@ V3MF_EXPORT int v3ai_load_weights_file(const char *path_utf8) {
                       "REJECTED (%s)", err_msg);
     }
 
-    __atomic_store_n(&g_st.active_slot_idx, next_idx, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_st.active_slot_idx, next_idx, __ATOMIC_SEQ_CST);
     InterlockedExchange(&g_st.reload_busy, 0);
     return rc;
 }
@@ -1435,7 +1453,8 @@ V3MF_EXPORT int v3ai_extract_features(const V3AiCandidateInput *input, float *ou
 
 V3MF_EXPORT double v3ai_eval_candidate(const V3AiCandidateInput *input, int32_t *out_reason_code) {
     ensure_initialized();
-    return evaluate_candidate_core(input, read_live_mp_role_safe(), out_reason_code);
+    const ConfigRead view;
+    return evaluate_candidate_core(input, read_live_mp_role_safe(), out_reason_code, view.get());
 }
 
 V3MF_EXPORT int v3ai_eval_batch(
@@ -1448,10 +1467,11 @@ V3MF_EXPORT int v3ai_eval_batch(
         return V3MF_EARG;
     }
     ensure_initialized();
-    const uint8_t live_mp = read_live_mp_role_safe();
+    const ConfigRead view;
+    const RuntimeConfigSlot &cfg = view.get();
     for (size_t i = 0; i < count; ++i) {
         int32_t r = 0;
-        out_scores[i] = evaluate_candidate_core(&inputs[i], live_mp, &r);
+        out_scores[i] = evaluate_candidate_core(&inputs[i], read_live_mp_role_safe(), &r, cfg);
         if (out_reasons) {
             out_reasons[i] = r;
         }
@@ -1462,7 +1482,8 @@ V3MF_EXPORT int v3ai_eval_batch(
 V3MF_EXPORT void v3ai_get_telemetry_summary(V3AiTelemetrySummary *out_summary) {
     if (!out_summary) return;
     ensure_initialized();
-    const RuntimeConfigSlot &cfg = active_config_slot();
+    const ConfigRead view;
+    const RuntimeConfigSlot &cfg = view.get();
     v3ai::telemetry_snapshot(
         g_st.telemetry,
         get_requested_mode(cfg),
@@ -1635,6 +1656,7 @@ V3MF_EXPORT int v3ai_run_pm_self_test(void) {
     const void *hand_out_ptr = hand_out_amts;
     const uint64_t iron_bit  = (1ULL << 1u);
     std::memcpy(pm_hand + v3ai::kOffPmOutputBundle + v3ai::kOffBundleAmountsPtr, &hand_out_ptr, sizeof(hand_out_ptr));
+    std::memcpy(pm_hand + v3ai::kOffPmOutputBundle + v3ai::kOffBundleAmountsLen, &g_cnt,        sizeof(g_cnt));
     std::memcpy(pm_hand + v3ai::kOffPmOutputBundle + v3ai::kOffBundleBitset,     &iron_bit,     sizeof(uint64_t));
     const void *ch_ptr = comp_hand;
     std::memcpy(pm_hand + v3ai::kOffPmCompiledModsPtr, &ch_ptr, sizeof(ch_ptr));
@@ -1643,8 +1665,10 @@ V3MF_EXPORT int v3ai_run_pm_self_test(void) {
     const void *steam_out_ptr = steam_out_amts;
     const uint64_t coal_tools_bits = (1ULL << 0u) | (1ULL << 2u);
     std::memcpy(pm_steam + v3ai::kOffPmInputBundle  + v3ai::kOffBundleAmountsPtr, &steam_in_ptr,    sizeof(steam_in_ptr));
+    std::memcpy(pm_steam + v3ai::kOffPmInputBundle  + v3ai::kOffBundleAmountsLen, &g_cnt,           sizeof(g_cnt));
     std::memcpy(pm_steam + v3ai::kOffPmInputBundle  + v3ai::kOffBundleBitset,     &coal_tools_bits, sizeof(uint64_t));
     std::memcpy(pm_steam + v3ai::kOffPmOutputBundle + v3ai::kOffBundleAmountsPtr, &steam_out_ptr,   sizeof(steam_out_ptr));
+    std::memcpy(pm_steam + v3ai::kOffPmOutputBundle + v3ai::kOffBundleAmountsLen, &g_cnt,           sizeof(g_cnt));
     std::memcpy(pm_steam + v3ai::kOffPmOutputBundle + v3ai::kOffBundleBitset,     &iron_bit,        sizeof(uint64_t));
     const void *cs_ptr = comp_steam;
     std::memcpy(pm_steam + v3ai::kOffPmCompiledModsPtr, &cs_ptr, sizeof(cs_ptr));
@@ -1655,6 +1679,7 @@ V3MF_EXPORT int v3ai_run_pm_self_test(void) {
     const void *auto_in_ptr = auto_in_amts;
     const uint64_t tools_bit = (1ULL << 2u);
     std::memcpy(pm_saw_auto + v3ai::kOffPmInputBundle + v3ai::kOffBundleAmountsPtr, &auto_in_ptr, sizeof(auto_in_ptr));
+    std::memcpy(pm_saw_auto + v3ai::kOffPmInputBundle + v3ai::kOffBundleAmountsLen, &g_cnt,       sizeof(g_cnt));
     std::memcpy(pm_saw_auto + v3ai::kOffPmInputBundle + v3ai::kOffBundleBitset,     &tools_bit,   sizeof(uint64_t));
     const void *csa_ptr = comp_saw_auto;
     std::memcpy(pm_saw_auto + v3ai::kOffPmCompiledModsPtr, &csa_ptr, sizeof(csa_ptr));
@@ -1811,17 +1836,12 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
     v3ai::telemetry_init(g_st.telemetry);
     g_st.initialized = true;
 
-    if (V3MF_HAS(api, plugin_dir_utf8) && api->plugin_dir_utf8()) {
-        const char *pdir = api->plugin_dir_utf8();
-        const size_t plen = std::strlen(pdir);
-        const bool has_sep = (plen > 0u) && (pdir[plen - 1u] == '\\' || pdir[plen - 1u] == '/');
-        std::snprintf(g_st.plugin_dir_utf8, sizeof(g_st.plugin_dir_utf8), "%s%s", pdir, has_sep ? "" : "\\");
-        compute_parent_dir(g_st.plugin_dir_utf8, g_st.mod_root_utf8, sizeof(g_st.mod_root_utf8));
-    }
-    resolve_self_module_dirs(
-        g_st.self_dll_dir_utf8, sizeof(g_st.self_dll_dir_utf8),
-        g_st.self_parent_dir_utf8, sizeof(g_st.self_parent_dir_utf8)
-    );
+    resolve_self_module_dirs(g_st.plugin_dir_utf8, sizeof(g_st.plugin_dir_utf8),
+                             g_st.mod_root_utf8, sizeof(g_st.mod_root_utf8));
+    if (!g_st.plugin_dir_utf8[0]) return V3MF_EFAIL;
+    const char *dirname = g_st.plugin_dir_utf8 + std::strlen(g_st.mod_root_utf8);
+    if (_stricmp(dirname, "native\\") != 0 && _stricmp(dirname, "native/") != 0)
+        g_st.mod_root_utf8[0] = '\0';
 
     /* Fail-Closed Engine Anchor Resolution (22 zero-collision 1.15.3 anchors) */
     V3mfAnchor anchors[v3ai::kAncTotalCount];
@@ -1878,7 +1898,8 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
     }
 
     if (V3MF_HAS(api, log)) {
-        const RuntimeConfigSlot &cfg = active_config_slot();
+        const ConfigRead view;
+        const RuntimeConfigSlot &cfg = view.get();
         api->log(V3MF_LOG_INFO, kTag,
                  "Initialized v0.5.0 on %s (%s): mode=%s pm_eval=%s hooks=%u data_slots=0x%x govq_len=%u eval=0x%llx budget=0x%llx gold_frac=0x%llx pm=0x%llx q_prod=0x%llx cs=0x%llx tax=0x%llx pause=0x%llx mp_flag=0x%llx",
                  V3MF_HAS(api, game_version) ? api->game_version() : "?",

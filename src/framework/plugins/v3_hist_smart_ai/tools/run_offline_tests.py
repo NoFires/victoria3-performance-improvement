@@ -156,6 +156,20 @@ def main() -> int:
 
     build_dir = fw_root / ".local" / "build_plugin_tests"
     build_dir.mkdir(parents=True, exist_ok=True)
+    for unit in ("test_engine_bridge", "test_pm_bridge", "test_runtime"):
+        target = build_dir / f"{unit}.exe"
+        cmd = [
+            *tc.cxx_cmd, "-std=c++20", "-fms-extensions", "-O2", "-Wall", "-Wextra",
+            "-fno-exceptions", "-fno-rtti", "-DWIN32_LEAN_AND_MEAN",
+            "-U_WIN32_WINNT", "-D_WIN32_WINNT=0x0A00",
+            "-I", str(fw_root / "include"), "-I", str(fw_root / "sdk"),
+            str(plugin_root / "tests" / f"{unit}.cpp"), "-o", str(target), "-lkernel32", "-luser32",
+        ]
+        if args.werror:
+            cmd.append("-Werror")
+        v3mf_build._run_compiler(cmd, tc.env, unit)
+        subprocess.run([str(target)], cwd=fw_root, env=tc.env, check=True)
+
     test_src = plugin_root / "tests" / "test_v3_hist_smart_ai.c"
     out_exe = build_dir / "test_v3_hist_smart_ai.exe"
 

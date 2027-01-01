@@ -15,7 +15,7 @@
  *    an error code cleanly without EVER raising a user-mode exception to Clausewitz's VEH!
  * 3. Only verified active candidate buffers (`cand_ptr` right after `0x166afe0` execution) and mapped
  *    `.data` flags in `v3mf_testkit` opt into `allow_cache = true`, where cold pages are still kernel-
- *    validated via `v3mf_safe_mem_read` once per 200ms simulation epoch and cached in `PageValidTlb`.
+ *    validated via `v3mf_safe_mem_read` once per simulation week and cached in `PageValidTlb`.
  */
 #ifndef V3AI_SEH_READ_HPP
 #define V3AI_SEH_READ_HPP
@@ -39,40 +39,45 @@ constexpr size_t    kTlbMask      = kTlbSlots - 1u;
 
 struct alignas(64) PageValidTlb {
     volatile LONG64   epoch;
-    volatile uint64_t last_advance_ms;
+    SRWLOCK           clock_lock;
+    const void        *world;
+    int32_t           last_hour;
     volatile uint64_t entries[kTlbSlots];
 };
 
 inline void page_tlb_init(PageValidTlb &tlb) noexcept {
     std::memset(&tlb, 0, sizeof(tlb));
     tlb.epoch           = 1LL;
-    tlb.last_advance_ms = GetTickCount64();
+    InitializeSRWLock(&tlb.clock_lock);
 }
 
 /* O(1) 2-ns invalidation of all 4096 cached pages on simulation epoch advance or testkit unmap */
 inline uint32_t page_tlb_advance_epoch(PageValidTlb &tlb) noexcept {
-    __atomic_store_n(&tlb.last_advance_ms, static_cast<uint64_t>(GetTickCount64()), __ATOMIC_RELEASE);
     const LONG64 next_ep = InterlockedIncrement64(&tlb.epoch);
     return static_cast<uint32_t>(next_ep);
 }
 
-/*
- * Pure user-mode `KUSER_SHARED_DATA` clock check (`GetTickCount64()`, < 2 ns, zero syscalls,
- * zero engine pointer dereferences): advances the simulation cache epoch every `interval_ms`
- * (~200 ms ~= 1.7 game days at Speed 5, ~4 refreshes per weekly AI evaluation cycle).
- */
-inline uint32_t page_tlb_current_or_advance_epoch(PageValidTlb &tlb, uint64_t interval_ms = 200ULL) noexcept {
-    const uint64_t now_ms  = static_cast<uint64_t>(GetTickCount64());
-    const uint64_t prev_ms = __atomic_load_n(&tlb.last_advance_ms, __ATOMIC_RELAXED);
-    if (now_ms - prev_ms >= interval_ms) {
-        uint64_t expected = prev_ms;
-        if (__atomic_compare_exchange_n(&tlb.last_advance_ms, &expected, now_ms, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-            const LONG64 next_ep = InterlockedIncrement64(&tlb.epoch);
-            return static_cast<uint32_t>(next_ep);
-        }
-    }
-    const LONG64 ep = __atomic_load_n(&tlb.epoch, __ATOMIC_ACQUIRE);
-    return (ep > 0LL) ? static_cast<uint32_t>(ep) : 1u;
+/* Queue budgets and snapshots follow the simulation week, including after a rewind.
+ * Use the host-verified application slot and the same logic clock as profiling/weekly.cpp. */
+inline uint32_t simulation_epoch(PageValidTlb &tlb, const void *const *app_slot) noexcept {
+    const uint8_t *app = nullptr, *logic = nullptr;
+    uint8_t header[0x128];
+    if (!app_slot || v3mf_safe_mem_read(app_slot, &app, sizeof(app)) != V3MF_OK || !app ||
+        v3mf_safe_mem_read(app + 0x608, &logic, sizeof(logic)) != V3MF_OK || !logic ||
+        v3mf_safe_mem_read(logic, header, sizeof(header)) != V3MF_OK) return 0;
+    int32_t hour;
+    const void *world;
+    std::memcpy(&hour, header + 8, sizeof(hour));
+    std::memcpy(&world, header + 0x120, sizeof(world));
+    if (hour <= 0 || !world) return 0;
+    AcquireSRWLockExclusive(&tlb.clock_lock);
+    if (world != tlb.world || hour < tlb.last_hour || hour / 168 != tlb.last_hour / 168)
+        page_tlb_advance_epoch(tlb);
+    tlb.world = world;
+    tlb.last_hour = hour;
+    const auto epoch = static_cast<uint32_t>(__atomic_load_n(&tlb.epoch, __ATOMIC_ACQUIRE));
+    ReleaseSRWLockExclusive(&tlb.clock_lock);
+    return epoch;
 }
 
 inline bool is_valid_user_range(const void *ptr, size_t byte_size, size_t alignment = 1u) noexcept {
@@ -90,7 +95,7 @@ inline bool is_valid_user_range(const void *ptr, size_t byte_size, size_t alignm
  *   executes 100% kernel-mode `v3mf_safe_mem_read` (`VirtualQuery` + `ReadProcessMemory`),
  *   guaranteeing zero user-mode page faults and zero Clausewitz First-Chance VEH triggers!
  * - When `allow_cache == true` (exclusively for thread-local/active `cand` buffer & testkit `.data`):
- *   consults `PageValidTlb` stamped with the 200ms epoch; misses still validate via `v3mf_safe_mem_read`.
+ *   consults `PageValidTlb` stamped with the current epoch; misses still validate via `v3mf_safe_mem_read`.
  */
 inline bool fast_safe_read_bytes(
     PageValidTlb &tlb,
