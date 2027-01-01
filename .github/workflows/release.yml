@@ -47,7 +47,8 @@ jobs:
           scope = 'all'
           if not paths:
               scope = 'docs'
-          elif all(p.endswith(b'.py') and p not in (b'tests/bootstrap.py', b'tests/chain.py') for p in paths):
+          elif all(p.endswith(b'.py') and not p.startswith(b'src/framework/') and
+                   p not in (b'tests/bootstrap.py', b'tests/chain.py') for p in paths):
               scope = 'python'
           print('PR checks:', scope)
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
@@ -100,6 +101,25 @@ jobs:
           update: false
           install: >-
             mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-ccache
+
+      - name: Identify UCRT64 packages for the compiler cache
+        id: toolchain
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          digest=$(pacman -Q | grep '^mingw-w64-ucrt-x86_64-' | sha256sum)
+          echo "prefix=ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.build }}-${digest%% *}-" >> "$GITHUB_OUTPUT"
+      - name: Restore UCRT64 compiler cache
+        id: ccache
+        if: steps.toolchain.outcome == 'success'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ${{ steps.toolchain.outputs.prefix }}${{ github.sha }}
+          restore-keys: ${{ steps.toolchain.outputs.prefix }}
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -109,15 +129,33 @@ jobs:
 
       - name: Build and run native tests
         shell: pwsh
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_COMPILERCHECK: content
+          CCACHE_MAXSIZE: 256M
         run: |
           $toolchain = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'ucrt64\bin'
+          $ccache = Join-Path $toolchain 'ccache.exe'
+          if ('${{ steps.toolchain.outcome }}' -eq 'success') {
+            & $ccache --zero-stats
+            if ($LASTEXITCODE) { throw 'Cannot reset compiler cache statistics' }
+            if ('${{ github.event_name }}' -eq 'pull_request') { $env:CCACHE_READONLY = '1' }
+          } else {
+            $env:CCACHE_DISABLE = '1'
+          }
           ./build.ps1 -TaskTiming:('${{ matrix.build }}' -eq 'TaskTiming') -Toolchain $toolchain
+          if ($LASTEXITCODE) { throw 'Native build failed' }
+          if (-not $env:CCACHE_DISABLE) { & $ccache --show-stats }
+          $pending = & "$toolchain\ninja.exe" -f .local/native/build.ninja -n
+          if ($LASTEXITCODE -or $pending -match '^\[\d+/\d+\]') {
+            throw "Unchanged build still has pending work: $pending"
+          }
       - name: Verify both loader layouts, embedded notices and built-in chain forwarding
         if: matrix.build == 'Standard'
         run: python -B -m unittest tests.bootstrap tests.chain
-      - name: Build and verify V3ModFramework
+      - name: Build V3ModFramework examples and test the host built by build.ps1
         if: matrix.build == 'Standard'
-        run: python -B -X utf8 src/framework/tools/v3mf_build.py --all --no-update-manifest --werror
+        run: python -B -X utf8 src/framework/tools/v3mf_build.py --examples --tests --no-update-manifest --werror
       - name: Verify both loader layouts and embedded notices
         if: matrix.build == 'TaskTiming'
         run: python -B -m unittest tests.bootstrap
@@ -192,6 +230,13 @@ jobs:
           path: |
             release_out/${{ steps.package.outputs.zip_name }}
             release_out/SHA256SUMS.txt
+
+      - name: Save UCRT64 compiler cache after successful main builds
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
 
   publish:
     name: Publish version tag

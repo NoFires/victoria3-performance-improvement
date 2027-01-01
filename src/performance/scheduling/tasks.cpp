@@ -13,12 +13,19 @@
 #include "../../shared/diag_log.hpp"
 #include "../diag/infra_sync_fix.hpp"
 #include "../diag/load_crash_guard.hpp"
+#include "../diag/log_filter.hpp"
 #include "../diag/mp_gui_diag.hpp"
 #include "../memory/oos_checksum_fast.hpp"
 #include "../memory/low_mem_gfx.hpp"
 #include "../memory/shader_reflect_mini.hpp"
 #include "../memory/font_map_ro.hpp"
 #include "../memory/particle_pages.hpp"
+#include "../memory/vfs_neg_cache.hpp"
+#include "../memory/gui_anim_pool.hpp"
+#include "../memory/mi_worker_collect.hpp"
+#include "../memory/debug_mesh_skip.hpp"
+#include "../memory/token_lookup_fast.hpp"
+#include "../memory/gfx_driver_opt.hpp"
 #include "../map/state_adjacency.hpp"
 #include "../map/border_scratch.hpp"
 #include "../memory/stream_save.hpp"
@@ -27,8 +34,13 @@
 #include "../economy/invest_priority_fast.hpp"
 #include "../economy/invest_eval_fast.hpp"
 #include "../economy/eval_goods.hpp"
+#include "../economy/invest_stage2_fast.hpp"
+#include "../economy/post_cmd_refresh_fast.hpp"
 #include "../economy/state_trades_soa.hpp"
+#include "../population/pop_aux_fast.hpp"
+#include "../population/pop_rewrite_fast.hpp"
 #include "../ai/action_runtime_fast.hpp"
+#include "../ai/ai_a39_fast.hpp"
 #include "../ai/formation_astar_fast.hpp"
 #include "../ai/navy_ai_prep_fast.hpp"
 #include "multicore_boost.hpp"
@@ -275,7 +287,50 @@ void log_task_fail(const char* reason, uint64_t mode, int mh_status = 0, DWORD e
     v3::diag::append_error_log(v3::diag::default_log_dir_from_exe(),
                                "v3start_tasks", reason, error, details);
 }
+
+bool env_is_one(const char* name) noexcept {
+    char v[8]{};
+    const DWORD len = GetEnvironmentVariableA(name, v, sizeof(v));
+    return len == 1u && v[0] == '1';
+}
+
+std::size_t pe_image_size(const unsigned char* image) noexcept {
+    if (!image) return 0u;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 || dos->e_lfanew > 0x10000) {
+        return 0u;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(image + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0u;
+    return static_cast<std::size_t>(nt->OptionalHeader.SizeOfImage);
+}
+
+template <typename Fn>
+void append_summary_block(char* buf, std::size_t cap, std::size_t& n, Fn&& fn) {
+    if (!buf || n >= cap) return;
+    const std::size_t prev = n;
+    if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {
+        buf[n++] = '\n';
+        buf[n] = '\0';
+    }
+    const std::size_t added = fn(buf + n, cap - n);
+    if (added == 0 && n != prev) {
+        n = prev;
+        buf[n] = '\0';
+    } else {
+        n += added;
+    }
+}
 } // namespace
+
+BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(self);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        v3::token_lookup_fast::shutdown();
+    }
+    return TRUE;
+}
 
 // Called once by the verified 1.15.3 host, outside DllMain. No changes to worker
 // creation, task execution, shutdown broadcast, simulation callbacks or mod APIs.
@@ -383,7 +438,14 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "prepare_migration_commit";
     if (!failed_module && !v3::state_trades_fast::prepare(image, (mode & feature::state_trades_fast) != 0))
         failed_module = "prepare_state_trades_fast";
-    if (!failed_module && !v3::state_trades_soa::prepare(image, (mode & feature::state_trades_fast) != 0))
+#ifdef V3_PROFILE
+    const bool allow_da5a40_hook = (mode & feature::wall_profile) == 0;
+#else
+    constexpr bool allow_da5a40_hook = true;
+#endif
+    if (!failed_module &&
+        !v3::state_trades_soa::prepare(image, (mode & feature::state_trades_fast) != 0,
+                                       allow_da5a40_hook))
         failed_module = "prepare_state_trades_soa";
 #ifdef V3_PROFILE
     if (!failed_module && !v3::state_trades_fast::prepare_review(image, mode, record != FALSE))
@@ -448,6 +510,10 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     constexpr bool mcb_allow_split = true;
     constexpr bool mcb_allow_park = true;
 #endif
+    const bool mi_collect_ready =
+        !failed_module && v3::mi_worker_collect::prepare(image, mode != feature::memory_only);
+    if (mi_collect_ready && mcb_allow_park)
+        v3::multicore_boost::set_park_idle_hook(&v3::mi_worker_collect::on_worker_park);
     if (!failed_module &&
         !v3::multicore_boost::prepare(image, mode != feature::memory_only,
                                       mcb_allow_split, mcb_allow_park))
@@ -467,6 +533,14 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     }
     // M1 probes are optional unless an experiment depends on their observer slots.
     [[maybe_unused]] const auto mask = v3::mp_gui_diag::prepare(image, mode);
+    if (!v3::invest_stage2_fast::prepare(
+            image,
+            (mode & feature::queue_eval_fast) != 0 && (mode & feature::wall_profile) == 0,
+            !v3::mp_gui_diag::is_167fca0_hooked())) {
+        log_task_fail("prepare_invest_stage2_fast", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
 #ifdef V3_PROFILE
     if (v3::weekly::active() && !v3::mp_gui_diag::is_167fca0_hooked()) {
         log_task_fail("prepare_weekly_score", mode);
@@ -553,6 +627,61 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         MH_Uninitialize();
         return FALSE;
     }
+    if (!v3::vfs_neg_cache::prepare(image, true)) {
+        log_task_fail("prepare_vfs_neg_cache", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (!v3::gui_anim_pool::prepare(image, pe_image_size(image), true)) {
+        log_task_fail("prepare_gui_anim_pool", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (!v3::debug_mesh_skip::prepare(image, mode != feature::memory_only)) {
+        log_task_fail("prepare_debug_mesh_skip", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (!v3::token_lookup_fast::prepare(image, true)) {
+        log_task_fail("prepare_token_lookup_fast", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (!v3::log_filter::prepare(image, !record || env_is_one("V3PERF_LOG_FILTER"))) {
+        log_task_fail("prepare_log_filter", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+#ifdef V3_PROFILE
+    const bool allow_no_wall = (mode & feature::wall_profile) == 0;
+    const bool allow_no_timing_wall = (mode & (feature::timing | feature::wall_profile)) == 0;
+#else
+    constexpr bool allow_no_wall = true;
+    constexpr bool allow_no_timing_wall = true;
+#endif
+    if (!v3::ai_a39_fast::prepare(image, mode != feature::memory_only,
+                                  allow_no_wall, allow_no_wall)) {
+        log_task_fail("prepare_ai_a39_fast", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (!v3::post_cmd_refresh_fast::prepare(image, mode != feature::memory_only,
+                                            allow_no_timing_wall, allow_no_wall)) {
+        log_task_fail("prepare_post_cmd_refresh_fast", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (!v3::pop_rewrite_fast::prepare(image, (mode & feature::pop_qual_fast) != 0,
+                                       allow_no_timing_wall)) {
+        log_task_fail("prepare_pop_rewrite_fast", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
+    if (!v3::pop_aux_fast::prepare(image, (mode & feature::pop_qual_fast) != 0, allow_no_wall)) {
+        log_task_fail("prepare_pop_aux_fast", mode);
+        MH_Uninitialize();
+        return FALSE;
+    }
     if (v3::low_mem_gfx::active()) {
         v3::particle::prepare(image);
         v3::state_adjacency::prepare(image);
@@ -570,6 +699,9 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         log_task_fail("mh_enable_failed", mode, static_cast<int>(enable_st), error, rollback, retry);
         return FALSE;
     }
+    // This optional IAT change is outside MinHook's rollback.
+    if (!v3::gfx_driver_opt::prepare(image, true))
+        log_task_fail("prepare_gfx_driver_opt", mode);
     v3::particle::activate();
     // Install separately so an incompatible infrastructure hook cannot disable the core batch.
     if (!v3::infra_sync_fix::install(image, true))
@@ -853,6 +985,18 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
             n += added;
         }
     }
+    append_summary_block(buf, cap, n, v3::invest_stage2_fast::summary_compact);
+    append_summary_block(buf, cap, n, v3::vfs_neg_cache::summary);
+    append_summary_block(buf, cap, n, v3::gui_anim_pool::summary);
+    append_summary_block(buf, cap, n, v3::mi_worker_collect::summary);
+    append_summary_block(buf, cap, n, v3::debug_mesh_skip::format_summary);
+    append_summary_block(buf, cap, n, v3::token_lookup_fast::summary);
+    append_summary_block(buf, cap, n, v3::log_filter::summary);
+    append_summary_block(buf, cap, n, v3::gfx_driver_opt::summary);
+    append_summary_block(buf, cap, n, v3::ai_a39_fast::summary);
+    append_summary_block(buf, cap, n, v3::post_cmd_refresh_fast::summary);
+    append_summary_block(buf, cap, n, v3::pop_rewrite_fast::summary_compact);
+    append_summary_block(buf, cap, n, v3::pop_aux_fast::format_summary);
 #endif
 #ifdef V3_PROFILE
     if (buf && n < cap && v3::mp_unlock::has_activity()) {
@@ -1099,6 +1243,18 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
             n += added;
         }
     }
+    append_summary_block(buf, cap, n, v3::invest_stage2_fast::summary);
+    append_summary_block(buf, cap, n, v3::vfs_neg_cache::summary);
+    append_summary_block(buf, cap, n, v3::gui_anim_pool::summary);
+    append_summary_block(buf, cap, n, v3::mi_worker_collect::summary);
+    append_summary_block(buf, cap, n, v3::debug_mesh_skip::format_summary);
+    append_summary_block(buf, cap, n, v3::token_lookup_fast::summary);
+    append_summary_block(buf, cap, n, v3::log_filter::summary);
+    append_summary_block(buf, cap, n, v3::gfx_driver_opt::summary);
+    append_summary_block(buf, cap, n, v3::ai_a39_fast::summary);
+    append_summary_block(buf, cap, n, v3::post_cmd_refresh_fast::summary);
+    append_summary_block(buf, cap, n, v3::pop_rewrite_fast::summary);
+    append_summary_block(buf, cap, n, v3::pop_aux_fast::format_summary);
     if (buf && n < cap && v3::frame_telemetry::enabled()) {
         const std::size_t prev = n;
         if (n > 0 && buf[n - 1] != '\n' && n + 1 < cap) {

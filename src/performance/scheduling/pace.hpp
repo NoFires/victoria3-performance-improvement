@@ -293,8 +293,12 @@ constexpr int64_t qpc_10mhz_to_ns(int64_t qpc) noexcept {
     return qpc * 100LL;
 }
 
+#ifdef V3_PROFILE
+using RenderIfNeededObserver = void (*)(uintptr_t ret_rva) noexcept;
+void set_render_if_needed_observer(RenderIfNeededObserver fn) noexcept;
+#endif
+
 uint64_t command_epoch() noexcept;
-uint64_t command_wait_epoch() noexcept;
 unsigned mp_pace_ms() noexcept;
 unsigned long long fast_skip_count() noexcept;
 bool is_past_startup_grace() noexcept;

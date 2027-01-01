@@ -13,6 +13,7 @@ namespace v3::supply_astar_fast { void reset_session() noexcept; }
 namespace v3::state_trades_fast { void reset_session() noexcept; }
 namespace v3::gui_cache { void reset_session() noexcept; }
 namespace v3::pace { void reset_session() noexcept; }
+namespace v3::mi_worker_collect { void on_session_reset() noexcept; }
 
 namespace v3::session_reset {
 namespace {
@@ -38,6 +39,7 @@ void reset_all_caches(Reset why) noexcept {
     state_trades_fast::reset_session();
     gui_cache::reset_session();
     pace::reset_session();
+    mi_worker_collect::on_session_reset();
 }
 
 void WINAPI on_destroyed() {

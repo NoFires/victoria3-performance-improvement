@@ -57,6 +57,17 @@ static void test_env_parsing() {
     assert(mb::parse_spin_park_us("200") == 200u);
     assert(mb::parse_spin_park_us("201") == 0u);
     assert(mb::parse_spin_park_us("bad") == 0u);
+
+    assert(mb::kDefaultStateTradesInlineMax == 4);
+    assert(mb::parse_state_trades_inline_max(nullptr) == 4);
+    assert(mb::parse_state_trades_inline_max("") == 4);
+    assert(mb::parse_state_trades_inline_max("0") == 0);
+    assert(mb::parse_state_trades_inline_max("1") == 1);
+    assert(mb::parse_state_trades_inline_max("8") == 8);
+    assert(mb::parse_state_trades_inline_max("64") == 64);
+    assert(mb::parse_state_trades_inline_max("65") == 4);
+    assert(mb::parse_state_trades_inline_max("-1") == 4);
+    assert(mb::parse_state_trades_inline_max("4x") == 4);
 }
 
 static void test_trade_grain() {
@@ -97,6 +108,57 @@ static void test_trade_grain() {
     d.begin = 10;
     d.end = 10;
     assert(mb::refine_trade_grain(d) == 40);
+
+    // P0-1 inline threshold (single-player only, mode != 3, begin < end, n <= inline_max).
+    mb::TradeRangeDesc b2{};
+    b2.workers = 12;
+    b2.grain = 1;
+    b2.mode = 1;
+    for (std::uint8_t r : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{2}}) {
+        b2.begin = 0; b2.end = 0;
+        assert(!mb::should_inline_trade_batch2(b2, 4, r));
+        b2.begin = 5; b2.end = 4;
+        assert(!mb::should_inline_trade_batch2(b2, 4, r));
+        b2.begin = 0; b2.end = 1;
+        assert(mb::should_inline_trade_batch2(b2, 4, r) == (r == 0u));
+        assert(!mb::should_inline_trade_batch2(b2, 0, r));
+        b2.begin = 0; b2.end = 2;
+        assert(mb::should_inline_trade_batch2(b2, 4, r) == (r == 0u));
+        b2.begin = 0; b2.end = 4;
+        assert(mb::should_inline_trade_batch2(b2, 4, r) == (r == 0u));
+        b2.begin = 0; b2.end = 5;
+        assert(!mb::should_inline_trade_batch2(b2, 4, r));
+        b2.begin = 0; b2.end = 2; b2.mode = 3;
+        assert(!mb::should_inline_trade_batch2(b2, 4, r));
+        b2.mode = 1;
+    }
+    b2.begin = 0; b2.end = 2; b2.mode = 1;
+    assert(!mb::should_inline_trade_batch2(b2, 4, 3u));
+    assert(!mb::should_inline_trade_batch2(b2, 4, 255u));
+    // Signed wrap safety (INT32_MIN..INT32_MAX must not look <= inline_max).
+    b2.begin = -2000000000; b2.end = 2000000000;
+    assert(!mb::should_inline_trade_batch2(b2, 4, 0u));
+
+    // 4-bucket classification for V3_PROFILE telemetry.
+    assert(mb::classify_trade_batch2_bucket(0) == mb::TradeBatch2Bucket::n1);
+    assert(mb::classify_trade_batch2_bucket(1) == mb::TradeBatch2Bucket::n1);
+    assert(mb::classify_trade_batch2_bucket(2) == mb::TradeBatch2Bucket::n2);
+    assert(mb::classify_trade_batch2_bucket(3) == mb::TradeBatch2Bucket::n3_4);
+    assert(mb::classify_trade_batch2_bucket(4) == mb::TradeBatch2Bucket::n3_4);
+    assert(mb::classify_trade_batch2_bucket(5) == mb::TradeBatch2Bucket::n5_plus);
+    assert(mb::classify_trade_batch2_bucket(270) == mb::TradeBatch2Bucket::n5_plus);
+
+    // Trade scope hooks must only activate when all 3 batch hooks (batch1/batch2/batch3) succeed.
+    assert(mb::trade_scope_hooks_complete(true, true, true));
+    assert(!mb::trade_scope_hooks_complete(false, true, true));
+    assert(!mb::trade_scope_hooks_complete(true, false, true));
+    assert(!mb::trade_scope_hooks_complete(true, true, false));
+    assert(!mb::trade_scope_hooks_complete(false, true, false));
+
+    // Function pointer type signatures stay lock-free and noexcept.
+    mb::ParkIdleFn idle_fn = []() noexcept {};
+    mb::TradeScopeFn scope_fn = []() noexcept {};
+    assert(idle_fn != nullptr && scope_fn != nullptr);
 }
 
 static void test_lpt_whitelist_and_sort() {

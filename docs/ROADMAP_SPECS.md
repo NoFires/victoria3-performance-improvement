@@ -239,3 +239,21 @@
    - `gui_hits > 0`、`gui_upd_runs > 0`、`gui_upd_skips > 0` 且 `[diag_gui_pace]` 中的 `tt_max > 0`；
    - 联机时核对两端实际操作与游戏状态，确认无输入丢失、无 OOS。`system_no_serial` 单列四种系统命令的计数未变事件。`click_drops` 只用于按命令 ID 追查其余事件，须结合操作记录复核。
    - 日志中经正则扫描确认 0 个人用户路径或明文 SteamID 泄露。
+
+---
+
+## V3X 性能与框架对照
+
+[V3X v0.6.0](https://github.com/kleeedolinux/v3x/tree/v0.6.0) 面向 1.15.1 单机。[安装清单](https://github.com/kleeedolinux/v3x/blob/v0.6.0/installer/profile.txt#L17-L44)默认关闭以下性能插件。上游数据用于选择 1.15.3 的测量点。本项目的[实机对照](RESULTS.md#挂载查询与模拟一致性回归)覆盖多项改动，不能归因到单个插件。
+
+| 优先方向 | 可借鉴的证据 | 在本项目中的验证方法 |
+|---|---|---|
+| 周结算 | [州贸易](https://github.com/kleeedolinux/v3x/blob/v0.6.0/docs/re/ai_par.md#L101-L117)在 139,944 轮中平均每轮 4.2 条，后段常只剩 1–2 条。下一轮依赖本轮提交。 | 在现有分块计时之外，按每轮 1、2、3–4、5 条以上分别统计求值、等待和顺序提交耗时。若小批次主导，先查重复查询和派工成本。保留迭代次数和写回顺序，按同一周命令核对双端。 |
+| 自治投资 | [各国首轮估价与每次建造后重新估价](https://github.com/kleeedolinux/v3x/blob/v0.6.0/docs/re/ai_par.md#L62-L80)处在不同阶段。 | 分开测首轮并行耗时、最慢国家、建造次数和后续重估耗时。仅在单次估价内复用不变量，不能沿用建造前的预算和评分。 |
+| 长局内存 | [GUI 动画池](https://github.com/kleeedolinux/v3x/blob/v0.6.0/docs/re/memory.md#L209-L240)扩容时 352 与 524 MiB 两个数组短暂共存。控件销毁后槽位可复用。 | 用上节交互序列反复开关市场和建造面板，再换档、返回菜单。同步记录存活槽位、容量、私有提交和缺页。区分存活量增长与空闲容量滞留，不能按两数组总量估算可回收空间或直接回收仍有引用的槽位。 |
+| 启动加载 | [按挂载根排除缺失路径](https://github.com/kleeedolinux/v3x/blob/v0.6.0/docs/re/modloading.md#L98-L128)可减少文件查询。[本机离线对照](RESULTS.md#挂载目录缺失查询的离线对照)显示父目录索引的覆盖率随内容变化。 | 先只统计固定 DLC 目录，逐次与原生结果比对，计入建表成本和冷、热启动墙钟。保留挂载顺序、`replace_path`、错误状态与校验结果。目录可能变化、路径歧义或索引失效时走原生查询。 |
+| 模型加载 | [首次使用记录](https://github.com/kleeedolinux/v3x/blob/v0.6.0/docs/re/lazy_mesh.md#L156-L181)显示延后加载曾在启动阶段紧接着串行补做约 14 秒，主线程单次最慢 944 毫秒。 | 保留启动后立即用到的模型并行加载。按游戏版本与 Mod 组合记录首次使用，先评估从启动到可操作的总时间、拉近地图的帧时间 P99、缺模和提交峰值。 |
+
+本项目[分配器默认值](../src/performance/memory/options.hpp)与上游四项核心设置一致。[上游 16 次回收合计 1,548 MiB](https://github.com/kleeedolinux/v3x/blob/v0.6.0/docs/plugins.md#L142-L146)无法说明常驻或峰值下降多少。工作线程回收须先测各线程的空闲页、回收延迟及后续缺页。排除[跳过模拟轮次的节流](https://github.com/kleeedolinux/v3x/blob/v0.6.0/docs/plugins.md#L191-L198)。
+
+框架可借鉴[插件状态诊断](https://github.com/kleeedolinux/v3x/blob/v0.6.0/docs/doctor.md#L55-L69)和[用旧版头文件构建插件做兼容测试](https://github.com/kleeedolinux/v3x/blob/v0.6.0/test/compat_test.c#L1-L12)。[管理器](../src/framework/tools/v3mf_manager.py)曾漏列 `V3Performance/plugins/hello` 中的插件。[回归用例](../src/framework/tests/test_manager_py.py)覆盖新旧目录、同 ID 优先级、嵌套深度和版本通配符。按[宿主](../src/framework/src/host_core.c)的规则，每次加载后都要在全部依赖已满足的插件中重新选发现次序最早的一项。管理器列出的预计顺序不能证明进程实际加载成功。

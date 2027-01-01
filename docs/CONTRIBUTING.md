@@ -30,6 +30,16 @@
 
 `build.ps1` 会按 `-Toolchain` 参数、`$env:V3_TOOLCHAIN`、`.local/toolchain.txt`、`PATH` 与默认 `C:\msys64\ucrt64\bin` 依次自动定位 UCRT64 工具链，请勿在提交文件中硬编码工具链路径。
 
+### 并行与增量构建
+
+构建命令不变。脚本优先使用 `PATH` 中的 Ninja，找不到时用 pip 安装到仓库的 `.local/ninja/`。离线环境请预装 Ninja 和 Zig。并发数受逻辑处理器数和可用物理内存限制。两种构建共用输出目录，请按顺序运行。
+
+Ninja 在 `.local/native/` 下按源码路径和编译选项复用对象文件，GCC 记录头文件和直接包含的 `.cpp` 依赖。切换诊断版时会重新链接受影响的目标。连续执行两次相同命令，第二次应显示 `ninja: no work to do.`，原生测试仍会完整运行。
+
+原地升级 Zig 或需要全量重建时，先等构建结束再移走 `.local/native/`。框架宿主的依赖记录无法识别同一路径下的所有工具链变化。若还要排除编译器缓存，先在当前终端设置 `$env:CCACHE_DISABLE = '1'`。
+
+本地可选用 `ccache`。CI 只在主分支推送成功后写入编译缓存，PR 只读，发布标签和手动构建从头编译。比较两次构建产物时请使用同一路径，保留原有库顺序和输出路径的斜杠写法，避免 MinGW 的链接布局或 DLL 基址发生变化。
+
 ### 常用命令
 
 在仓库根目录运行以下命令。`python -B -m unittest` 自动发现 `tests/test_*.py`，单独复测联机脚本可用 `python -B -m unittest tests.test_mp`。部署测试使用临时文件。入口测试 `tests/bootstrap.py` 依赖构建产物，每次构建后单独运行。

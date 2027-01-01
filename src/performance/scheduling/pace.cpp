@@ -42,6 +42,7 @@ SteadyNowFn orig_steady_now = nullptr;
 uint64_t active_mode = 0;
 #ifdef V3_PROFILE
 bool probe_yields = false;
+std::atomic<RenderIfNeededObserver> g_render_if_needed_observer{nullptr};
 #endif
 
 unsigned char* image = nullptr;
@@ -65,15 +66,6 @@ std::atomic<long long> last_render_qpc_atomic{};
 std::atomic<long long> effective_pace_ticks_atomic{};
 std::atomic<unsigned> mp_pace_ms_atomic{0};
 std::atomic<uint64_t> cmd_epoch{ActivityScope::step};
-std::atomic<uint64_t> cmd_wait_epoch{};
-thread_local unsigned command_depth = 0;
-VoidFn orig_world_access = nullptr;
-
-void WINAPI on_world_access() {
-    if (command_depth != 1) return orig_world_access();
-    ActivityScope waiting(cmd_wait_epoch);
-    orig_world_access();
-}
 
 std::atomic<unsigned long long> dispatch_seq{};
 std::atomic<unsigned long long> completed_seq{};
@@ -255,10 +247,6 @@ void WINAPI on_command(void* cmd, unsigned id, int nested) {
 #endif
     {
         ActivityScope active(cmd_epoch);
-        struct CommandDepth {
-            CommandDepth() { ++command_depth; }
-            ~CommandDepth() { --command_depth; }
-        } depth;
         orig_command(cmd, id, nested);
     }
 #ifdef V3_PROFILE
@@ -520,6 +508,13 @@ inline unsigned char* init_inactive_yield(unsigned char* p) noexcept {
 }
 
 void WINAPI fast_render_if_needed() {
+#ifdef V3_PROFILE
+    if (const auto obs = g_render_if_needed_observer.load(std::memory_order_acquire)) {
+        const auto ret_rva = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) -
+                             reinterpret_cast<uintptr_t>(image);
+        obs(ret_rva);
+    }
+#endif
     if (__atomic_load_n(image + 0x5c403cd, __ATOMIC_ACQUIRE) == 0 ||
         __atomic_load_n(image + 0x543a574, __ATOMIC_RELAXED) == 0) {
         labels_avoided.fetch_add(1, std::memory_order_relaxed);
@@ -605,20 +600,18 @@ uint64_t command_epoch() noexcept {
     return cmd_epoch.load(std::memory_order_acquire);
 }
 
-uint64_t command_wait_epoch() noexcept {
-    return cmd_wait_epoch.load(std::memory_order_acquire);
-}
-
 unsigned mp_pace_ms() noexcept {
     return mp_pace_ms_atomic.load(std::memory_order_acquire);
 }
 
 // Idea adapted from MIT-licensed Victoria 3 frame-limiter spin-yield (MinHook runtime detour).
 // Verified 1.15.3 0x0682060: returns out_rcx filled with qpc * 100 ns when QPF == 10 MHz.
+std::atomic<uint32_t> frame_pacer_spin_count{0};
+
 int64_t* WINAPI on_steady_now(int64_t* out) {
     if (out && __builtin_return_address(0) == image + 0x37c0bec) {
-        thread_local uint32_t spin_count = 0;
-        if (should_frame_pacer_yield(++spin_count)) {
+        if (should_frame_pacer_yield(
+                frame_pacer_spin_count.fetch_add(1u, std::memory_order_relaxed) + 1u)) {
             frame_pacer_yields.fetch_add(1, std::memory_order_relaxed);
             SwitchToThread();
         }
@@ -638,6 +631,12 @@ bool is_past_startup_grace() noexcept {
     return past_startup_grace_atomic.load(std::memory_order_acquire);
 }
 
+#ifdef V3_PROFILE
+void set_render_if_needed_observer(RenderIfNeededObserver fn) noexcept {
+    g_render_if_needed_observer.store(fn, std::memory_order_release);
+}
+#endif
+
 bool prepare(unsigned char* base, uint64_t mode) {
     image = base;
     active_mode = mode;
@@ -647,7 +646,8 @@ bool prepare(unsigned char* base, uint64_t mode) {
     probe_yields = (mode & feature::opt_probe) != 0;
 #endif
     const bool need_command_hook =
-        (mode & (feature::smart_pace | feature::map_diorama_opt | feature::military_gui_cache
+        (mode & (feature::smart_pace | feature::map_diorama_opt | feature::military_gui_cache |
+                 feature::gui_update_skip
 #ifdef V3_PROFILE
                  | feature::wall_profile
 #endif
@@ -664,12 +664,6 @@ bool prepare(unsigned char* base, uint64_t mode) {
             MH_CreateHook(base + 0x6c2360, reinterpret_cast<void*>(on_sleep),
                           reinterpret_cast<void**>(&orig_sleep)) != MH_OK) return false;
     }
-    // Without this optional observer, commands always block live GUI reuse.
-    if ((mode & feature::gui_update_skip) &&
-        matches(base, 0x36af660, "\x40\x53\x48\x83\xec\x20\x48\x8d\x0d\xeb\xdd\xd9\x01\xff\x15\xd5\x01\xec\x00\x48\x8d\x0d\x26\xda") &&
-        MH_CreateHook(base + 0x36af660, reinterpret_cast<void*>(on_world_access),
-                      reinterpret_cast<void**>(&orig_world_access)) != MH_OK)
-        orig_world_access = nullptr;
     if (mode & feature::smart_pace) {
         LARGE_INTEGER freq;
         if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return false;

@@ -27,6 +27,8 @@ static_assert(offsetof(TradeRangeDesc, mode) == 0x1c);
 // Verified Victoria 3 1.15.3 RVAs (base 0x140000000).
 inline constexpr std::uintptr_t kRvaTradeBatch1 = 0xe12500u;
 inline constexpr std::uintptr_t kRvaTradeBatch2 = 0xe12690u;
+inline constexpr std::uintptr_t kRvaTradeBatch2CallSite = 0xde15eeu;
+inline constexpr std::uintptr_t kRvaTradeBatch2ModeCmp = 0xe126c1u;
 inline constexpr std::uintptr_t kRvaTradeBatch3 = 0xe12840u;
 inline constexpr std::uintptr_t kRetTradeBatch1 = 0xde0a26u;
 inline constexpr std::uintptr_t kRetTradeBatch2 = 0xde15f3u;
@@ -55,6 +57,8 @@ inline constexpr std::size_t kPoolNormalOffset = 0x3c0u;
 inline constexpr std::size_t kSlotStride = 0xa0u;
 inline constexpr std::uint32_t kMaxPoolWorkers = 64u;
 inline constexpr int kMinTradeGrain = 4;
+inline constexpr int kDefaultStateTradesInlineMax = 4;
+inline constexpr int kMaxStateTradesInlineMax = 64;
 inline constexpr int kMinPoolWorkers = 4;
 inline constexpr unsigned kDefaultSpinParkUs = 0u;
 inline constexpr unsigned kMaxSpinParkUs = 200u;
@@ -98,6 +102,41 @@ inline unsigned parse_spin_park_us(const char* value) noexcept {
     if (!value || value[0] == '\0') return kDefaultSpinParkUs;
     const int parsed = parse_bounded_int(value, 0, static_cast<int>(kMaxSpinParkUs));
     return parsed >= 0 ? static_cast<unsigned>(parsed) : kDefaultSpinParkUs;
+}
+
+inline int parse_state_trades_inline_max(const char* value) noexcept {
+    if (!value || value[0] == '\0') return kDefaultStateTradesInlineMax;
+    const int parsed = parse_bounded_int(value, 0, kMaxStateTradesInlineMax);
+    return parsed >= 0 ? parsed : kDefaultStateTradesInlineMax;
+}
+
+// Triggers UpdateStateTrades batch2's native inline loop (0xe126c1 -> 0xe12800..0xe1281e)
+// when end - begin <= inline_max. Keep the native dispatch in multiplayer.
+inline bool should_inline_trade_batch2(const TradeRangeDesc& d,
+                                       int inline_max,
+                                       std::uint8_t role) noexcept {
+    if (inline_max <= 0 || !is_sp_role(role) || d.mode == 3 || d.begin >= d.end) return false;
+    const std::int64_t n = static_cast<std::int64_t>(d.end) - static_cast<std::int64_t>(d.begin);
+    return n <= static_cast<std::int64_t>(inline_max);
+}
+
+enum class TradeBatch2Bucket : std::size_t {
+    n1 = 0,
+    n2 = 1,
+    n3_4 = 2,
+    n5_plus = 3,
+    count = 4,
+};
+
+inline bool trade_scope_hooks_complete(bool h0, bool h1, bool h2) noexcept {
+    return h0 && h1 && h2;
+}
+
+inline TradeBatch2Bucket classify_trade_batch2_bucket(std::int64_t n) noexcept {
+    if (n <= 1) return TradeBatch2Bucket::n1;
+    if (n == 2) return TradeBatch2Bucket::n2;
+    if (n <= 4) return TradeBatch2Bucket::n3_4;
+    return TradeBatch2Bucket::n5_plus;
 }
 
 // Refines dynamic lock-xadd chunk size to ~1/4 (floor kMinTradeGrain = 4, never 1)
@@ -279,6 +318,16 @@ inline bool resolve_normal_pool_worker(const unsigned char* pool,
 // Pass allow_split_hook=false when dependency_join already hooks 0x147f100
 // (and call notify_split_enter/exit from that wrapper instead).
 // Pass allow_park_hook=false when profiling/search.cpp already hooks 0x3e1f490.
+// Call set_park_idle_hook() / set_trade_scope_hooks() before prepare() so the
+// shared 0x3e1f490 / 0xe12500 / 0xe12690 / 0xe12840 hooks are guaranteed installed
+// without creating duplicate MinHooks.
+using ParkIdleFn = void (*)() noexcept;
+using TradeScopeFn = void (*)() noexcept;
+
+void set_park_idle_hook(ParkIdleFn fn) noexcept;
+void set_trade_scope_hooks(TradeScopeFn on_batch1_enter,
+                           TradeScopeFn on_batch2_enter,
+                           TradeScopeFn on_batch3_exit) noexcept;
 bool prepare(unsigned char* base, bool enabled,
              bool allow_split_hook = true,
              bool allow_park_hook = true) noexcept;

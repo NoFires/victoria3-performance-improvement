@@ -398,5 +398,23 @@ int main() {
         assert(input_is_recent(1000u, 851u, kMpInputGraceMs));
         assert(!input_is_recent(1000u, 850u, kMpInputGraceMs));
     }
+
+    // Issue #30 regression: gui_update_skip requires quiescent cmd_epoch tracking.
+    // Verify ActivityScope busy transitions cleanly across single & nested commands.
+    {
+        std::atomic<uint64_t> cmd{ActivityScope::step};
+        assert(!ActivityScope::busy(cmd.load()));
+        {
+            ActivityScope s1(cmd);
+            assert(ActivityScope::busy(cmd.load()));
+            {
+                ActivityScope s2(cmd);
+                assert(ActivityScope::busy(cmd.load()) && ActivityScope::depth(cmd.load()) == 2u);
+            }
+            assert(ActivityScope::busy(cmd.load()) && ActivityScope::depth(cmd.load()) == 1u);
+        }
+        assert(!ActivityScope::busy(cmd.load()));
+        assert(cmd.load() != ActivityScope::step); // generation strictly advanced
+    }
     std::puts("PASS pace guards, lock gate, yield sites, input wrap-around, wait scheduling, post-render stamp, adaptive pace, startup warmup, frame-pacer yield, and MP render pacing");
 }

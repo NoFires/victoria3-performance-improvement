@@ -125,15 +125,16 @@ unsigned ideal(HANDLE thread) {
     return cpu.Number;
 }
 
-unsigned sample(unsigned expected) {
+unsigned sample(unsigned expected, bool probe = false) {
     // Sample again when the topology refresh resets the cycle baseline or
-    // a core is temporarily parked during a mask transition.
+    // a core is temporarily parked during a mask transition. The process-wide
+    // sample can also include transient startup threads alongside the probe.
     const auto deadline = GetTickCount64() + 3000;
     unsigned assigned;
     do {
         Sleep(25);
         assigned = V3ScheduleSample();
-    } while (assigned < expected && GetTickCount64() < deadline);
+    } while ((probe ? assigned != expected : assigned < expected) && GetTickCount64() < deadline);
     return assigned;
 }
 } // namespace
@@ -155,7 +156,7 @@ int main() try {
     test.workers[0] = CreateThread(nullptr, 0, work, nullptr, 0, nullptr);
     check(test.workers[0] != nullptr, "cannot start probe worker");
     check(V3ScheduleSample() == 0, "probe must establish a baseline");
-    check(sample(1) == 1, "expected one probe worker placement");
+    check(sample(1, true) == 1, "expected one probe worker placement");
     const auto first = ideal(test.workers[0]);
     V3ScheduleStop();
     check(first < sizeof(DWORD_PTR) * 8 && (test.original & (DWORD_PTR{1} << first)),

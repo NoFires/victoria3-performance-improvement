@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <thread>
 #include <vector>
 #include "state_trades_soa.hpp"
@@ -59,14 +60,17 @@ void test_env_gating_and_summary() {
     assert(compare_cap_used(10, 21, 10, 20) == kDiffUsed);
     assert(compare_cap_used(11, 21, 10, 20) == (kDiffCap | kDiffUsed));
 
-    char buf[256]{};
-    const std::size_t n = format_summary(buf, sizeof(buf), 1u, 1u, 1u, 100ULL, 3ULL, 50ULL, 1ULL, kDiffCap, 42ULL, 7ULL);
+    char buf[320]{};
+    const std::size_t n = format_summary(
+        buf, sizeof(buf), 1u, 1u, 1u, 100ULL, 3ULL, 50ULL, 1ULL, kDiffCap, 42ULL, 7ULL,
+        1u, 80ULL, 20ULL, 5ULL, 14ULL);
     assert(n > 0);
     assert(std::strcmp(
         buf,
         "[state_trades_soa] enabled=1 shadow=1 tripped=1 calls=100 fallbacks=3 "
         "shadow_checked=50 shadow_mismatches=1 diff_mask=0x1 "
-        "pack_hits=42 pack_fb=7\n") == 0);
+        "pack_hits=42 pack_fb=7 "
+        "dirty=1 d_hits=80 d_miss=20 d_cold=5 d_inv=14\n") == 0);
     assert(format_summary(buf, 8, 1u, 0u, 0u, 0ULL, 0ULL, 0ULL, 0ULL, 0u) == 0);
     assert(buf[0] == '\0');
 
@@ -183,46 +187,265 @@ void test_soa_cache_and_dirty_versions() {
     cache.set_market_allowed(0u, 3u, false);
     assert(!cache.is_market_allowed(0u, 3u));
 
-    // Store & hit.
-    std::int64_t p = 0;
-    assert(!cache.lookup(1u, 101u, 0u, 5u, 0u, p));
-    assert(cache.store(1u, 101u, 0u, 5u, 0u, 420000LL));
-    assert(cache.lookup(1u, 101u, 0u, 5u, 0u, p) && p == 420000LL);
-    // Direction and state_id/mkt_idx isolation.
-    assert(!cache.lookup(1u, 101u, 0u, 5u, 1u, p));
-    assert(!cache.lookup(1u, 102u, 0u, 5u, 0u, p));
-    assert(!cache.lookup(1u, 101u, 1u, 5u, 0u, p));
+    // Store & hit with ALL 6 output qwords (+0x10/+0x18/+0x20/+0x30/+0x38/+0x40).
+    const CachedEval6 e1{101000LL, 181000LL, 201000LL, 301000LL, 381000LL, 420000LL};
+    const CachedEval6 e2{102000LL, 182000LL, 202000LL, 302000LL, 382000LL, 990000LL};
+    const CachedEval6 e3{103000LL, 183000LL, 203000LL, 303000LL, 383000LL, 770000LL};
+    CachedEval6 out{};
+    assert(!cache.lookup(1u, 101u, 0u, 5u, 0u, out));
+    assert(cache.store(1u, 101u, 0u, 5u, 0u, e1));
+    assert(cache.lookup(1u, 101u, 0u, 5u, 0u, out) && eval6_equal(out, e1));
+    // Direction, state_id, mkt_idx, and mode_flag isolation.
+    assert(!cache.lookup(1u, 101u, 0u, 5u, 1u, out));
+    assert(!cache.lookup(1u, 102u, 0u, 5u, 0u, out));
+    assert(!cache.lookup(1u, 101u, 1u, 5u, 0u, out));
+    assert(!cache.lookup(1u, 101u, 0u, 5u, 0u, out, 0u));
+    // Cold volume <= 0 MUST be rejected (preserves 0xda443d lazy-init branch).
+    CachedEval6 cold = e1;
+    cold.f40 = 0;
+    assert(!cache.store(1u, 101u, 0u, 7u, 0u, cold));
+    cold.f40 = -5;
+    assert(!cache.store(1u, 101u, 0u, 7u, 0u, cold));
+    assert(cache.cold_skips() == 2ULL);
+    // Out-of-range good_id (>= 128) and is_import (> 1) fall back cleanly.
+    assert(!cache.store(1u, 101u, 0u, 128u, 0u, e1));
+    assert(!cache.store(1u, 101u, 0u, 5u, 2u, e1));
     // Another entry on same state & different good stays valid when good 5 dirtied.
-    assert(cache.store(1u, 101u, 0u, 6u, 0u, 990000LL));
-    assert(cache.store(2u, 202u, 1u, 5u, 0u, 770000LL));
+    assert(cache.store(1u, 101u, 0u, 6u, 0u, e2));
+    assert(cache.store(2u, 202u, 1u, 5u, 0u, e3));
 
     // 1) World good dirty invalidates good 5 across all markets/states, leaves good 6 intact.
     cache.mark_world_good_dirty(5u);
-    assert(!cache.lookup(1u, 101u, 0u, 5u, 0u, p));
-    assert(!cache.lookup(2u, 202u, 1u, 5u, 0u, p));
-    assert(cache.lookup(1u, 101u, 0u, 6u, 0u, p) && p == 990000LL);
+    assert(!cache.lookup(1u, 101u, 0u, 5u, 0u, out));
+    assert(!cache.lookup(2u, 202u, 1u, 5u, 0u, out));
+    assert(cache.lookup(1u, 101u, 0u, 6u, 0u, out) && eval6_equal(out, e2));
 
     // 2) Market-good dirty invalidates only (mkt 0, good 5), leaves (mkt 1, good 5) intact.
-    assert(cache.store(1u, 101u, 0u, 5u, 0u, 510000LL));
-    assert(cache.store(2u, 202u, 1u, 5u, 0u, 520000LL));
+    CachedEval6 e4 = e1; e4.f40 = 510000LL;
+    CachedEval6 e5 = e3; e5.f40 = 520000LL;
+    assert(cache.store(1u, 101u, 0u, 5u, 0u, e4));
+    assert(cache.store(2u, 202u, 1u, 5u, 0u, e5));
     cache.mark_market_good_dirty(0u, 5u);
-    assert(!cache.lookup(1u, 101u, 0u, 5u, 0u, p));
-    assert(cache.lookup(2u, 202u, 1u, 5u, 0u, p) && p == 520000LL);
+    assert(!cache.lookup(1u, 101u, 0u, 5u, 0u, out));
+    assert(cache.lookup(2u, 202u, 1u, 5u, 0u, out) && eval6_equal(out, e5));
 
-    // 3) State dirty invalidates only state 2, leaves state 1 intact.
-    assert(cache.store(1u, 101u, 0u, 5u, 0u, 610000LL));
-    cache.mark_state_dirty(2u);
-    assert(!cache.lookup(2u, 202u, 1u, 5u, 0u, p));
-    assert(cache.lookup(1u, 101u, 0u, 5u, 0u, p) && p == 610000LL);
+    // 3) Per-state dirty invalidates ALL goods on state 1 (PopNeed cross-good substitution),
+    //    while keeping state 2's cached goods completely valid!
+    CachedEval6 e6 = e1; e6.f40 = 610000LL;
+    assert(cache.store(1u, 101u, 0u, 5u, 0u, e6));
+    assert(cache.lookup(1u, 101u, 0u, 6u, 0u, out) && eval6_equal(out, e2));
+    cache.mark_state_dirty(1u);
+    assert(!cache.lookup(1u, 101u, 0u, 5u, 0u, out));
+    assert(!cache.lookup(1u, 101u, 0u, 6u, 0u, out));
+    assert(cache.lookup(2u, 202u, 1u, 5u, 0u, out) && eval6_equal(out, e5));
 
     // 4) Per-round reset bumps epoch and clears masks/entries cleanly.
     const std::uint64_t prev_epoch = cache.epoch();
     assert(cache.reset(4u, 8u));
     assert(cache.epoch() == prev_epoch + 1ULL);
     assert(!cache.is_market_allowed(0u, 127u));
-    assert(!cache.lookup(1u, 101u, 0u, 5u, 0u, p));
+    assert(!cache.lookup(1u, 101u, 0u, 5u, 0u, out));
     assert(cache.hits() > 0ULL && cache.misses() > 0ULL &&
            cache.stores() > 0ULL && cache.invalidations() == 3ULL);
+}
+
+void test_da4370_gate_blocked_mask_and_dirty_pool() {
+    // Gate checks for 0xda4370 (4 UpdateStateTrades return sites allowed, 3 external rejected).
+    alignas(16) unsigned char good_ok[0x20]{};
+    const std::int32_t gid42 = 42;
+    std::memcpy(good_ok + kGoodIdOff, &gid42, sizeof(gid42));
+    alignas(16) unsigned char good_128[0x20]{};
+    const std::int32_t gid128 = 128;
+    std::memcpy(good_128 + kGoodIdOff, &gid128, sizeof(gid128));
+    alignas(16) unsigned char good_neg[0x20]{};
+    const std::int32_t gid_neg = -1;
+    std::memcpy(good_neg + kGoodIdOff, &gid_neg, sizeof(gid_neg));
+
+    alignas(16) unsigned char cand[0x48]{};
+    unsigned char maps[8]{};
+    const unsigned char* gptr = good_ok;
+    std::memcpy(cand + kCandGoodOff, &gptr, sizeof(gptr));
+    cand[kCandIsImportOff] = 1u;
+    const std::uint32_t sid = 77u;
+    const std::uint32_t mflag = 1u;
+    std::memcpy(cand + kCandStateIdOff, &sid, sizeof(sid));
+    std::memcpy(cand + kCandModeFlagOff, &mflag, sizeof(mflag));
+
+    std::int32_t out_gid = -1;
+    std::uint8_t out_imp = 9u;
+    std::uint32_t out_sid = 0u;
+    std::uint32_t out_mf = 9u;
+    for (std::uintptr_t ret : {kRetEvalDa5b72, kRetEvalDa5b8b, kRetEvalDd65d0, kRetEvalDd6c51}) {
+        assert(gate_da4370(true, false, true, 0u, ret, cand, maps, out_gid, out_imp, out_sid, out_mf));
+        assert(out_gid == 42 && out_imp == 1u && out_sid == 77u && out_mf == 1u);
+        for (std::uint8_t mp : {1u, 2u, 3u, 255u}) {
+            assert(!gate_da4370(true, false, true, mp, ret, cand, maps, out_gid, out_imp, out_sid, out_mf));
+        }
+    }
+    // External 0xda4370 callers strictly rejected.
+    for (std::uintptr_t ext : {std::uintptr_t{0x8a285du}, std::uintptr_t{0xdaaa40u}, std::uintptr_t{0xdaaaa1u}}) {
+        assert(!gate_da4370(true, false, true, 0u, ext, cand, maps, out_gid, out_imp, out_sid, out_mf));
+    }
+    // Disabled / tripped / inactive phase rejected.
+    assert(!gate_da4370(false, false, true, 0u, kRetEvalDd6c51, cand, maps, out_gid, out_imp, out_sid, out_mf));
+    assert(!gate_da4370(true, true, true, 0u, kRetEvalDd6c51, cand, maps, out_gid, out_imp, out_sid, out_mf));
+    assert(!gate_da4370(true, false, false, 0u, kRetEvalDd6c51, cand, maps, out_gid, out_imp, out_sid, out_mf));
+    assert(!gate_da4370(true, false, true, 3u, kRetEvalDd6c51, cand, maps, out_gid, out_imp, out_sid, out_mf));
+    // is_import > 1 rejected.
+    cand[kCandIsImportOff] = 2u;
+    assert(!gate_da4370(true, false, true, 0u, kRetEvalDd6c51, cand, maps, out_gid, out_imp, out_sid, out_mf));
+    cand[kCandIsImportOff] = 1u;
+    // good_id >= 128 or < 0 rejected.
+    gptr = good_128;
+    std::memcpy(cand + kCandGoodOff, &gptr, sizeof(gptr));
+    assert(!gate_da4370(true, false, true, 0u, kRetEvalDd6c51, cand, maps, out_gid, out_imp, out_sid, out_mf));
+    gptr = good_neg;
+    std::memcpy(cand + kCandGoodOff, &gptr, sizeof(gptr));
+    assert(!gate_da4370(true, false, true, 0u, kRetEvalDd6c51, cand, maps, out_gid, out_imp, out_sid, out_mf));
+
+    // read_cand_eval6 / write_cand_eval6 round-trip across all 6 qwords.
+    const CachedEval6 src{11LL, 22LL, 33LL, -44LL, 55LL, 66LL};
+    write_cand_eval6(cand, src);
+    const CachedEval6 dst = read_cand_eval6(cand);
+    assert(eval6_equal(src, dst));
+    CachedEval6 diff_f18 = src;
+    diff_f18.f18 = 23LL;
+    assert(!eval6_equal(src, diff_f18));
+
+    // 128-bit blocked mask helper (market+0x2550).
+    MktAllowedMask allowed{};
+    const unsigned char* blocked[2]{good_ok, good_ok};
+    assert(build_market_blocked_mask(nullptr, 0, allowed));
+    assert(allowed.test(0u) && allowed.test(42u) && allowed.test(127u));
+    assert(build_market_blocked_mask(blocked, 1, allowed));
+    assert(allowed.test(0u) && !allowed.test(42u) && allowed.test(127u));
+    const unsigned char* bad_blocked[1]{good_128};
+    assert(!build_market_blocked_mask(bad_blocked, 1, allowed));
+
+    // Repeated batch 2 dispatches must not revive a cache after a role switch.
+    DirtyPhase phase;
+    phase.enter(0u);
+    assert(!phase.active(0u));
+    for (std::uint8_t mp : {1u, 2u, 3u, 255u}) {
+        phase.begin(mp);
+        phase.enter(0u);
+        assert(!phase.active(0u));
+        phase.begin(0u);
+        assert(!phase.active(0u));
+        phase.enter(0u);
+        assert(phase.active(0u));
+        assert(!phase.active(mp));
+        phase.enter(0u);
+        assert(!phase.active(0u));
+        phase.begin(0u);
+        phase.enter(mp);
+        phase.enter(0u);
+        assert(!phase.active(0u));
+    }
+    phase.begin(0u);
+    phase.enter(0u);
+    assert(phase.active(0u));
+    phase.end();
+    assert(!phase.active(0u));
+
+    auto pool = std::make_unique<DirtyEvalPool>();
+    assert(reinterpret_cast<std::uintptr_t>(pool->slots) % 64u == 0u);
+    pool->reset_epoch();
+    const std::uint32_t ep = pool->epoch.load(std::memory_order_relaxed);
+    assert(ep == 1u);
+    const std::uint32_t s1 = pool->map_id_rw(
+        pool->state_id_map, DirtyEvalPool::kStateMapMask,
+        pool->next_state_idx, DirtyEvalPool::kMaxStates, ep, 1001u);
+    const std::uint32_t s2 = pool->map_id_rw(
+        pool->state_id_map, DirtyEvalPool::kStateMapMask,
+        pool->next_state_idx, DirtyEvalPool::kMaxStates, ep, 1002u);
+    assert(s1 != DirtyEvalPool::kInvalidIdx && s2 != DirtyEvalPool::kInvalidIdx && s1 != s2);
+
+    const CachedEval6 v_g1{1, 2, 3, 4, 5, 100000};
+    const CachedEval6 v_g2{6, 7, 8, 9, 10, 200000};
+    const CachedEval6 v_cold{1, 2, 3, 4, 5, 0};
+    assert(!pool->store(ep, 1001u, s1, 0u, 5u, 0u, 1u, v_cold));
+    assert(pool->store(ep, 1001u, s1, 0u, 5u, 0u, 1u, v_g1));
+    assert(pool->store(ep, 1001u, s1, 0u, 9u, 1u, 1u, v_g2));
+    assert(pool->store(ep, 1002u, s2, 0u, 9u, 1u, 1u, v_g2));
+
+    CachedEval6 got{};
+    assert(pool->lookup(ep, 1001u, s1, 0u, 5u, 0u, 1u, got) && eval6_equal(got, v_g1));
+    assert(pool->lookup(ep, 1001u, s1, 0u, 9u, 1u, 1u, got) && eval6_equal(got, v_g2));
+
+    // Commit on state 1001 touching good 5 only:
+    // - good 5 is invalidated across all states (world_good_ver)
+    // - state 1001's OTHER good 9 is ALSO invalidated (state_ver covers PopNeed substitution)
+    // - state 1002's OTHER good 9 STAYS VALID!
+    pool->mark_commit_dirty(1001u, 55u, 5, -1);
+    const std::uint32_t s1_mkt = pool->get_state_mkt(ep, s1);
+    assert(s1_mkt >= 1u);
+    assert(!pool->lookup(ep, 1001u, s1, s1_mkt, 5u, 0u, 1u, got));
+    assert(!pool->lookup(ep, 1001u, s1, 0u, 5u, 0u, 1u, got));
+    assert(!pool->lookup(ep, 1001u, s1, s1_mkt, 9u, 1u, 1u, got));
+    assert(!pool->lookup(ep, 1001u, s1, 0u, 9u, 1u, 1u, got));
+    assert(pool->lookup(ep, 1002u, s2, 0u, 9u, 1u, 1u, got) && eval6_equal(got, v_g2));
+    // Re-store good 9 on state 1001 with resolved market idx, then commit good 5 again ->
+    // state 1001 good 9 invalidated, state 1002 good 9 still hits!
+    assert(pool->store(ep, 1001u, s1, s1_mkt, 9u, 1u, 1u, v_g2));
+    pool->mark_commit_dirty(1001u, 55u, 5, 5);
+    assert(!pool->lookup(ep, 1001u, s1, s1_mkt, 9u, 1u, 1u, got));
+    assert(pool->lookup(ep, 1002u, s2, 0u, 9u, 1u, 1u, got) && eval6_equal(got, v_g2));
+    // Commit with out-of-range goods (-1, -1) still invalidates state 1001 unconditionally.
+    assert(pool->store(ep, 1001u, s1, s1_mkt, 9u, 1u, 1u, v_g2));
+    pool->mark_commit_dirty(1001u, 55u, -1, -1);
+    assert(!pool->lookup(ep, 1001u, s1, s1_mkt, 9u, 1u, 1u, got));
+    assert(pool->lookup(ep, 1002u, s2, 0u, 9u, 1u, 1u, got) && eval6_equal(got, v_g2));
+    // state_ver UINT32_MAX rollover cleanly bumps epoch and resets state_ver to 1.
+    assert(pool->store(ep, 1002u, s2, 0u, 9u, 1u, 1u, v_g2));
+    pool->state_ver[s1].store(UINT32_MAX, std::memory_order_relaxed);
+    pool->mark_commit_dirty(1001u, 55u, 5, -1);
+    assert(pool->state_ver[s1].load(std::memory_order_relaxed) == 1u);
+    assert(pool->epoch.load(std::memory_order_relaxed) == ep + 1u);
+    assert(!pool->lookup(pool->epoch.load(std::memory_order_relaxed), 1002u, s2, 0u, 9u, 1u, 1u, got));
+    pool->reset_epoch();
+    const std::uint32_t ep_stress = pool->epoch.load(std::memory_order_relaxed);
+
+    // hash_eval uses only mode bit 0, but lookup must check the complete mode.
+    constexpr std::uint32_t sid_t = 2000u;
+    const auto idx_t = pool->map_id_rw(
+        pool->state_id_map, DirtyEvalPool::kStateMapMask,
+        pool->next_state_idx, DirtyEvalPool::kMaxStates, ep_stress, sid_t);
+    assert(idx_t != DirtyEvalPool::kInvalidIdx);
+    const auto slot = DirtyEvalPool::hash_eval(sid_t, 12u, 0u, 1u) & DirtyEvalPool::kEvalMask;
+    assert(pool->store(ep_stress, sid_t, idx_t, 0u, 12u, 0u, 1u, v_g1));
+    assert(!pool->lookup(ep_stress, sid_t, idx_t, 0u, 12u, 0u, 3u, got));
+    assert(pool->store(ep_stress, sid_t, idx_t, 0u, 12u, 0u, 3u, v_g2));
+    assert(!pool->lookup(ep_stress, sid_t, idx_t, 0u, 12u, 0u, 1u, got));
+    std::atomic<unsigned> ready{0}, hits{0};
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&, t]() {
+            const auto mode = 1u + 2u * static_cast<std::uint32_t>(t);
+            assert((DirtyEvalPool::hash_eval(sid_t, 12u, 0u, mode) & DirtyEvalPool::kEvalMask) == slot);
+            ++ready;
+            while (ready.load() != 4u) std::this_thread::yield();
+            for (int i = 0; i < 2000; ++i) {
+                const int v = 4 * i + t;
+                const CachedEval6 expected{v, v + 10, v + 20, v + 30, v + 40, v + 50};
+                if (!pool->store(ep_stress, sid_t, idx_t, 0u, 12u, 0u, mode, expected)) continue;
+                CachedEval6 rd{};
+                if (pool->lookup(ep_stress, sid_t, idx_t, 0u, 12u, 0u, mode, rd)) {
+                    if (!eval6_equal(rd, expected)) { failed = true; return; }
+                    ++hits;
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    assert(!failed.load() && hits.load() != 0u);
+
+    // Epoch wraparound cleanly clears tables and resets epoch to 1.
+    pool->epoch.store(DirtyEvalPool::kMaxEpoch, std::memory_order_relaxed);
+    pool->reset_epoch();
+    assert(pool->epoch.load(std::memory_order_relaxed) == 1u);
+    assert(!pool->lookup(1u, 1001u, s1, s1_mkt, 9u, 1u, 1u, got));
 }
 
 // ---------------------------------------------------------------------------
@@ -744,6 +967,7 @@ int main() {
     test_env_gating_and_summary();
     test_dd5b80_edge_cases();
     test_soa_cache_and_dirty_versions();
+    test_da4370_gate_blocked_mask_and_dirty_pool();
     test_pack_reservation();
     test_pack_frame_pool_and_shadow();
     test_multithreaded_parallel_pack_pool();

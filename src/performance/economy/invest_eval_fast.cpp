@@ -326,6 +326,9 @@ bool prepare(unsigned char* base, bool enable) {
         !matches(base, kRvaGetGoodsDb, kSigGetGoodsDb) ||
         !matches(base, kRvaIsValidGoodId, kSigIsValidGoodId) ||
         !matches(base, kRvaQueryMin, kSigQueryMin) ||
+        !matches(base, kRvaQueryMinBody, kSigQueryMinBody) ||
+        !matches(base, kRvaQueryMinSell, kSigQueryMinSell) ||
+        !matches(base, kRvaQueryMinBuy, kSigQueryMinBuy) ||
         !matches(base, kRvaCalcDemandDiff, kSigCalcDemandDiff) ||
         !matches(base, kRvaInitPriceCtx, kSigInitPriceCtx) ||
         !matches(base, kRvaInitMarketCtx, kSigInitMarketCtx) ||
@@ -333,11 +336,28 @@ bool prepare(unsigned char* base, bool enable) {
         !matches(base, kRvaFinalizePrice, kSigFinalizePrice) ||
         !matches(base, kRvaPriceHelperA, kSigPriceHelperA) ||
         !matches(base, kRvaPriceHelperB, kSigPriceHelperB) ||
+        !matches(base, kRvaPriceHelperMin, kSigPriceHelperMin) ||
+        !matches(base, kRvaShortageHelper, kSigShortageHelper) ||
+        !matches(base, kRvaMaxPrice, kSigMaxPrice) ||
+        !matches(base, kRvaMinPrice, kSigMinPrice) ||
         !matches(base, kRvaResolveStateMarket, kSigResolveStateMarket) ||
         !matches(base, kRvaResolveCountry, kSigResolveCountry) ||
         !matches(base, kRvaResolveMarket, kSigResolveMarket) ||
         !matches(base, kRvaMarketExtraVal, kSigMarketExtraVal) ||
-        !matches(base, kRvaStateExtraVal, kSigStateExtraVal)) {
+        !matches(base, kRvaMarketExtraBody, kSigMarketExtraBody) ||
+        !matches(base, kRvaStateExtraVal, kSigStateExtraVal) ||
+        !matches(base, kRvaStateExtraBody, kSigStateExtraBody) ||
+        !call_rel32_matches(base, kSiteCallQueryMin0, kRvaQueryMin) ||
+        !call_rel32_matches(base, kSiteCallQueryMin1, kRvaQueryMin) ||
+        !call_rel32_matches(base, kSiteCallStateExtra, kRvaStateExtraVal) ||
+        !call_rel32_matches(base, kSiteCallMarketExtra, kRvaMarketExtraVal) ||
+        !call_rel32_matches(base, kSiteCallQueryMinSell, kRvaQueryMinSell) ||
+        !call_rel32_matches(base, kSiteCallQueryMinBuy, kRvaQueryMinBuy) ||
+        !call_rel32_matches(base, kSiteCallPriceHelperB0, kRvaPriceHelperB) ||
+        !call_rel32_matches(base, kSiteCallPriceHelperA, kRvaPriceHelperA) ||
+        !call_rel32_matches(base, kSiteCallPriceHelperB1, kRvaPriceHelperB) ||
+        !call_rel32_matches(base, kSiteCallPriceHelperMin, kRvaPriceHelperMin) ||
+        !call_rel32_matches(base, kSiteCallShortageHelper, kRvaShortageHelper)) {
         return true;
     }
 
@@ -452,6 +472,17 @@ extern "C" unsigned char v3_invest_eval_entry(unsigned char* rbp,
         return 0u;
     }
     const std::int32_t goods_count = load_pod<std::int32_t>(db + kGoodsDbCountOff);
+    if (goods_count < 0 || goods_count > v3::market_delta_fast::kMaxGoodsBitsetBits) {
+#ifdef V3_PROFILE
+        g_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+#endif
+        return 0u;
+    }
+    const PriceParams price_params{
+        __atomic_load_n(reinterpret_cast<const std::int64_t*>(g_image + kRvaGlobalDiv), __ATOMIC_RELAXED),
+        __atomic_load_n(reinterpret_cast<const std::int64_t*>(g_image + kRvaShortageMult), __ATOMIC_RELAXED),
+        __atomic_load_n(reinterpret_cast<const std::int64_t*>(g_image + kRvaPriceRange), __ATOMIC_RELAXED),
+    };
     const LoopCallbacks cb = make_callbacks();
 
     if (__builtin_expect(g_shadow, 0)) {
@@ -461,7 +492,7 @@ extern "C" unsigned char v3_invest_eval_entry(unsigned char* rbp,
             rbp, r13, seed_ptr,
             [&]() noexcept {
                 visited = eval_loop_fast(rbp, r13, old_scale_r14, new_scale_rsi,
-                                         scale_r15, goods_count, cb);
+                                         scale_r15, goods_count, cb, &price_params);
             },
             [&]() noexcept {
                 eval_loop_ref(rbp, r13, old_scale_r14, new_scale_rsi, scale_r15, cb);
@@ -484,12 +515,13 @@ extern "C" unsigned char v3_invest_eval_entry(unsigned char* rbp,
         return 1u;
     }
 #ifdef V3_PROFILE
-    const unsigned long long visited =
-        eval_loop_fast(rbp, r13, old_scale_r14, new_scale_rsi, scale_r15, goods_count, cb);
+    const unsigned long long visited = eval_loop_fast(
+        rbp, r13, old_scale_r14, new_scale_rsi, scale_r15, goods_count, cb, &price_params);
     g_calls.fetch_add(1u, std::memory_order_relaxed);
     g_goods.fetch_add(visited, std::memory_order_relaxed);
 #else
-    (void)eval_loop_fast(rbp, r13, old_scale_r14, new_scale_rsi, scale_r15, goods_count, cb);
+    (void)eval_loop_fast(rbp, r13, old_scale_r14, new_scale_rsi, scale_r15,
+                         goods_count, cb, &price_params);
 #endif
     return 1u;
 }

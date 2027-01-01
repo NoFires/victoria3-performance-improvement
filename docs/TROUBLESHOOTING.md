@@ -28,7 +28,7 @@
 - 关闭游戏。在[发布页](https://github.com/NoFires/victoria3-performance-improvement/releases)下载同一版本的 Windows ZIP 和 `SHA256SUMS.txt`。在下载目录打开 PowerShell，将下面的文件名替换为实际名称。
 
   ```powershell
-  Get-FileHash -Algorithm SHA256 -LiteralPath '.\V3Performance-v0.5.6-win64-v3-1.15.3.zip'
+  Get-FileHash -Algorithm SHA256 -LiteralPath '.\V3Performance-v0.5.7-win64-v3-1.15.3.zip'
   ```
 
 - 将输出的 `Hash` 与校验文件中 **ZIP 文件名对应的一行** 比较，忽略大小写。若不一致，停止安装并重新下载。校验文件也列出了各个 DLL 的哈希值，切勿用 ZIP 的哈希值核对 DLL。
@@ -112,6 +112,61 @@
 | `V3PERF_SPIN_PARK_US` | 普通工作池线程休眠前的自旋上限，接受 0～200 微秒的整数。默认和无效值均为 `0`，不安装自旋钩子。非零值会额外消耗 CPU 周期，建议保持 `0`。 |
 | `V3PERF_POOL_REBALANCE` | 启动期工作池配比调整（`pool_rebalance`）。`v0.5.4` 起默认关闭（`0`）以避免改变 `0x147fa50` 分片诱发联机 `tick=3288` 失步；仅单机高级用户可显式设 `1`（或设 `V3PERF_TASK_N`/`V3PERF_TASK_BN`）启用。 |
 | `V3PERF_NO_UPDATE` | 设 `1` 时禁用 `Play.exe` 后台自动更新（等价于在 `--` 前加 `--no-update` 或 `update_config.txt` 写 `auto_update=off`）。 |
+| `V3PERF_GUI_TICKS` | `gui_update_skip` 开关。非 `0` 时仅在 `tt_cnt == 0` 且同一静止模拟瞬间（`tick_date` 与 `cmd_epoch` 不变且无命令/tick 在途，SP/MP 同规则）全跳或全不跳；设 `0`（或 `off`/`false`）彻底关闭 `gui_update_skip` 并立即失效缓存。**核验**：诊断摘要或 `session_exit` 日志中 `tt_skip` 应恒为 `0/N`（有提示框绝不跳过，防止 `TimedModifier.GetTooltip` 等 `0x216BC0A` 类悬垂引用）。 |
+
+### 自治投资、州贸易、VFS、动画池、日志与驱动开关
+
+以下开关供隔离排查使用。常规启动器和公开基准会清理实验变量，按[单项优化实验](BENCHMARKING.md#单项优化实验)检查同一进程的启动与退出摘要。新增的模拟路径仅在单机使用。
+
+| 环境变量 | 默认值与行为 |
+|---|---|
+| `V3PERF_INVEST_EVAL_FAST` / `V3PERF_INVEST_EVAL_SHADOW` | 快路径默认开启（`0` 关闭）。设 `SHADOW=1` 时在 Release 或诊断构建均会逐位对照真实原生函数，一旦失配自动熔断并记录 `diff_mask`。 |
+| `V3PERF_INVEST_STAGE2_FAST` / `V3PERF_INVEST_STAGE2_INLINE_MAX` | 默认开启（`0` 关闭），内联上限默认 `4`（钳制 `0..64`，`0` 禁用小批内联但仍复用暂存缓冲）。默认玩家配置由 `mp_gui_diag` 占用 `0x167fca0`，看到 `enabled=0 hooked=0` 表示本次未运行。 |
+| `V3PERF_STATE_TRADES_INLINE_MAX` | `UpdateStateTrades` batch2 原生 `mode=3` 内联阈值，默认 `4`（`0` 关闭，`0..64`，仅单机）。 |
+| `V3PERF_STATE_TRADES_DIRTY_CACHE` / `V3PERF_STATE_TRADES_SOA_SHADOW` | `0xda4370` 6-qword 脏追踪缓存默认开启（设 `0` 仅关闭 Phase 3；设 `V3PERF_STATE_TRADES_SOA=0` 关闭全部三阶段；设 `SHADOW=1` 逐项影对比失配熔断）。 |
+| `V3PERF_VFS_NEG_CACHE` / `V3PERF_VFS_NEG_CACHE_MODE` | 默认开启且 `MODE=on`（每 64 次命中抽检真实 OS，假阴性永久熔断）；`MODE=measure` 仅统计不拦截，`MODE=off` 或 `V3PERF_VFS_NEG_CACHE=0` 关闭。仅索引游戏核心与直属 DLC，工坊、文档与本地 Mod 始终直查 OS。 |
+| `V3PERF_GUI_ANIM_ARENA` | GUI 动画状态池固定基址零搬迁池默认开启（`1`），设 `0` 回退原生 `1.5×` 堆扩容。超 `1 GiB` 或保留/提交失败自动平滑回退原生堆。 |
+| `V3PERF_MI_WORKER_COLLECT` | 工作线程滞留回收（`mi_collect(false)`）默认开启，仅在持续内存压力（连续 2 次 `5 s` 采样低余量/高增长）下错峰触发；可用内存充足时私有提交增长也可能触发。设 `0`/`off`/`false` 关闭。 |
+| `V3PERF_SKIP_DEBUG_MESH` | 跳过 `gfx/models/debug/*.mesh`（保留 `test_object_mesh` 与贴图，按需懒回退）。默认关闭，实验时显式设 `1`/`on`/`true`。设 `0`/`off`/`false` 关闭。 |
+| `V3PERF_TOKEN_LOOKUP_FAST` | `TokenGetString` 无锁侧表与 `WriteIndent` 切片默认开启；设 `0`/`off`/`false` 关闭。 |
+| `V3PERF_LOG_FILTER` / `V3PERF_LOG_FILTER_KEEP` / `V3PERF_LOG_FILTER_SUMMARY` | 高频重复非关键日志（含重复 `err(4)`）默认在常规游玩开启（`KEEP` 默认 `5`，`1..64`；`SUMMARY` 默认 `500`，`0` 关汇总）；基准 `record` 模式默认关闭以保 `same_errors` 严格比对，除非显式设 `V3PERF_LOG_FILTER=1`。`level>=5` 与同步/OOS/Tick/崩溃关键词强制豁免。 |
+| `V3PERF_DX11_NO_DRIVER_MT` | **默认关闭（opt-in，`Off`）**，防止独显负优化。设 `1`/`on` 强制添加 `D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS`；设 `auto` 仅对共享显存核显生效。失败自动去标记重试 1 次。 |
+| `V3PERF_AI_A39_FAST` / `V3PERF_AI_A39_SHADOW` | AI 寻路估时与行军速度缓存（`0x1535440`/`0x1533ae0`）默认开启（`0` 关闭）。设 `SHADOW=1` 时与原生函数逐位对比，失配即熔断回退。`V3_PROFILE` 下 `0x1535440` 避让 `wall_profile`。 |
+| `V3PERF_AI_A39_DOT_FAST` / `V3PERF_AI_A39_DOT_SHADOW` | AI 商品点积快路径（`0x15422b0`）默认开启（`0` 关闭）。设 `SHADOW=1` 失配自动熔断；`V3_PROFILE` 下避让 `wall_profile`。 |
+| `V3PERF_POST_CMD_REFRESH_FAST` / `V3PERF_POST_CMD_REFRESH_SHADOW` | 命令后刷新快路径（GDP `0xde04c0`、政体立场 `0x99cfc0`、预算 `0xe11860`、`0x94dc80` 子并行）默认开启（`0` 关闭）。设 `SHADOW=1` 校验预测未变项，失配即熔断。`V3_PROFILE` 下 28 段探针避让 `timing`/`wall_profile`。 |
+| `V3PERF_POP_REWRITE_FAST` / `V3PERF_POP_REWRITE_SHADOW` | 人口重写快路径（`0x0e869c0`，随 `pop_qual_fast` 启用）默认开启（`0` 关闭）。设 `SHADOW=1` 时只读预演预期状态并在单次 `orig_e869c0` 后逐位核对 `diff_mask`（`0x1` IG、`0x2` dst map、`0x4` src map），失配自动熔断。`V3_PROFILE` 下避让 `timing` 与 `wall_profile`。 |
+| `V3PERF_POP_AUX_FAST` / `V3PERF_POP_AUX_SHADOW` | 人口辅助快路径（`0xdbd4b0`/`0xe8e400`，随 `pop_qual_fast` 启用）默认开启（`0` 关闭）。设 `SHADOW=1` 在进 `0xdbcf90` 前独立对比（不双调 RNG），失配即熔断并保留原生结果。`V3_PROFILE` 下避让 `wall_profile`。 |
+
+> 排查上述 `SHADOW=1` 熔断问题时，在退出日志或诊断摘要中检查对应模块的 `tripped` 非零、`shadow_mismatches` 或 `diff`/`diff_mask`（如 `ai_a39_fast` 输出 `tripped=%u%u diff=0x%x`）；先单独关闭对应 `V3PERF_*_FAST=0` 复测确认恢复，再反馈脱敏日志。
+
+## 原生 Mod 框架双目录发现与 `doctor` 诊断（`D001..D012`）
+
+内置统一宿主 `V3Performance\V3ModFramework.dll`（可通过 `V3PERF_MOD_FRAMEWORK=0` 关闭，基准 `record` 模式自动跳过）按以下固定优先级扫描（最大目录深度 `1`，插件 ID 不区分大小写）：
+
+1. `binaries\V3Performance\plugins\`（**最高优先级**，同名覆盖旧目录）
+2. `binaries\V3ModFramework\plugins\`（兼容旧手动安装目录）
+3. `<userdir>\content_load.json` 中已启用 Mod 的 `<mod>\native\*.dll`（仅在 `binaries\V3ModFramework\framework.ini` 的 `[discovery]` 显式配置 `scan_enabled_mods=1` 时启用；同级后加载覆盖先加载，低于全局 `plugins/`）
+
+使用离线只读巡检工具核查布局、清单哈希、依赖 DAG 与日志状态（不启动游戏、不改文件）：
+
+```powershell
+python -B src\framework\tools\v3mf_manager.py doctor --game-dir "<Victoria 3 目录>"
+```
+
+| 诊断码 | 检查项 | 常见问题与处理 |
+|---|---|---|
+| `D001` | `game_install` | 检查 `--game-dir` 下 `binaries\victoria3.exe` 与版本/Build ID。 |
+| `D002` | `entry_and_layout` | 核对 `version.dll` 与 `bundled`/`chained`/`standalone` 布局；`chain_dll.txt` 须为安全单层 `.dll` 文件名。 |
+| `D003` | `foreign_proxies` | 提示同目录存在其他常见代理 DLL（发生挂钩冲突或闪退时重点排查）。 |
+| `D004` | `plugin_manifests` | 检出缺失 `v3mf_plugin_load`/`V3NL_PluginInit` 入口、SHA-256 失配、`min_api_version` 超限、Build ID 不符或旧式 `struct_size < 72` 清单（`PROBLEM` 时仍同时保留告警）。 |
+| `D005` | `plugin_inventory` | 明确标注 **`disk_only`**（统计启用/禁用/被覆盖与 `v3nl_compat` 数量；实际加载结果须看 `v3perf_error.log` 或控制台）。 |
+| `D006` | `plugin_dependencies` | 检出缺失依赖或循环依赖（修复后重跑）。 |
+| `D007` | `ini_syntax` | 检查 `framework.ini` 语法问题及对应 DLL 已移除的残留 `[plugins]` 条目。 |
+| `D008` | `crash_guard` | 若存在 `.crash_guard`，提示上次启动曾发生疑似插件崩溃隔离。 |
+| `D009` | `v3perf_logs` | 汇总 `V3Performance\v3perf_error.log` 状态（自动脱敏）。 |
+| `D010` | `oos_dumps` | 检查 `<userdir>\oos\` 是否存在联机失步转储。 |
+| `D011` | `host_resources` | 检查游戏所在盘剩余空间（空间过低会影响自动存档与更新）。 |
+| `D012` | `disk_vs_runtime` | 提示游戏是否正在运行，并重申上述插件状态仅为磁盘静态结果。 |
 
 用 `-TaskTiming` 诊断摘要核对实际效果。`[low_mem_gfx]` 的 `active=1` 只表示进入低内存模式，`tex_applied=1` 才表示补丁覆盖过参数，`tex_stream_late=1` 表示渲染后端已创建，错过了挂钩时机，`tex_share_hits`/`tex_share_bytes`/`tex_share_full` 反映纹理去重状况。另可核对 `[shader_reflect_mini]`（`replaced`/`unexpected`）、`[font_map_ro]`（`mapped`/`fallbacks`/`sharing_denied`）、`[load_crash_guard]`（`hook`/`guarded`）、`[building_eval_fast]`（`calls`/`shadow_mismatches`）、`[stream_save]`（`saves_streamed`）以及 `[multicore_boost]` 的默认值 `park_hook=0 spin_us=0`。Release 不输出上述摘要。
 

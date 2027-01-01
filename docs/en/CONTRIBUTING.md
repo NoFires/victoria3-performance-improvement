@@ -29,6 +29,10 @@
 
 Use Windows x64, PowerShell, MSYS2 UCRT64 with GCC 13+ (C++20) and Python 3.11+ (CI uses 3.12). The build searches `-Toolchain`, `V3_TOOLCHAIN`, `.local/toolchain.txt`, `PATH` and the default UCRT64 folder, in that order.
 
+The script uses Ninja from `PATH` or installs it under `.local/ninja/` with pip. Install Ninja and Zig ahead of time for offline builds. Compilation runs in parallel and reuses objects in `.local/native/` when flags and dependencies match. Both configurations share output paths, so build them in sequence. An unchanged build should print `ninja: no work to do.` and still run all native tests.
+
+After upgrading Zig in place, move `.local/native/` aside before rebuilding. Ninja may otherwise reuse the previous framework DLL. To also bypass optional ccache, set `$env:CCACHE_DISABLE = '1'` in the current shell.
+
 **Install only one project entry.** Close the game and launcher before deployment. For the [plugin](#optional-plugin-entry-for-an-existing-third-party-versiondll) entry or [built-in chain forwarding](#built-in-chain-forwarding), stop before the standard deployment command and use the matching instructions below.
 
 **Upgrading or uninstalling the standard entry?** Before rebuilding, set `$gameDir` to the installed binaries directory and run `./deploy.ps1 -GameDir $gameDir -Uninstall` with the matching old `dist`. The script verifies hashes and moves files to a local backup. Check for leftover logs and back them up. Installation refuses to overwrite an existing `version.dll` or `V3Performance` directory.

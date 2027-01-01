@@ -2,7 +2,16 @@
 
 [简体中文](../CHANGELOG.md) | **English** · [Home](../../README.en.md)
 
-The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.5.6.
+The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.5.7.
+
+## v0.5.7 · 2027-01-01
+
+For Steam Victoria 3 1.15.3 on Windows x64. Standard `v0.5.5` and `v0.5.6` installations can update automatically. If you still use `v0.5.4`, [install the full ZIP manually](../../README.en.md#upgrading-and-uninstalling) so `V3ModFramework.dll` is included.
+
+- **Root-cause fix for expired timed-modifier crashes.** Completed root-cause analysis and refactoring for [#30](https://github.com/NoFires/victoria3-performance-improvement/issues/30): single-player and multiplayer always run full UI refreshes while tooltips are open, and even with no tooltip open, UI walk skipping never crosses a game tick or an active command (cross-tick pacing remains handled by Speed-5 frame pacing). Setting `V3PERF_GUI_TICKS=0` now disables UI walk skipping completely. Retesting on the reporter's save is still welcomed.
+- **Faster startup/loading and lower memory peaks.** Adds a safe missing-file lookup cache for immutable game, DLC and Workshop directories (cutting first-tick startup by ~23 s on 1902 and 1920 saves and end-to-end VC 1878 runtime by `23.95 s` / `-16.1%`), a fixed-address on-demand GUI animation state arena that avoids growth-time double memory spikes, pressure-gated idle worker memory reclamation, lazy skipping of debug-only 3D meshes, and deduplication of repetitive non-critical mod log spam (while keeping sync and critical logs intact).
+- **Late-game simulation and save serialization.** Speeds up state-trade tail iterations and repeated evaluations, autonomous investment pricing, AI military travel-time estimates, redundant post-command refreshes, population transfer/merge hot paths, and dynamic token lookups during saves—preserving gameplay rules, calculation precision and save format.
+- **Plugin manager parity and verification.** Aligns `v3mf_manager.py` plugin discovery with the built-in host across both `V3Performance\plugins\` and `V3ModFramework\plugins\`, adds offline `doctor` diagnostics and legacy SDK compatibility tests. Live VC 1878 checks passed 1.73M runtime shadow and canary comparisons with `0` mismatches and matched the unpatched save with zero new errors; two-PC multiplayer retesting is pending.
 
 ## v0.5.6 · 2027-01-01
 

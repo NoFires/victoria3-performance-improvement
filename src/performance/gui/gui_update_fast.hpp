@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <cwchar>
 #include "../scheduling/pace.hpp"
 
 namespace v3::gui_update_fast {
@@ -29,12 +31,6 @@ struct GuiUpdateInput {
     long long now_qpc = 0;
     GuiRoots roots{};
     uint16_t stamp = 0;
-    uint64_t wait_epoch = 0;
-
-    constexpr bool quiescent() const noexcept {
-        return !pace::ActivityScope::busy(cmd_epoch) ||
-               (pace::ActivityScope::depth(cmd_epoch) == 1 && pace::ActivityScope::depth(wait_epoch) == 1);
-    }
 };
 
 struct GuiUpdateCache {
@@ -48,40 +44,68 @@ struct GuiUpdateCache {
         valid = in.gui_ctx != 0;
     }
 
+    // Issue #30 root-cause invariant: DataWrappers hold non-owning raw pointers that can be
+    // freed mid-tick or across ticks without notifying the GUI. Only reuse both widget walks
+    // within the exact same quiescent simulation instant with zero open tooltips.
     constexpr bool matches(const GuiUpdateInput& in) const noexcept {
-        if (!valid || last.gui_ctx != in.gui_ctx || last.mp_role != in.mp_role ||
-            last.roots != in.roots || last.stamp != in.stamp || last.tt_cnt != in.tt_cnt) return false;
-        // Live bindings also require the same simulation instant and an idle command stream.
-        return !in.tt_cnt || (last.tick_date == in.tick_date && last.cmd_epoch == in.cmd_epoch &&
-                              in.quiescent());
+        return valid &&
+               last.gui_ctx == in.gui_ctx &&
+               last.mp_role == in.mp_role &&
+               last.roots == in.roots &&
+               last.stamp == in.stamp &&
+               last.tt_cnt == 0u &&
+               in.tt_cnt == 0u &&
+               last.tick_date == in.tick_date &&
+               last.cmd_epoch == in.cmd_epoch &&
+               !pace::ActivityScope::busy(in.cmd_epoch);
     }
 };
 
 constexpr uint32_t kDefaultGuiTicks = 4u;
 
+// 0 explicitly disables walk_root skipping; nonzero values are clamped to [1, 8].
 constexpr uint32_t clamp_gui_ticks(unsigned long long raw) noexcept {
-    if (raw < 1ULL) return 1u;
+    if (raw == 0ULL) return 0u;
     return raw > 8ULL ? 8u : static_cast<uint32_t>(raw);
+}
+
+inline bool is_ci_ascii_eq(const wchar_t* s, const wchar_t* lower_lit) noexcept {
+    if (!s || !lower_lit) return false;
+    for (std::size_t i = 0; ; ++i) {
+        wchar_t a = s[i];
+        if (a >= L'A' && a <= L'Z') a = static_cast<wchar_t>(a + (L'a' - L'A'));
+        const wchar_t b = lower_lit[i];
+        if (a != b) return false;
+        if (b == L'\0') return true;
+    }
+}
+
+inline uint32_t parse_gui_ticks_env(const wchar_t* value) noexcept {
+    if (!value || value[0] == L'\0') return kDefaultGuiTicks;
+    if (is_ci_ascii_eq(value, L"off") || is_ci_ascii_eq(value, L"false")) return 0u;
+    const std::size_t len = std::wcslen(value);
+    if (std::wcsspn(value, L"0123456789") != len) return kDefaultGuiTicks;
+    wchar_t* end = nullptr;
+    const unsigned long long val = std::wcstoull(value, &end, 10);
+    if (!end || *end != L'\0') return kDefaultGuiTicks;
+    return clamp_gui_ticks(val);
 }
 
 constexpr bool is_gui_skip_env_eligible(const GuiUpdateInput& in) noexcept {
     return in.in_game && in.running && !in.first_start_pending && in.speed == 4 &&
            !in.recent_input && !in.dirty_150 && in.focus_same && in.past_startup_grace &&
-           in.gui_ctx != 0;
+           in.gui_ctx != 0 && in.tt_cnt == 0u &&
+           !pace::ActivityScope::busy(in.cmd_epoch);
 }
 
 constexpr bool should_skip_widget_walk(const GuiUpdateInput& in,
                                        const GuiUpdateCache& cache,
                                        uint32_t max_tick_span = kDefaultGuiTicks) noexcept {
-    if (!in.single_player || in.mp_role != 0u || !is_gui_skip_env_eligible(in) || !cache.matches(in)) {
+    if (max_tick_span == 0u || !in.single_player || in.mp_role != 0u ||
+        !is_gui_skip_env_eligible(in) || !cache.matches(in)) {
         return false;
     }
-    if (in.tick_date < cache.last.tick_date) return false;
-    const uint64_t delta_hours = static_cast<uint64_t>(
-        static_cast<int64_t>(in.tick_date) - static_cast<int64_t>(cache.last.tick_date));
-    const uint64_t span_hours = static_cast<uint64_t>(max_tick_span) *
-                                static_cast<uint64_t>(v3::pace::kHoursPerTick);
-    return delta_hours < span_hours;
+    return true;
 }
 
 constexpr bool should_skip_widget_walk_mp(const GuiUpdateInput& in,
@@ -89,17 +113,17 @@ constexpr bool should_skip_widget_walk_mp(const GuiUpdateInput& in,
                                           long long mp_pace_ticks) noexcept {
     if ((in.mp_role != 1u && in.mp_role != 2u) || mp_pace_ticks <= 0 ||
         !is_gui_skip_env_eligible(in) || !cache.matches(in) ||
-        in.cmd_epoch != cache.last.cmd_epoch ||
-        cache.last.now_qpc <= 0 || in.now_qpc < cache.last.now_qpc) return false;
+        cache.last.now_qpc <= 0 || in.now_qpc < cache.last.now_qpc) {
+        return false;
+    }
     return (in.now_qpc - cache.last.now_qpc) < mp_pace_ticks;
 }
 
 constexpr bool should_record_after_run(const GuiUpdateInput& pre, const GuiUpdateInput& post,
                                        unsigned ran_walks) noexcept {
-    return ran_walks == 2u && is_gui_skip_env_eligible(post) &&
+    return ran_walks == 2u && is_gui_skip_env_eligible(pre) && is_gui_skip_env_eligible(post) &&
            pre.mp_role == post.mp_role && pre.cmd_epoch == post.cmd_epoch &&
-           pre.wait_epoch == post.wait_epoch &&
-           pre.tick_date == post.tick_date && pre.tt_cnt == post.tt_cnt &&
+           pre.tick_date == post.tick_date && pre.tt_cnt == 0u && post.tt_cnt == 0u &&
            pre.roots == post.roots && pre.gui_ctx == post.gui_ctx &&
            (post.mp_role == 0u || (post.mp_role <= 2u && post.now_qpc > 0));
 }
