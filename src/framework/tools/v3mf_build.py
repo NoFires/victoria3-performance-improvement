@@ -635,7 +635,7 @@ def _resolve_plugin_output_path(root_dir: Path, sources: list[Path], pj: Path | 
             meta = json.loads(pj.read_text(encoding="utf-8-sig"))
             dll_rel = meta.get("dll") if isinstance(meta, dict) else None
             if isinstance(dll_rel, str) and dll_rel.strip():
-                if not _is_safe_rel_path(dll_rel.strip()):
+                if not _is_safe_rel_path(dll_rel.strip()) or not dll_rel.strip().lower().endswith(".dll"):
                     raise ValueError(f"plugin.json 中 dll 字段存在不安全路径: {dll_rel!r}")
                 out_candidate = (pj.parent / dll_rel.strip()).resolve()
                 if not out_candidate.is_relative_to(pj.parent.resolve()):
@@ -652,6 +652,119 @@ def _resolve_plugin_output_path(root_dir: Path, sources: list[Path], pj: Path | 
     return src_parent / f"{stem}.dll"
 
 
+def _plugin_command(repo_root: Path, tc: Toolchain, sources: list[Path], output: Path,
+                    *, debug: bool, werror: bool) -> list[str]:
+    cpp = any(p.suffix.lower() in (".cpp", ".cc", ".cxx") for p in sources)
+    flags = [*tc.cxx_cmd, "-std=c++20", "-fno-exceptions", "-fno-rtti"] if cpp else [
+        *tc.cc_cmd, "-std=c11"]
+    flags += ["-fms-extensions", "-Wall", "-Wextra", "-DWIN32_LEAN_AND_MEAN",
+              "-U_WIN32_WINNT", "-D_WIN32_WINNT=0x0A00", "-I", str(repo_root / "include"),
+              "-I", str(repo_root / "sdk"), "-I", str(sources[0].parent)]
+    flags += ["-O0", "-g", "-gcodeview"] if debug else ["-O2", "-shared"]
+    if werror:
+        flags.append("-Werror")
+    return [*flags, "-o", str(output), *map(str, sources), "-lkernel32", "-luser32"]
+
+
+def test_plugin(repo_root: Path, tc: Toolchain, project: Path, *, run: bool,
+                werror: bool, game_exe: Path | None = None) -> Path:
+    """Link the author's tests and plugin sources, never load a downloaded DLL."""
+    root, sources, _ = _collect_plugin_sources(project.resolve())
+    tests = [p for p in sorted((root / "tests").glob("test_*"))
+             if p.is_file() and p.suffix.lower() in (".c", ".cpp", ".cc", ".cxx")]
+    if len(tests) != 1:
+        raise ValueError("请指定工程根目录，并在 tests/ 中提供一个 test_*.c 或 test_*.cpp 测试入口")
+    if game_exe and not game_exe.is_file():
+        raise FileNotFoundError("未找到指定的离线游戏映像")
+    debug = (root / ".local" / "debug").resolve()
+    if not debug.is_relative_to(root):
+        raise ValueError("调试输出目录超出工程范围")
+    debug.mkdir(parents=True, exist_ok=True)
+    exe = debug / "test_plugin.exe"
+    cmd = _plugin_command(repo_root, tc, sources + tests, exe, debug=True, werror=werror)
+    _run_compiler(cmd, tc.env, "插件离线调试程序")
+    print(f"[调试] {exe}")
+    if run:
+        env = tc.env.copy()
+        env.pop("V3MF_TEST_EXE", None)
+        if game_exe:
+            env["V3MF_TEST_EXE"] = str(game_exe.resolve())
+        proc = subprocess.run([str(exe)], cwd=root, env=env, timeout=45, check=False)
+        if proc.returncode:
+            raise RuntimeError(f"插件离线测试失败，退出码 0x{proc.returncode & 0xffffffff:08x}")
+    return exe
+
+
+def check_project(project: Path) -> dict[str, Any]:
+    """Static checks only. Read the DLL with the same parser used for discovery."""
+    if __package__:
+        from . import v3mf_manager as mgr
+    else:
+        import v3mf_manager as mgr
+
+    errors: list[str] = []
+    report: dict[str, Any] = {"ok": False, "mode": "static", "errors": errors}
+    try:
+        root = project.resolve()
+        native = root / "native" if (root / "native").is_dir() else root
+        manifest = native / "plugin.json"
+        if not manifest.is_file() or not manifest.resolve().is_relative_to(root):
+            raise ValueError("未找到工程内的 plugin.json")
+        meta = json.loads(manifest.read_text(encoding="utf-8-sig"))
+        if not isinstance(meta, dict):
+            raise ValueError("plugin.json 须为 JSON 对象")
+        filename = meta.get("dll")
+        if (not isinstance(filename, str) or not _is_safe_rel_path(filename) or
+                Path(filename).name != filename or not filename.lower().endswith(".dll")):
+            raise ValueError("dll 必须是同目录中的 DLL 文件名")
+        dll = (native / filename).resolve()
+        if dll.parent != native.resolve() or not dll.is_file():
+            raise ValueError("找不到同目录的目标 DLL，请先编译")
+        errors.extend(check_pe_compliance(dll, is_host=False, strict_imports=True))
+        info = mgr.parse_pe_summary(dll, plugin=True)
+        pe = info.get("manifest") or {}
+        if "v3mf_plugin_load" not in info["exports"]:
+            errors.append("缺少 v3mf_plugin_load")
+        if int(pe.get("struct_size") or 0) < mgr.HOST_MANIFEST_SIZE:
+            errors.append("缺少完整的 v3mf_plugin_manifest")
+        if int(pe.get("min_api_version") or 0) > mgr.HOST_API_VERSION:
+            errors.append("min_api_version 高于当前 SDK")
+        if "min_api_version" in meta and meta["min_api_version"] != pe.get("min_api_version"):
+            errors.append("min_api_version 与 DLL 导出清单不一致")
+        if "require_build" in meta and meta["require_build"] != bool((pe.get("flags") or 0) & mgr.V3MF_FLAG_REQUIRE_BUILD):
+            errors.append("require_build 与 DLL 导出清单不一致")
+        if "game_builds" in meta:
+            builds = meta["game_builds"]
+            if isinstance(builds, str):
+                builds = mgr._split_deps(builds)
+            if (not isinstance(builds, list) or not all(isinstance(b, str) for b in builds)
+                    or sorted(builds) != sorted(mgr._split_deps(pe.get("game_builds") or "*"))):
+                errors.append("game_builds 与 DLL 导出清单不一致")
+        for field in ("id", "version"):
+            if field in meta and meta[field] != pe.get(field):
+                errors.append(f"{field} 与 DLL 导出清单不一致")
+        if not pe.get("id") or not pe.get("version"):
+            errors.append("导出清单缺少插件 ID 或版本")
+        if not isinstance(meta.get("dll_sha256"), str) or meta["dll_sha256"].lower() != info["sha256"]:
+            errors.append("dll_sha256 缺失或与 DLL 不一致")
+        requested = mgr._cap_mask(pe.get("capabilities") or "", declaration=True)
+        if requested != mgr._cap_mask(meta.get("capabilities", []), declaration=True):
+            errors.append("capabilities 与 DLL 导出清单不一致")
+        deps = meta.get("dependencies", [])
+        if not isinstance(deps, (str, list)) or (isinstance(deps, list) and
+                any(not isinstance(item, str) or not item for item in deps)):
+            raise ValueError("dependencies 须为字符串或非空名称组成的数组")
+        dependencies = sorted({x.lower() for x in mgr._split_deps(pe.get("dependencies")) + mgr._split_deps(deps)})
+        if len(dependencies) > 16 or (pe.get("id") or "").lower() in dependencies:
+            errors.append("依赖项超过 16 个或存在自依赖")
+        report.update(id=pe.get("id"), version=pe.get("version"), dll=filename, sha256=info["sha256"],
+                      game_builds=pe.get("game_builds") or "*", dependencies=dependencies,
+                      capabilities=mgr._cap_names(requested), ok=not errors)
+    except (OSError, ValueError, struct.error) as exc:
+        errors.append(str(exc))
+    return report
+
+
 def compile_plugin_target(
     repo_root: Path,
     tc: Toolchain,
@@ -665,60 +778,11 @@ def compile_plugin_target(
     out_dll = _resolve_plugin_output_path(root_dir, sources, pj)
     out_dll.parent.mkdir(parents=True, exist_ok=True)
 
-    is_cpp = any(s.suffix.lower() in (".cpp", ".cc", ".cxx") for s in sources)
-
-    inc_flags = [
-        "-I", str(repo_root / "include"),
-        "-I", str(repo_root / "sdk"),
-        "-I", str(sources[0].parent),
-    ]
-    if is_cpp:
-        cmd = [
-            *tc.cxx_cmd,
-            "-std=c++20",
-            "-fms-extensions",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-fno-exceptions",
-            "-fno-rtti",
-            "-DWIN32_LEAN_AND_MEAN",
-            "-U_WIN32_WINNT",
-            "-D_WIN32_WINNT=0x0A00",
-            *inc_flags,
-            "-shared",
-            "-o", str(out_dll),
-            *[str(s) for s in sources],
-            "-lkernel32",
-            "-luser32",
-        ]
-    else:
-        cmd = [
-            *tc.cc_cmd,
-            "-std=c11",
-            "-fms-extensions",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-DWIN32_LEAN_AND_MEAN",
-            "-U_WIN32_WINNT",
-            "-D_WIN32_WINNT=0x0A00",
-            *inc_flags,
-            "-shared",
-            "-o", str(out_dll),
-            *[str(s) for s in sources],
-            "-lkernel32",
-            "-luser32",
-        ]
-
-    if werror:
-        cmd.append("-Werror")
-
     # Keep linker sidecars away from existing files in the plugin directory.
     with TemporaryDirectory(dir=out_dll.parent) as tmp:
         built = Path(tmp) / out_dll.name
-        cmd[cmd.index("-o") + 1] = str(built)
-        _run_compiler(cmd, tc.env, f"插件 {out_dll.name} ({'C++' if is_cpp else 'C'})")
+        cmd = _plugin_command(repo_root, tc, sources, built, debug=False, werror=werror)
+        _run_compiler(cmd, tc.env, f"插件 {out_dll.name}")
         errors = check_pe_compliance(built, is_host=False, strict_imports=strict_imports)
         if errors:
             detail = "\n  - ".join(errors)
@@ -848,6 +912,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--examples", action="store_true", help="编译 examples/ 下所有示例 DLL")
     parser.add_argument("--plugin", type=str, default=None, help="编译指定插件目录或源文件，并更新 plugin.json SHA-256")
     parser.add_argument("--tests", action="store_true", help="编译并运行 tests/test_*.c 与 tests/test_manager_py.py")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--check-project", type=Path, help="静态核对 plugin.json 和 DLL，输出 JSON，不执行插件")
+    actions.add_argument("--test-plugin", type=Path, help="编译并运行可信工程的离线测试入口")
+    actions.add_argument("--prepare-debug", type=Path, help="仅编译离线调试程序和符号")
+    parser.add_argument("--game-exe", type=Path, help="配合 --test-plugin 只读映射游戏文件")
     parser.add_argument("--check-pe", type=str, default=None, help="仅对指定 DLL 执行 PE 导入/导出合规检查")
     parser.add_argument("--check-cli", action="store_true", help="仅检测工具链与环境就绪状态")
     parser.add_argument("--werror", action="store_true", help="将编译警告视为错误 (-Werror)")
@@ -856,6 +925,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     repo_root = _repo_root()
+
+    if args.game_exe and not args.test_plugin:
+        parser.error("--game-exe 需要 --test-plugin")
+    if args.check_project and any([args.all, args.plugin, args.check_cli, args.check_pe,
+                                   args.host, args.examples, args.tests]):
+        parser.error("--check-project 为只读检查，请与编译和其他操作分开执行")
+    if args.check_project:
+        report = check_project(args.check_project)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["ok"] else 1
 
     if args.check_pe:
         target = Path(args.check_pe).resolve()
@@ -890,7 +969,7 @@ def main(argv: list[str] | None = None) -> int:
         }, ensure_ascii=False, indent=2))
         return 0
 
-    if not any([args.all, args.host, args.examples, args.plugin, args.tests]):
+    if not any([args.all, args.host, args.examples, args.plugin, args.tests, args.test_plugin, args.prepare_debug]):
         parser.print_help()
         return 0
 
@@ -904,6 +983,9 @@ def main(argv: list[str] | None = None) -> int:
                 werror=args.werror,
                 update_manifest=update_manifest,
             )
+        if args.test_plugin or args.prepare_debug:
+            test_plugin(repo_root, tc, args.test_plugin or args.prepare_debug, run=bool(args.test_plugin),
+                        werror=args.werror, game_exe=args.game_exe)
         if args.all or args.host:
             build_host(repo_root, tc, werror=args.werror)
         if args.all or args.examples:

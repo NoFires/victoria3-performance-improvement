@@ -13,6 +13,39 @@
 
 首次安装或更新 DLL 后请先[核对并授权](../README.md#授权与解除隔离)，包括下文所有示例。框架读取插件的 `v3mf_plugin_manifest` 和 `plugin.json`，按依赖关系排列加载顺序，并兼容导出 `V3NL_PluginInit` 的旧插件。完整示例见 [C 插件](../examples/01_hello_tick_c/) 和 [C++ 插件与 Paradox Mod](../examples/02_mod_with_dll_cpp/)。
 
+### 工程模板与调试
+
+[快速创建和编译](../README.md#创建-c-插件)适用于仓库和独立插件作者包。`new-mod` 支持 `--lang c` 和 `--lang cpp`，可加 `--with-paradox-mod` 生成普通 Mod 的元数据及中英文本地化。管理器 GUI 和命令行使用同一个生成器。插件 ID 会保留，目录名和 DLL 名中的点、短横线转为下划线。例如 `demo.economy` 的工程目录为 `demo_economy`。不同 ID 可能指向同名目录，生成器拒绝覆盖。
+
+| `--template` | 生成的功能 | 申请权限 | 实机还需开启的节 |
+|---|---|---|---|
+| `basic`（默认） | 注册状态命令，记录服务可用情况 | 无 | 无 |
+| `lifecycle` | 订阅 `save_end`，读取保存状态和战局代数 | 无 | `lifecycle` |
+| `objects` | 在主线程读取一次玩家国家 | `data` | `data` |
+| `script` | 注册原生 Trigger，以玩家首州为根求值 | `data script` | `data`、`script` |
+| `config` | 定义布尔设置，监听即时修改 | `config` | `config`，显示菜单另按[配置指南](#插件配置与自定义页面)设置 |
+| `gui` | 在主菜单放置本地化按钮，点击写日志 | `gui content` | `gui`、`content`，连同 `native/content_packs` 一起安装 |
+| `service` | 发布带版本和大小的服务表，生成客户端头文件 | 无 | 无 |
+
+服务节均需 `enabled=1`。模板不代替玩家授权，也不自动安装。清单与原生源码同时声明权限，修改后重新编译并核对文件。未申请受控接口的 DLL 同样需要信任。`config` 模板的标签随普通 Mod 的本地化加载。只装 DLL 时可能显示原始键。
+
+**SDK 入口**　将 `include/` 和 `sdk/` 加入头文件搜索路径。引入 [v3mf_sdk.h](../sdk/v3mf_sdk.h) 即可使用 C11 接口、C++20 封装和七类服务的获取函数。`v3mf_sdk_services(api)` 返回通过可用性检查的服务表位掩码。服务表可见仍需逐次检查调用结果，特别是授权、战局状态和重入限制。`v3mf_sdk_is_main(api, GetCurrentThreadId())` 检查当前线程。`v3mf_result_name(rc)` 返回状态名称，日志应同时保留数值。v1 中 `V3MF_EARG` 与 `V3MF_EFAIL` 共用 `-1`。
+
+**成品检查**　`--check-project <工程目录>` 只读检查 `native/plugin.json` 和同目录 DLL，也支持直接指定清单所在目录。无需编译器。检查导入和导出、ID、版本、最低 API、游戏版本声明、权限、依赖上限、自依赖和 DLL 摘要。JSON 的 `ok` 为假时退出码为 1。用于有双份清单的开发工程。单 DLL 可用 `--check-pe` 检查。能否在目标安装启动还要结合实际构建、依赖和授权。
+
+**离线测试与断点**　`--test-plugin <工程目录>` 将 `native/` 源码和 `tests/` 下一个 `test_*.c` 或 `test_*.cpp` 入口链接成独立程序并运行，超时 45 秒。它会执行工程代码，只用于可信项目。`--prepare-debug <工程目录>` 只编译调试程序。使用 Zig 构建时，`.local/debug/` 下有 `test_plugin.exe` 和 PDB 符号，二者应保留在本机。设置 `V3MF_SDK` 为 SDK 根目录后，从该环境打开 VS Code，在安装 C/C++ 扩展的 Windows 环境中打开生成的工程目录，在 `v3mf_plugin_load` 处下断点并按 F5。调试入口不会启动游戏。
+
+默认用 `v3mf_testkit_open_mock` 创建没有游戏和内置服务的环境。测试走到入口、启动事件、主线程调度和状态命令。可选服务缺失时记录提示并保留命令。要检查正常分支，在调用插件入口前用 `v3mf_testkit_provide(name, table)` 放入模拟表，用 `v3mf_testkit_emit` 派发宿主事件。用 `v3mf_testkit_step()` 排空任务并执行一次帧回调，最后用 `v3mf_testkit_withdraw(name)` 检查服务消失。测试代码和插件通过同一份 API 表交互，控制函数只在创建测试环境的翻译单元内调用。夹具按单线程、单插件设计，不模拟真实授权、引擎执行、Hook 安装或完整故障隔离。每次调度最多执行 1024 个任务，超出返回 `V3MF_EQUOTA`。
+
+```powershell
+# 仅在有游戏文件时使用。映射 PE 并运行插件测试，不运行游戏。
+python -B -X utf8 tools/v3mf_build.py --test-plugin .local/mods/my_first_mod --game-exe "<Victoria 3>\binaries\victoria3.exe"
+# 在测试安装中按插件 ID 比对磁盘文件和启动记录。未安装时不执行此项。
+python -B -X utf8 tools/v3mf_manager.py debug-plugin my_first_mod --game-dir "<Victoria 3>" --dll .local/mods/my_first_mod/native/my_first_mod.dll
+```
+
+`debug-plugin` 只读核对同名副本、选中来源、构建摘要、权限差额、关闭的服务、依赖阻塞和最近一次匹配此文件的启动记录。`matches_build=false` 时先核对安装位置，`last_state=null` 表示缺少匹配记录。历史 `LOADED` 不能证明当前进程仍在使用这个文件。需要时追加 `--user-dir` 和 `--log-lines 10`。日志只查末尾 256 KiB，按 ID 返回至多 100 行，可能包含旧版消息或私人数据。请勿提交原始日志。
+
 ### 扩展插件、服务还是宿主
 
 | 想实现的功能 | 从哪里开始 | 怎么验证 |
@@ -184,7 +217,7 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
    ```c
    const MyBridgeVTable *bridge = (const MyBridgeVTable *)api->get_service("core.my_bridge.v1");
    ```
-   运行中必需前置发生回调故障时，宿主先停止派发给下游，再从依赖链末端逐个回滚框架资源。DLL 保持映射。表和函数指针由提供者维护。建议共用 C 头文件，表头声明版本和字节数。提供者故障后宿主会注销服务，后续查询可能返回 `NULL`，已经缓存的指针不会自动清空。用真实宿主测试插件间通信。`v3mf_testkit.h` 的 `get_service` 固定返回 `NULL`，适合验证缺失分支。
+   运行中必需前置发生回调故障时，宿主先停止派发给下游，再从依赖链末端逐个回滚框架资源。DLL 保持映射。表和函数指针由提供者维护。建议共用 C 头文件，表头依次声明 `uint32_t struct_size, version`。提供者故障后宿主会注销服务，后续查询可能返回 `NULL`，已经缓存的指针不会自动清空。用真实宿主测试插件间通信。用 `v3mf_service_checked(api, name, version, sizeof(Table))` 或 C++ 的 `v3mf::service<Table>(ctx, name, version)` 在使用前重新查询，再检查回调非空。离线测试可模拟服务的加入和撤销。
 
 ---
 
@@ -387,7 +420,7 @@ if (!o->player(&country) && !o->state_count(&country, &count) && count &&
 
 ### 游戏脚本扩展
 
-[脚本服务](../sdk/v3mf_script.h)使用 `v3mf.script.v1`。支持 Windows x64 Steam 版 1.15.3，默认关闭。单机测试时按[框架说明](../README.md#启用游戏脚本扩展)开启，并在插件的 `V3MF_PLUGIN_MANIFEST_EX` 能力字符串中写入 `"script"`。如果还需要 Hook，写入 `"hook script"`。普通模板只请求 `hook`。启用此项前复核已有插件的声明，`all` 和 `*` 也包含脚本权限。只给可信插件开启。不要发布依赖此服务的联机玩法。
+[脚本服务](../sdk/v3mf_script.h)使用 `v3mf.script.v1`。支持 Windows x64 Steam 版 1.15.3，默认关闭。单机测试时按[框架说明](../README.md#启用游戏脚本扩展)开启，并在插件的 `V3MF_PLUGIN_MANIFEST_EX` 能力字符串中写入 `"script"`。如果还需要 Hook，写入 `"hook script"`。默认基础模板不申请受控接口权限。启用此项前复核已有插件的声明，`all` 和 `*` 也包含脚本权限。只给可信插件开启。不要发布依赖此服务的联机玩法。
 
 [完整 C 示例](../examples/04_script_c/script_demo.c)同时演示注册和调用。C++ 也可以直接包含 `v3mf_script.h`。宿主继续使用 V3MF API v1，无需更换插件入口。
 

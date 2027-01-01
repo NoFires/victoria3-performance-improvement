@@ -1391,6 +1391,66 @@ def list_plugins(game_dir: Path, user_dir: Path | None = None, *, bundled: bool 
     }
 
 
+def debug_plugin(game_dir: Path, plugin_id: str, *, user_dir: Path | None = None,
+                 dll: Path | None = None, log_lines: int = 0) -> dict[str, Any]:
+    """Match the selected file, its policy and its last startup. Never execute a DLL."""
+    if not 0 <= log_lines <= 100:
+        raise ValueError("--log-lines 应在 0 到 100 之间")
+    key = plugin_id.strip().lower()
+    if not key:
+        raise ValueError("插件 ID 不能为空")
+    inventory = list_plugins(game_dir, user_dir)
+    matches = [p for p in inventory["plugins"] if p["id"].lower() == key]
+    matches += [p for p in inventory["shadowed"] if p["id"].lower() == key]
+    if not matches:
+        raise ValueError("未发现该插件，请检查安装目录和播放集")
+    fw = _framework_dir(game_dir)
+    ini = _read_ini(fw / "framework.ini")
+    switches = {name: _bool_value(ini.get((name, "enabled"), ""), False)
+                for name in ("config", "lifecycle", "content", "gui", "data", "script")}
+    digest = _sha256_file(dll) if dll else None
+    copies = []
+    selected = None
+    for p in matches:
+        state = p.get("reason") or ("shadowed" if p.get("overridden_by") else
+                                    "file_disabled" if p.get("skip_reason") == "file_disabled" else "selected")
+        row = {"source": p["host_source"], "sha256": p["sha256"], "state": state}
+        if digest:
+            row["matches_build"] = p["sha256"] == digest
+        copies.append(row)
+        if state == "selected":
+            selected = p
+    report = {"id": key, "runtime_status": "disk_only", "host_enabled": inventory["host_enabled"],
+              "switches": switches, "copies": copies, "selected": None}
+    if selected:
+        summary = {k: selected[k] for k in (
+            "host_source", "sha256", "trust", "requested_capabilities", "granted_capabilities",
+            "quarantine", "predicted_status", "skip_reason", "blocked_by", "last_state",
+            "last_reason", "last_blocked_by")}
+        requested = selected["requested_capabilities"] or []
+        summary["not_granted"] = [c for c in requested if c not in selected["granted_capabilities"]]
+        summary["services_off"] = [c for c in requested if c in switches and not switches[c]]
+        if digest:
+            summary["matches_build"] = selected["sha256"] == digest
+        report["selected"] = summary
+    if log_lines:
+        # Tagged text is historical. It may come from another build or contain
+        # private game data, so keep it separate and strictly opt-in.
+        path = fw / "v3mf.log"
+        lines = []
+        if path.is_file():
+            with path.open("rb") as f:
+                start = max(0, f.seek(0, os.SEEK_END) - 256 * 1024)
+                f.seek(start)
+                tail = f.read(256 * 1024).decode("utf-8", "replace").splitlines()
+            for line in tail[1 if start else 0:]:
+                lower = line.lower()
+                if f"[{key}]" in lower or f"plugin '{key}'" in lower:
+                    lines.append(_redact_text(line[:2048]))
+        report["recent_by_id"] = lines[-log_lines:]
+    return report
+
+
 def toggle_plugin(game_dir: Path, plugin_id: str, enable: bool) -> dict[str, Any]:
     if not re.fullmatch(r"[a-zA-Z0-9._-]{1,127}", plugin_id):
         raise ValueError("无效的插件 ID")
@@ -1710,6 +1770,242 @@ def format_doctor_text(report: dict[str, Any]) -> str:
 # 一键新建 DLL Mod 脚手架
 # ---------------------------------------------------------------------------
 
+# Display name, minimum requested capabilities, required framework sections.
+_TEMPLATES = {
+    "basic": ("基础命令", (), ()),
+    "lifecycle": ("读档与保存事件", (), ("lifecycle",)),
+    "objects": ("读取玩家国家", ("data",), ("data",)),
+    "script": ("州作用域 Trigger", ("data", "script"), ("data", "script")),
+    "config": ("布尔配置项", ("config",), ("config",)),
+    "gui": ("本地化主菜单按钮", ("gui", "content"), ("gui", "content")),
+    "service": ("版本化服务", (), ()),
+}
+
+
+def _template_code(kind: str, stem: str, token: str) -> tuple[str, str]:
+    """Shared C11/C++20 source. Return declarations and the load function body."""
+    if kind == "lifecycle":
+        return """
+static void on_save(const char *name, void *data, void *user) {
+    (void)name; (void)user;
+    const V3MF_LifecycleEvent *ev = (const V3MF_LifecycleEvent *)data;
+    if (ev && ev->struct_size >= sizeof(*ev))
+        host->log(V3MF_LOG_INFO, TAG, "save status=%u generation=%llu", ev->status,
+                  (unsigned long long)ev->generation);
+}
+""", """    if (!v3mf_lifecycle_get(api)) return unavailable("lifecycle");
+    return api->on_event(V3MF_EVENT_SAVE_END, on_save, NULL);"""
+    if kind in ("objects", "script"):
+        scoped = kind == "script"
+        prefix = (f'#define KEY "v3mf_{token.lower()}_state"\n' + """
+static int is_state(const V3MF_ScriptScope *root, const char *value, void *user) {
+    (void)user;
+    return root->type == V3MF_SCRIPT_STATE && !strcmp(value, "yes");
+}
+""") if scoped else ""
+        read = """    V3MF_ObjectRef state;
+    int result = 0;
+    if (!rc) rc = objects->state_at(&player, 0, &state);
+    if (!rc) rc = objects->eval_trigger(&state, KEY " = yes", &result, NULL, 0);
+    if (!rc) host->log(V3MF_LOG_INFO, TAG, "state trigger=%d", result);""" if scoped else """    char country[256];
+    if (!rc) rc = objects->read(&player, "Country.GetNameNoFormatting", country, sizeof(country));
+    if (!rc) host->log(V3MF_LOG_INFO, TAG, "country=%s", country);"""
+        setup = """    const V3MF_Script *script = v3mf_script_get(api);
+    if (!script) return unavailable("script");
+    rc = script->register_trigger(KEY, is_state, NULL);
+    if (rc) return rc;
+""" if scoped else ""
+        return prefix + """
+static const V3MF_Objects *objects;
+static void read_once(void *user) {
+    static ULONGLONG next;
+    ULONGLONG now = GetTickCount64();
+    if (now < next) return;
+    next = now + 500;
+    V3MF_ObjectRef player;
+    int rc = objects->player(&player);
+""" + read + """
+    if (rc == V3MF_DATA_ESTATE || rc == V3MF_SCRIPT_ESTATE || rc == V3MF_EBUSY) return;
+    host->off_frame(read_once, user);
+    if (rc) host->log(V3MF_LOG_WARN, TAG, "read rc=%d %s", rc, v3mf_result_name(rc));
+}
+""", """    objects = v3mf_objects_get(api);
+    if (!objects) return unavailable("data/objects");
+    if (!V3MF_HAS(api, on_frame) || !V3MF_HAS(api, off_frame)) return V3MF_ENOTFOUND;
+""" + setup + "    return api->on_frame(read_once, NULL);"
+    if kind == "config":
+        return """
+static void report_setting(const char *event, void *data, void *user) {
+    (void)event; (void)data; (void)user;
+    int32_t active = 0;
+    const V3MF_Config *config = v3mf_config_get(host);
+    if (config && !config->get("enabled", &active))
+        host->log(V3MF_LOG_INFO, TAG, "enabled=%d", (int)active);
+}
+""", """    const V3MF_Config *config = v3mf_config_get(api);
+    if (!config) return unavailable("config");
+    V3MF_Option option;
+    memset(&option, 0, sizeof(option));
+    option.struct_size = sizeof(option);
+    option.kind = V3MF_CONFIG_BOOL;
+    option.key = "enabled";
+    option.label = "V3MF_""" + token + """_ENABLED";
+    option.initial = 1;
+    rc = config->define(&option);
+    if (rc) return rc;
+    report_setting(NULL, NULL, NULL);
+    return api->on_event(V3MF_EVENT_CONFIG_CHANGED, report_setting, NULL);"""
+    if kind == "gui":
+        return f'#define WIDGET "V3MF{token}Panel"\n#define ACTION "V3MF{token}Click"\n' + """
+static void click(void *user) {
+    (void)user;
+    host->log(V3MF_LOG_INFO, TAG, "button clicked");
+}
+static void mount(const char *event, void *data, void *user) {
+    (void)event; (void)data; (void)user;
+    const V3MF_Gui *gui = v3mf_gui_get(host);
+    if (!gui || !gui->is_registered(ACTION)) return;
+    int rc = gui->request_menu_pack(TAG, WIDGET);
+    if (rc) host->log(V3MF_LOG_WARN, TAG, "menu rc=%d %s", rc, v3mf_result_name(rc));
+}
+""", """    const V3MF_Gui *gui = v3mf_gui_get(api);
+    if (!gui || !v3mf_content_get(api)) return unavailable("gui/content");
+    rc = gui->register_action(ACTION, click, NULL);
+    if (rc) return rc;
+    return api->on_event(V3MF_EVENT_VFS_READY, mount, NULL);"""
+    if kind == "service":
+        return f'#include "{stem}_api.h"\n' + """
+static int answer(void) { return 42; }
+static const DemoService service = {sizeof(DemoService), 1u, answer};
+""", """    if (!V3MF_HAS(api, register_service)) return V3MF_ENOTFOUND;
+    return api->register_service(DEMO_SERVICE, &service);"""
+    return "", "    return V3MF_OK;"
+
+
+def _project_files(mod_id: str, stem: str, title: str, author: str, kind: str,
+                   lang: str, with_mod: bool) -> dict[str, str]:
+    _, caps, sections = _TEMPLATES[kind]
+    token = hashlib.sha256(mod_id.encode()).hexdigest()[:12].upper()
+    command = (stem if len(stem) <= 56 else stem[:42] + "_" + token.lower()) + ".status"
+    build = "release/1.15.3" if sections else "*"
+    flags = "V3MF_FLAG_REQUIRE_BUILD" if sections else "V3MF_FLAG_NONE"
+    def literal(value: str) -> str:
+        return json.dumps(value, ensure_ascii=False)
+    declarations, load = _template_code(kind, stem, token)
+    if sections:
+        declarations += """
+static int unavailable(const char *name) {
+    host->log(V3MF_LOG_WARN, TAG, "missing service=%s, check framework.ini and grants", name);
+    return V3MF_OK; /* Keep the diagnostic command usable. */
+}
+"""
+    log = ('v3mf::Context(api, TAG).info("services=0x%x", v3mf_sdk_services(api));' if lang == "cpp"
+           else 'api->log(V3MF_LOG_INFO, TAG, "services=0x%x", v3mf_sdk_services(api));')
+    src = f"""#include <windows.h>
+#include "v3mf_sdk.h"
+
+#define TAG "{mod_id}"
+#define STATUS "{command}"
+V3MF_PLUGIN_MANIFEST_EX(TAG, "1.0.0", {literal(author)}, {literal(title)},
+                        "{build}", NULL, "{' '.join(caps) or 'none'}", {flags}, V3MF_API_VERSION);
+
+static const V3MF_API *host;
+static void status(const char *args, void *user) {{
+    (void)args; (void)user;
+    host->print("%s template={kind}", TAG);
+}}
+{declarations}
+V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {{
+    if (!V3MF_HAS(api, log) || !V3MF_HAS(api, print) || !V3MF_HAS(api, register_command) ||
+        !V3MF_HAS(api, on_event) || api->api_version != V3MF_API_VERSION) return V3MF_EARG;
+    host = api;
+    {log}
+    int rc = api->register_command(STATUS, "Plugin status", status, NULL);
+    if (rc) return rc;
+{load}
+}}
+"""
+    files = {f"native/{stem}.{lang}": src}
+    meta = {"id": mod_id, "version": "1.0.0", "name": title, "author": author, "description": title,
+            "dll": stem + ".dll", "dll_sha256": "", "game_builds": build,
+            "dependencies": [], "capabilities": list(caps)}
+    files["native/plugin.json"] = json.dumps(meta, ensure_ascii=False, indent=2) + "\n"
+    test_include = extra_test = ""
+    if kind == "service":
+        files[f"native/{stem}_api.h"] = f"""#pragma once
+#include "v3mf_sdk.h"
+#define DEMO_SERVICE "{mod_id}.v1"
+typedef struct DemoService {{
+    uint32_t struct_size, version;
+    int (*answer)(void);
+}} DemoService;
+static inline const DemoService *demo_service(const V3MF_API *api) {{
+    return (const DemoService *)v3mf_service_checked(api, DEMO_SERVICE, 1, sizeof(DemoService));
+}}
+"""
+        test_include = f'#include "{stem}_api.h"\n'
+        extra_test = """    const DemoService *s = demo_service(api);
+    if (!s || !s->answer || s->answer() != 42) return 1;
+    if (api->unregister_service(DEMO_SERVICE) || demo_service(api)) return 1;
+"""
+    if kind == "gui":
+        pack = f"native/content_packs/{mod_id}"
+        files[f"{pack}/gui/V3MF{token}Panel.gui"] = f"""types V3MF{token}Types {{
+    type V3MF{token}Panel = widget {{
+        size = {{ 304 96 }}
+        using = Window_Background_Popup
+        button_primary_big = {{
+            parentanchor = center
+            text = "V3MF_{token}_CLICK"
+            onclick = "[V3MF{token}Click]"
+        }}
+    }}
+}}
+"""
+        for locale, text in (("english", "Test button"), ("simp_chinese", "测试按钮")):
+            files[f"{pack}/localization/{locale}/{stem}_l_{locale}.yml"] = (
+                f'l_{locale}:\n V3MF_{token}_CLICK:0 "{text}"\n')
+    if with_mod:
+        metadata = {"name": title, "id": mod_id, "version": "1.0.0", "supported_game_version": "1.15.*",
+                    "short_description": title, "tags": ["Utilities"], "relationships": [],
+                    "game_custom_data": {"multiplayer_synchronized": False}}
+        files[".metadata/metadata.json"] = json.dumps(metadata, ensure_ascii=False, indent=2) + "\n"
+        files["common/README.txt"] = "在此目录放置配套的游戏脚本。\n"
+        for locale, text in (("english", "Enabled"), ("simp_chinese", "启用")):
+            files[f"localization/{locale}/{stem}_l_{locale}.yml"] = (
+                f'l_{locale}:\n {stem}_mod_name:0 {literal(title)}\n V3MF_{token}_ENABLED:0 "{text}"\n')
+
+    files[f"tests/test_{stem}.{lang}"] = f"""#include "v3mf_testkit.h"
+#include "v3mf_sdk.h"
+{test_include}
+#ifdef __cplusplus
+extern "C"
+#endif
+int v3mf_plugin_load(const V3MF_API *api);
+
+static void capture(const char *text, void *user) {{
+    if (strstr(text, "{mod_id} template={kind}")) *(int *)user = 1;
+}}
+
+int main(void) {{
+    const V3MF_API *api = v3mf_testkit_open_env(0);
+    if (!api) return 1;
+    int rc = v3mf_plugin_load(api);
+    if (rc) {{
+        fprintf(stderr, "load rc=%d %s\\n", rc, v3mf_result_name(rc));
+        return 1;
+    }}
+    int seen = 0;
+    if (v3mf_testkit_emit(V3MF_EVENT_PLUGINS_LOADED, NULL) || v3mf_testkit_step() ||
+        api->exec_capture("{command}", capture, &seen) || !seen) return 1;
+{extra_test}    printf("PASS {mod_id} entry / dispatch / status (%s)\\n", api->game_build_id());
+    v3mf_testkit_close();
+    return 0;
+}}
+"""
+    return files
+
+
 def scaffold_new_mod(
     mod_id: str,
     out_dir: Path,
@@ -1718,281 +2014,72 @@ def scaffold_new_mod(
     with_paradox_mod: bool = False,
     author: str = "ModAuthor",
     display_name: str | None = None,
+    template: str = "basic",
 ) -> dict[str, Any]:
     mod_id = mod_id.strip().lower()
-    if not MOD_ID_RE.match(mod_id):
-        raise ValueError(
-            f"无效的 mod_id: {mod_id!r}（仅允许小写字母/数字/点/下划线/短横线，长度 2-64，且以字母或数字开头）"
-        )
-    if lang not in ("c", "cpp"):
-        raise ValueError(f"不支持的语言: {lang!r}（仅支持 c 或 cpp）")
+    if not MOD_ID_RE.fullmatch(mod_id) or mod_id.endswith("."):
+        raise ValueError("插件 ID 须为 2 至 64 位字母、数字、点、下划线或短横线，首位为字母或数字，末尾不能是点")
+    if lang not in ("c", "cpp") or template not in _TEMPLATES:
+        raise ValueError("未知的插件语言或工程模板")
+    stem = re.sub(r"[.-]", "_", mod_id)
+    if re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", stem):
+        raise ValueError("请避开 Windows 保留文件名")
+    if template == "gui" and (len(mod_id) > 63 or
+                              re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", mod_id.split(".")[0])):
+        raise ValueError("GUI 内容包 ID 最多 63 个字符，且不能是保留文件名")
+    title = (display_name or "").strip() or mod_id
+    author = author.strip() or "ModAuthor"
+    for name, value, limit in (("显示名称", title, 255), ("作者", author, 127)):
+        if not value.isprintable() or len(value.encode()) > limit:
+            raise ValueError(f"{name}含控制字符或超过 {limit} 个 UTF-8 字节")
+    parent = out_dir.resolve()
+    root = parent / stem
+    if os.path.lexists(root):
+        raise FileExistsError(f"工程路径已存在，未覆盖任何文件。请更换 ID 或输出目录。{root}")
+    files = _project_files(mod_id, stem, title, author, template, lang, with_paradox_mod)
+    label, caps, sections = _TEMPLATES[template]
+    tasks = []
+    for name, action in (("Build", "--plugin"), ("Check", "--check-project"),
+                         ("Test", "--test-plugin"), ("Debug", "--prepare-debug")):
+        tasks.append({"label": "V3MF " + name, "type": "process", "command": "python",
+                      "args": ["-B", "-X", "utf8", "${env:V3MF_SDK}/tools/v3mf_build.py",
+                               action, "${workspaceFolder}", "--werror"], "problemMatcher": []})
+    files[".vscode/tasks.json"] = json.dumps({"version": "2.0.0", "tasks": tasks}, indent=2) + "\n"
+    files[".vscode/launch.json"] = json.dumps({"version": "0.2.0", "configurations": [{
+        "type": "cppvsdbg", "request": "launch", "name": "V3MF offline", "preLaunchTask": "V3MF Debug",
+        "program": "${workspaceFolder}/.local/debug/test_plugin.exe", "cwd": "${workspaceFolder}",
+    }]}, indent=2) + "\n"
+    files[".vscode/c_cpp_properties.json"] = json.dumps({"version": 4, "configurations": [{
+        "name": "V3MF", "includePath": ["${env:V3MF_SDK}/include", "${env:V3MF_SDK}/sdk", "${workspaceFolder}/native"],
+        "cStandard": "c11", "cppStandard": "c++20",
+    }]}, indent=2) + "\n"
+    files[".gitignore"] = ".local/\n*.dll\n*.pdb\n*.obj\n*.lib\n*.exp\n"
+    setup = "、".join(f"`[{x}] enabled=1`" for x in sections) or "无需额外服务"
+    files["README_CN.md"] = f"""# {title}
 
-    safe_stem = re.sub(r"[^a-z0-9_]", "_", mod_id.replace(".", "_").replace("-", "_"))
-    title = display_name.strip() if display_name and display_name.strip() else mod_id
-    mod_root = out_dir.resolve() / safe_stem
-    native_dir = mod_root / "native"
-    tests_dir = mod_root / "tests"
-    native_dir.mkdir(parents=True, exist_ok=True)
-    tests_dir.mkdir(parents=True, exist_ok=True)
+`{mod_id}` 使用{label}模板。申请的接口权限为 {', '.join(caps) or '无'}。{setup}。在游戏中加载 DLL 仍需单独审核授权。
+在 SDK 根目录设置 `$env:V3MF_SDK = (Get-Location).Path`，进入本工程目录后执行下列命令。
 
-    created_files: list[str] = []
+```powershell
+python -B -X utf8 "$env:V3MF_SDK/tools/v3mf_build.py" --plugin . --werror
+python -B -X utf8 "$env:V3MF_SDK/tools/v3mf_build.py" --check-project .
+python -B -X utf8 "$env:V3MF_SDK/tools/v3mf_build.py" --test-plugin . --werror
+```
 
-    if lang == "c":
-        src_path = native_dir / f"{safe_stem}.c"
-        src_content = f"""/*
- * {title} ({mod_id}) - V3ModFramework C11 原生插件模板
- *
- * 自动生成于 V3ModFramework 脚手架工具。
- * 编译命令: python tools/v3mf_build.py --plugin "{mod_root}"
- */
-#include "v3mf.h"
-#include "v3mf_anchor.h"
-#include <stdint.h>
-
-/* 导出的静态清单：宿主在 LoadLibraryW 之前会直接从磁盘 PE 静态读取 */
-V3MF_PLUGIN_MANIFEST_EX(
-    "{mod_id}",
-    "1.0.0",
-    "{author}",
-    "{title} 原生插件",
-    "*",                  /* 支持的游戏版本过滤，如 "release/1.15.3;release/1.15*" */
-    (const char *)0,      /* 前置插件依赖 ID，多个用分号分隔 */
-    "hook",               /* 申请的最小能力集合 */
-    V3MF_FLAG_NONE,
-    V3MF_API_VERSION
-);
-
-static uint64_t g_frame_count = 0;
-
-/* Fail-Closed 锚点示例：未匹配或出现多处歧义时会保持 resolved == NULL */
-static V3mfAnchor g_sample_anchor = {{
-    "sample_anchor",
-    "Victoria 3",         /* 请替换为目标引擎字符串锚点 */
-    (const char *)0,      /* 可选：函数序言 IDA 特征码 */
-    V3MF_XREF_ALL_SAME_FN,
-    0,
-    (int (*)(const V3MF_API *, void *, void *))0,
-    (void *)0,
-    (void *)0,
-    {{0}}
-}};
-
-static void on_main_frame(void *user) {{
-    (void)user;
-    g_frame_count++;
-}}
-
-static void on_status_cmd(const char *args, void *user) {{
-    const V3MF_API *api = (const V3MF_API *)user;
-    (void)args;
-    if (V3MF_HAS(api, print)) {{
-        api->print("[{mod_id}] 运行正常，已累计帧数: %llu", (unsigned long long)g_frame_count);
-    }}
-}}
-
-V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {{
-    if (!api || !V3MF_HAS(api, log)) {{
-        return V3MF_EARG;
-    }}
-
-    api->log(V3MF_LOG_INFO, "{mod_id}", "正在加载插件，游戏版本=%s BuildID=%s",
-             V3MF_HAS(api, game_version) ? api->game_version() : "unknown",
-             V3MF_HAS(api, game_build_id) ? api->game_build_id() : "unknown");
-
-    /* 示例：仅在离线验证或实际启用锚点时解析（不匹配也不会导致崩溃） */
-    if (v3mf_anchor_resolve(api, &g_sample_anchor) == V3MF_OK) {{
-        api->log(V3MF_LOG_INFO, "{mod_id}", "示例锚点命中: %p", g_sample_anchor.resolved);
-    }} else {{
-        api->log(V3MF_LOG_DEBUG, "{mod_id}", "示例锚点未命中（符合 Fail-Closed）: %s", g_sample_anchor.error);
-    }}
-
-    if (V3MF_HAS(api, on_frame)) {{
-        api->on_frame(on_main_frame, (void *)0);
-    }}
-    if (V3MF_HAS(api, register_command)) {{
-        api->register_command("{safe_stem}.status", "查看 {mod_id} 状态", on_status_cmd, (void *)api);
-    }}
-    return V3MF_OK;
-}}
+仅对可信源码运行测试。离线测试会执行本工程的入口和状态命令，不启动游戏。可在测试入口中注册模拟服务。
+VS Code 继承 `V3MF_SDK` 后，安装 C/C++ 扩展，用 F5 调试离线入口。发布时带上 `native/` 下的 DLL、plugin.json 和相关内容包，省略测试与调试产物。更新 DLL 后重新审核。
 """
-        src_path.write_text(src_content, encoding="utf-8")
-        created_files.append(str(src_path))
-    else:
-        src_path = native_dir / f"{safe_stem}.cpp"
-        src_content = f"""/*
- * {title} ({mod_id}) - V3ModFramework C++20 原生插件模板
- *
- * 自动生成于 V3ModFramework 脚手架工具。
- * 编译命令: python tools/v3mf_build.py --plugin "{mod_root}"
- */
-#include "v3mf.hpp"
-#include "v3mf_anchor.h"
-#include <cstdint>
-
-/* 导出的静态清单：宿主在 LoadLibraryW 之前会直接从磁盘 PE 静态读取 */
-V3MF_PLUGIN_MANIFEST_EX(
-    "{mod_id}",
-    "1.0.0",
-    "{author}",
-    "{title} 原生插件 (C++)",
-    "*",                  /* 支持的游戏版本过滤，如 "release/1.15.3;release/1.15*" */
-    nullptr,              /* 前置插件依赖 ID，多个用分号分隔 */
-    "hook",               /* 申请的最小能力集合 */
-    V3MF_FLAG_NONE,
-    V3MF_API_VERSION
-);
-
-namespace {{
-
-v3mf::Context g_ctx;
-uint64_t g_frame_count = 0;
-
-/* Fail-Closed 锚点示例：未匹配或出现多处歧义时会保持 resolved == nullptr */
-V3mfAnchor g_sample_anchor = {{
-    "sample_anchor",
-    "Victoria 3",         /* 请替换为目标引擎字符串锚点 */
-    nullptr,              /* 可选：函数序言 IDA 特征码 */
-    V3MF_XREF_ALL_SAME_FN,
-    0,
-    nullptr,
-    nullptr,
-    nullptr,
-    {{0}}
-}};
-
-void on_main_frame(void * /*user*/) {{
-    ++g_frame_count;
-}}
-
-void on_status_cmd(const char * /*args*/, void * /*user*/) {{
-    g_ctx.print("[{mod_id}] 运行正常，已累计帧数: %llu", static_cast<unsigned long long>(g_frame_count));
-}}
-
-}} // namespace
-
-V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {{
-    g_ctx = v3mf::Context(api, "{mod_id}");
-    if (!g_ctx.valid()) {{
-        return V3MF_EARG;
-    }}
-
-    g_ctx.info("正在加载插件，游戏版本=%.*s BuildID=%.*s",
-               static_cast<int>(g_ctx.game_version().size()), g_ctx.game_version().data(),
-               static_cast<int>(g_ctx.game_build_id().size()), g_ctx.game_build_id().data());
-
-    /* Fail-Closed 锚点校验示例 */
-    if (v3mf_anchor_resolve(g_ctx.raw(), &g_sample_anchor) == V3MF_OK) {{
-        g_ctx.info("示例锚点命中: %p", g_sample_anchor.resolved);
-    }} else {{
-        g_ctx.info("示例锚点跳过/未命中（Fail-Closed）: %s", g_sample_anchor.error);
-    }}
-
-    (void)g_ctx.on_frame(on_main_frame);
-    (void)g_ctx.register_command("{safe_stem}.status", "查看 {mod_id} 状态", on_status_cmd);
-    return V3MF_OK;
-}}
-"""
-        src_path.write_text(src_content, encoding="utf-8")
-        created_files.append(str(src_path))
-
-    plugin_json_path = native_dir / "plugin.json"
-    plugin_json = {
-        "id": mod_id,
-        "name": title,
-        "version": "1.0.0",
-        "author": author,
-        "description": f"{title} 原生 DLL 插件",
-        "dll": f"{safe_stem}.dll",
-        "dll_sha256": "",
-        "game_builds": "*",
-        "dependencies": [],
-        "capabilities": ["hook"],
-    }
-    plugin_json_path.write_text(json.dumps(plugin_json, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    created_files.append(str(plugin_json_path))
-
-    test_path = tests_dir / f"test_{safe_stem}.c"
-    test_content = f"""/*
- * {mod_id} 离线验证测试脚本（基于 v3mf_testkit.h，绝不执行游戏代码）
- * 用法: 编译后传入 victoria3.exe 路径进行锚点与插件初始化验证。
- */
-#include "v3mf_testkit.h"
-#include <stdio.h>
-
-int main(int argc, char **argv) {{
-    if (argc < 2) {{
-        printf("用法: %s <victoria3.exe 路径>\\n", argv[0]);
-        return 0;
-    }}
-    const V3MF_API *api = v3mf_testkit_open_exe(argv[1], 0);
-    if (!api) {{
-        fprintf(stderr, "无法离线映射目标 PE: %s\\n", argv[1]);
-        return 1;
-    }}
-    printf("已离线映射: version=%s build_id=%s\\n", api->game_version(), api->game_build_id());
-    v3mf_testkit_close();
-    return 0;
-}}
-"""
-    test_path.write_text(test_content, encoding="utf-8")
-    created_files.append(str(test_path))
-
-    readme_path = mod_root / "README_CN.md"
-    readme_content = (
-        f"# {title} (`{mod_id}`)\n\n"
-        f"- **语言**: {'C++20' if lang == 'cpp' else 'C11'}\n"
-        f"- **源码目录**: `native/`\n"
-        f"- **编译命令**:\n\n"
-        f"```powershell\n"
-        f"python tools\\v3mf_build.py --plugin \"{mod_root}\"\n"
-        f"```\n\n"
-        f"编译完成后，工具会自动把生成的 `{safe_stem}.dll` 的 SHA-256 回写到 `native/plugin.json`。\n"
-    )
-    readme_path.write_text(readme_content, encoding="utf-8")
-    created_files.append(str(readme_path))
-
-    if with_paradox_mod:
-        meta_dir = mod_root / ".metadata"
-        loc_dir = mod_root / "localization" / "simp_chinese"
-        common_dir = mod_root / "common"
-        meta_dir.mkdir(parents=True, exist_ok=True)
-        loc_dir.mkdir(parents=True, exist_ok=True)
-        common_dir.mkdir(parents=True, exist_ok=True)
-
-        metadata = {
-            "name": title,
-            "id": mod_id,
-            "version": "1.0.0",
-            "supported_game_version": "1.15.*",
-            "short_description": f"{title}（附带 V3ModFramework 原生 DLL 插件）",
-            "tags": ["Utilities"],
-            "relationships": [],
-            "game_custom_data": {
-                "multiplayer_synchronized": False,
-            },
-        }
-        meta_path = meta_dir / "metadata.json"
-        meta_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        created_files.append(str(meta_path))
-
-        loc_path = loc_dir / f"{safe_stem}_l_simp_chinese.yml"
-        loc_text = f"l_simp_chinese:\n {safe_stem}_mod_name:0 \"{title}\"\n"
-        # Victoria 3 本地化文件必须使用 UTF-8 BOM
-        loc_path.write_text(loc_text, encoding="utf-8-sig")
-        created_files.append(str(loc_path))
-
-        common_readme = common_dir / "README.txt"
-        common_readme.write_text("在此目录放置配套的 Paradox Script 脚本文件。\n", encoding="utf-8")
-        created_files.append(str(common_readme))
-
-    return {
-        "ok": True,
-        "mod_id": mod_id,
-        "mod_root": str(mod_root),
-        "lang": lang,
-        "with_paradox_mod": with_paradox_mod,
-        "created_files": created_files,
-    }
+    parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=parent) as staging:
+        project = Path(staging) / stem
+        for rel, text in files.items():
+            path = project / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8-sig" if rel.endswith(".yml") else "utf-8", newline="\n")
+        project.rename(root)
+    return {"ok": True, "mod_id": mod_id, "mod_root": str(root), "lang": lang, "template": template,
+            "capabilities": list(caps), "services": list(sections), "with_paradox_mod": with_paradox_mod,
+            "created_files": [str(root / name) for name in files]}
 
 
 # ---------------------------------------------------------------------------
@@ -2262,7 +2349,7 @@ def launch_gui() -> int:
     new_name_var = tk.StringVar(value="我的原生插件")
     new_author_var = tk.StringVar(value="ModAuthor")
     new_lang_var = tk.StringVar(value="cpp")
-    new_out_var = tk.StringVar(value=str(_repo_root() / "examples"))
+    new_out_var = tk.StringVar(value=str(_repo_root() / ".local" / "mods"))
     new_with_pdx_var = tk.BooleanVar(value=True)
     inject_pid_var = tk.StringVar(value="")
 
@@ -2588,12 +2675,22 @@ def launch_gui() -> int:
     ttk.Radiobutton(opt_row, text="C11", variable=new_lang_var, value="c").pack(side="left", padx=8)
     ttk.Checkbutton(opt_row, text="同时生成配套 P 社普通 Mod 目录结构", variable=new_with_pdx_var).pack(side="left", padx=16)
 
+    template_row = ttk.Frame(tab_new)
+    template_row.pack(anchor="w", pady=4)
+    ttk.Label(template_row, text="工程模板").pack(side="left")
+    template_choice = ttk.Combobox(template_row, state="readonly", width=42, values=[
+        f"{name} · {label}（权限 {', '.join(caps) or '无'}）"
+        for name, (label, caps, _) in _TEMPLATES.items()])
+    template_choice.current(0)
+    template_choice.pack(side="left", padx=8)
+
     def do_scaffold() -> None:
         try:
             res = scaffold_new_mod(
                 new_id_var.get(),
                 Path(new_out_var.get()),
                 lang=new_lang_var.get(),
+                template=template_choice.get().split()[0],
                 with_paradox_mod=new_with_pdx_var.get(),
                 author=new_author_var.get(),
                 display_name=new_name_var.get(),
@@ -2694,6 +2791,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_plugins.add_argument("--user-dir", help="游戏 -userdir 指向的目录")
     p_plugins.add_argument("--mode", choices=("auto", "bundled", "standalone", "chain"), default="auto")
 
+    p_debug = sub.add_parser("debug-plugin", help="只读检查插件副本、授权、服务和上次启动状态")
+    p_debug.add_argument("plugin_id")
+    p_debug.add_argument("--game-dir", type=Path, required=True)
+    p_debug.add_argument("--user-dir", type=Path)
+    p_debug.add_argument("--dll", type=Path, help="比对本地编译产物的 SHA-256")
+    p_debug.add_argument("--log-lines", type=int, default=0, help="可选，显示最近 1 至 100 条同 ID 历史日志，仅限本机查看")
+
     p_doctor = sub.add_parser("doctor", help="只读离线健康诊断（D001..D014）")
     p_doctor.add_argument("--game-dir", type=str, required=True)
     p_doctor.add_argument("--user-dir", type=str, default=None)
@@ -2725,6 +2829,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--out", type=str, required=True)
     p_new.add_argument("--lang", choices=["c", "cpp"], default="c")
     p_new.add_argument("--with-paradox-mod", action="store_true")
+    p_new.add_argument("--template", choices=list(_TEMPLATES), default="basic")
     p_new.add_argument("--author", type=str, default="ModAuthor")
     p_new.add_argument("--name", type=str, default=None)
 
@@ -2775,6 +2880,13 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 
+        if args.command == "debug-plugin":
+            report = debug_plugin(args.game_dir, args.plugin_id, user_dir=args.user_dir,
+                                  dll=args.dll, log_lines=args.log_lines)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            chosen = report["selected"]
+            return 0 if chosen and chosen.get("matches_build", True) else 1
+
         if args.command == "doctor":
             ud = Path(args.user_dir) if args.user_dir else None
             report = run_doctor(Path(args.game_dir), user_dir=ud)
@@ -2808,6 +2920,7 @@ def main(argv: list[str] | None = None) -> int:
                 chosen_id,
                 Path(args.out),
                 lang=args.lang,
+                template=args.template,
                 with_paradox_mod=bool(args.with_paradox_mod),
                 author=args.author,
                 display_name=args.name,

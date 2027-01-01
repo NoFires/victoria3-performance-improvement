@@ -202,7 +202,7 @@ class TestV3MFManagerReal(unittest.TestCase):
             scaf = mgr.scaffold_new_mod("author.demo_scaf", out_scaf, lang="cpp", with_paradox_mod=True)
             self.assertTrue(scaf["ok"])
             manifest = Path(scaf["mod_root"]) / "native" / "plugin.json"
-            self.assertEqual(json.loads(manifest.read_text(encoding="utf-8"))["capabilities"], ["hook"])
+            self.assertEqual(json.loads(manifest.read_text(encoding="utf-8"))["capabilities"], [])
             for file in Path(scaf["mod_root"]).rglob("*.cpp"):
                 self.assertNotIn('"hook script"', file.read_text(encoding="utf-8"))
             yml_files = list(Path(scaf["mod_root"]).rglob("*.yml"))
@@ -1059,6 +1059,133 @@ class TestPluginDiscovery(unittest.TestCase):
         self.ini.write_text("[general]\nenabled = false\n", encoding="utf-8")
         start()
         self.assertTrue(all(p["last_state"] is None for p in mgr.list_plugins(self.game)["plugins"]))
+
+
+class TestPluginDevelopment(unittest.TestCase):
+    def test_scaffold_is_non_destructive_and_portable(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            for kind, (_, caps, _) in mgr._TEMPLATES.items():
+                for lang in ("c", "cpp"):
+                    name = f"test.{kind}-{lang}"
+                    info = mgr.scaffold_new_mod(name, out, template=kind, lang=lang,
+                                                display_name='Test "quoted" 中文', with_paradox_mod=True)
+                    root = Path(info["mod_root"])
+                    manifest = root / "native/plugin.json"
+                    self.assertEqual(json.loads(manifest.read_text("utf-8"))["capabilities"], list(caps))
+                    self.assertTrue((root / "tests" / f"test_{root.name}.{lang}").is_file())
+                    self.assertTrue(all(p.read_bytes().startswith(b"\xef\xbb\xbf") for p in root.rglob("*.yml")))
+                    for path in root.rglob("*"):
+                        if path.is_file():
+                            self.assertNotIn(str(out), path.read_text("utf-8-sig"))
+                            if path.suffix == ".json":
+                                json.loads(path.read_text("utf-8"))
+                    manifest.write_bytes(b"my work")
+                    with self.assertRaises(FileExistsError):
+                        mgr.scaffold_new_mod(name.replace(".", "_"), out)
+                    self.assertEqual(manifest.read_bytes(), b"my work")
+            for name in ("../x", "nul", "foo."):
+                with self.assertRaises(ValueError):
+                    mgr.scaffold_new_mod(name, out)
+            with self.assertRaises(ValueError):
+                mgr.scaffold_new_mod("demo.invalid", out, author="a\nb")
+
+    def test_author_sdk_is_standalone(self):
+        import re
+        import zipfile
+        from tools import make_release
+        with tempfile.TemporaryDirectory() as td:
+            archive = Path(td) / "sdk.zip"
+            make_release.build_author_sdk_zip(ROOT, archive)
+            with zipfile.ZipFile(archive) as z:
+                self.assertIsNone(z.testzip())
+                for entry in z.namelist():
+                    self.assertNotIn(".local/", entry)
+                    self.assertNotIn(Path(entry).suffix.lower(), (".dll", ".exe", ".log", ".v3", ".pdb", ".lib"))
+                z.extractall(td)
+            sdk = Path(td) / "V3ModFramework"
+            for required in ("include/v3mf.hpp", "sdk/v3mf_sdk.h", "sdk/v3mf_testkit.h",
+                             "tools/v3mf_build.py", "tools/v3mf_manager.py", "docs/PLUGIN_DEVELOPER_GUIDE.md"):
+                self.assertTrue((sdk / required).is_file(), required)
+            for doc in sdk.rglob("*.md"):
+                for path in re.findall(r"\]\(([^)#\n]+)", doc.read_text("utf-8")):
+                    if not path.startswith(("http://", "https://")):
+                        self.assertTrue((doc.parent / path).exists(), path)
+
+    def test_static_diagnostics(self):
+        from tools import v3mf_build as build
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)
+            manifest = path / "plugin.json"
+            dll = path / "demo.dll"
+            dll.write_bytes(_build_min_pe64_dll(exports=["v3mf_plugin_load"], manifest_id="demo.mod"))
+            meta = {"id": "demo.mod", "dll": dll.name, "dll_sha256": mgr._sha256_file(dll), "capabilities": ["hook"]}
+            def check(**changes):
+                manifest.write_text(json.dumps({**meta, **changes}), encoding="utf-8")
+                with mock.patch.object(subprocess, "run", side_effect=AssertionError("executed code")):
+                    return build.check_project(path)
+            report = check()
+            self.assertTrue(report["ok"], report["errors"])
+            self.assertTrue(check(game_builds=["*"], min_api_version=1)["ok"])
+            for field, value in (("dll", "../demo.dll"), ("id", "wrong.id"),
+                                 ("min_api_version", 2), ("game_builds", ["9.0"]), ("require_build", True),
+                                 ("dll_sha256", ""), ("dependencies", ["demo.mod"]),
+                                 ("capabilities", ["unknown"]), ("capabilities", ["config"])):
+                self.assertFalse(check(**{field: value})["ok"], field)
+            dll.write_bytes(b"not a DLL")
+            self.assertFalse(check()["ok"])
+
+    def test_debug_plugin_matches_the_selected_copy(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, V3MF_FRAMEWORK_DIR=""):
+            game = Path(td)
+            fw = game / "binaries/V3ModFramework"
+            primary = game / "binaries/V3Performance/plugins"
+            primary.mkdir(parents=True)
+            (fw / "plugins").mkdir(parents=True)
+            (fw / "framework.ini").write_text("[discovery]\nscan_enabled_mods=0\n")
+            (fw / "v3mf.log").write_text("[demo.id] first\n[demo.id2] other\n[demo.id] last\n")
+            dll = primary / "demo.dll"
+            dll.write_bytes(_build_min_pe64_dll(exports=["v3mf_plugin_load"], manifest_id="demo.id"))
+            stale = fw / "plugins/stale.dll"
+            stale.write_bytes(dll.read_bytes() + b"old")
+            report = mgr.debug_plugin(game, "DEMO.ID", dll=stale)
+            self.assertNotIn("recent_by_id", report)
+            self.assertFalse(report["selected"]["matches_build"])
+            self.assertEqual(report["copies"][1]["state"], "shadowed")
+            report = mgr.debug_plugin(game, "demo.id", dll=dll, log_lines=1)
+            self.assertEqual(report["recent_by_id"], ["[demo.id] last"])
+            self.assertTrue(report["selected"]["matches_build"])
+            self.assertIsNone(report["selected"]["last_state"])
+            self.assertFalse(report["switches"]["data"])
+            with self.assertRaises(ValueError):
+                mgr.debug_plugin(game, "demo.id", log_lines=101)
+
+    @unittest.skipUnless((ROOT / ".local/build_tests/test_devkit.exe").is_file(), "requires native build")
+    def test_generated_plugin_entry(self):
+        from tools import v3mf_build as build
+        tc = build.detect_toolchain(ROOT)
+        with tempfile.TemporaryDirectory() as td:
+            for lang, template in (("c", "script"), ("cpp", "service")):
+                project = mgr.scaffold_new_mod("dev." + lang, Path(td) / "中文 工程", lang=lang,
+                                               template=template, author='A "quoted"')
+                root = Path(project["mod_root"])
+                build.compile_plugin_target(ROOT, tc, root, werror=True)
+                report = build.check_project(root)
+                self.assertTrue(report["ok"], report)
+                self.assertEqual(set(report["capabilities"]), set(project["capabilities"]))
+                exe = build.test_plugin(ROOT, tc, root, run=True, werror=True)
+                self.assertTrue(exe.is_file())
+                if lang == "c":
+                    # Exercise a UTF-16 game path without copying or launching a game.
+                    image = root / "演示 程序" / "binaries" / "victoria3.exe"
+                    image.parent.mkdir(parents=True)
+                    shutil.copy2(sys.executable, image)
+                    (image.parents[1] / "caligula_branch.txt").write_text("release/example")
+                    env = dict(tc.env, V3MF_TEST_EXE=str(image))
+                    output = subprocess.check_output([str(exe)], env=env, timeout=10)
+                    self.assertIn(mgr.parse_pe_build_id_fast(image).encode(), output)
+                if tc.kind.startswith("py_zig"):
+                    self.assertTrue(exe.with_suffix(".pdb").is_file())
 
 
 if __name__ == "__main__":
