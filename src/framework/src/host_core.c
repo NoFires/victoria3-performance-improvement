@@ -47,6 +47,7 @@
 #include "memory_diag.h"
 #include "host_identity.h"
 #include "host_bundled.h"
+#include "host_cmdline.h"
 #include "host_events.h"
 #include "host_log.h"
 
@@ -2885,25 +2886,11 @@ static void resolve_directories(void) {
         ensure_trailing_slash_w(g_user_dir_w, 1024);
     } else {
         const wchar_t *cmd = GetCommandLineW();
-        const wchar_t *flag = cmd ? wcsstr(cmd, L"-userdir") : NULL;
         int got_cmd = 0;
-        if (flag) {
-            flag += 8;
-            while (*flag == L' ' || *flag == L'\t' || *flag == L'=') ++flag;
-            if (*flag != 0) {
-                wchar_t quote = (*flag == L'"') ? *flag++ : 0;
-                size_t n = 0;
-                while (*flag && ((quote && *flag != quote) || (!quote && *flag != L' ' && *flag != L'\t'))) {
-                    if (n + 1 < 1024) g_user_dir_w[n++] = *flag;
-                    ++flag;
-                }
-                g_user_dir_w[n] = 0;
-                if (n > 0) {
-                    normalize_slashes_w(g_user_dir_w);
-                    ensure_trailing_slash_w(g_user_dir_w, 1024);
-                    got_cmd = 1;
-                }
-            }
+        if (v3mf_parse_userdir_cmdline_w(cmd, g_user_dir_w, 1023)) {
+            normalize_slashes_w(g_user_dir_w);
+            ensure_trailing_slash_w(g_user_dir_w, 1024);
+            got_cmd = 1;
         }
         if (!got_cmd) {
             wchar_t prof[512];
