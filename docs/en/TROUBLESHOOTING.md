@@ -90,7 +90,7 @@ When filing a multiplayer report, attach `V3Performance\v3perf_error.log` from *
 
 ## In-game problems
 
-Keep the original save and test a copy. Use the same game version, mod playset and load order for both runs. To disable the patch, exit the game and launcher. Check that Steam launch options omit `Play.exe`, the game does not inherit `V3PERF_ACTIVE=1` and any unused token has expired. Start from the Steam library and check for a new `session_active` entry.
+Keep the original save and test a copy. Use the same game version, mod playset and load order for both runs. To disable the patch, exit the game and launcher. Check that Steam launch options omit `Play.exe`, the game does not inherit `V3PERF_ACTIVE=1` and any unused token has expired. Wait over 15 minutes after the last `Play.exe` run, launch from the Steam library and confirm there is no new `session_active` entry.
 
 | Symptom | What to check |
 |---|---|
@@ -98,6 +98,17 @@ Keep the original save and test a copy. Use the same game version, mod playset a
 | Choppy Speed 5 rendering or stale UI | Idle single-player Speed 5 reduces refresh frequency. Move the mouse, pause or switch to speeds 1–4. If normal refresh does not resume, note the speed, zoom level, open panel and custom `V3PERF_*` settings. |
 | Weekly stalls or crashes | Record the in-game date, real time, time zone and whether an autosave ran. Check nearby entries for `reason=diag_alert` or `stage=runtime_crash`. Note whether the issue also occurs with the patch off. |
 | Multiplayer desync (OOS), slow join or disconnect | Record the host and client patch status, mod setup and stage of the session. Check both game versions. If possible, compare with the patch disabled on both sides. Multiplayer automatically disables some optimizations. |
+
+### Idle Speed 5 refresh intervals
+
+Environment variables override plugin settings. Restart after changes. Input or pausing should restore normal refresh.
+
+| Variable | Default | Effective range and purpose |
+|---|---|---|
+| `V3PERF_PACE_MS` | 50 ms | Single-player base interval, 0–100 ms |
+| `V3PERF_PACE_MAX_MS` | 150 ms | Single-player heavy-load limit, 16–250 ms and at least the base interval |
+| `V3PERF_MP_PACE_MS` | 50 ms | Multiplayer interval, 0 disables pacing and positive values are clamped to 25–100 ms. Network polling stays unchanged. |
+| `V3PERF_GUI_TICKS` | 4 | 0, `off` or `false` disables skipping. Values 1–8 allow redundant walks to be skipped only within the same idle tick and with no tooltip open. |
 
 ## Report a problem
 
