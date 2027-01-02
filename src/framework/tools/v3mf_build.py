@@ -741,7 +741,7 @@ def build_examples(
 
     # These developer tools ship separately from the five built-in plugins.
     # Only build known projects, never everything in a user's plugins folder.
-    for name in ("v3mf-overlay", "v3mf-inspector"):
+    for name in ("v3mf-overlay", "v3mf-inspector", "v3mf-script-errors"):
         plugin = repo_root / "plugins" / name
         if plugin.is_dir():
             targets.append(plugin)

@@ -81,6 +81,13 @@ if(V3MF_BUILD_EXAMPLES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples")
         target_link_options(v3mf_overlay PRIVATE -static-libgcc)
         target_link_options(v3mf_inspector PRIVATE -static-libgcc)
     endif()
+    set(_errors_dir plugins/v3mf-script-errors)
+    add_library(v3mf_script_errors SHARED
+        ${_errors_dir}/script_errors.c ${_errors_dir}/error_parser.c ${_errors_dir}/log_reader.c
+        ${_errors_dir}/mod_resolver.c ${_errors_dir}/report.c ${_errors_dir}/panel.c)
+    set_target_properties(v3mf_script_errors PROPERTIES PREFIX "" OUTPUT_NAME "v3mf-script-errors")
+    v3mf_apply_common_flags(v3mf_script_errors)
+    target_link_libraries(v3mf_script_errors PRIVATE kernel32 user32)
     file(GLOB V3MF_EXAMPLE_DIRS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/examples/*")
     foreach(_ex_dir ${V3MF_EXAMPLE_DIRS})
         if(IS_DIRECTORY "${_ex_dir}")

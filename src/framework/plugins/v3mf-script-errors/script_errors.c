@@ -1,0 +1,221 @@
+/* SPDX-License-Identifier: MIT */
+#include "view.h"
+#include "v3mf_config.h"
+#include "v3mf_task.h"
+
+#define TAG "v3mf-script-errors"
+V3MF_PLUGIN_MANIFEST_EX(TAG, "1.0.0", "V3MF", "Script error diagnostics for Victoria 3",
+                        NULL, V3MF_PANEL_PROVIDER, "gui config", V3MF_FLAG_NONE, 2u);
+
+/* This single mailbox has one owner at a time. A task never calls into the
+ * panel or game. It publishes an immutable page before returning ownership.
+ * Even during catch-up there is at most one outstanding disk operation. */
+enum { IDLE, BUSY, READY };
+typedef struct {
+    wchar_t user[SE_PATH], game[SE_PATH], framework[SE_PATH];
+    const char *game_version, *host_version;
+    SeInput input;
+    int settings, unread, recent, visible, changed, initialized;
+    LONG resets;
+    SeReader reader;
+    SeStore store;
+    SeMods mods;
+    SeBrowser browser;
+    SeView result;
+} Job;
+static Job job;
+static volatile LONG state, changed_settings, resets, show_requested;
+static volatile LONG64 occurrences;
+static const V3MF_API *api;
+static V3MF_PanelHandle window;
+static SeView shown;
+static uint32_t serial, interval = 250;
+static int visible;
+static ULONGLONG due;
+
+static void work(void *user) {
+    Job *j = user;
+    SeStore *s = &j->store;
+    SeReader *r = &j->reader;
+    SeBrowser *b = &j->browser;
+    int dirty = !j->initialized || j->changed || j->input.action || j->settings || j->resets;
+    if (!j->initialized) {
+        se_load_mods(&j->mods, j->user, j->game);
+        j->initialized = 1;
+    }
+    if (j->settings) {
+        b->unread = j->unread;
+        b->recent = j->recent;
+    }
+    if (j->resets) {
+        s->boundaries += (unsigned)j->resets;
+        s->last_reset = s->total;
+        snprintf(b->notice, sizeof(b->notice), "战局重置 · 此前已读取 %llu 次", s->total);
+    }
+    /* Apply seen marks before polling. New errors in this batch remain unread. */
+    if (j->input.action != SE_NONE) se_navigate(b, j->input, s);
+    if (j->input.action == SE_MD || j->input.action == SE_JSON) {
+        char file[96];
+        if (se_export(j->framework, s, r, &j->mods, j->game_version, j->host_version,
+                      j->input.action == SE_JSON, file, sizeof(file)))
+            snprintf(b->notice, sizeof(b->notice), "已导出  reports/%s", file);
+        else strcpy(b->notice, "导出失败，请检查框架目录写入权限");
+    }
+    uint64_t before = s->total + s->invalid + s->summaries + r->gaps;
+    int waiting = r->waiting, backlog = r->backlog;
+    uint32_t file = j->mods.next_file;
+    se_poll(r, s, j->user);
+    se_resolve(&j->mods, s, 256);
+    dirty |= before != s->total + s->invalid + s->summaries + r->gaps ||
+             waiting != r->waiting || backlog != r->backlog || file != j->mods.next_file;
+    if (dirty && j->visible) se_render(&j->result, b, s, r, &j->mods);
+    j->changed = dirty;
+    InterlockedExchange64(&occurrences, (LONG64)s->total);
+    InterlockedExchange(&state, READY);
+}
+
+static void signal_change(const char *event, void *data, void *user) {
+    (void)data; (void)user;
+    if (!strcmp(event, V3MF_EVENT_SESSION_RESET)) InterlockedIncrement(&resets);
+    else InterlockedExchange(&changed_settings, 1);
+}
+
+static void command(const char *args, void *user) {
+    (void)user;
+    if (!args || !*args) InterlockedExchange(&show_requested, 1);
+    else if (_stricmp(args, "status")) { api->print("v3errors [status]\n"); return; }
+    api->print("v3mf-script-errors: %llu log records\n", (unsigned long long)InterlockedCompareExchange64(&occurrences,0,0));
+}
+
+static int publish(const V3MF_Panel *p) {
+    const SeView *v = &job.result;
+    if (!memcmp(v, &shown, sizeof(shown))) return V3MF_OK;
+    V3MF_PanelRow rows[V3MF_PANEL_MAX_ROWS];
+    uint32_t next = serial + 128;
+    for (uint32_t i=0; i<v->count; ++i) {
+        const SeRow *line = &v->rows[i];
+        SeAction action = line->input.action;
+        int check = action == SE_UNREAD || action == SE_RECENT;
+        rows[i] = (V3MF_PanelRow){
+            sizeof(*rows), !action ? V3MF_PANEL_TEXT : check ? V3MF_PANEL_CHECKBOX : V3MF_PANEL_BUTTON,
+            action ? next+i+1 : 0, line->input.checked, line->label, line->value[0] ? line->value : NULL
+        };
+    }
+    int rc = p->set_rows(window, rows, v->count, sizeof(*rows));
+    if (!rc) {
+        serial = next;
+        shown = *v;
+    }
+    return rc;
+}
+
+static void options(void) {
+    const V3MF_Config *c = v3mf_config_get(api);
+    int32_t value;
+    if (c && !c->get("refresh_ms", &value) && value >= 250 && value <= 2000) interval = (uint32_t)value;
+    if (c && !c->get("only_new", &value)) job.unread = !!value;
+    if (c && !c->get("recent", &value)) job.recent = !!value;
+}
+
+static void frame(void *user) {
+    (void)user;
+    LONG phase = InterlockedCompareExchange(&state, IDLE, IDLE);
+    if (phase == BUSY) return;
+    const V3MF_Panel *p = v3mf_panel_get(api);
+    if (!p) return;
+    ULONGLONG now = GetTickCount64();
+    if (phase == READY) {
+        static ULONGLONG retry;
+        if (now < retry) return;
+        if (visible && job.changed && publish(p)) {
+            if (!retry) api->log(V3MF_LOG_WARN, TAG, "Panel rejected page");
+            retry = now + 1000;
+            return;
+        }
+        retry = 0;
+        due = now + (job.reader.backlog || job.mods.next_file <= job.store.files ? 25 : visible ? interval : 1000);
+        job.changed = job.settings = job.resets = 0;
+        job.input = (SeInput){0};
+        InterlockedExchange(&state, IDLE);
+    }
+    if (InterlockedExchange(&show_requested, 0)) {
+        if (p->show(window, 1)) return;
+        job.input = (SeInput){.action = SE_HOME};
+        visible = 1;
+        job.changed = 1;
+        due = 0;
+    }
+    V3MF_PanelEvent ev = {.struct_size = sizeof(ev)};
+    while (!job.input.action && p->poll(window, &ev) == V3MF_OK) {
+        if (ev.kind == V3MF_PANEL_SHOWN || ev.kind == V3MF_PANEL_HIDDEN ||
+            ev.kind == V3MF_PANEL_UNAVAILABLE) {
+            visible = ev.kind == V3MF_PANEL_SHOWN;
+            if (!visible) {
+                serial += 128;
+                memset(&shown, 0, sizeof(shown));
+                p->set_rows(window, NULL, 0, sizeof(V3MF_PanelRow));
+                if (ev.kind == V3MF_PANEL_UNAVAILABLE) api->log(V3MF_LOG_WARN, TAG, "Panel unavailable");
+            }
+            job.changed = 1;
+            due = 0;
+        } else if (visible && (ev.kind == V3MF_PANEL_CLICKED || ev.kind == V3MF_PANEL_CHANGED)) {
+            uint32_t i = ev.id - serial - 1;
+            if (i >= shown.count) continue;
+            job.input = shown.rows[i].input;
+            job.input.checked = ev.checked;
+            due = 0;
+        }
+    }
+    if (InterlockedExchange(&changed_settings, 0)) {
+        options();
+        job.settings = 1;
+        due = 0;
+    }
+    LONG changes = InterlockedExchange(&resets, 0);
+    if (changes) { job.resets += changes; due = 0; }
+    if (now < due) return;
+    const V3MF_Task *t = v3mf_task_get(api);
+    job.visible = visible;
+    InterlockedExchange(&state, BUSY);
+    if (!t || t->submit_parallel(work, &job, NULL)) {
+        InterlockedExchange(&state, IDLE);
+        due = now + 1000;
+    }
+}
+
+V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *host) {
+    const V3MF_Panel *p = v3mf_panel_get(host);
+    if (!p || !v3mf_task_get(host) || !V3MF_HAS(host, on_frame) || !V3MF_HAS(host, on_event) ||
+        !V3MF_HAS(host, user_dir_utf8) || !V3MF_HAS(host, game_dir_w) || !V3MF_HAS(host, framework_dir_w) ||
+        !V3MF_HAS(host, register_command) || !V3MF_HAS(host, log) || !V3MF_HAS(host, print))
+        return V3MF_ENOTFOUND;
+    api = host;
+    const wchar_t *game = api->game_dir_w(), *fw = api->framework_dir_w();
+    const char *user = api->user_dir_utf8();
+    if (!game || !fw || !user || !*user || !*fw || !*game || wcslen(game) >= SE_PATH ||
+        wcslen(fw) >= SE_PATH || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, user, -1, job.user, SE_PATH))
+        return V3MF_EARG;
+    wcscpy(job.game, game);
+    wcscpy(job.framework, fw);
+    job.host_version = V3MF_HAS(api, loader_version) ? api->loader_version() : NULL;
+    job.game_version = V3MF_HAS(api, game_version) ? api->game_version() : NULL;
+    int rc = p->create("V3MF  /  脚本错误分析", &window);
+    if (rc) return rc;
+    const V3MF_Config *c = v3mf_config_get(api);
+    if (c) {
+        const V3MF_Option defs[] = {
+            {sizeof(V3MF_Option), V3MF_CONFIG_NUMBER, 0, "refresh_ms", "V3MF_ERRORS_REFRESH_MS", 250,250,2000,250,0,0,NULL},
+            {sizeof(V3MF_Option), V3MF_CONFIG_BOOL, 0, "only_new", "V3MF_ERRORS_ONLY_NEW", 0,0,0,0,0,0,NULL},
+            {sizeof(V3MF_Option), V3MF_CONFIG_BOOL, 0, "recent", "V3MF_ERRORS_RECENT", 0,0,0,0,0,0,NULL}
+        };
+        for (unsigned i=0; i < sizeof(defs)/sizeof(*defs) && !rc; ++i) rc = c->define(&defs[i]);
+        if (!rc) rc = api->on_event(V3MF_EVENT_CONFIG_CHANGED, signal_change, NULL);
+        changed_settings = 1;
+    }
+    if (!rc) rc = api->on_event(V3MF_EVENT_SESSION_RESET, signal_change, NULL);
+    if (!rc) rc = api->register_command("v3errors", "Open error panel or query status", command, NULL);
+    if (!rc) rc = api->on_frame(frame, NULL);
+    if (!rc) rc = p->show(window, 1);
+    if (rc) p->destroy(window);
+    return rc;
+}
