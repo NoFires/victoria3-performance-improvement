@@ -41,8 +41,10 @@
 #include "../economy/state_trades_soa.hpp"
 #include "../population/pop_aux_fast.hpp"
 #include "../population/pop_rewrite_fast.hpp"
+#include "../gui/mob_opt_cache.hpp"
 #include "../ai/action_runtime_fast.hpp"
 #include "../ai/ai_a39_fast.hpp"
+#include "../ai/mob_ai_fast.hpp"
 #include "../ai/formation_astar_fast.hpp"
 #include "../ai/navy_ai_prep_fast.hpp"
 #include "multicore_boost.hpp"
@@ -436,6 +438,8 @@ bool V3StartTasks(uint64_t mode, bool record, v3::TaskSelection selected) {
     if (selected.rendering && !failed_module && !v3::map_opt::prepare(image, mode)) failed_module = "prepare_map_opt";
     if (selected.rendering && !failed_module && !v3::marker_diff::prepare(image, mode)) failed_module = "prepare_marker_diff";
     if (selected.rendering && !failed_module && !v3::gui_cache::prepare(image, mode)) failed_module = "prepare_gui_cache";
+    if (selected.rendering && !failed_module && !v3::mob_opt_cache::prepare(image, (mode & feature::military_gui_cache) != 0))
+        failed_module = "prepare_mob_opt_cache";
     if (selected.simulation && !failed_module && !v3::ai::prepare(image, mode, record)) failed_module = "prepare_ai";
     if (selected.simulation && !failed_module && !v3::astar_fast::prepare(image, mode)) failed_module = "prepare_astar_fast";
     if (selected.simulation && !failed_module && !v3::pop_fast::prepare(image, mode)) failed_module = "prepare_pop_fast";
@@ -674,6 +678,10 @@ bool V3StartTasks(uint64_t mode, bool record, v3::TaskSelection selected) {
     if (selected.simulation && !v3::ai_a39_fast::prepare(image, true,
                                   allow_no_wall, allow_no_wall)) {
         log_task_fail("prepare_ai_a39_fast", mode);
+        return FALSE;
+    }
+    if (selected.simulation && !v3::mob_ai_fast::prepare(image, true)) {
+        log_task_fail("prepare_mob_ai_fast", mode);
         return FALSE;
     }
     if (selected.simulation && !v3::post_cmd_refresh_fast::prepare(image, true,
@@ -1010,6 +1018,8 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
     append_summary_block(buf, cap, n, v3::log_filter::summary);
     append_summary_block(buf, cap, n, v3::gfx_driver_opt::summary);
     append_summary_block(buf, cap, n, v3::ai_a39_fast::summary);
+    append_summary_block(buf, cap, n, v3::mob_ai_fast::summary);
+    append_summary_block(buf, cap, n, v3::mob_opt_cache::summary);
     append_summary_block(buf, cap, n, v3::post_cmd_refresh_fast::summary);
     append_summary_block(buf, cap, n, v3::pop_rewrite_fast::summary_compact);
     append_summary_block(buf, cap, n, v3::pop_aux_fast::format_summary);
@@ -1268,6 +1278,8 @@ extern "C" __declspec(dllexport) size_t WINAPI V3FormatDiagSummary(char* buf, si
     append_summary_block(buf, cap, n, v3::log_filter::summary);
     append_summary_block(buf, cap, n, v3::gfx_driver_opt::summary);
     append_summary_block(buf, cap, n, v3::ai_a39_fast::summary);
+    append_summary_block(buf, cap, n, v3::mob_ai_fast::summary);
+    append_summary_block(buf, cap, n, v3::mob_opt_cache::summary);
     append_summary_block(buf, cap, n, v3::post_cmd_refresh_fast::summary);
     append_summary_block(buf, cap, n, v3::pop_rewrite_fast::summary);
     append_summary_block(buf, cap, n, v3::pop_aux_fast::format_summary);

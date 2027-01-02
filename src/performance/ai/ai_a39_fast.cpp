@@ -11,6 +11,21 @@
 #include <type_traits>
 #include "ai_a39_fast.hpp"
 #include "astar_fast.hpp"
+#include "../gui/live_logic.hpp"
+#include "../scheduling/pace.hpp"
+#include "../scheduling/session_reset.hpp"
+
+namespace v3::gui_cache {
+std::uint64_t current_sel_epoch() noexcept;
+}
+
+namespace v3::mob_ai_fast {
+bool eval_army_goods_values_only(const unsigned char* form,
+                                 const unsigned char* opts_arr,
+                                 std::uint32_t flag,
+                                 std::int64_t (&out_vals)[128],
+                                 std::uint64_t (&out_bm)[2]);
+}
 
 namespace v3::ai_a39_fast {
 namespace {
@@ -27,6 +42,7 @@ using BuildMode1Fn = void (WINAPI*)(const unsigned char*, GoodsMap50*);
 using BuildModeOtherFn = void (WINAPI*)(const unsigned char*, GoodsMap50*,
                                         const unsigned char*, std::uint32_t);
 using GetGoodsMgrSlotFn = unsigned char** (WINAPI*)();
+using TlsAccumActiveFn = std::uint8_t (WINAPI*)();
 using AllocDeallocFn = void (WINAPI*)(void*, void*);
 using RtlDllShutdownFn = BOOLEAN (NTAPI*)();
 
@@ -38,12 +54,14 @@ InitAllocFn g_fn_init_alloc = nullptr;
 BuildMode1Fn g_fn_build_m1 = nullptr;
 BuildModeOtherFn g_fn_build_other = nullptr;
 GetGoodsMgrSlotFn g_fn_get_goods_mgr = nullptr;
+TlsAccumActiveFn g_fn_tls_accum_active = nullptr;
 
 bool g_travel_hooked = false;
 bool g_speed_hooked = false;
 bool g_dot_hooked = false;
 bool g_cache_enabled = false;
 bool g_dot_enabled = false;
+bool g_ui_dot_cache_enabled = false;
 bool g_shadow = false;
 bool g_dot_shadow = false;
 
@@ -73,6 +91,8 @@ std::atomic<unsigned long long> g_dot_b2_calls{0};
 std::atomic<unsigned long long> g_dot_b2_qpc{0};
 std::atomic<unsigned long long> g_dot_zero{0};
 std::atomic<unsigned long long> g_dot_fb{0};
+std::atomic<unsigned long long> g_ui_dot_hit{0};
+std::atomic<unsigned long long> g_ai_dot_hit{0};
 #endif
 
 bool is_process_terminating() noexcept {
@@ -136,6 +156,16 @@ bool rip_target_matches(const unsigned char* base, std::size_t ins_rva,
 
 inline std::uint8_t current_role() noexcept {
     return __atomic_load_n(g_image + kRvaMpFlag, __ATOMIC_ACQUIRE);
+}
+
+inline std::int32_t current_access() noexcept {
+    return __atomic_load_n(
+        reinterpret_cast<const std::int32_t*>(g_image + kRvaAccessFlag), __ATOMIC_ACQUIRE);
+}
+
+inline std::int32_t read_logic_ver(const unsigned char* logic) noexcept {
+    return __atomic_load_n(
+        reinterpret_cast<const std::int32_t*>(logic + 0x08u), __ATOMIC_ACQUIRE);
 }
 
 inline void latch_diff(std::atomic<std::uint8_t>& trip_flag, std::uint32_t bit) noexcept {
@@ -297,10 +327,118 @@ static_assert(std::is_same_v<decltype(&on_1533ae0), FormationSpeedFn>);
 std::int64_t* WINAPI on_15422b0(const unsigned char* obj,
                                 std::int64_t* out,
                                 std::uint32_t flag) {
-    if (!gate_15422b0(g_dot_enabled, g_dot_tripped.load(std::memory_order_relaxed) != 0u,
-                      current_role(), obj, out)) {
-        return g_orig_dot(obj, out, flag);
+    const auto role = current_role();
+    const bool dot_tripped = g_dot_tripped.load(std::memory_order_relaxed) != 0u;
+    std::int32_t early_mode = 0;
+    if (obj) std::memcpy(&early_mode, obj + kObjModeOff, sizeof(early_mode));
+    // When mode != 1 and 0x158e1f0() is active (GUI tooltip breakdown collector),
+    // skip UiDotCache / AiDotCache so 0x1541310 writes its TLS breakdown records.
+    const bool allow_dot_caches =
+        (early_mode == 1) ||
+        (g_fn_tls_accum_active != nullptr && g_fn_tls_accum_active() == 0u);
+
+    // UI read-only cache (access == 1, SP+MP safe; never touches simulation state).
+    bool ui_ctx_ok = false;
+    WorkerCache* ui_wc = nullptr;
+    UiDotKey ui_key{};
+    v3::UiLogic ui_owner{};
+    std::uint64_t ui_sgen = 0ULL;
+    std::int32_t ui_lver = 0;
+    std::uint64_t ui_ce = 0ULL;
+    std::uint64_t ui_se = 0ULL;
+    std::uint64_t ui_gen_before = 0ULL;
+
+    if (allow_dot_caches && g_ui_dot_cache_enabled && g_dot_enabled && !dot_tripped && obj && out &&
+        role <= 2u && current_access() == 1) {
+        ui_owner = v3::live_logic(g_image);
+        ui_ce = v3::pace::command_epoch();
+        if (ui_owner.logic != nullptr && !v3::pace::ActivityScope::busy(ui_ce) &&
+            read_ui_dot_key(obj, flag, ui_key)) {
+            ui_wc = get_or_create_worker();
+            if (ui_wc) {
+                ui_sgen = v3::session_reset::generation();
+                ui_lver = read_logic_ver(ui_owner.logic);
+                ui_se = v3::gui_cache::current_sel_epoch();
+                ui_gen_before = ui_wc->ui_dot.sync_epoch(
+                    ui_sgen, ui_owner.app, ui_owner.logic, ui_lver, ui_ce, ui_se);
+                std::int64_t cached = 0;
+                if (ui_wc->ui_dot.lookup(ui_key, cached)) {
+                    if (__builtin_expect(g_dot_shadow, 0)) {
+                        std::int64_t ref = 0;
+                        std::int64_t* ret = g_orig_dot(obj, &ref, flag);
+                        *out = ref;
+                        if (cached != ref) {
+                            latch_diff(g_dot_tripped, kDiffDot);
+                        }
+                        return ret ? out : nullptr;
+                    }
+#ifdef V3_PROFILE
+                    g_ui_dot_hit.fetch_add(1ULL, std::memory_order_relaxed);
+#endif
+                    *out = cached;
+                    return out;
+                }
+                ui_ctx_ok = true;
+            }
+        }
     }
+
+    auto maybe_store_ui = [&](std::int64_t value) noexcept {
+        if (!ui_ctx_ok || !ui_wc) return;
+        if (g_dot_tripped.load(std::memory_order_relaxed) != 0u) return;
+        if (v3::session_reset::generation() != ui_sgen) return;
+        if (current_role() > 2u || current_access() != 1) return;
+        const auto owner_now = v3::live_logic(g_image);
+        if (!(owner_now == ui_owner)) return;
+        if (read_logic_ver(owner_now.logic) != ui_lver) return;
+        const std::uint64_t ce_now = v3::pace::command_epoch();
+        if (ce_now != ui_ce || v3::pace::ActivityScope::busy(ce_now)) return;
+        if (v3::gui_cache::current_sel_epoch() != ui_se) return;
+        if (ui_wc->ui_dot.generation != ui_gen_before) return;
+        UiDotKey key_after{};
+        if (!read_ui_dot_key(obj, flag, key_after) || !(key_after == ui_key)) return;
+        ui_wc->ui_dot.store(ui_key, value);
+    };
+
+    if (!gate_15422b0(g_dot_enabled, dot_tripped, role, obj, out)) {
+        std::int64_t* ret = g_orig_dot(obj, out, flag);
+        if (ret) maybe_store_ui(*out);
+        return ret;
+    }
+
+    // Single-player UpdateAI epoch memoization (role == 0, ep != 0).
+    const std::uint64_t ai_ep = allow_dot_caches ? v3::astar_fast::current_updateai_epoch() : 0ULL;
+    WorkerCache* ai_wc = (ai_ep != 0ULL) ? get_or_create_worker() : nullptr;
+    if (ai_wc && ai_ep != 0ULL) {
+        std::int64_t ai_cached = 0;
+        if (ai_wc->ai_dot.lookup(ai_ep, obj, flag, ai_cached)) {
+            if (__builtin_expect(g_dot_shadow, 0)) {
+                std::int64_t ref = 0;
+                std::int64_t* ret = g_orig_dot(obj, &ref, flag);
+                *out = ref;
+                if (ai_cached != ref) {
+                    latch_diff(g_dot_tripped, kDiffDot);
+                } else if (ret) {
+                    maybe_store_ui(ref);
+                }
+                return ret ? out : nullptr;
+            }
+#ifdef V3_PROFILE
+            g_ai_dot_hit.fetch_add(1ULL, std::memory_order_relaxed);
+#endif
+            *out = ai_cached;
+            maybe_store_ui(ai_cached);
+            return out;
+        }
+    }
+
+    auto maybe_store_ai = [&](std::int64_t value) noexcept {
+        if (ai_wc && ai_ep != 0ULL &&
+            g_dot_tripped.load(std::memory_order_relaxed) == 0u &&
+            v3::astar_fast::current_updateai_epoch() == ai_ep) {
+            ai_wc->ai_dot.store(ai_ep, obj, flag, value);
+        }
+    };
 
     std::int32_t mode = 0;
     std::memcpy(&mode, obj + kObjModeOff, sizeof(mode));
@@ -341,19 +479,38 @@ std::int64_t* WINAPI on_15422b0(const unsigned char* obj,
             }
         }
     } else {
-        GoodsMap50 map{};
-        g_fn_build_other(obj, &map, obj + kObjOtherArgOff, flag);
-        GoodsMapGuard guard(map);
-        if ((map.bitmap[0] | map.bitmap[1]) == 0ULL) {
-            sum = 0;
-            fast_ok = true;
+        // Wave 2: zero-heap, zero-bd[] army evaluation before falling back to 0x1541030.
+        std::int64_t stack_vals[kMaxFastGoods];
+        std::uint64_t stack_bm[2]{};
+        if (v3::mob_ai_fast::eval_army_goods_values_only(
+                obj, obj + kObjOtherArgOff, flag, stack_vals, stack_bm)) {
+            if ((stack_bm[0] | stack_bm[1]) == 0ULL) {
+                sum = 0;
+                fast_ok = true;
 #ifdef V3_PROFILE
-            g_dot_zero.fetch_add(1ULL, std::memory_order_relaxed);
+                g_dot_zero.fetch_add(1ULL, std::memory_order_relaxed);
 #endif
-        } else {
-            unsigned char** mgr_slot = g_fn_get_goods_mgr();
-            const unsigned char* mgr = mgr_slot ? *mgr_slot : nullptr;
-            fast_ok = compute_dot_product_fast(map, mgr, sum);
+            } else {
+                unsigned char** mgr_slot = g_fn_get_goods_mgr();
+                const unsigned char* mgr = mgr_slot ? *mgr_slot : nullptr;
+                fast_ok = compute_dot_product_stack(stack_vals, stack_bm, mgr, sum);
+            }
+        }
+        if (!fast_ok) {
+            GoodsMap50 map{};
+            g_fn_build_other(obj, &map, obj + kObjOtherArgOff, flag);
+            GoodsMapGuard guard(map);
+            if ((map.bitmap[0] | map.bitmap[1]) == 0ULL) {
+                sum = 0;
+                fast_ok = true;
+#ifdef V3_PROFILE
+                g_dot_zero.fetch_add(1ULL, std::memory_order_relaxed);
+#endif
+            } else {
+                unsigned char** mgr_slot = g_fn_get_goods_mgr();
+                const unsigned char* mgr = mgr_slot ? *mgr_slot : nullptr;
+                fast_ok = compute_dot_product_fast(map, mgr, sum);
+            }
         }
     }
 
@@ -374,7 +531,12 @@ std::int64_t* WINAPI on_15422b0(const unsigned char* obj,
 #ifdef V3_PROFILE
         g_dot_fb.fetch_add(1ULL, std::memory_order_relaxed);
 #endif
-        return g_orig_dot(obj, out, flag);
+        std::int64_t* ret = g_orig_dot(obj, out, flag);
+        if (ret) {
+            maybe_store_ai(*out);
+            maybe_store_ui(*out);
+        }
+        return ret;
     }
 
     if (__builtin_expect(g_dot_shadow, 0)) {
@@ -383,11 +545,16 @@ std::int64_t* WINAPI on_15422b0(const unsigned char* obj,
         *out = ref;
         if (sum != ref) {
             latch_diff(g_dot_tripped, kDiffDot);
+        } else if (ret) {
+            maybe_store_ai(ref);
+            maybe_store_ui(ref);
         }
         return ret ? out : nullptr;
     }
 
     *out = sum;
+    maybe_store_ai(sum);
+    maybe_store_ui(sum);
     return out;
 }
 
@@ -466,6 +633,10 @@ void prepare_dot_fast(unsigned char* base, bool allow_15422b0_hook) noexcept {
     g_fn_build_m1 = reinterpret_cast<BuildMode1Fn>(base + kRvaBuildMode1);
     g_fn_build_other = reinterpret_cast<BuildModeOtherFn>(base + kRvaBuildModeOther);
     g_fn_get_goods_mgr = reinterpret_cast<GetGoodsMgrSlotFn>(base + kRvaGetGoodsMgr);
+    g_fn_tls_accum_active =
+        (base[0x154217du] == 0xe8u && rip_target_matches(base, 0x154217du, 5u, 0x158e1f0u))
+            ? reinterpret_cast<TlsAccumActiveFn>(base + 0x158e1f0u)
+            : nullptr;
 
     void* orig = nullptr;
     if (MH_CreateHook(base + kRvaDotEval, reinterpret_cast<void*>(&on_15422b0), &orig) != MH_OK) {
@@ -474,6 +645,10 @@ void prepare_dot_fast(unsigned char* base, bool allow_15422b0_hook) noexcept {
     g_orig_dot = reinterpret_cast<DotEvalFn>(orig);
     g_dot_hooked = true;
     g_dot_enabled = true;
+    g_ui_dot_cache_enabled =
+        ensure_fls() &&
+        matches(base, kSiteAccessRef, kSigAccessRef7) &&
+        matches(base, kSiteAppRef, kSigAppRef7);
 }
 
 } // namespace
@@ -481,11 +656,13 @@ void prepare_dot_fast(unsigned char* base, bool allow_15422b0_hook) noexcept {
 bool prepare(unsigned char* base, bool enable,
              bool allow_1535440_hook, bool allow_15422b0_hook) noexcept {
     g_image = base;
+    g_fn_tls_accum_active = nullptr;
     g_travel_hooked = false;
     g_speed_hooked = false;
     g_dot_hooked = false;
     g_cache_enabled = false;
     g_dot_enabled = false;
+    g_ui_dot_cache_enabled = false;
     g_shadow = false;
     g_dot_shadow = false;
     g_tripped.store(0u, std::memory_order_relaxed);
@@ -494,6 +671,8 @@ bool prepare(unsigned char* base, bool enable,
     if (!enable || !base) return true;
 
 #ifdef V3_PROFILE
+    g_ui_dot_hit.store(0ULL, std::memory_order_relaxed);
+    g_ai_dot_hit.store(0ULL, std::memory_order_relaxed);
     LARGE_INTEGER freq{};
     if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) g_qpc_freq = freq.QuadPart;
 #endif
@@ -537,7 +716,9 @@ std::size_t summary(char* buf, std::size_t cap) noexcept {
         g_dot_b2_calls.load(std::memory_order_relaxed),
         to_ms(g_dot_b2_qpc),
         g_dot_zero.load(std::memory_order_relaxed),
-        g_dot_fb.load(std::memory_order_relaxed));
+        g_dot_fb.load(std::memory_order_relaxed),
+        g_ui_dot_hit.load(std::memory_order_relaxed),
+        g_ai_dot_hit.load(std::memory_order_relaxed));
 #else
     return format_summary(
         buf, cap,

@@ -78,5 +78,6 @@ private:
 
 bool prepare(unsigned char* base, uint64_t mode);
 void stats(unsigned long long* out);
+std::uint64_t current_sel_epoch() noexcept;
 
 } // namespace v3::gui_cache

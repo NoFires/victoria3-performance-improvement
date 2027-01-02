@@ -180,4 +180,8 @@ void stats(unsigned long long* out) {
     out[2] = invalidations.load(std::memory_order_relaxed);
 }
 
+std::uint64_t current_sel_epoch() noexcept {
+    return sel_epoch.load(std::memory_order_acquire);
+}
+
 } // namespace v3::gui_cache

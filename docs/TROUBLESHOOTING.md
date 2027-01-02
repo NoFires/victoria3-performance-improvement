@@ -163,7 +163,9 @@ v3_diagnostics=0
 | `V3PERF_LOG_FILTER` / `V3PERF_LOG_FILTER_KEEP` / `V3PERF_LOG_FILTER_SUMMARY` | 高频重复非关键日志（含重复 `err(4)`）默认在常规游玩开启（`KEEP` 默认 `5`，`1..64`；`SUMMARY` 默认 `500`，`0` 关汇总）；基准 `record` 模式默认关闭以保 `same_errors` 严格比对，除非显式设 `V3PERF_LOG_FILTER=1`。`level>=5` 与同步/OOS/Tick/崩溃关键词强制豁免。 |
 | `V3PERF_DX11_NO_DRIVER_MT` | **默认关闭（opt-in，`Off`）**，防止独显负优化。设 `1`/`on` 强制添加 `D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS`；设 `auto` 仅对共享显存核显生效。失败自动去标记重试 1 次。 |
 | `V3PERF_AI_A39_FAST` / `V3PERF_AI_A39_SHADOW` | AI 寻路估时与行军速度缓存（`0x1535440`/`0x1533ae0`）默认开启（`0` 关闭）。设 `SHADOW=1` 时与原生函数逐位对比，失配即熔断回退。`V3_PROFILE` 下 `0x1535440` 避让 `wall_profile`。 |
-| `V3PERF_AI_A39_DOT_FAST` / `V3PERF_AI_A39_DOT_SHADOW` | AI 商品点积快路径（`0x15422b0`）默认开启（`0` 关闭）。设 `SHADOW=1` 失配自动熔断；`V3_PROFILE` 下避让 `wall_profile`。 |
+| `V3PERF_AI_A39_DOT_FAST` / `V3PERF_AI_A39_DOT_SHADOW` | 军队/舰队商品点积快路径（`0x15422b0`，含单机 `AiDotCache`、UI 读态 `UiDotCache` 及零堆陆军评估）默认开启（`0` 关闭）。设 `SHADOW=1` 失配自动熔断；`V3_PROFILE` 下避让 `wall_profile`。 |
+| `V3PERF_MOB_AI_FAST` / `V3PERF_MOB_AI_SHADOW` | 动员 AI 市场估值（`0x15f5be0`）与 Action 19 零堆陆军动员商品计算（`0x1541030`，仅单机 `role == 0`）默认开启（`0` 关闭）。设 `SHADOW=1` 逐项影对比，失配自动熔断回退。 |
+| `V3PERF_MOB_OPT_CACHE` / `V3PERF_MOB_OPT_SHADOW` | 动员选项触发器空条件短路（单联机通用）与军事面板 UI 只读缓存（`0x18a92e0`/`0x18a94d0`/`0x18a90b0`）默认开启（`0` 关闭）。设 `SHADOW=1` 逐项影对比，失配自动熔断回退。 |
 | `V3PERF_POST_CMD_REFRESH_FAST` / `V3PERF_POST_CMD_REFRESH_SHADOW` | 命令后刷新快路径（GDP `0xde04c0`、政体立场 `0x99cfc0`、预算 `0xe11860`、`0x94dc80` 子并行）默认开启（`0` 关闭）。设 `SHADOW=1` 校验预测未变项，失配即熔断。`V3_PROFILE` 下 28 段探针避让 `timing`/`wall_profile`。 |
 | `V3PERF_POP_REWRITE_FAST` / `V3PERF_POP_REWRITE_SHADOW` | 人口重写快路径（`0x0e869c0`，随 `pop_qual_fast` 启用）默认开启（`0` 关闭）。设 `SHADOW=1` 时只读预演预期状态并在单次 `orig_e869c0` 后逐位核对 `diff_mask`（`0x1` IG、`0x2` dst map、`0x4` src map），失配自动熔断。`V3_PROFILE` 下避让 `timing` 与 `wall_profile`。 |
 | `V3PERF_POP_AUX_FAST` / `V3PERF_POP_AUX_SHADOW` | 人口辅助快路径（`0xdbd4b0`/`0xe8e400`，随 `pop_qual_fast` 启用）默认开启（`0` 关闭）。设 `SHADOW=1` 在进 `0xdbcf90` 前独立对比（不双调 RNG），失配即熔断并保留原生结果。`V3_PROFILE` 下避让 `wall_profile`。 |
