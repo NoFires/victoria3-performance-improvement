@@ -17,6 +17,7 @@ namespace v3::pop_set_fast { void reset_session() noexcept; }
 namespace v3::supply_astar_fast { void reset_session() noexcept; }
 namespace v3::state_trades_fast { void reset_session() noexcept; }
 namespace v3::gui_cache { void reset_session() noexcept; }
+namespace v3::mob_opt_cache { void reset_session() noexcept; }
 namespace v3::pace { void reset_session() noexcept; }
 namespace v3::mi_worker_collect { void on_session_reset() noexcept; }
 
@@ -56,6 +57,7 @@ void reset_all_caches(Reset why) noexcept {
     supply_astar_fast::reset_session();
     state_trades_fast::reset_session();
     gui_cache::reset_session();
+    mob_opt_cache::reset_session();
     pace::reset_session();
     mi_worker_collect::on_session_reset();
     mi_worker_resets.fetch_add(1, std::memory_order_release);

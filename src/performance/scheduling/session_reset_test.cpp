@@ -22,7 +22,7 @@ namespace jd = v3::join_deflate;
 #include <thread>
 
 namespace sr = v3::session_reset;
-static unsigned resets[5]{};
+static unsigned resets[6]{};
 static std::uint64_t ticks{};
 static bool unwind{};
 static bool load_ok{};
@@ -30,7 +30,8 @@ namespace v3::pop_set_fast { void reset_session() noexcept { ++resets[0]; ticks 
 namespace v3::supply_astar_fast { void reset_session() noexcept { ++resets[1]; } }
 namespace v3::state_trades_fast { void reset_session() noexcept { ++resets[2]; } }
 namespace v3::gui_cache { void reset_session() noexcept { ++resets[3]; } }
-namespace v3::pace { void reset_session() noexcept { ++resets[4]; } }
+namespace v3::mob_opt_cache { void reset_session() noexcept { ++resets[4]; } }
+namespace v3::pace { void reset_session() noexcept { ++resets[5]; } }
 
 namespace {
 using AccessFn = void (WINAPI*)();

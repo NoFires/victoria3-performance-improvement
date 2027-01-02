@@ -39,15 +39,26 @@ inline constexpr std::uintptr_t kSiteWrapCallInit = 0x154b553u;
 inline constexpr std::uintptr_t kSiteWrapVtblRef = 0x154b542u;
 
 inline constexpr std::uintptr_t kRvaMpFlag = v3::mp_state::kRvaMpRole;
+inline constexpr std::uintptr_t kRvaAccessFlag = 0x54658c8u;
+inline constexpr std::uintptr_t kSiteAccessRef = 0x1465846u;
+inline constexpr std::uintptr_t kSiteAppRef = 0x146586au;
+inline constexpr char kSigAccessRef7[] = "\x83\x3d\x7b\x00\x00\x04\x00";
+inline constexpr char kSigAppRef7[] = "\x48\x8b\x05\xff\xb4\x80\x04";
 
 inline constexpr std::size_t kPathNodeSize = 24u;
 inline constexpr std::size_t kTravelResultSize = 6u;
 inline constexpr std::size_t kAppFlagsOff = 0x670u;
 inline constexpr std::uint32_t kDebugTeleportBit = 1u << 11;
 
+inline constexpr std::size_t kObjIdOff = 0x08u;
+inline constexpr std::size_t kObjCountryIdOff = 0x104u;
 inline constexpr std::size_t kObjModeOff = 0x120u;
 inline constexpr std::size_t kObjCountOff = 0x74u;
 inline constexpr std::size_t kObjOtherArgOff = 0x3e8u;
+inline constexpr std::size_t kObjActiveOptsCountOff = 0x3f4u;
+inline constexpr std::size_t kObjMobProgOff = 0x430u;
+inline constexpr std::size_t kObjMobilizedByteOff = 0x461u;
+inline constexpr std::int32_t kMaxActiveOpts = 256;
 inline constexpr std::size_t kGoodsMgrArrOff = 0x80u;
 inline constexpr std::size_t kGoodsMgrCountOff = 0x8cu;
 inline constexpr std::size_t kGoodsMgrFlagOff = 0xf08u;
@@ -141,9 +152,10 @@ inline bool gate_1533ae0(bool enabled,
            base_speed_val != 0 && owner_or_loc != nullptr && tooltip == nullptr;
 }
 
+// SP + MP (role 0..2); UiDotCache requires access == 1, AiDotCache requires ai_ep != 0.
 inline bool gate_15422b0(bool enabled, bool tripped, std::uint8_t role,
                          const unsigned char* obj, const std::int64_t* out) noexcept {
-    return enabled && !tripped && role == 0u && obj && out;
+    return enabled && !tripped && role <= 2u && obj && out;
 }
 
 inline void write_travel_result6(unsigned char* out, const unsigned char (&res)[6]) noexcept {
@@ -336,9 +348,218 @@ struct SpeedCache {
     }
 };
 
+struct UiDotKey {
+    const unsigned char* formation_ptr = nullptr;
+    std::uint64_t active_hash = 0ULL;
+    std::int64_t mob_prog = 0;
+    std::uint32_t formation_id = 0u;
+    std::uint32_t country_id = 0u;
+    std::int32_t mode = 0;
+    std::int32_t unit_count = 0;
+    std::uint32_t flag = 0u;
+    std::int32_t active_count = 0;
+    std::uint8_t mobilized_byte = 0u;
+    std::uint8_t pad[7]{};
+
+    bool operator==(const UiDotKey&) const noexcept = default;
+};
+
+inline bool read_ui_dot_key(const unsigned char* obj,
+                            std::uint32_t flag,
+                            UiDotKey& out_key) noexcept {
+    if (!obj) return false;
+    UiDotKey k{};
+    k.formation_ptr = obj;
+    std::memcpy(&k.formation_id, obj + kObjIdOff, sizeof(k.formation_id));
+    std::memcpy(&k.country_id, obj + kObjCountryIdOff, sizeof(k.country_id));
+    std::memcpy(&k.mode, obj + kObjModeOff, sizeof(k.mode));
+    std::memcpy(&k.unit_count, obj + kObjCountOff, sizeof(k.unit_count));
+    k.flag = flag;
+    if (k.mode == 1) {
+        k.mobilized_byte = 0u;
+        k.mob_prog = 0;
+        k.active_count = 0;
+        k.active_hash = 0ULL;
+    } else {
+        std::memcpy(&k.mobilized_byte, obj + kObjMobilizedByteOff, sizeof(k.mobilized_byte));
+        std::memcpy(&k.mob_prog, obj + kObjMobProgOff, sizeof(k.mob_prog));
+        std::int32_t count = 0;
+        std::memcpy(&count, obj + kObjActiveOptsCountOff, sizeof(count));
+        if (count < 0 || count > kMaxActiveOpts) return false;
+        std::uint64_t h = 14695981039346656037ULL;
+        if (count > 0) {
+            const std::uintptr_t* ptrs = nullptr;
+            std::memcpy(&ptrs, obj + kObjOtherArgOff, sizeof(ptrs));
+            if (!ptrs) return false;
+            for (std::int32_t i = 0; i < count; ++i) {
+                std::uint64_t v = static_cast<std::uint64_t>(ptrs[i]);
+                for (unsigned b = 0; b < 8u; ++b) {
+                    h ^= (v & 0xffULL);
+                    h *= 1099511628211ULL;
+                    v >>= 8u;
+                }
+            }
+        }
+        k.active_count = count;
+        k.active_hash = h;
+    }
+    out_key = k;
+    return true;
+}
+
+inline std::size_t hash_ui_dot_key(const UiDotKey& k) noexcept {
+    std::uint64_t h = mix64(reinterpret_cast<std::uintptr_t>(k.formation_ptr));
+    h = mix64(h ^ k.active_hash);
+    h = mix64(h ^ (static_cast<std::uint64_t>(k.flag) << 32) ^
+              static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.mode)));
+    return static_cast<std::size_t>(h);
+}
+
+// Per-worker 512-slot direct-mapped UI read-only cache for 0x15422b0 (access == 1).
+struct UiDotCache {
+    static constexpr std::size_t kSize = 512u;
+    static constexpr std::size_t kMask = kSize - 1u;
+
+    struct Slot {
+        UiDotKey key;
+        std::int64_t value;
+        std::uint64_t generation;
+    };
+
+    Slot slots[kSize];
+    std::uint64_t session_gen;
+    const unsigned char* app;
+    const unsigned char* logic;
+    std::int32_t logic_ver;
+    std::uint32_t pad;
+    std::uint64_t cmd_epoch;
+    std::uint64_t sel_epoch;
+    std::uint64_t generation;
+
+    void clear() noexcept {
+        if (++generation == 0ULL) {
+            for (auto& s : slots) s.generation = 0ULL;
+            generation = 1ULL;
+        }
+    }
+
+    std::uint64_t sync_epoch(std::uint64_t sgen,
+                             const unsigned char* cur_app,
+                             const unsigned char* cur_logic,
+                             std::int32_t cur_logic_ver,
+                             std::uint64_t ce,
+                             std::uint64_t se) noexcept {
+        if (generation == 0ULL ||
+            session_gen != sgen ||
+            app != cur_app ||
+            logic != cur_logic ||
+            logic_ver != cur_logic_ver ||
+            cmd_epoch != ce ||
+            sel_epoch != se) {
+            session_gen = sgen;
+            app = cur_app;
+            logic = cur_logic;
+            logic_ver = cur_logic_ver;
+            cmd_epoch = ce;
+            sel_epoch = se;
+            clear();
+        }
+        return generation;
+    }
+
+    bool lookup(const UiDotKey& key, std::int64_t& out_val) const noexcept {
+        if (generation == 0ULL) return false;
+        const Slot& s = slots[hash_ui_dot_key(key) & kMask];
+        if (s.generation == generation && s.key == key) {
+            out_val = s.value;
+            return true;
+        }
+        return false;
+    }
+
+    void store(const UiDotKey& key, std::int64_t value) noexcept {
+        if (generation == 0ULL) return;
+        Slot& s = slots[hash_ui_dot_key(key) & kMask];
+        s.key = key;
+        s.value = value;
+        s.generation = generation;
+    }
+};
+
+inline std::size_t hash_ai_dot_key(const unsigned char* obj,
+                                   std::uint32_t flag) noexcept {
+    std::uint64_t h = mix64(reinterpret_cast<std::uintptr_t>(obj));
+    h = mix64(h ^ static_cast<std::uint64_t>(flag));
+    return static_cast<std::size_t>(h);
+}
+
+// Per-worker 512-set 2-way FLS cache for 0x15422b0 inside UpdateAI epoch (role <= 2u, ep != 0).
+struct AiDotCache {
+    static constexpr std::size_t kSets = 512u;
+    static constexpr std::size_t kMask = kSets - 1u;
+
+    struct Slot {
+        std::uint64_t epoch;
+        const unsigned char* obj;
+        std::int64_t value;
+        std::uint32_t flag;
+        std::uint8_t valid;
+        std::uint8_t pad[3];
+    };
+    static_assert(sizeof(Slot) == 32u);
+
+    Slot ways[kSets][2];
+    std::uint8_t next_victim[kSets];
+
+    bool lookup(std::uint64_t ep,
+                const unsigned char* obj,
+                std::uint32_t flag,
+                std::int64_t& out_val) const noexcept {
+        if (ep == 0ULL || !obj) return false;
+        const std::size_t set = hash_ai_dot_key(obj, flag) & kMask;
+        for (std::size_t w = 0; w < 2u; ++w) {
+            const Slot& s = ways[set][w];
+            if (s.valid && s.epoch == ep && s.obj == obj && s.flag == flag) {
+                out_val = s.value;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void store(std::uint64_t ep,
+               const unsigned char* obj,
+               std::uint32_t flag,
+               std::int64_t value) noexcept {
+        if (ep == 0ULL || !obj) return;
+        const std::size_t set = hash_ai_dot_key(obj, flag) & kMask;
+        std::size_t target = 2u;
+        for (std::size_t w = 0; w < 2u; ++w) {
+            const Slot& s = ways[set][w];
+            if (s.valid && s.epoch == ep && s.obj == obj && s.flag == flag) {
+                target = w;
+                break;
+            }
+            if (target == 2u && (!s.valid || s.epoch != ep)) target = w;
+        }
+        if (target == 2u) {
+            target = next_victim[set] & 1u;
+            next_victim[set] ^= 1u;
+        }
+        Slot& dst = ways[set][target];
+        dst.epoch = ep;
+        dst.obj = obj;
+        dst.value = value;
+        dst.flag = flag;
+        dst.valid = 1u;
+    }
+};
+
 struct WorkerCache {
     TravelCache travel;
     SpeedCache speed;
+    UiDotCache ui_dot;
+    AiDotCache ai_dot;
 };
 
 // Exact 0x50-byte GoodsMap layout built by 0x154b040 / 0x1541030 and freed by 0x1542329..0x1542367.
@@ -393,6 +614,44 @@ inline std::int64_t dot_mul_100k(std::int64_t lhs, std::int64_t rhs) noexcept {
         static_cast<std::int64_t>(static_cast<std::uint64_t>(rem) * static_cast<std::uint64_t>(lo_arg)));
     const std::uint64_t term2 = static_cast<std::uint64_t>(q) * static_cast<std::uint64_t>(lo_arg);
     return static_cast<std::int64_t>(static_cast<std::uint64_t>(term1) + term2);
+}
+
+inline bool compute_dot_product_stack(const std::int64_t (&vals)[kMaxFastGoods],
+                                      const std::uint64_t (&bm)[2],
+                                      const unsigned char* goods_mgr,
+                                      std::int64_t& out_sum) noexcept {
+    out_sum = 0;
+    if ((bm[0] | bm[1]) == 0ULL) return true;
+    if (!goods_mgr) return false;
+    std::int32_t flag = 0;
+    std::int32_t goods_count = 0;
+    const unsigned char* const* goods_arr = nullptr;
+    std::memcpy(&flag, goods_mgr + kGoodsMgrFlagOff, sizeof(flag));
+    std::memcpy(&goods_count, goods_mgr + kGoodsMgrCountOff, sizeof(goods_count));
+    std::memcpy(&goods_arr, goods_mgr + kGoodsMgrArrOff, sizeof(goods_arr));
+    if (flag != 0 || !goods_arr || goods_count <= 0 ||
+        static_cast<std::size_t>(goods_count) > kMaxFastGoods) {
+        return false;
+    }
+
+    std::uint64_t acc = 0ULL;
+    for (std::size_t w = 0; w < 2u; ++w) {
+        std::uint64_t word = bm[w];
+        while (word != 0ULL) {
+            const unsigned bit = static_cast<unsigned>(__builtin_ctzll(word));
+            word &= (word - 1ULL);
+            const std::size_t idx = w * 64u + bit;
+            if (idx >= static_cast<std::size_t>(goods_count)) return false;
+            const unsigned char* good = goods_arr[idx];
+            if (!good) return false;
+            std::int64_t weight = 0;
+            std::memcpy(&weight, good + kGoodDotWeightOff, sizeof(weight));
+            const std::int64_t prod = dot_mul_100k(weight, vals[idx]);
+            acc += static_cast<std::uint64_t>(prod);
+        }
+    }
+    out_sum = static_cast<std::int64_t>(acc);
+    return true;
 }
 
 inline bool compute_dot_product_fast(const GoodsMap50& map,
@@ -450,7 +709,9 @@ inline std::size_t format_summary(char* buf, std::size_t cap,
                                   unsigned long long sp_tip, unsigned long long sp_bt,
                                   unsigned long long dot_b1_calls, double dot_b1_ms,
                                   unsigned long long dot_b2_calls, double dot_b2_ms,
-                                  unsigned long long dot_zero, unsigned long long dot_fb
+                                  unsigned long long dot_zero, unsigned long long dot_fb,
+                                  unsigned long long ui_dot_hit = 0ULL,
+                                  unsigned long long ai_dot_hit = 0ULL
 #endif
                                   ) noexcept {
     if (!buf || !cap) return 0;
@@ -460,12 +721,14 @@ inline std::size_t format_summary(char* buf, std::size_t cap,
         "[ai_a39_fast] hook=%u%u%u shadow=%u%u tripped=%u%u diff=0x%x "
         "tr_in=%llu tr_out=%llu tr_hit=%llu tr_miss=%llu tr_r9=%llu tr_ext=%llu "
         "sp_in=%llu sp_out=%llu sp_hit=%llu sp_miss=%llu sp_tip=%llu sp_bt=%llu "
-        "dot_b1=%llu/%.3fms dot_b2=%llu/%.3fms dot_zero=%llu dot_fb=%llu\n",
+        "dot_b1=%llu/%.3fms dot_b2=%llu/%.3fms dot_zero=%llu dot_fb=%llu "
+        "ui_dot_hit=%llu ai_dot_hit=%llu\n",
         travel_hook, speed_hook, dot_hook, shadow, dot_shadow,
         tripped, dot_tripped, diff_mask,
         tr_in_ep, tr_out_ep, tr_hits, tr_misses, tr_r9, tr_extra,
         sp_in_ep, sp_out_ep, sp_hits, sp_misses, sp_tip, sp_bt,
-        dot_b1_calls, dot_b1_ms, dot_b2_calls, dot_b2_ms, dot_zero, dot_fb);
+        dot_b1_calls, dot_b1_ms, dot_b2_calls, dot_b2_ms, dot_zero, dot_fb,
+        ui_dot_hit, ai_dot_hit);
 #else
     const int n = std::snprintf(
         buf, cap,
