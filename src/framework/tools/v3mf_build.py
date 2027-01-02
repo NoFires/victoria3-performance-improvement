@@ -739,11 +739,12 @@ def build_examples(
             continue
         targets.append(child)
 
-    # Compile the opt-in provider with its example. Neither goes into the
-    # five-plugin release manifest or acquires implicit trust.
-    overlay = repo_root / "plugins" / "v3mf-overlay"
-    if overlay.is_dir():
-        targets.append(overlay)
+    # These developer tools ship separately from the five built-in plugins.
+    # Only build known projects, never everything in a user's plugins folder.
+    for name in ("v3mf-overlay", "v3mf-inspector"):
+        plugin = repo_root / "plugins" / name
+        if plugin.is_dir():
+            targets.append(plugin)
 
     if not targets:
         print("[跳过] examples/ 下没有发现可编译的示例目录。")
