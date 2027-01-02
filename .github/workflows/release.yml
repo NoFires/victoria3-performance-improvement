@@ -77,7 +77,7 @@ jobs:
   framework:
     name: Framework and plugin interfaces
     needs: docs
-    if: needs.docs.outputs.scope == 'all' || needs.docs.outputs.scope == 'framework'
+    if: (needs.docs.outputs.scope == 'all' || needs.docs.outputs.scope == 'framework') && github.ref_type != 'tag'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -91,13 +91,13 @@ jobs:
         run: python -B -X utf8 src/framework/tools/v3mf_build.py --all --no-update-manifest --werror
 
   win64:
-    name: ${{ matrix.build == 'Standard' && 'Standard native build' || 'Win64 (TaskTiming)' }}
+    name: ${{ matrix.build == 'Standard' && 'Standard native build' || 'TaskTiming native build' }}
     needs: docs
     if: needs.docs.outputs.scope == 'all'
     strategy:
       fail-fast: false
       matrix:
-        build: [Standard, TaskTiming]
+        build: ${{ github.ref_type == 'tag' && fromJSON('["Standard"]') || fromJSON('["Standard", "TaskTiming"]') }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -116,7 +116,7 @@ jobs:
 
       - name: Identify UCRT64 packages for the compiler cache
         id: toolchain
-        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')
+        if: github.event_name == 'pull_request' || github.ref_type == 'branch' || github.ref_type == 'tag'
         shell: msys2 {0}
         run: |
           set -euo pipefail
@@ -249,18 +249,18 @@ jobs:
             release_out/${{ steps.package.outputs.zip_name }}
             release_out/SHA256SUMS.txt
 
-      - name: Save UCRT64 compiler cache after successful branch builds
-        if: github.event_name == 'push' && github.ref_type == 'branch' && steps.ccache.outputs.cache-hit != 'true'
+      - name: Save UCRT64 compiler cache after successful branch or tag builds
+        if: github.event_name == 'push' && (github.ref_type == 'branch' || github.ref_type == 'tag') && steps.ccache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/ccache
           key: ${{ steps.ccache.outputs.cache-primary-key }}
 
-  # Keep the existing required status even when the framework runs on its own runner.
+  # Keep the existing required status checks even when native or framework jobs are skipped.
   standard:
     name: ${{ needs.docs.outputs.scope == 'defer' && 'Covered by companion run' || 'Win64 (Standard)' }}
     needs: [docs, win64, framework]
-    if: always() && needs.docs.outputs.scope != 'defer'
+    if: always() && !cancelled() && needs.docs.outputs.scope != 'defer'
     runs-on: ubuntu-latest
     steps:
       - name: Require all selected builds to pass
@@ -269,11 +269,31 @@ jobs:
           DOCS: ${{ needs.docs.result }}
           NATIVE: ${{ needs.win64.result }}
           FRAMEWORK: ${{ needs.framework.result }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           test "$DOCS" = success
-          case "$SCOPE:$NATIVE:$FRAMEWORK" in
-            all:success:success|framework:skipped:success|python:skipped:skipped|docs:skipped:skipped) exit 0 ;;
-            *) echo "::error::Unexpected build results $SCOPE:$NATIVE:$FRAMEWORK"; exit 1 ;;
+          case "$REF_TYPE:$SCOPE:$NATIVE:$FRAMEWORK" in
+            tag:all:success:skipped) exit 0 ;;
+            *:all:success:success|*:framework:skipped:success|*:python:skipped:skipped|*:docs:skipped:skipped) exit 0 ;;
+            *) echo "::error::Unexpected build results $REF_TYPE:$SCOPE:$NATIVE:$FRAMEWORK"; exit 1 ;;
+          esac
+
+  tasktiming:
+    name: ${{ needs.docs.outputs.scope == 'defer' && 'Covered by companion run (TaskTiming)' || 'Win64 (TaskTiming)' }}
+    needs: [docs, win64]
+    if: always() && !cancelled() && needs.docs.outputs.scope != 'defer'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require TaskTiming build when native scope is selected
+        env:
+          SCOPE: ${{ needs.docs.outputs.scope }}
+          DOCS: ${{ needs.docs.result }}
+          NATIVE: ${{ needs.win64.result }}
+        run: |
+          test "$DOCS" = success
+          case "$SCOPE:$NATIVE" in
+            all:success|framework:skipped|python:skipped|docs:skipped) exit 0 ;;
+            *) echo "::error::Unexpected TaskTiming results $SCOPE:$NATIVE"; exit 1 ;;
           esac
 
   publish:

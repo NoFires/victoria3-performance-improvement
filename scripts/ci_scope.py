@@ -9,16 +9,26 @@ import subprocess
 DEV = 'feat/v3mf-v2-platform'
 
 
+PYTHON_TESTED_DOCS = (
+    b'docs/ARCHITECTURE.md',
+    b'docs/V3MF_OFFICIAL_PLUGINS.md',
+)
+
+
 def scope_for_paths(paths):
-    code = [p for p in paths if not p.endswith(b'.md')]
+    code = [p for p in paths if not p.endswith(b'.md') or p in PYTHON_TESTED_DOCS]
     if not code:
         return 'docs'
-    if all(p.endswith(b'.py') and not p.startswith(b'src/framework/') and
-           p not in (b'tests/bootstrap.py', b'tests/chain.py', b'scripts/ci_scope.py') for p in code):
+    if all((p in PYTHON_TESTED_DOCS or
+            (p.endswith(b'.py') and not p.startswith(b'src/framework/') and
+             p not in (b'tests/bootstrap.py', b'tests/chain.py', b'scripts/ci_scope.py')))
+           for p in code):
         return 'python'
-    # Host, shared headers and fixture_grants.py also feed build.ps1.
+    # Host, shared headers, fixture_grants.py and settings visibility also feed build.ps1.
     if all(p.startswith((b'src/framework/examples/', b'src/framework/tests/')) and
-           p != b'src/framework/tests/fixture_grants.py' for p in code):
+           p not in (b'src/framework/tests/fixture_grants.py',
+                     b'src/framework/tests/test_settings_visibility.py')
+           for p in code):
         return 'framework'
     return 'all'
 
@@ -48,11 +58,9 @@ def development_base(repo, sha):
 def select(event, payload, repo):
     if event == 'pull_request':
         pr = payload['pull_request']
-        if pr['base']['ref'] == 'main':
-            if (pr['draft'] and pr['head']['ref'] == DEV and
-                    pr['head']['repo']['full_name'] == repo):
-                return 'defer'
-            return 'all'
+        if (pr['base']['ref'] == 'main' and pr['draft'] and pr['head']['ref'] == DEV and
+                pr['head']['repo']['full_name'] == repo):
+            return 'defer'
         base = 'HEAD^1'  # First parent of GitHub's test merge.
     elif event == 'push' and payload['ref'] == 'refs/heads/' + DEV:
         if payload.get('created') or payload.get('forced'):
