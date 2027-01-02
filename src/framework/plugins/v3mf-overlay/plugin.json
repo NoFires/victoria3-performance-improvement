@@ -1,0 +1,14 @@
+{
+  "id": "v3mf-overlay",
+  "name": "V3MF Overlay",
+  "author": "V3MF",
+  "version": "1.0.0",
+  "description": "Opt-in D3D11 panel provider for V3MF",
+  "min_api_version": 2,
+  "early_init": false,
+  "require_build": false,
+  "dll": "v3mf-overlay.dll",
+  "dll_sha256": "",
+  "dependencies": [],
+  "capabilities": ["gfx"]
+}

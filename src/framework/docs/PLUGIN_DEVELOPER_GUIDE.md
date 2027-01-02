@@ -68,6 +68,7 @@ python -B -X utf8 tools/v3mf_manager.py debug-plugin my_first_mod --game-dir "<V
 |---|---|---|
 | 单个插件的统计或命令 | 从 [C 示例](../examples/01_hello_tick_c/hello_tick.c) 的 `v3mf_plugin_load` 读起。用 `register_command` 注册宿主命令 | 查看 `v3mf.log` 中的 `loaded plugin`。用宿主的 `exec_capture` 检查 `api->print` 输出。命令不会自动出现在游戏控制台 |
 | 主菜单按钮和状态文字 | 用 [GUI 服务](#原生-gui-接口与本地化)注册动作和只读查询，再申请带语言文件的菜单包 | 在主菜单验证发送和重置、切换语言、禁用后的重启回退 |
+| 可拖动的独立工具窗口 | 用 [通用面板服务](#通用面板服务)提交 UTF-8 文本和控件，主线程轮询事件 | 运行 [C 示例](../examples/13_panel_c/panel_demo.c)，切换 Ctrl+F8、折叠分组并重置计数 |
 | 在多个插件间共享能力 | 参照 [C++ 示例](../examples/02_mod_with_dll_cpp/native/mod_companion.cpp)。事件通知订阅者，服务提供可查询的函数表 | 分别检查服务存在、依赖缺失、初始化失败和版本不匹配。示例只检查脚本文件是否存在，不执行脚本 |
 | 观察读档和保存 | 订阅[游戏生命周期事件](#游戏生命周期事件)。自定义事件使用带前缀和版本的名字 | 核对开始与结束记录的操作 ID。`plugins_loaded` 只表示插件加载阶段结束 |
 | 增加通用宿主能力 | 在源码树的 `include/v3mf.h` 中向 `V3MF_API` 尾部追加字段，在 `src/host_core.c` 的 `populate_api_table` 中赋值。按需同步 C++ 封装和离线测试接口 | 保持既有字段偏移，用 `V3MF_HAS` 兼容短表或空指针。在 `tests/test_abi_and_sdk.c` 中验证新旧边界，另测初始化失败和回滚 |
@@ -321,6 +322,53 @@ static int setup_settings(const V3MF_API *api) {
 
 **扩展页面**　需要额外展示内容时声明 `config gui content`。用 `register_bool` 注册调用 `settings->page_active()` 的可见性函数，控件根节点设置 `visible = "[自己的可见性函数]"`。在 `vfs_ready` 验证函数已发布后，调用 `request_page("包 ID", "V3MF控件类型")`。一个插件只能申请一个扩展页，空间为 600×226 逻辑像素。控件文件放在 `content_packs/<包 ID>/gui/<类型>.gui`。申请会同时排队该内容包，不要再重复申请。未提供页面时可只为翻译调用普通的 `request_pack`。`V3MFSettings` 名称前缀留给宿主。
 
+### 通用面板服务
+
+[v3mf.panel.v1](../sdk/v3mf_panel.h) 由 [v3mf-overlay](../plugins/v3mf-overlay/panels.c) 提供。适用于独立工具窗口。需要嵌入原版市场或州页签时用[战局面板](#游戏数据绑定和战局面板)。同一进程可同时使用这两类界面。
+
+**构建和授权**
+
+1. 在隔离的测试安装使用本分支构建的完整宿主。已发行的 v0.6.0 尚无 `v3mf.panel.clients.v1`，面板提供者在旧宿主上会报告缺少调用者身份接口。保留标准包的 20 项布局，勿单独替换正式安装的 DLL。
+2. 在 `src/framework/` 下执行以下命令，在独立目录编译并回写两份清单的哈希。使用可通过 `python -m ziglang` 调用的 Zig，或将 Zig 放到 PATH。
+
+   ```powershell
+   $out = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("v3mf-panel-" + [guid]::NewGuid()))
+   foreach ($source in "plugins/v3mf-overlay", "examples/13_panel_c") {
+       $dest = Join-Path $out.FullName (Split-Path $source -Leaf)
+       Copy-Item -LiteralPath $source -Destination $dest -Recurse
+       python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --plugin $dest --werror
+       if ($LASTEXITCODE) { throw "面板编译失败" }
+       python -B -X utf8 tools/v3mf_build.py --check-plugin $dest
+       if ($LASTEXITCODE) { throw "成品校验失败" }
+   }
+   $out.FullName
+   ```
+
+3. 将每个目录中的 DLL 和配套 `plugin.json` 成对复制到测试安装的 `V3Performance/plugins/v3mf-overlay/` 和 `V3Performance/plugins/example.panel/`。在[管理器](../README.md#安装插件)核对来源及摘要，分别授权提供者的 `gfx` 和使用者的 `gui`。两者都是需要单独许可的原生插件。无需申请 `hook`、`data` 或 `script`，也无需自行挂载 GUI 文件。
+4. 重启后检查 `v3mf.log` 中提供者先于示例加载。勾选「每秒刷新」观察计数，取消后验证计数停止，点击「重置计数」。按 **Ctrl+F8** 切换窗口或点 × 关闭。禁用示例后重启，检查不再显示该窗口。
+
+**编写消费方**
+
+在导出清单与 `plugin.json` 中声明 API v2 和 `gui`。必须显示窗口的插件按[示例清单](../examples/13_panel_c/plugin.json)填写必需依赖 `v3mf-overlay`。能无窗口运行的插件可用 `optional_dependencies`，并处理服务缺失。普通初始化或主线程回调中通过 `v3mf_panel_get(api)` 核对提供者、版本和函数表。早期插件等到 `plugins_loaded`，确保普通插件已经加载。
+
+| 操作 | 约定 |
+|---|---|
+| `create` / `destroy` | 初始隐藏。每个插件最多 4 个窗口，全局 12 个。句柄只在本进程、本插件、本次创建期间有效。越权或失效返回 `V3MF_EPERM`。 |
+| `set_rows` | 整批替换，最多 64 行。每行填写 `struct_size`，步长传 `sizeof(V3MF_PanelRow)`。标题、标签和值各限 127 个 UTF-8 字节。服务复制所有文本，非法输入保留原内容。传零行可清空。 |
+| 点击与刷新 | 只更新文本行时，按下和抬起仍在同一控件上的点击有效。更换控件的类型、ID、标签、选中状态或调整布局会取消跨刷新点击。新控件绘制后才接受按下操作。 |
+| 行类型 | 文本行 ID 为 0，可携带值。按钮、复选框、分组使用窗口内唯一的非零 ID。勾选或展开时 `checked=1`。分组控制到下一个分组之前的行。 |
+| `show` | 传 1 显示并置顶，传 0 隐藏并排除在快捷键之外。点 × 关闭的窗口可以通过快捷键再打开。最后一个窗口被显式隐藏或销毁后，提供者在下一次主线程轮询撤销图形订阅。 |
+| `set_refresh_interval` | 0 关闭刷新，50 至 60000 毫秒开启。只在可见时产生刷新请求。计时使用系统时间，不代表游戏日期。 |
+| `poll` | 在自己的 `on_frame` 中初始化事件的 `struct_size` 并读到 `V3MF_ENOTFOUND`。显隐与刷新合并，按钮和状态变化按发生顺序排队。每窗最多 32 条待处理操作，队列满时拒绝新操作并保持原状态。显式隐藏、点 × 或按 Ctrl+F8 隐藏时，丢弃尚未轮询的 `CLICKED` 和 `CHANGED`。收到 `CHANGED` 后同步本地状态，收到 `SHOWN` 后按本地状态重新提交控件。 |
+
+参考[完整示例](../examples/13_panel_c/panel_demo.c)。图形订阅由提供者在其主线程回调中发起。`show` 成功表示请求已接收，图形订阅失败会回滚并产生 `V3MF_PANEL_UNAVAILABLE`，修复后显式调用 `show` 重试。每次主线程回调重新查询服务，失去提供者时停止使用旧表。读取战局时只把文本副本交给面板，不保存游戏对象引用。
+
+**验证边界**
+
+首版支持 D3D11 单采样、默认用途的 RGBA8 和 BGRA8 后缓冲区，包括对应的 sRGB 格式。其他格式或逻辑客户区小于 240 × 118 时跳过绘制及鼠标拦截。字体由 Windows 提供。多显示器缩放、其他覆盖层并用、真实游戏输入和换档仍需实机检查。
+
+[面板测试](../tests/test_panel.c)随框架 `--all` 运行，覆盖权限、失效句柄、跨插件隔离、隐藏丢弃未读操作、按下到抬起之间的文本刷新与控件替换、输入和订阅失败回滚。在带桌面的 Windows 上设置 `$env:V3MF_PANEL_WARP = "1"` 后执行全量测试，还会创建隐藏窗口，用软件 D3D11 交换链读回两种格式的面板内外像素，验证显隐、调整大小和设备重置通知。测试结束后清除该环境变量。这项测试不启动游戏。
+
 ### 原生 GUI 接口与本地化
 
 [启用选项与示例安装](../README.md#启用主菜单原生插件) · [C 和 C++ 共用头文件](../sdk/v3mf_gui.h) · [完整插件](../examples/07_gui_c/gui_demo.c) · [控件定义](../examples/07_gui_c/content_packs/example.gui/gui/V3MFDemoPanel.gui)
@@ -423,6 +471,28 @@ if (!o->player(&country) && !o->state_count(&country, &count) && count &&
 - `read` 的首段必须与对象匹配，后续段沿用[数据表达式限制](#游戏数据绑定和战局面板)。返回本地化 UTF-8 文本，人物和人口等名称可包含提示框标记。对象引用过期、槽位已复用或州与所属国不再匹配时，相关操作可返回 `V3MF_OBJECT_ESTALE`（`-36`）。丢弃引用并从当前战局重新查询。
 - `eval_trigger(&ref, text, &result, error, capacity)` 和 `run_effect(&ref, text, error, capacity)` 另需 `[script] enabled=1` 和 `script` 权限。选定对象作为解析和执行时的 `ROOT`。失败直接返回错误，不会改用玩家国家。先检查返回码，`V3MF_OK` 且 `result == 0` 才表示条件为假。仅使用适用于目标作用域的脚本。Effect 可以改变战局，框架无法撤销已经执行的写入。
 - 权限不足或缺少有效的主线程回调时返回 `V3MF_EPERM`。对象检查沿用 `V3MF_DATA_*` 和重入保护，进入脚本执行后沿用 `V3MF_SCRIPT_*`。加载中应等候，联机时应停止调用。脚本错误缓冲区可能为空，务必检查数值返回码。
+
+### 官方游戏对象检查器
+
+[v3mf-inspector](../plugins/v3mf-inspector/inspector.c) 组合使用 `v3mf.panel.v1`、`v3mf.objects.v1`、`v3mf.data.v1` 和 `v3perf.session.v1`。适用 Steam Win64 `release/1.15.3` 的单机存档。插件只读取预设字段，不接收任意表达式，不执行 Trigger、Effect 或原版界面跳转。标准包未内置或预授权这个工具。
+
+**安装到隔离环境**
+
+1. 使用本分支的完整宿主。按[通用面板服务](#通用面板服务)的构建步骤，将循环中的 `examples/13_panel_c` 换成 `plugins/v3mf-inspector`。两个目录的 DLL 和回写了 SHA-256 的 `plugin.json` 分别放到测试安装的 `V3Performance/plugins/v3mf-overlay/` 与 `V3Performance/plugins/v3mf-inspector/`。插件依赖顺序由清单指定。v0.6.0 的宿主无法提供面板所需的调用者身份。
+2. 在实际生效的 `framework.ini` 中合并 `[data]` 节并设置 `enabled=1`。用[管理器](../README.md#授权与解除隔离)核对摘要，为提供者授权 `gfx`，为检查器授权 `gui` 和 `data`。检查器使用面板绘制，无需设置 `[gui]` 或 `[content]`。重启后在 `v3mf.log` 核实两个插件均已加载。
+
+**浏览和定位**
+
+- 首次打开显示玩家概览。所属州列表用 `state_at` 取行，进入详情时按完整 ID 重新解析并验证归属。全局列表按数据库顺序跳过空槽，每页最多读取四个名称，额外探测一个对象以判断能否翻页。保留最近 32 页的返回位置，也能回到第一页。增删对象可能改变顺序，用“重新读取本页”更新。
+- 在宿主命令接口调用 `v3inspect` 可打开玩家概览，调用 `v3inspect state 0x01000007` 可定位指定州。示例 ID 需替换为当前战局中的有效值。类型可用 `country`、`state`、`building`、`market`、`character`、`interest_group`、`pop`。支持十进制或带 `0x` 的十六进制，范围为 0 至 4294967294。保留代数高位。命令通过 V3MF 注册，游戏原生控制台不会自动识别。
+- 详情显示名称、完整 ID、作用域和名称取值表达式。国家附带州数，玩家国家另有 GDP 和人口。州附带所属国和基础设施。名称过长或缺失时仍能查看 ID。字段是游戏格式化后的文本，可能含本地化标记。勾选跟踪时建立新基准，之后按一秒间隔比较文本，同一次采样只显示首个变化的字段。取整后的值可能掩盖细微变化。
+- “复制快照”在当前回调重新读取字段，复制首行定位命令及后续文本。复制会替换系统剪贴板内容。当前线程没有活动窗口时，尝试使用前台窗口。仅允许使用游戏进程自己的窗口，其他情况提示复制失败。面板缩略长文本时保留 UTF-8 边界，复制采用读取到的字段原文。换档、切换玩家、关闭窗口或对象失效会清空旧选择。即便新战局出现相同 ID，也需重新选择。
+
+**实现和验证**
+
+宿主命令可来自其他线程，只解析类型、ID 并记录战局代数。主线程每次只消费最新一条定位请求，在自己的回调中取得新引用。跨回调只保存查询条件、游标和文本副本。切页后丢弃旧行的点击事件。窗口可见且未跟踪时，每秒核验玩家及当前选择，不重新扫描列表或重复读取本地化字段。联机或无法确认单机状态时停止访问对象。
+
+[离线测试](../tests/test_inspector.c) 随 `tools/v3mf_build.py --all --werror --no-update-manifest` 运行，模拟每次回调引用失效、稀疏列表、归属变化、命令排队、读到一半切档和剪贴板忙。剪贴板由测试替身接收。实机验收时请核对同一存档中概览与原版州面板的数据，检查暂停和五速下的刷新、近远景移动时窗口外的输入、中文长名称、复制后重新定位。隐藏窗口、切换玩家、返回菜单、换档后，确认旧对象与变化记录均已清除。离线测试无法验证真实存档的字段值、DPI 和输入焦点。
 
 ### 启动事件与内容包
 

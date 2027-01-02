@@ -1,0 +1,15 @@
+{
+  "id": "v3mf-inspector",
+  "name": "V3MF Inspector",
+  "author": "V3MF",
+  "version": "1.0.0",
+  "description": "Read-only single-player object inspector",
+  "min_api_version": 2,
+  "early_init": false,
+  "require_build": true,
+  "game_builds": "release/1.15.3",
+  "dll": "v3mf-inspector.dll",
+  "dll_sha256": "",
+  "dependencies": ["v3mf-overlay"],
+  "capabilities": ["gui", "data"]
+}
