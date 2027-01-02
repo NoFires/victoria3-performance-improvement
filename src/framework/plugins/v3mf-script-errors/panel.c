@@ -5,6 +5,10 @@
 
 void se_navigate(SeBrowser *b, SeInput in, SeStore *s) {
     b->notice[0] = 0;
+    if (b->screen == SE_RESULTS_PAGE && (in.action == SE_BACK || in.action == SE_HOME))
+        se_search_cancel(&b->search);
+    if (b->screen == SE_EDITOR_CONFIRM && in.action != SE_LAUNCH)
+        memset(&b->editor,0,sizeof(b->editor));
     if (b->screen == SE_CODE && (in.action == SE_BACK || in.action == SE_LAYERS || in.action == SE_HOME)) {
         memset(&b->source,0,sizeof(b->source));
         memset(&b->reference,0,sizeof(b->reference));
@@ -12,6 +16,7 @@ void se_navigate(SeBrowser *b, SeInput in, SeStore *s) {
     switch (in.action) {
     case SE_HOME:
         b->screen = SE_OVERVIEW;
+        b->from_search = b->from_detail = 0;
         b->kind = b->mod = -1;
         break;
     case SE_MODS: b->screen = SE_PLAYSET; break;
@@ -28,6 +33,7 @@ void se_navigate(SeBrowser *b, SeInput in, SeStore *s) {
         break;
     case SE_LAYERS: b->file = in.arg; b->screen = SE_COPIES; break;
     case SE_PREVIEW: case SE_OPEN_COPY:
+        b->from_search = 0;
         b->from_copies = b->screen == SE_COPIES;
         if (in.action == SE_PREVIEW) {
             b->file = in.arg;
@@ -36,12 +42,31 @@ void se_navigate(SeBrowser *b, SeInput in, SeStore *s) {
         b->screen = SE_CODE;
         break;
     case SE_RELOAD: break;
+    case SE_SEARCH: case SE_SUGGEST: case SE_QUERY:
+        b->from_detail = in.action != SE_QUERY && b->screen == SE_DETAIL;
+        b->screen = SE_RESULTS_PAGE;
+        break;
+    case SE_PASTE: case SE_RESCAN: break;
+    case SE_HIT: {
+        if (b->screen != SE_RESULTS_PAGE || b->search.running || in.arg >= b->search.count) return;
+        const SeSymbol *h = &b->search.hits[in.arg];
+        b->from_search = 1;
+        b->hit = in.arg;
+        b->root = h->root;
+        b->symbol_file = (SeFile){.name=h->path,.hits=1,.resolved=1};
+        b->symbol_file.matches[b->root/32] = 1u << (b->root%32);
+        b->screen = SE_CODE;
+        break;
+    }
+    case SE_EDITOR: case SE_LAUNCH: return; /* validation decides the next screen */
     case SE_COMPARE: b->screen = SE_DIFF; break;
     case SE_SAVE: b->screen = SE_CONFIRM; break;
     case SE_WRITE: b->screen = SE_OVERVIEW; break;
     case SE_BACK:
-        if (b->screen == SE_CODE) {
-            b->screen = b->from_copies ? SE_COPIES : SE_DETAIL;
+        if (b->screen == SE_EDITOR_CONFIRM) b->screen = SE_CODE;
+        else if (b->screen == SE_RESULTS_PAGE) b->screen = b->from_detail ? SE_DETAIL : SE_OVERVIEW;
+        else if (b->screen == SE_CODE) {
+            b->screen = b->from_search ? SE_RESULTS_PAGE : b->from_copies ? SE_COPIES : SE_DETAIL;
         } else if (b->screen == SE_CONFIRM) b->screen = SE_DIFF;
         else if (b->screen == SE_DIFF) b->screen = SE_OVERVIEW;
         else if (b->screen == SE_DETAIL && b->from_diff) b->screen = SE_DIFF;
@@ -235,10 +260,11 @@ static void code(SeView *p, const SeBrowser *b, const SeStore *s, const SeMods *
     const SeSource *v = &b->source;
     uint32_t part = b->pages[SE_CODE], start = part*10, n = 0;
     add(p,SE_NONE,0,"本地源码  ·  只读","%s%u  %s",b->root?"M":"#",b->root,mod_label(m,b->root));
-    wrapped(p,s->paths[b->file].name);
+    if (b->from_search) wrapped(p,b->search.hits[b->hit].name);
+    wrapped(p,b->from_search ? b->symbol_file.name : s->paths[b->file].name);
     if (v->error) wrapped(p,v->error);
     else {
-        int located = s->entries[b->entry].line_file == b->file;
+        int located = b->from_search || s->entries[b->entry].line_file == b->file;
         if (!located) add(p,SE_NONE,0,NULL,"日志未指明该文件行号，显示开头");
         if (part) add(p,SE_LESS_TEXT,0,NULL,"上一段");
         for (uint32_t i=0; i<v->count; ++i) {
@@ -271,7 +297,8 @@ static void code(SeView *p, const SeBrowser *b, const SeStore *s, const SeMods *
         }
     }
     add(p,SE_RELOAD,0,NULL,"重新读取当前副本");
-    if (!b->from_copies && s->paths[b->file].hits > 1)
+    if (!v->error) add(p,SE_EDITOR,0,NULL,"用 VS Code 定位第 %u 行…",v->target);
+    if (!b->from_search && !b->from_copies && s->paths[b->file].hits > 1)
         add(p,SE_LAYERS,b->file,NULL,"切换来源  ·  查看覆盖关系");
     add(p,SE_NONE,0,NULL,"当前磁盘内容可能与报错时不同");
 }
@@ -303,15 +330,20 @@ static void comparison(SeView *p, const SeBrowser *b, const SeStore *s) {
     add(p,SE_SAVE,0,NULL,"将本次活动日志设为基线…");
 }
 
-static void detail(SeView *p, SeBrowser *b, const SeStore *s, const SeMods *m) {
+static void detail(SeView *p, SeBrowser *b, const SeStore *s, const SeMods *m, const V3PerfLogCounts *live) {
     const SeEntry *e = &s->entries[b->entry];
     const SeGroup *g = &s->buckets[e->group];
-    add(p, SE_NONE, 0, se_labels[g->kind], "E%u  ·  %llu 次  +%llu", b->entry, e->total, e->total-e->seen);
+    add(p, SE_NONE, 0, se_labels[g->kind], "E%u  ·  落盘 %llu 次  +%llu", b->entry, e->total, e->total-e->seen);
+    if (live->matches)
+        add(p,SE_NONE,0,"本次过滤前","%llu 次 · 抑制 %llu",live->matches,live->matches_suppressed);
     if (e->line) add(p, SE_NONE, 0, "脚本行号", "%u", e->line);
     file_info(p, s, m, g->file);
     file_actions(p,s,e,g->file);
     file_info(p, s, m, g->second);
     file_actions(p,s,e,g->second);
+    if (live->matches) {
+        add(p,SE_NONE,0,NULL,"按引擎来源和正文匹配 · 不含豁免项");
+    } else if (live->struct_size) add(p,SE_NONE,0,NULL,"无本次过滤匹配 · 仅显示落盘次数");
     add(p,SE_NONE,0,NULL,"排查建议  ·  %s",se_reason(e));
     wrapped(p,se_advice(e,g->kind));
     if (b->inspector) {
@@ -321,6 +353,9 @@ static void detail(SeView *p, SeBrowser *b, const SeStore *s, const SeMods *m) {
     }
     add(p, SE_NONE, 0, "首次 / 最近", "%s / %s", e->first, e->last);
     add(p, SE_MARK_ENTRY, b->entry, NULL, "标记此条已读");
+    char symbol[SE_TERM];
+    if (se_suggestion(symbol,e->text)) add(p,SE_SUGGEST,0,NULL,"查找定义  ·  %s",symbol);
+    add(p,SE_SEARCH,0,NULL,"搜索事件和脚本符号");
     add(p, SE_NONE, 0, NULL, "引擎来源    %s", *e->source ? e->source : "未知");
     const char *text = e->text;
     char line[SE_WIDTH];
@@ -356,14 +391,67 @@ static void ranked_row(SeView *p, const SeRank *r, SeScreen screen, const SeStor
     }
 }
 
+static void search_page(SeView *p, SeBrowser *b, const SeMods *m) {
+    const SeSearch *s = &b->search;
+    add(p,SE_PASTE,0,NULL,"读取剪贴板中的单个符号并搜索");
+    add(p,SE_NONE,0,NULL,"或输入命令  v3errors find <名称或片段>");
+    if (!*s->query) {
+        add(p,SE_NONE,0,NULL,"例如  v3errors find 1848.1");
+        add(p,SE_NONE,0,NULL,"查找当前播放集中的顶层定义");
+        return;
+    }
+    add(p,SE_NONE,0,"搜索", "%s",s->query);
+    add(p,SE_NONE,0,s->running ? "正在查找…" : "查找完成","%u 个文件 · %u 处",s->files,s->found);
+    if (s->running) { add(p,SE_BACK,0,NULL,"取消搜索"); return; }
+    if (s->limited || s->skipped || m->partial)
+        add(p,SE_NONE,0,NULL,"搜索范围不完整 · 跳过 %u 项",s->skipped);
+    if (s->found > s->count) add(p,SE_NONE,0,NULL,"展示 %u 处，请缩小搜索范围",s->count);
+    unsigned page = b->pages[SE_RESULTS_PAGE], start = page*SE_PAGE;
+    if (s->count > SE_PAGE) add(p,SE_NONE,0,"页码","%u / %u",page+1,(s->count+SE_PAGE-1)/SE_PAGE);
+    if (page) add(p,SE_PREV,0,NULL,"上一页");
+    for (unsigned i=start; i<start+SE_PAGE && i<s->count; ++i) {
+        const SeSymbol *h = &s->hits[i];
+        add(p,SE_HIT,i,NULL,"%s  ·  %s",se_symbol_kind(h->kind),h->name);
+        add(p,SE_NONE,0,NULL,"%s%u  ·  %s  ·  第 %u 行",h->root?"M":"#",h->root,mod_label(m,h->root),h->line);
+        add(p,SE_NONE,0,NULL,"%s",h->path);
+    }
+    if (start+SE_PAGE < s->count) add(p,SE_NEXT,0,NULL,"下一页");
+    if (!s->count) add(p,SE_NONE,0,NULL,"未找到定义，请核对名称与播放集");
+    add(p,SE_RESCAN,0,NULL,"重新搜索当前磁盘副本");
+}
+
+static void editor_confirmation(SeView *p, const SeEditor *ed) {
+    char path[SE_PATH*4];
+    add(p,SE_NONE,0,NULL,"即将启动本机 VS Code，请核对程序和文件");
+    const wchar_t *paths[] = {ed->exe,ed->file};
+    for (unsigned i=0; i<2; ++i) {
+        if (!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,paths[i],-1,path,sizeof(path),NULL,NULL)) return;
+        add(p,SE_NONE,0,NULL,"%s",i ? "脚本" : "程序");
+        const char *text = path;
+        while (*text) {
+            if (p->count >= V3MF_PANEL_MAX_ROWS-2) {
+                add(p,SE_NONE,0,NULL,"路径过长，无法完整确认，请返回");
+                return;
+            }
+            char line[SE_WIDTH];
+            text = wrap_line(text,line);
+            add(p,SE_NONE,0,NULL,"%s",line);
+        }
+    }
+    add(p,SE_LAUNCH,0,NULL,"确认打开  ·  第 %u 行",ed->line);
+    add(p,SE_BACK,0,NULL,"取消");
+}
+
 void se_render(SeView *p, SeBrowser *b, const SeStore *s, const SeReader *r, const SeMods *m) {
     memset(p, 0, sizeof(*p));
     int home = b->screen == SE_OVERVIEW;
     if (!home) add(p, SE_BACK, 0, NULL, "‹  返回上一级");
     int report_notice = home && (strstr(b->notice, "reports/") || strstr(b->notice, "导出失败"));
     if (*b->notice && !report_notice) add(p, SE_NONE, 0, NULL, "%s", b->notice);
+    if (b->screen == SE_RESULTS_PAGE) { search_page(p,b,m); return; }
+    if (b->screen == SE_EDITOR_CONFIRM) { editor_confirmation(p,&b->editor); return; }
     if (b->screen == SE_DETAIL) {
-        detail(p, b, s, m);
+        detail(p, b, s, m, &r->live);
         return;
     }
     if (b->screen == SE_COPIES) { copies(p,b,s,m); return; }
@@ -382,6 +470,8 @@ void se_render(SeView *p, SeBrowser *b, const SeStore *s, const SeReader *r, con
         uint64_t fresh = 0;
         for (unsigned i = 0; i < n; ++i) fresh += b->ranks[i].unread;
         add(p, SE_NONE, 0, "日志记录", "%llu 次 · %u 条", s->total, s->count);
+        if (r->live.struct_size)
+            add(p,SE_NONE,0,"本次过滤前 · err","%llu 次 · 抑制 %llu",r->live.errors,r->live.suppressed);
         add(p, SE_NONE, 0, "未读", "+%llu", fresh);
         if (r->waiting) add(p, SE_NONE, 0, NULL, "等待日志可读，将自动重试");
         else if (r->backlog) add(p, SE_NONE, 0, NULL, "正在读取历史日志…");
@@ -418,6 +508,12 @@ void se_render(SeView *p, SeBrowser *b, const SeStore *s, const SeReader *r, con
     add(p, SE_MD, 0, NULL, "导出全部 · 脱敏 Markdown");
     add(p, SE_JSON, 0, NULL, "导出全部 · 脱敏 JSON");
     add(p, SE_COMPARE, 0, NULL, "跨启动对比  ·  管理基线");
+    add(p, SE_SEARCH, 0, NULL, "搜索事件和脚本符号");
+    if (r->live.struct_size) {
+        const V3PerfLogCounts *v = &r->live;
+        add(p,SE_NONE,0,"含豁免 / 另计严重","%llu / %llu",v->exempt,v->critical);
+        if (v->untracked) add(p,SE_NONE,0,"未分组的触发","%llu 次",v->untracked);
+    } else add(p,SE_NONE,0,NULL,"过滤前计数不可用 · 仅统计日志");
     if (report_notice) add(p, SE_NONE, 0, NULL, "%s", b->notice);
     add(p, SE_NONE, 0, NULL, "按落盘记录计数 · 含可用的历史分段");
     if (r->full_at_start) add(p, SE_NONE, 0, NULL, "开始时轮转已满，更早记录可能缺失");

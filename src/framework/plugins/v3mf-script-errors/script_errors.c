@@ -6,7 +6,7 @@
 #include "../diagnostic_link.h"
 
 #define TAG "v3mf-script-errors"
-V3MF_PLUGIN_MANIFEST_EX(TAG, "1.2.0", "V3MF", "Script error diagnostics for Victoria 3",
+V3MF_PLUGIN_MANIFEST_EX(TAG, "1.3.0", "V3MF", "Script error diagnostics for Victoria 3",
                         NULL, V3MF_PANEL_PROVIDER, "gui config", V3MF_FLAG_NONE, 2u);
 
 /* This single mailbox has one owner at a time. A task never calls into the
@@ -18,6 +18,7 @@ typedef struct {
     wchar_t user[SE_PATH], game[SE_PATH], framework[SE_PATH];
     const char *game_version, *host_version;
     SeInput input;
+    char query[SE_TERM];
     int settings, unread, recent, visible, changed, initialized, link_result;
     int stats_enabled, stats_changed;
     LONG resets;
@@ -29,6 +30,8 @@ typedef struct {
 } Job;
 static Job job;
 static volatile LONG state, changed_settings, resets, show_requested;
+static SRWLOCK query_lock = SRWLOCK_INIT;
+static char pending_query[SE_TERM];
 static volatile LONG64 occurrences;
 static const V3MF_API *api;
 static V3MF_PanelHandle window;
@@ -43,6 +46,64 @@ static int resume_errors(uint32_t type, uint32_t id) {
     return V3MF_OK;
 }
 static const DiagnosticLink resume_link = {sizeof(DiagnosticLink),1,resume_errors};
+
+static int update_search(Job *j) {
+    SeBrowser *b = &j->browser;
+    SeSearch *s = &b->search;
+    if (b->screen != SE_RESULTS_PAGE) return 0;
+    char query[SE_TERM] = {0};
+    switch (j->input.action) {
+    case SE_SEARCH:
+        se_search_cancel(s);
+        memset(s,0,sizeof(*s));
+        break;
+    case SE_QUERY: strcpy(query,j->query); break;
+    case SE_SUGGEST: se_suggestion(query,j->store.entries[b->entry].text); break;
+    case SE_RESCAN: strcpy(query,s->query); break;
+    case SE_PASTE:
+        if (!se_clipboard_query(query)) strcpy(b->notice,"请先复制一个符号名，最多 96 个字符");
+        break;
+    default: break;
+    }
+    if (*query) se_search_start(s,&j->mods,query);
+    if (!s->running) return 0;
+    if (!j->visible) {
+        se_search_cancel(s);
+        s->limited = 1;
+        strcpy(b->notice,"隐藏时已停止查找，可重新搜索");
+    } else se_search_step(s,&j->mods);
+    return 1;
+}
+
+static void update_code(Job *j) {
+    SeBrowser *b = &j->browser;
+    const SeStore *s = &j->store;
+    if (b->screen == SE_EDITOR_CONFIRM) {
+        if (j->input.action == SE_LAUNCH || !j->visible) {
+            if (j->visible) snprintf(b->notice,sizeof(b->notice),"%s",se_editor_launch(&b->editor));
+            memset(&b->editor,0,sizeof(b->editor));
+            b->screen = SE_CODE;
+        }
+        return;
+    }
+    if (b->screen != SE_CODE) return;
+    const SeFile *file = b->from_search ? &b->symbol_file : &s->paths[b->file];
+    if (j->input.action == SE_EDITOR) {
+        const char *error = se_editor_prepare(&b->editor,&j->mods,file,b->root,&b->source);
+        if (error) snprintf(b->notice,sizeof(b->notice),"%s",error);
+        else b->screen = SE_EDITOR_CONFIRM;
+        return;
+    }
+    SeAction a = j->input.action;
+    if (a != SE_PREVIEW && a != SE_OPEN_COPY && a != SE_RELOAD && a != SE_HIT) return;
+    const SeEntry *e = &s->entries[b->entry];
+    uint32_t line = b->from_search ? b->search.hits[b->hit].line : e->line_file == b->file ? e->line : 0;
+    se_preview(&b->source,&j->mods,file,b->root,line);
+    unsigned first = se_preferred(file);
+    memset(&b->reference,0,sizeof(b->reference));
+    if (!b->from_search && first != b->root && line && !b->source.error)
+        se_preview(&b->reference,&j->mods,file,first,line);
+}
 
 static void work(void *user) {
     Job *j = user;
@@ -67,18 +128,22 @@ static void work(void *user) {
     if (j->input.action != SE_NONE) se_navigate(b, j->input, s);
     if (j->input.action == SE_INSPECT && j->link_result)
         strcpy(b->notice,"检查器不可用，请检查插件和单机战局");
-    if (j->input.action == SE_PREVIEW || j->input.action == SE_OPEN_COPY || j->input.action == SE_RELOAD) {
-        const SeEntry *e = &s->entries[b->entry];
-        se_preview(&b->source,&j->mods,&s->paths[b->file],b->root,e->line_file == b->file ? e->line : 0);
-        unsigned first = se_preferred(&s->paths[b->file]);
-        memset(&b->reference,0,sizeof(b->reference));
-        if (first != b->root && e->line_file == b->file && !b->source.error)
-            se_preview(&b->reference,&j->mods,&s->paths[b->file],first,e->line);
+    dirty |= update_search(j);
+    update_code(j);
+    const V3PerfLogFilterV1 *filter = v3perf_log_filter_get(api);
+    V3PerfLogCounts live = {0};
+    const SeEntry *selected = b->screen == SE_DETAIL ? &s->entries[b->entry] : NULL;
+    int rc = se_read_counts(filter,selected,&live);
+    if (rc == V3MF_EBUSY && !j->input.action) live = r->live;
+    else if (rc) memset(&live,0,sizeof(live));
+    if (memcmp(&r->live,&live,sizeof(live))) {
+        r->live = live;
+        if (selected || b->screen == SE_OVERVIEW) dirty = 1;
     }
     if (j->input.action == SE_MD || j->input.action == SE_JSON) {
         char file[96];
         if (se_export(j->framework, s, r, &j->mods, j->game_version, j->host_version,
-                      j->input.action == SE_JSON, file, sizeof(file)))
+                      j->input.action == SE_JSON, file, sizeof(file), filter))
             snprintf(b->notice, sizeof(b->notice), "已导出  reports/%s", file);
         else strcpy(b->notice, "导出失败，请检查框架目录写入权限");
     }
@@ -112,7 +177,15 @@ static void signal_change(const char *event, void *data, void *user) {
 static void command(const char *args, void *user) {
     (void)user;
     if (!args || !*args) InterlockedExchange(&show_requested, 1);
-    else if (_stricmp(args, "status")) { api->print("v3errors [status]\n"); return; }
+    else if (!_strnicmp(args,"find ",5)) {
+        char term[SE_TERM];
+        if (!se_query(term,args+5)) { api->print("Expected one identifier, 1-96 characters\n"); return; }
+        AcquireSRWLockExclusive(&query_lock);
+        strcpy(pending_query,term);
+        ReleaseSRWLockExclusive(&query_lock);
+        InterlockedExchange(&show_requested,3);
+        return;
+    } else if (_stricmp(args, "status")) { api->print("v3errors [status | find <symbol>]\n"); return; }
     api->print("v3mf-script-errors: %llu log records\n", (unsigned long long)InterlockedCompareExchange64(&occurrences,0,0));
 }
 
@@ -170,7 +243,8 @@ static void frame(void *user) {
             return;
         }
         retry = 0;
-        due = now + (job.reader.backlog || job.mods.next_file <= job.store.files ? 25 : visible ? interval : 1000);
+        due = now + (job.reader.backlog || job.mods.next_file <= job.store.files ||
+                     job.browser.search.running ? 25 : visible ? interval : 1000);
         job.changed = job.settings = job.resets = 0;
         job.input = (SeInput){0};
         InterlockedExchange(&state, IDLE);
@@ -179,6 +253,12 @@ static void frame(void *user) {
     if (request) {
         if (p->show(window, 1)) return;
         if (request == 1) job.input = (SeInput){.action = SE_HOME};
+        if (request == 3) {
+            AcquireSRWLockShared(&query_lock);
+            strcpy(job.query,pending_query);
+            ReleaseSRWLockShared(&query_lock);
+            job.input = (SeInput){.action = SE_QUERY};
+        }
         visible = 1;
         job.changed = 1;
         due = 0;

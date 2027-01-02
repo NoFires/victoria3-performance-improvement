@@ -26,6 +26,7 @@
 #include "../sdk/v3mf_ini.h"
 #include "../sdk/v3mf_safe.h"
 #include "../sdk/v3mf_panel_clients.h"
+#include "../sdk/v3mf_log_filter.h"
 #include "../third_party/minhook/include/MinHook.h"
 #include "pe_inspect.h"
 #include "plugin_policy.h"
@@ -1720,7 +1721,8 @@ static int api_emit_event(const char *event_name, void *data) {
 static int register_service(HMODULE owner, const char *service_name, const void *service_table) {
     if (!service_name || service_name[0] == '\0' || !service_table) return V3MF_EARG;
     if (strlen(service_name) >= sizeof(g_services[0].name)) return V3MF_EARG;
-    if (v3mf_ascii_ieq(service_name, V3MF_PANEL_CLIENTS_SERVICE) ||
+    if ((owner != g_self_module && v3mf_ascii_ieq(service_name, V3PERF_LOG_FILTER_SERVICE)) ||
+        v3mf_ascii_ieq(service_name, V3MF_PANEL_CLIENTS_SERVICE) ||
         (v3mf_ascii_ieq(service_name, V3MF_PANEL_SERVICE) && !panel_provider(owner))) return V3MF_EPERM;
     if (v3mf_ascii_ieq(service_name, V3MF_SCRIPT_SERVICE) ||
         v3mf_ascii_ieq(service_name, V3MF_CONFIG_SERVICE) ||

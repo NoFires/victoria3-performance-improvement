@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "v3mf_log_filter.h"
 
 enum {
     SE_MAX = 32768, SE_SLOTS = 2 * SE_MAX, SE_RECORD = 16384,
@@ -77,6 +78,7 @@ typedef struct {
     SeParser parser;
     uint64_t gaps;
     int started, full_at_start, waiting, backlog, retry, quiet, active_seen;
+    V3PerfLogCounts live; /* separate from the rotating file counters */
     unsigned char buffer[SE_BUDGET];
 } SeReader;
 
@@ -98,7 +100,14 @@ typedef struct {
     char text[SE_LINES][SE_COLUMNS];
     const char *error;
     int clipped;
+    BY_HANDLE_FILE_INFORMATION stamp;
 } SeSource;
+
+typedef struct {
+    wchar_t exe[SE_PATH], file[SE_PATH];
+    BY_HANDLE_FILE_INFORMATION program, script;
+    uint32_t line;
+} SeEditor;
 
 typedef struct {
     uint64_t before, now;
@@ -121,14 +130,27 @@ int se_local_path(const wchar_t *path, int missing_leaf);
 void se_load_mods(SeMods *m, const wchar_t *user, const wchar_t *binaries);
 void se_resolve(SeMods *m, SeStore *s, unsigned probes);
 int se_text_file(const char *path);
+int se_source_handle(HANDLE h, const wchar_t *expected);
+int se_script_path(wchar_t path[SE_PATH], const SeMods *mods, const SeFile *file, uint32_t root);
 void se_preview(SeSource *out, const SeMods *mods, const SeFile *file, uint32_t root, uint32_t line);
+const char *se_editor_prepare(SeEditor *ed, const SeMods *mods, const SeFile *file,
+                              uint32_t root, const SeSource *preview);
+const char *se_editor_launch(SeEditor *ed);
 const char *se_baseline(const wchar_t *framework, const SeStore *s, const SeReader *r,
                         SeComparison *out, int create);
 const char *se_reason(const SeEntry *entry);
 const char *se_advice(const SeEntry *entry, SeKind kind);
 const char *se_object(const char *text, uint32_t *type, uint32_t *id);
 int se_publish_stats(const SeStore *s, const SeReader *r, int marked);
+static inline int se_read_counts(const V3PerfLogFilterV1 *filter, const SeEntry *e, V3PerfLogCounts *out) {
+    if (!filter) return V3MF_ENOTFOUND;
+    V3PerfLogKey key;
+    int eligible = e && e->current && e->text && e->source;
+    if (eligible) key = v3perf_log_key(e->source,e->text,strlen(e->text));
+    out->struct_size = sizeof(*out);
+    return filter->read(eligible ? &key : NULL,out);
+}
 int se_export(const wchar_t *framework, const SeStore *s, const SeReader *r,
               const SeMods *mods, const char *game, const char *host, int json,
-              char *filename, size_t cap);
+              char *filename, size_t cap, const V3PerfLogFilterV1 *filter);
 #endif

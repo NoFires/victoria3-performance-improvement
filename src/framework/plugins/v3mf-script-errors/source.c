@@ -5,7 +5,7 @@
 #include "errors.h"
 #include <wchar.h>
 
-static int source_handle(HANDLE h, const wchar_t *expected) {
+int se_source_handle(HANDLE h, const wchar_t *expected) {
     BY_HANDLE_FILE_INFORMATION st;
     wchar_t actual[SE_PATH + 4];
     if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &st) ||
@@ -66,18 +66,23 @@ static const char *scan(HANDLE h, SeSource *out) {
     return "目标行位于扫描上限之外（8 MiB）";
 }
 
+int se_script_path(wchar_t path[SE_PATH], const SeMods *mods, const SeFile *file, uint32_t root) {
+    wchar_t rel[SE_PATH];
+    return file && file->resolved && root < mods->count && se_matches(file,root) &&
+           se_text_file(file->name) &&
+           MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, file->name, -1, rel, SE_PATH) &&
+           se_join(path,mods->roots[root].dir,rel) && se_local_path(path,0);
+}
+
 void se_preview(SeSource *out, const SeMods *mods, const SeFile *file, uint32_t root, uint32_t line) {
     memset(out, 0, sizeof(*out));
     out->error = "来源不可用或不是可预览的脚本文件";
-    if (!file || !file->resolved || root >= mods->count || !se_matches(file,root) ||
-        !se_text_file(file->name) || line > INT32_MAX) return;
-    wchar_t path[SE_PATH], rel[SE_PATH];
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, file->name, -1, rel, SE_PATH) ||
-        !se_join(path, mods->roots[root].dir, rel) || !se_local_path(path,0)) return;
+    wchar_t path[SE_PATH];
+    if (line > INT32_MAX || !se_script_path(path,mods,file,root)) return;
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
         NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (h == INVALID_HANDLE_VALUE) return;
-    if (source_handle(h,path)) {
+    if (se_source_handle(h,path) && GetFileInformationByHandle(h,&out->stamp)) {
         out->target = line ? line : 1;
         out->first = line > SE_RADIUS ? line-SE_RADIUS : 1;
         out->error = scan(h,out);

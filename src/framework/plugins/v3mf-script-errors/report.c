@@ -65,25 +65,34 @@ static void virtual_alias(char out[64], const SeStore *s, uint32_t id) {
 }
 
 static void report(Writer *w, const SeStore *s, const SeReader *r, const SeMods *mods,
-                   const char *game, const char *host, int json) {
+                   const char *game, const char *host, int json, const V3PerfLogFilterV1 *filter) {
     char buf[1280];
     snprintf(buf, sizeof(buf), json ?
         "{\"schema\":1,\"game\":\"%s\",\"framework\":\"%s\",\"source\":\"disk\","
         "\"records\":%llu,\"distinct\":%u,\"untracked\":%llu,\"filter_summaries\":%llu,"
         "\"gaps\":%llu,\"invalid\":%llu,\"repaired\":%llu,\"full_at_start\":%d,"
-        "\"waiting\":%d,\"catching_up\":%d,\"playset_partial\":%d,\"resets\":%llu,\"last_reset_at\":%llu,\"entries\":[\n" :
+        "\"waiting\":%d,\"catching_up\":%d,\"playset_partial\":%d,\"resets\":%llu,\"last_reset_at\":%llu," :
         "# V3MF 游戏脚本错误报告\n\n游戏 %s · 框架 %s · 来源为已读取的日志\n\n"
         "记录 %llu 次，归为 %u 条。超出容量 %llu 次，过滤摘要 %llu 条。\n\n"
         "历史缺口 %llu，异常 %llu，编码修复 %llu。以下状态以 1 表示是，0 表示否。\n\n"
         "初始轮转已满 %d，等待读取 %d，正在追赶 %d，播放集不完整 %d。\n\n"
-        "战局重置信号 %llu 次，最近分界位于第 %llu 条落盘记录后。\n\n"
-        "F 表示文件，M 表示启用的 Mod。编号仅用于本次诊断。匹配结果仅供定位。\n\n"
-        "| 编号 | 分类 | 诊断 | 脱敏路径与候选 | 第二路径与候选 | 行号 | 累计 | 未读 | 首次 | 最近 |\n"
-        "|---|---|---|---|---|---:|---:|---:|---|---|\n",
+        "战局重置信号 %llu 次，最近分界位于第 %llu 条落盘记录后。\n\n",
         version_number(game), version_number(host), s->total, s->count, s->dropped, s->summaries,
         r->gaps, s->invalid, s->repaired, r->full_at_start, r->waiting, r->backlog, mods->partial,
         s->boundaries, s->last_reset);
     emit(w, buf);
+    const V3PerfLogCounts *v = &r->live;
+    if (v->struct_size) {
+        snprintf(buf,sizeof(buf),json ?
+            "\"log_filter\":{\"errors\":%llu,\"suppressed\":%llu,\"exempt\":%llu,\"critical\":%llu,\"untracked\":%llu}," :
+            "本进程过滤前 err %llu 次，其中抑制 %llu 次、豁免 %llu 次。另计严重 %llu 次。未分组 %llu 次。\n\n",
+            v->errors,v->suppressed,v->exempt,v->critical,v->untracked);
+        emit(w,buf);
+    } else emit(w,json ? "\"log_filter\":null," : "过滤前计数不可用。\n\n");
+    emit(w,json ? "\"entries\":[\n" :
+        "F 表示文件，M 表示启用的 Mod。编号仅用于本次诊断。各行独立采样，过滤匹配不含豁免项，未匹配以 - 表示。\n\n"
+        "| 编号 | 分类 | 诊断 | 脱敏路径与候选 | 第二路径与候选 | 行号 | 落盘 | 未读 | 首次 | 最近 | 过滤前 | 抑制 |\n"
+        "|---|---|---|---|---|---:|---:|---:|---|---|---:|---:|\n");
     for (uint32_t i = 1; i <= s->count && !w->failed; ++i) {
         const SeEntry *e = &s->entries[i];
         const SeGroup *g = &s->buckets[e->group];
@@ -95,11 +104,17 @@ static void report(Writer *w, const SeStore *s, const SeReader *r, const SeMods 
         virtual_alias(path, s, a);
         virtual_alias(second, s, b);
         if (json && i > 1) emit(w, ",\n");
+        V3PerfLogCounts row = {0};
+        char counts[96];
+        if (v->struct_size && e->current && !se_read_counts(filter,e,&row) && row.matches)
+            snprintf(counts,sizeof(counts),json ? "\"before_filter\":%llu,\"suppressed\":%llu" : "%llu | %llu",
+                     row.matches,row.matches_suppressed);
+        else strcpy(counts,json ? "\"before_filter\":null,\"suppressed\":null" : "- | -");
         snprintf(buf, sizeof(buf), json ?
             "{\"id\":%u,\"type\":\"%s\",\"reason\":\"%s\",\"path\":\"%s\",\"file\":\"%s\",\"other_path\":\"%s\",\"second\":\"%s\","
-            "\"line\":%u,\"count\":%llu,\"unread\":%llu,\"first\":\"%s\",\"last\":\"%s\"}" :
-            "| E%u | %s | %s | %s (%s) | %s (%s) | %u | %llu | %llu | %s | %s |\n",
-            i, se_labels[g->kind], se_reason(e), path, file, second, other, e->line, e->total, e->total-e->seen, e->first, e->last);
+            "\"line\":%u,\"count\":%llu,\"unread\":%llu,\"first\":\"%s\",\"last\":\"%s\",%s}" :
+            "| E%u | %s | %s | %s (%s) | %s (%s) | %u | %llu | %llu | %s | %s | %s |\n",
+            i, se_labels[g->kind], se_reason(e), path, file, second, other, e->line, e->total, e->total-e->seen, e->first, e->last,counts);
         emit(w, buf);
     }
     if (json) emit(w, "\n]}\n");
@@ -108,7 +123,7 @@ static void report(Writer *w, const SeStore *s, const SeReader *r, const SeMods 
 
 int se_export(const wchar_t *framework, const SeStore *s, const SeReader *r,
               const SeMods *mods, const char *game, const char *host, int json,
-              char *filename, size_t cap) {
+              char *filename, size_t cap, const V3PerfLogFilterV1 *filter) {
     wchar_t dir[SE_PATH], path[SE_PATH], name[96];
     if (!se_join(dir, framework, L"reports") || !se_local_path(dir, 1)) return 0;
     if (!CreateDirectoryW(dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return 0;
@@ -127,7 +142,7 @@ int se_export(const wchar_t *framework, const SeStore *s, const SeReader *r,
         if (GetLastError() != ERROR_FILE_EXISTS) return 0;
     }
     if (w.handle == INVALID_HANDLE_VALUE) return 0;
-    report(&w, s, r, mods, game, host, json);
+    report(&w, s, r, mods, game, host, json, filter);
     if (w.failed || !FlushFileBuffers(w.handle)) {
         FILE_DISPOSITION_INFO disposition = {TRUE};
         SetFileInformationByHandle(w.handle, FileDispositionInfo, &disposition, sizeof(disposition));

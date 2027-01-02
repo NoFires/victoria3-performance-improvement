@@ -1,6 +1,7 @@
 #include "../shared/build_id.hpp"
 #include "../shared/diag_log.hpp"
 #include "diag/runtime_diag.hpp"
+#include "diag/log_counts.hpp"
 #include "memory/gfx_driver_opt.hpp"
 #include "memory/options.hpp"
 #include "memory/token_lookup_fast.hpp"
@@ -87,8 +88,10 @@ const V3MF_API* load_framework(const std::wstring& log_dir, const BuildCheck& ch
     const auto api = std::bit_cast<v3mf_get_api_fn>(GetProcAddress(h, "v3mf_get_api"));
     if (!early || !identify || !publish || !post || !api || !GetProcAddress(h, "v3mf_bundled_plugins_v1") ||
         !check.has_hash || identify(check.actual_size, check.actual_sha256) != V3MF_OK ||
-        publish(V3PERF_BOOT_SERVICE, &boot) != V3MF_OK ||
-        V3BindFrameworkServices(reinterpret_cast<const unsigned char*>(GetModuleHandleW(nullptr)),
+        publish(V3PERF_BOOT_SERVICE, &boot) != V3MF_OK) return nullptr;
+    // Optional telemetry must never block startup or enable a disabled hook.
+    (void)publish(V3PERF_LOG_FILTER_SERVICE, &v3::log_filter::counts_service);
+    if (V3BindFrameworkServices(reinterpret_cast<const unsigned char*>(GetModuleHandleW(nullptr)),
                                 publish, post) != V3MF_OK || early() != V3MF_OK) return nullptr;
     return api();
 }
@@ -201,6 +204,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
         signal_tasks_ready_event();
         return;
     }
+    if (run_tasks) v3::log_filter::enable_counts();
     signal_tasks_ready_event();
     if (run_tasks) v3::diag::runtime::mark_tasks_ready();
     bool logged_session = false;

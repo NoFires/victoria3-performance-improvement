@@ -2,7 +2,7 @@
   "id": "v3mf-script-errors",
   "name": "V3MF Script Errors",
   "author": "V3MF",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Script error diagnostics for Victoria 3",
   "min_api_version": 2,
   "early_init": false,

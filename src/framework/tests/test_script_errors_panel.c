@@ -10,6 +10,8 @@
 #include "../plugins/v3mf-script-errors/log_reader.c"
 #include "../plugins/v3mf-script-errors/mod_resolver.c"
 #include "../plugins/v3mf-script-errors/source.c"
+#include "../plugins/v3mf-script-errors/editor.c"
+#include "../plugins/v3mf-script-errors/symbols.c"
 #include "../plugins/v3mf-script-errors/diagnosis.c"
 #include "../plugins/v3mf-script-errors/baseline.c"
 #include "../plugins/v3mf-script-errors/report.c"
@@ -73,7 +75,23 @@ static int poll(V3MF_PanelHandle h, V3MF_PanelEvent *ev) {
 }
 static int set_ms(V3MF_PanelHandle h, uint32_t ms) { (void)h; (void)ms; return 0; }
 static const V3MF_Panel ui = {sizeof(ui), 1, create, destroy, rows, show, set_ms, poll};
+static int live_mode;
+static int read_live(const V3PerfLogKey *key, V3PerfLogCounts *out) {
+    assert(in_task && out->struct_size == sizeof(*out));
+    if (live_mode == 2) return V3MF_EBUSY;
+    *out = (V3PerfLogCounts){.struct_size=sizeof(*out),.errors=606,.suppressed=600,.exempt=1};
+    if (key) {
+        const char *body = "invalid effect at events/demo.txt:35";
+        V3PerfLogKey expected = v3perf_log_key("jomini_effect.cpp:3",body,strlen(body));
+        assert(key->a==expected.a && key->b==expected.b);
+        out->matches = 605;
+        out->matches_suppressed = 600;
+    }
+    return 0;
+}
+static const V3PerfLogFilterV1 live_service = {sizeof(live_service),1,read_live};
 static const void *service(const char *name) {
+    if (live_mode && !strcmp(name,V3PERF_LOG_FILTER_SERVICE)) return &live_service;
     return !strcmp(name, V3MF_TASK_SERVICE) ? &tasks : NULL;
 }
 static int linked,requests;
@@ -266,6 +284,30 @@ static void test_diagnostics(void) {
     assert(DeleteFileW(baseline) && RemoveDirectoryW(events));
 }
 
+static void test_search_navigation(void) {
+    wchar_t path[SE_PATH], dir[SE_PATH];
+    assert(se_join(dir,folder,L"events") && CreateDirectoryW(dir,NULL));
+    assert(se_join(path,dir,L"demo.txt"));
+    FILE *file = _wfopen(path,L"wb");
+    assert(file && fputs("namespace = demo\ndemo.1 = {\n}\n",file)>=0 && !fclose(file));
+    open_panel("find ../bad",NULL);
+    assert(!show_requested);
+    open_panel("find demo.1",NULL);
+    tick();
+    for (int i=0; job.browser.search.running && i<12; ++i) tick();
+    assert(has("查找完成") && has("demo.1") && has("候选7") && has("1 / 2"));
+    click(SE_NEXT,0);
+    assert(has("2 / 2"));
+    click(SE_HIT,6);
+    assert(has("▶ 2") && has("候选1") && has("VS Code"));
+    click(SE_BACK,0);
+    assert(has("2 / 2"));
+    click(SE_RESCAN,0);
+    click(SE_BACK,0);
+    assert(!job.browser.search.running && !job.browser.search.depth && has("日志记录"));
+    assert(DeleteFileW(path) && RemoveDirectoryW(dir));
+}
+
 static void test_pages_and_text(void) {
     SeStore *s = &job.store;
     memset(s, 0, sizeof(*s));
@@ -377,6 +419,10 @@ int main(void) {
     tick();
     tick();
     assert(has("2 次") && has("效果") && job.store.total == 2);
+    assert(has("过滤前计数不可用"));
+    live_mode = 1;
+    tick();
+    assert(has("606 次") && has("抑制 600") && job.store.total==2);
     int before = changed;
     tick();
     assert(changed == before); /* idle poll must not rebuild the window */
@@ -394,6 +440,17 @@ int main(void) {
     assert(has("行 35"));
     click(SE_SELECT,1);
     assert(has("events/demo.txt") && has("jomini_effect.cpp:3") && has("脚本行号"));
+    assert(has("605 次") && has("抑制 600"));
+    live_mode = 2;
+    tick();
+    assert(has("605 次"));
+    live_mode = 0;
+    tick();
+    assert(!has("605 次") && job.store.total==3);
+    click(SE_SEARCH,0);
+    assert(has("v3errors find"));
+    click(SE_BACK,0);
+    assert(has("脚本行号"));
     event = (V3MF_PanelEvent){sizeof(event),V3MF_PANEL_CLICKED,old,0};
     tick();
     assert(job.store.entries[1].seen == 2); /* stale action */
@@ -419,6 +476,7 @@ int main(void) {
     if (pending) finish_task();
     assert(present && job.store.boundaries == 1 && has("4 次") && !failures);
     test_diagnostics();
+    test_search_navigation();
     test_stats();
     test_pages_and_text();
     assert(DeleteFileW(logfile) && RemoveDirectoryW(logdir) && RemoveDirectoryW(folder));

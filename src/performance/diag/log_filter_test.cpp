@@ -2,7 +2,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
-#include "log_filter.hpp"
+#include "log_counts.hpp"
 
 using namespace v3::log_filter;
 
@@ -138,6 +138,43 @@ void test_dedup_and_summary() {
     assert(dn > 0u && std::strstr(diag, "[log_filter] enabled=1") != nullptr);
 }
 
+void test_error_counts() {
+    static FilterState state{};
+    static ErrorCounts counts{};
+    Config cfg{};
+    auto push = [&](const LogMsg& m, std::uint64_t tick) {
+        auto decision = state.record(m, tick, cfg);
+        counts.record(m, decision);
+    };
+    const auto msg = make_msg(4, "src\\test.cpp", 77, "error", " invalid scope\r\n  events/test.txt:4 \n");
+    for (unsigned i=0; i<10005; ++i) push(msg, i);
+    const auto key = v3perf_log_key("test.cpp:77","invalid scope\nevents/test.txt:4",31);
+    auto row = counts.read(&key, 2, 3);
+    assert(row.errors == 10007 && row.exempt == 2 && row.critical == 3);
+    assert(row.matches == 10005 && row.matches_suppressed == 10000);
+    assert(state.stats.summaries == 20 && row.suppressed == state.stats.suppressed);
+    push(msg, 70005);
+    push(make_msg(3, "test.cpp", 77, "warn", "invalid scope"), 70006);
+    push(make_msg(4, "test.cpp", 78, "error", "invalid scope\nevents/test.txt:4"), 70006);
+    push(make_msg(4, "test.cpp", 77, "error", "invalid scope\nevents/test.txt:5"), 70006);
+    push(make_msg(4, "test.cpp", 77, "other", "invalid scope\nevents/test.txt:4"), 70006);
+    row = counts.read(&key, 0, 0);
+    assert(row.errors == 10009 && row.matches == 10007 && row.matches_suppressed == 10000);
+    // Reuse a filter slot for an unrelated key. Its cached association must be invalidated.
+    auto old = slot_index(make_key(msg));
+    char text[64];
+    for (int i=0; ; ++i) {
+        assert(i < 100000);
+        std::snprintf(text,sizeof(text),"another %d",i);
+        const auto other = make_msg(4, "test.cpp", 77, "error", text);
+        if (slot_index(make_key(other)) == old) { push(other, 70007); break; }
+    }
+    assert(counts.read(&key,0,0).matches == 10007);
+    push(msg, 70008);
+    assert(counts.read(&key,0,0).matches == 10008);
+    assert(counts.read(nullptr,0,0).errors == 10011);
+}
+
 void test_disabled_mode_and_eviction() {
     static FilterState st{};
     st.reset();
@@ -165,6 +202,7 @@ int main() {
     test_exemptions();
     test_truncated_keys_are_exempt();
     test_dedup_and_summary();
+    test_error_counts();
     test_disabled_mode_and_eviction();
     std::puts("log_filter_test: ok");
     return 0;

@@ -140,6 +140,18 @@ static void test_rotation(void) {
 
 static SeMods mods;
 
+static int report_counts(const V3PerfLogKey *key, V3PerfLogCounts *out) {
+    assert(out->struct_size == sizeof(*out));
+    const char *text = store.entries[1].text;
+    V3PerfLogKey expected = v3perf_log_key(store.entries[1].source,text,strlen(text));
+    *out = (V3PerfLogCounts){.struct_size=sizeof(*out),.errors=531,.suppressed=500};
+    if (key && key->a==expected.a && key->b==expected.b) {
+        out->matches = 505;
+        out->matches_suppressed = 500;
+    }
+    return V3MF_OK;
+}
+
 static void test_sources_and_reports(void) {
     memset(&store, 0, sizeof(store));
     wchar_t game[SE_PATH], events[SE_PATH], a[SE_PATH], mod[SE_PATH], b[SE_PATH];
@@ -174,9 +186,14 @@ static void test_sources_and_reports(void) {
     assert(!se_local_path(L"\\\\server\\share\\evil", 0));
     wchar_t reports[SE_PATH], output[SE_PATH], leaf[96];
     assert(se_join(reports, root, L"reports"));
-    for (int json = 0; json < 2; ++json) {
+    const V3PerfLogFilterV1 provider = {sizeof(provider),1,report_counts};
+    for (int pass = 0; pass < 4; ++pass) {
+        const V3PerfLogFilterV1 *filter = pass>=2 ? &provider : NULL;
+        int json = pass%2;
+        reader.live = (V3PerfLogCounts){0};
+        if (filter) assert(!se_read_counts(filter,NULL,&reader.live));
         char name[96], text[4096] = {0};
-        assert(se_export(root, &store, &reader, &mods, "release/1.15.3", "PrivateName", json, name, sizeof(name)));
+        assert(se_export(root, &store, &reader, &mods, "release/1.15.3", "PrivateName", json, name, sizeof(name), filter));
         assert(MultiByteToWideChar(CP_UTF8, 0, name, -1, leaf, 96) && se_join(output, reports, leaf));
         HANDLE h = CreateFileW(output, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         DWORD got = 0;
@@ -184,6 +201,11 @@ static void test_sources_and_reports(void) {
         CloseHandle(h);
         assert(strstr(text, "1.15.3") && strstr(text, "F1/game/M1") && strstr(text, "128"));
         assert(strstr(text, "events/F1.txt") && strstr(text,"invalid_scope"));
+        if (json) {
+            assert(strstr(text,filter ? "\"errors\":531" : "\"log_filter\":null"));
+            if (filter) assert(strstr(text,"\"before_filter\":505,\"suppressed\":500"));
+            assert(strstr(text,"\"before_filter\":null,\"suppressed\":null"));
+        } else assert(strstr(text,filter ? "| 505 | 500 |" : "过滤前计数不可用"));
         assert(!strstr(text, "Private") && !strstr(text, "secret") && !strstr(text, "含 空格"));
         assert(!strstr(text, "76561198") && !strstr(text, "192.0") && !strstr(text, "invalid.test"));
         if (json) {
@@ -193,6 +215,7 @@ static void test_sources_and_reports(void) {
         }
         assert(DeleteFileW(output));
     }
+    reader.live = (V3PerfLogCounts){0};
     assert(RemoveDirectoryW(reports));
     write_text(manifest, "{\"enabledMods\":[{\"path\":\"..\\\\outside\"}]}", 0);
     se_load_mods(&mods, root, binaries);

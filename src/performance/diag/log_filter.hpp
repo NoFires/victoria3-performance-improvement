@@ -90,6 +90,7 @@ struct Slot {
     std::uint64_t last_seen_ms = 0;
     std::uint32_t seen_in_window = 0;
     std::uint32_t suppressed_in_window = 0;
+    std::uint32_t error_row = 0;
     std::uint8_t occupied = 0;
 };
 
@@ -103,6 +104,7 @@ enum class Action : std::uint8_t {
 struct Decision {
     Action action = Action::PassExempt;
     std::uint64_t suppressed_count = 0;
+    Slot* slot = nullptr; // valid only under the caller's filter lock
 };
 
 struct Stats {
@@ -269,6 +271,7 @@ struct FilterState {
             s.last_seen_ms = 0u;
             s.seen_in_window = 0u;
             s.suppressed_in_window = 0u;
+            s.error_row = 0u;
             s.occupied = 0u;
         }
         stats = Stats{};
@@ -294,16 +297,17 @@ struct FilterState {
             slot.last_seen_ms = now_ms;
             slot.seen_in_window = 1u;
             slot.suppressed_in_window = 0u;
+            slot.error_row = 0u;
             slot.occupied = 1u;
             ++stats.kept;
-            return {Action::PassKeep, 0u};
+            return {Action::PassKeep, 0u, &slot};
         }
 
         slot.last_seen_ms = now_ms;
         if (slot.seen_in_window < cfg.keep_count) {
             ++slot.seen_in_window;
             ++stats.kept;
-            return {Action::PassKeep, 0u};
+            return {Action::PassKeep, 0u, &slot};
         }
 
         ++slot.suppressed_in_window;
@@ -311,9 +315,9 @@ struct FilterState {
         if (cfg.summary_interval > 0u &&
             (slot.suppressed_in_window % cfg.summary_interval) == 0u) {
             ++stats.summaries;
-            return {Action::EmitSummary, slot.suppressed_in_window};
+            return {Action::EmitSummary, slot.suppressed_in_window, &slot};
         }
-        return {Action::Suppress, slot.suppressed_in_window};
+        return {Action::Suppress, slot.suppressed_in_window, &slot};
     }
 };
 
