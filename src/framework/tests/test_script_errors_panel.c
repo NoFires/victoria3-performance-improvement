@@ -6,6 +6,7 @@
 #undef NDEBUG
 #endif
 #include <assert.h>
+#include "script_errors_fixture.h"
 #include "../plugins/v3mf-script-errors/error_parser.c"
 #include "../plugins/v3mf-script-errors/log_reader.c"
 #include "../plugins/v3mf-script-errors/mod_resolver.c"
@@ -399,7 +400,7 @@ static void test_stats(void) {
 
 int main(void) {
     wchar_t tmp[SE_PATH], leaf[96];
-    assert(GetTempPathW(SE_PATH, tmp));
+    se_test_temp_dir(tmp);
     swprintf(leaf, 96, L"V3MF UI %lu-%llu", GetCurrentProcessId(), GetTickCount64());
     assert(se_join(folder,tmp,leaf) && CreateDirectoryW(folder,NULL));
     assert(se_join(logdir,folder,L"logs") && CreateDirectoryW(logdir,NULL));

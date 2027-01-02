@@ -3,6 +3,7 @@
 #undef NDEBUG
 #endif
 #include <assert.h>
+#include "script_errors_fixture.h"
 #include "../plugins/v3mf-script-errors/error_parser.c"
 #include "../plugins/v3mf-script-errors/log_reader.c"
 #include "../plugins/v3mf-script-errors/mod_resolver.c"
@@ -30,7 +31,7 @@ static void write_text(const wchar_t *path, const char *text, int append) {
 
 static void fixture(void) {
     wchar_t tmp[SE_PATH], leaf[96];
-    assert(GetTempPathW(SE_PATH, tmp));
+    se_test_temp_dir(tmp);
     swprintf(leaf, 96, L"V3MF 错误 %lu-%llu", GetCurrentProcessId(), GetTickCount64());
     assert(se_join(root, tmp, leaf) && CreateDirectoryW(root, NULL));
     assert(se_join(logs, root, L"logs") && CreateDirectoryW(logs, NULL));

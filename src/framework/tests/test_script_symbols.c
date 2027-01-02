@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <windows.h>
 #include <shellapi.h>
+#include "script_errors_fixture.h"
 #include "../plugins/v3mf-script-errors/error_parser.c"
 #include "../plugins/v3mf-script-errors/log_reader.c"
 #include "../plugins/v3mf-script-errors/source.c"
@@ -69,7 +70,7 @@ static void parser_cases(void) {
 int main(void) {
     parser_cases();
     wchar_t tmp[SE_PATH], leaf[128], events[SE_PATH], inner[SE_PATH], second[SE_PATH], linked[SE_PATH];
-    assert(GetTempPathW(SE_PATH,tmp));
+    se_test_temp_dir(tmp);
     swprintf(leaf,128,L"V3MF 测试 %lu-%llu",GetCurrentProcessId(),GetTickCount64());
     assert(se_join(folder,tmp,leaf) && CreateDirectoryW(folder,NULL));
     wcscpy(roots.roots[0].dir,folder);
