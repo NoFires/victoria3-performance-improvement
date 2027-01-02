@@ -8,16 +8,11 @@ This patch cuts weekly stalls by speeding up construction, investment, trade and
 
 ## How it works
 
-The patch helps the engine share work across CPU cores and avoid repeating calculations while keeping the original simulation rules.
-
-- **Parallel processing.** The engine breaks long construction queues and market updates across states into smaller jobs. Cores that finish early can pick up more work.
-- **Memory reuse and caching.** During a trade update, the engine reuses treaty and goods cost lookups and avoids copying entire tables of goods when simulating trades.
-- **Markets and pops.** The engine reuses earlier calculations for goods that haven't changed, processes migration in batches and speeds up employment updates.
-- **Weekly updates.** An index lets the engine look up project counts without scanning entire construction queues. Multiple cores calculate investment priorities in parallel, then the game processes the results in the original order.
-- **Rendering at Speed 5.** While you're idle, the game draws fewer frames and skips redundant interface updates, leaving more CPU time for the simulation.
-- **Low-memory mode.** This mode turns on automatically with 17 GB of RAM or less. It streams textures, batches uploads, frees each save chunk after compression and reuses identical resources. Graphics settings stay unchanged. Texture upload bursts when zooming in took 51.6% less time.
-- **War response & zooming.** Faster pathfinding for troops and supplies and faster naval AI cut mobilization stalls. In tests, map markers skipped redundant work 722× as often. Hidden models return as you zoom in, and frame rates change smoothly at Speed 5.
-- **Multiplayer & diagnostics.** Sync checks run every three game days. Checks and joins are faster. The patch fixes multicore and chunk-boundary desyncs. Logs include hardware, sync status and 32 desync entries.
+- **Construction and investment.** The patch splits long queues into smaller jobs and indexes project counts. In single-player, cores calculate investment priorities in parallel and the game applies results in its original order.
+- **Trade and population.** The game reuses treaty and cost lookups within each update, copies fewer goods tables and batches migration and employment updates.
+- **War and maps.** Troops and supplies need fewer repeated route calculations. Distant models resume updating when you zoom in.
+- **Speed 5 and memory.** Idle frames skip redundant drawing and UI updates. On systems with up to 17 GiB of physical memory, texture streaming and incremental release of save buffers reduce peaks without changing graphics settings.
+- **Multiplayer.** The patch speeds up sync checks and state reconstruction when players join. Some simulation improvements apply only in single-player.
 
 ## How much faster is the game?
 
@@ -31,6 +26,8 @@ The patch helps the engine share work across CPU cores and avoid repeating calcu
 
 The 1894 and 1902 saves both used [Naval Treaty Expanded](https://steamcommunity.com/sharedfiles/filedetails/?id=3838936983) and [Iron & Steam: Naval Overhaul](https://steamcommunity.com/sharedfiles/filedetails/?id=3726415174). The 1878 save came from a multiplayer campaign and was replayed in single-player.
 
+Player assignments changed in the 1878 comparison and mod files changed in the 2009 comparison.
+
 **How long does a weekly update take?** In the 2009 save, days with a weekly update took **1.76 seconds on average, down from 14.10**. The slowest took 2.60 seconds, down from 109.96.
 
 **Multiplayer.** Both PCs ran the 1878 Victorian Century save with v0.5.0.
@@ -38,11 +35,9 @@ The 1894 and 1902 saves both used [Naval Treaty Expanded](https://steamcommunity
 - **Intel Core i7-12700H (laptop)**　**2.85×** its unpatched speed
 - **AMD Ryzen 7 9700X (desktop)**　**1.96×** its unpatched speed
 
-The unpatched average covers an earlier run of 50.25 game days. The patched average covers about 20 minutes.
+The unpatched baseline covers 50.25 game days. The patched averages cover about 20 minutes, including time after a desync.
 
 **16 GB laptop test (v0.5.4).** Over 60 days on the 1878 VC save at default settings, private bytes held near 14.0 GiB and peaked at 14.95 GiB during autosave, down 1.20 and 1.92 GiB from v0.5.1. The direct-launch fix reduced page faults by 22.8%.
-
-**Other single-player tests.** In a 60-day run on the 1878 save, v0.5.0 cut the time from 2 minutes 37 seconds to 51 seconds (**3.06×**). In an unmodded 1836 campaign, eight years took 314.30 seconds with v0.4.3, down from 458.64 (**1.46×**).
 
 Results vary with your hardware, save and mods. [See the full benchmarks and test conditions](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/en/RESULTS.md)
 
@@ -52,9 +47,7 @@ Results vary with your hardware, save and mods. [See the full benchmarks and tes
 2. Close the game and launcher. In your Steam Library, right-click Victoria 3, choose Manage → Browse local files and open `binaries`.
 3. **Already have version.dll or an older patch?** Check the [installation and upgrade guide](https://github.com/NoFires/victoria3-performance-improvement/blob/main/README.en.md#installation) before replacing or renaming anything. For a clean install, extract `version.dll` and the entire `V3Performance` folder into `binaries`.
 4. With Steam open, run `binaries\V3Performance\Play.exe`. To launch directly from Steam, exit Steam completely and run `V3Performance\Setup_Steam_Launch.cmd`. It backs up your launch options and can restore them.
-5. **Turn on VSync in the game's graphics settings** to avoid screen tearing.
-6. **Auto-updates are on by default.** `Play.exe` checks GitHub in the background at launch and installs updates after you quit. Game DLLs stay offline. To opt out, add `--no-update` before `--` in Steam launch options or set `auto_update=off` in `V3Performance\update_config.txt`. **Everyone in multiplayer needs the same version.**
-7. **Maintenance.** After v0.5.4, updates will be less frequent and focus on game compatibility and bug fixes.
+5. Standard installations update automatically. `Play.exe` checks for updates in the background and installs them after you quit. To opt out, write `auto_update=off` in `V3Performance\update_config.txt`.
 
 [Check activation and troubleshoot](https://github.com/NoFires/victoria3-performance-improvement/blob/main/docs/en/TROUBLESHOOTING.md) · [Report an issue](https://github.com/NoFires/victoria3-performance-improvement/issues)
 
@@ -64,9 +57,9 @@ Results vary with your hardware, save and mods. [See the full benchmarks and tes
 
 **Why does the frame rate drop when I leave Speed 5 running?** The patch gives the simulation more CPU time while you're idle. Move the mouse, click or pause to restore the normal refresh rate.
 
-**Can multiplayer still go out of sync?** Yes. Vanilla 1.15.3 hit a `MilitaryFormations` desync on day 7 (~25 s). With tighter limits on parallel work, v0.5.4 stayed in sync for **3,323 ticks (~831 game days / 22.6 min)** before a known desync. Match patch and game versions, mods and load order. Include the host's and client's `V3Performance\v3perf_error.log` and `oos/` folders, plus `updater.log` for update issues.
+**Can multiplayer still go out of sync?** Yes. In a two-PC test, v0.6.0 with only built-in plugins ran 581 days at Speed 5 without a desync. Match game, patch, plugin and mod versions and load order. Include redacted logs and relevant `oos` records from both players when reporting a desync.
 
-**How do I uninstall it?** Exit the game, launcher and Steam. Undo any one-click Steam setup with the same script, then remove only the nine files from the ZIP. Follow the guide to restore any renamed DLL. Unsubscribing leaves the patch installed.
+**How do I uninstall it?** Exit the game, launcher and Steam. Undo one-click launch setup with the same script. Remove only the files listed in the ZIP for your installed version. Keep settings and third-party plugins. Restore any renamed DLL as explained in the guide. Unsubscribing leaves the patch installed.
 
 ## Compatibility and download
 
