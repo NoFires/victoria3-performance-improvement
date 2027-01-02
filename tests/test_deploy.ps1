@@ -1,4 +1,4 @@
-# Offline deployment tests. All game files and release artifacts are inert fixtures.
+﻿# Offline deployment tests. All game files and release artifacts are inert fixtures.
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $localRoot = [IO.Directory]::CreateDirectory((Join-Path $repoRoot '.local')).FullName
@@ -77,9 +77,13 @@ try {
 
     # -ChainName validation and mutual exclusion with -Plugin.
     Assert-Rejected { & $deploy -GameDir $game -Plugin -ChainName 'version_orig.dll' } 'Cannot combine'
+    Assert-Rejected { & $deploy -GameDir $game -Migrate -Uninstall } 'Cannot combine'
+    Assert-Rejected { & $deploy -GameDir $game -Migrate -Plugin } 'Cannot combine'
     foreach ($bad in '../a.dll', 'sub\a.dll', 'sub/a.dll', 'version.dll', 'V3Performance.dll',
                      'V3Scheduler.dll', 'V3TaskQueue.dll', 'V3Memory.dll', 'V3ModFramework.dll',
-                     'V3PerformanceLoader.dll', 'steam_api64.dll', 'foo.txt', '.dll', 'a..b.dll', ' version_orig.dll') {
+                     'v3mod_framework.dll', 'V3PerformanceLoader.dll', 'v3_scheduler.dll',
+                     'v3_memory.dll', 'v3_simulation.dll', 'v3_rendering.dll', 'v3_diagnostics.dll',
+                     'steam_api64.dll', 'foo.txt', '.dll', 'a..b.dll', ' version_orig.dll') {
         Assert-Rejected { & $deploy -GameDir $game -ChainName $bad } 'Invalid -ChainName'
     }
 
@@ -400,7 +404,97 @@ try {
         Assert-Fixture (!(Test-Path -LiteralPath $entry) -and !(Test-Path -LiteralPath $core)) 'Legacy files left behind'
         if ($plugin) { Assert-OtherFiles }
     }
-    Write-Output 'PASS standard, chain and plugin install, verification, conflict checks, rollback and uninstall'
+
+    # Transactional legacy migration (-Migrate -> scripts/v3_migrate.py) and missing-Python guard.
+    Remove-Item -LiteralPath $version -Force -ErrorAction SilentlyContinue
+    $legacyRoot = Join-Path $bin 'V3ModFramework'
+    $legacyIni = Join-Path $legacyRoot 'framework.ini'
+    $legacyPlugin = Join-Path $legacyRoot 'plugins\third_party\tp.dll'
+    $freightIni = Join-Path $bin 'freight\freight.ini'
+    Write-Fixture $version 'legacy-standalone-proxy'
+    $legacyEntryHash = (Get-FileHash -LiteralPath $version -Algorithm SHA256).Hash.ToLowerInvariant()
+    $receiptObj = @{
+        schema_version = 1
+        mode = 'standalone'
+        installed_dll_name = 'version.dll'
+        installed_dll_sha256 = $legacyEntryHash
+    } | ConvertTo-Json -Depth 4
+    Write-Fixture (Join-Path $legacyRoot 'install_receipt.json') $receiptObj
+    Write-Fixture $legacyIni "[general]`nlog_level = debug`n"
+    Write-Fixture $legacyPlugin 'third-party-native-bytes'
+    Write-Fixture $freightIni "economy_beta = 0`n"
+
+    # Without scripts/v3_migrate.py copied yet, -Migrate must fail cleanly without touching files.
+    Assert-Rejected { & $deploy -GameDir $game -Migrate } 'Migration script not found'
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'legacy-standalone-proxy') 'Missing script altered entry'
+
+    $migScriptDest = Join-Path $root 'scripts\v3_migrate.py'
+    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($migScriptDest)) | Out-Null
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts\v3_migrate.py') -Destination $migScriptDest -Force
+
+    # Missing Python must fail cleanly without overwriting legacy installation.
+    Assert-Rejected { & $deploy -GameDir $game -Migrate -PythonExe (Join-Path $root 'no_such_python.exe') } 'Python 3.11+'
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'legacy-standalone-proxy') 'Missing Python altered entry'
+    Assert-Fixture (Test-Path -LiteralPath (Join-Path $legacyRoot 'install_receipt.json')) 'Missing Python altered receipt'
+
+    # Full -Migrate run with external backup root migrates user assets and protects binaries\freight\.
+    $migBackup = Join-Path $root 'migrate-backups'
+    [IO.Directory]::CreateDirectory($migBackup) | Out-Null
+    & $deploy -GameDir $game -Migrate -BackupRoot $migBackup
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'normal') 'Migrated entry mismatch'
+    Assert-Fixture ([IO.File]::ReadAllText((Join-Path $core 'framework.ini')) -eq "[general]`nlog_level = debug`n") 'Migrated framework.ini lost'
+    Assert-Fixture ([IO.File]::ReadAllText((Join-Path $core 'plugins\third_party\tp.dll')) -eq 'third-party-native-bytes') 'Migrated third-party plugin lost'
+    Assert-Fixture ([IO.File]::ReadAllText($freightIni) -eq "economy_beta = 0`n") 'binaries/freight modified by migration'
+    Assert-Fixture (!(Test-Path -LiteralPath $legacyRoot)) 'Verified legacy V3ModFramework root remained after clean migration'
+
+    # -Migrate -UpgradeFrom must reject invalid/missing paths and synthesize previous-sums
+    # from a local build.ps1 dist layout (no SHA256SUMS.txt) for in-place upgrade migration.
+    Remove-Item -LiteralPath $version -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $core -Recurse -Force -ErrorAction SilentlyContinue
+    $oldMigDist = Join-Path $root 'old-dist-10'
+    $oldMigFiles = @(
+        'version.dll',
+        'V3Performance\V3TaskQueue.dll',
+        'V3Performance\Play.exe',
+        "V3Performance\$steamCmd",
+        'V3Performance\Setup_Steam_Launch.cmd',
+        'V3Performance\setup_steam_launch.ps1',
+        'V3Performance\V3Performance.dll',
+        'V3Performance\V3Memory.dll',
+        'V3Performance\V3Scheduler.dll',
+        'V3Performance\V3ModFramework.dll'
+    )
+    foreach ($rel in $oldMigFiles) {
+        Write-Fixture (Join-Path $oldMigDist $rel) "old10/$rel"
+        Write-Fixture (Join-Path $bin $rel) "old10/$rel"
+    }
+    Write-Fixture (Join-Path $core 'framework.ini') "[general]`nlog_level = warn`n"
+
+    try {
+        & $deploy -GameDir $game -Migrate -UpgradeFrom (Join-Path $root 'missing-upgrade-dir') -BackupRoot $migBackup | Out-Null
+        throw 'Deployment should have failed: missing -UpgradeFrom'
+    } catch {
+        if ($_.Exception.Message -notmatch 'Cannot find path|找不到路径') { throw }
+    }
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'old10/version.dll') 'Missing -UpgradeFrom altered entry'
+    Assert-Fixture ([IO.File]::ReadAllText((Join-Path $core 'V3Performance.dll')) -eq 'old10/V3Performance\V3Performance.dll') 'Missing -UpgradeFrom altered core'
+
+    Assert-Rejected { & $deploy -GameDir $game -Migrate -UpgradeFrom $version -BackupRoot $migBackup } 'Expected a regular directory'
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'old10/version.dll') 'File -UpgradeFrom altered entry'
+
+    Assert-Rejected { & $deploy -GameDir $game -Migrate -UpgradeFrom $bin -BackupRoot $migBackup } 'Expected the previous release folder'
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'old10/version.dll') 'Live-bin -UpgradeFrom altered entry'
+
+    & $deploy -GameDir $game -Migrate -UpgradeFrom $oldMigDist -BackupRoot $migBackup
+    Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'normal') 'In-place -Migrate -UpgradeFrom entry mismatch'
+    Assert-Fixture (!(Test-Path -LiteralPath (Join-Path $core 'V3Performance.dll'))) 'Retired V3Performance.dll remained after -Migrate -UpgradeFrom'
+    Assert-Fixture (!(Test-Path -LiteralPath (Join-Path $core 'V3Memory.dll'))) 'Retired V3Memory.dll remained after -Migrate -UpgradeFrom'
+    Assert-Fixture (!(Test-Path -LiteralPath (Join-Path $core 'V3Scheduler.dll'))) 'Retired V3Scheduler.dll remained after -Migrate -UpgradeFrom'
+    Assert-Fixture ([IO.File]::ReadAllText((Join-Path $core 'plugins\v3_scheduler\v3_scheduler.dll')) -eq 'dist/plugins\v3_scheduler\v3_scheduler.dll') 'New bundled plugin missing after -Migrate -UpgradeFrom'
+    Assert-Fixture ([IO.File]::ReadAllText((Join-Path $core 'framework.ini')) -eq "[general]`nlog_level = warn`n") 'User framework.ini lost during -Migrate -UpgradeFrom'
+    Assert-Fixture ([IO.File]::ReadAllText($freightIni) -eq "economy_beta = 0`n") 'binaries/freight modified during -Migrate -UpgradeFrom'
+
+    Write-Output 'PASS standard, chain, plugin and migration install, verification, conflict checks, rollback and uninstall'
 } finally {
     if (Test-Path -LiteralPath $root) {
         $resolved = (Resolve-Path -LiteralPath $root).ProviderPath

@@ -3,6 +3,7 @@
 #include <MinHook.h>
 #include <cstdio>
 #include <cstring>
+#include "../scheduling/mp_state.hpp"
 #include "../scheduling/pace.hpp"
 #include "../scheduling/session_reset.hpp"
 #ifdef V3_PROFILE
@@ -161,7 +162,7 @@ inline const unsigned char* running_logic(unsigned role) noexcept {
 
 inline bool settled(const unsigned char* logic, unsigned role, std::uint64_t gen) noexcept {
     return gen == session_reset::generation() &&
-           __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == role &&
+           v3::mp_state::role_relaxed(image) == role &&
            running_logic(role) == logic && logic[0x14e] == 1 &&
            __atomic_load_n(image + 0x5c408cd, __ATOMIC_ACQUIRE) == 1;
 }
@@ -251,7 +252,7 @@ inline std::uintptr_t dispatch(void* self, void* date, const void* caller) {
     const auto* logic = static_cast<const unsigned char*>(self);
     if (!enabled.load(std::memory_order_acquire) || !logic || date != logic+8 || caller != image+0x1478908)
         return original(self, date);
-    const auto role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
+    const auto role = v3::mp_state::role_relaxed(image);
     if (!valid_role(role)) return original(self, date);
     const auto start_busy = busy.load();
     const auto depth = entrants.fetch_add(1);

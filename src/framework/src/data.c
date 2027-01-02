@@ -10,7 +10,8 @@
 #define DB_SITE(name, rva, ...) DB_##name = rva,
 enum {
 #include "data_sites.inc"
-    DB_FACTORY = 0x5c727f8, DB_ROLE = 0x5c9d578, DB_APP = 0x5c70d70, DB_READY = 0x5c9d6db,
+    DB_FACTORY = 0x5c727f8, DB_ROLE = 0x5c9d578, DB_MP_ALT = 0x5c9d6d0,
+    DB_APP = 0x5c70d70, DB_READY = 0x5c9d6db,
     DB_SIZE = 0x612f000, DB_SLOTS = 64, DB_MAX_ROWS = 65536
 };
 #undef DB_SITE
@@ -67,18 +68,55 @@ static struct {
     uint8_t (*invoke)(void *, void *, DbValue *, DbArray *);
 } db;
 
-static int db_layout(const V3MF_API *api) {
-    if (api->image_size() != DB_SIZE || strcmp(api->game_version(), "release/1.15.3") ||
+static SRWLOCK db_precheck_lock = SRWLOCK_INIT;
+static struct {
+    int checked;
+    int valid;
+    uintptr_t image_base;
+    size_t image_size;
+} db_precheck;
+
+static int db_layout_match(const V3MF_API *api, int allow_patched_access_hooks) {
+    if (!api || api->image_size() != DB_SIZE || strcmp(api->game_version(), "release/1.15.3") ||
         strcmp(api->game_build_id(), "6b0d428d-612f000")) return 0;
     const uint8_t *base = (const uint8_t *)api->image_base();
     if (!base) return 0;
-    for (size_t i = 0; i < sizeof(db_sites)/sizeof(db_sites[0]); ++i)
+    for (size_t i = 0; i < sizeof(db_sites)/sizeof(db_sites[0]); ++i) {
+        if (allow_patched_access_hooks &&
+            (db_sites[i].offset == DB_ENTER || db_sites[i].offset == DB_LEAVE)) continue;
         if (memcmp(base + db_sites[i].offset, db_sites[i].bytes, 24)) return 0;
+    }
     return 1;
 }
 
+static int db_layout(const V3MF_API *api) {
+    return db_layout_match(api, 0);
+}
+
+void v3mf_data_precheck(const V3MF_API *api) {
+    int valid = 0;
+    uintptr_t base = 0;
+    size_t sz = 0;
+    int checked = 0;
+    if (api && api->load_mode && api->image_base && api->image_size &&
+        api->game_version && api->game_build_id &&
+        api->load_mode() != V3MF_MODE_OFFLINE_TESTKIT) {
+        checked = 1;
+        base = api->image_base();
+        sz = api->image_size();
+        valid = db_layout(api);
+    }
+    AcquireSRWLockExclusive(&db_precheck_lock);
+    db_precheck.checked = checked;
+    db_precheck.valid = valid;
+    db_precheck.image_base = base;
+    db_precheck.image_size = sz;
+    ReleaseSRWLockExclusive(&db_precheck_lock);
+}
+
 static int db_game(uint32_t *player) {
-    if (*(volatile uint8_t *)(db.image + DB_ROLE)) return V3MF_DATA_EMP;
+    if (*(volatile uint8_t *)(db.image + DB_ROLE) ||
+        *(volatile uint32_t *)(db.image + DB_MP_ALT)) return V3MF_DATA_EMP;
     if (!*(volatile uint8_t *)(db.image + DB_READY) || !*(void *volatile *)(db.image + DB_FACTORY))
         return V3MF_DATA_ESTATE;
     uint8_t *app = *(uint8_t *volatile *)(db.image + DB_APP);
@@ -409,7 +447,22 @@ const V3MF_Data *v3mf_data_service(void) {
 }
 
 void v3mf_data_start(const V3MF_API *api, DataAccess permitted) {
-    if (api->load_mode() == V3MF_MODE_OFFLINE_TESTKIT || !db_layout(api)) {
+    if (!api) return;
+    int layout_ok = 0;
+    if (api->load_mode() != V3MF_MODE_OFFLINE_TESTKIT) {
+        int prechecked = 0;
+        int precheck_valid = 0;
+        AcquireSRWLockShared(&db_precheck_lock);
+        if (db_precheck.checked &&
+            db_precheck.image_base == api->image_base() &&
+            db_precheck.image_size == api->image_size()) {
+            prechecked = 1;
+            precheck_valid = db_precheck.valid;
+        }
+        ReleaseSRWLockShared(&db_precheck_lock);
+        layout_ok = prechecked ? (precheck_valid && db_layout_match(api, 1)) : db_layout(api);
+    }
+    if (!layout_ok) {
         api->log(V3MF_LOG_WARN, "data", "unsupported game image, data service unavailable");
         return;
     }

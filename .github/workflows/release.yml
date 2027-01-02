@@ -88,7 +88,7 @@ jobs:
         with:
           python-version: '3.12'
       - uses: ./.github/actions/setup-zig
-      - name: Build host, examples and run framework tests
+      - name: Build host, examples and run framework, visibility and SDK matrix tests
         run: python -B -X utf8 src/framework/tools/v3mf_build.py --all --no-update-manifest --werror
 
   win64:
@@ -161,9 +161,11 @@ jobs:
           if ($LASTEXITCODE -or $pending -match '^\[\d+/\d+\]') {
             throw "Unchanged build still has pending work: $pending"
           }
-      - name: Verify both loader layouts, embedded notices and built-in chain forwarding
+      - name: Verify both loader layouts, embedded notices, chain forwarding and settings visibility
         if: matrix.build == 'Standard'
-        run: python -B -m unittest tests.bootstrap tests.chain
+        run: |
+          python -B -m unittest tests.bootstrap tests.chain
+          python -B -X utf8 src/framework/tests/test_settings_visibility.py
       - name: Verify both loader layouts and embedded notices
         if: matrix.build == 'TaskTiming'
         run: python -B -m unittest tests.bootstrap
@@ -183,8 +185,8 @@ jobs:
             $tag = 'dev-' + '${{ github.sha }}'.Substring(0, 7)
           }
           if ($tag -notmatch '^[A-Za-z0-9._-]+$') { throw "Invalid archive tag" }
-          # Legacy updaters ignore nested plugins and would install a partial package.
-          $zipName = "V3Performance-$tag-win64-v3-1.15.3-runtime.zip"
+          # Keep -v3-<game_ver> to signal the target game version; omit -runtime.
+          $zipName = "V3Performance-$tag-win64-v3-1.15.3.zip"
           $py = @'
           import hashlib, json, pathlib, sys, zipfile
 
@@ -299,7 +301,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $zipName = "V3Performance-$tag-win64-v3-1.15.3-runtime.zip"
+          $zipName = "V3Performance-$tag-win64-v3-1.15.3.zip"
           $zipPath = "release_out/$zipName"
           $sumsPath = "release_out/SHA256SUMS.txt"
           $notesFile = "release_out/NOTES.md"

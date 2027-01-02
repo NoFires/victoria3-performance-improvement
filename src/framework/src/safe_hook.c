@@ -16,9 +16,9 @@
 #include <string.h>
 #include <stdlib.h>
 
-#define V3MF_SAFE_MAX_SLOTS 128u
-#define V3MF_RAW_MAX_SLOTS  128u
-#define V3MF_PATCH_MAX_LOGS 256u
+/* Safe and raw hooks share the 512 permanent W^X stub/trampoline slots (8192 B RX stub page). */
+#define V3MF_SAFE_MAX_SLOTS 512u
+#define V3MF_PATCH_MAX_LOGS 512u
 #define V3MF_STUB_SIZE      16u
 #define V3MF_THUNK_FRAME_SZ 0x358u
 

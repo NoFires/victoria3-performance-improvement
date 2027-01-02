@@ -6,6 +6,7 @@
 #include <cstring>
 #include "predictions.hpp"
 #include "../scheduling/features.hpp"
+#include "../scheduling/mp_state.hpp"
 
 void record_stage(int, int, long long, long long);
 
@@ -24,7 +25,7 @@ int64_t WINAPI route_distance(int64_t n) {
     const auto ret = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) -
                      reinterpret_cast<uintptr_t>(image);
     if ((ret != 0xcbf339 && ret != 0xcbf66f) || !supply_depth || distances < 0 ||
-        image[0x5c9d578]) return root(n);
+        v3::mp_state::role_relaxed(image) != 0u) return root(n);
     int64_t estimate;
     if (!v3::prediction::distance(n, estimate)) return root(n);
     if (distances == INT_MAX) { distances = -1; return root(n); }

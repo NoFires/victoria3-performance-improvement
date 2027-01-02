@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include "../scheduling/mp_state.hpp"
 #ifdef V3_PROFILE
 #include "infra_parallel.hpp"
 #endif
@@ -24,7 +25,7 @@ namespace v3::infra_sync_fix {
 // order state without locking. In multiplayer (role 1/2), flip bit 0 -> bit 1
 // so 0x14803bc runs one deterministic serial [0, count) pass.
 inline constexpr std::uintptr_t kInfraTaskSetupRva = 0xdde080u;
-inline constexpr std::uintptr_t kMpRoleRva = 0x5c9d578u;
+inline constexpr std::uintptr_t kMpRoleRva = mp_state::kRvaMpRole;
 inline constexpr char kInfraTaskSetupSig[25] =
     "\x48\x83\xec\x68\x48\x8b\x42\x08\x48\x8b\x88\x20\x01\x00\x00\x48\x81\xc1\x78\x1c\x00\x00\x48\x89";
 
@@ -78,7 +79,7 @@ inline bool env_enabled() noexcept {
 
 inline void apply_post_setup(const unsigned char* base, std::uint32_t* desc) noexcept {
     if (!base || !desc) return;
-    const unsigned role = __atomic_load_n(base + kMpRoleRva, __ATOMIC_RELAXED);
+    const unsigned role = mp_state::role_relaxed(base);
     bool changed = false;
     const std::uint32_t next = rewrite_flags(role, *desc, &changed);
     if (changed) {
@@ -108,11 +109,17 @@ inline bool install(unsigned char* base, bool enabled) noexcept {
     if (!base || std::memcmp(base + kInfraTaskSetupRva, kInfraTaskSetupSig, 24) != 0) return false;
     auto* target = base + kInfraTaskSetupRva;
     void* original = nullptr;
-    if (MH_CreateHook(target, reinterpret_cast<void*>(hook_setup), &original) != MH_OK) return false;
+    if (MH_CreateHook(target, reinterpret_cast<void*>(hook_setup), &original) != MH_OK) {
+        orig_setup = nullptr;
+        g_image = nullptr;
+        return false;
+    }
     orig_setup = reinterpret_cast<SetupFn>(original);
     g_image = base;
     if (!orig_setup || MH_EnableHook(target) != MH_OK) {
         MH_RemoveHook(target);
+        orig_setup = nullptr;
+        g_image = nullptr;
         return false;
     }
     g_enabled.store(true, std::memory_order_release);

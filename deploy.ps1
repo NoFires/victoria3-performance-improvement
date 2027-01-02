@@ -3,9 +3,15 @@ param(
     [string]$GameDir = $env:V3_GAME_DIR,
     [switch]$Plugin,
     [string]$ChainName,
-    [ValidateNotNullOrEmpty()][string]$UpgradeFrom
+    [ValidateNotNullOrEmpty()][string]$UpgradeFrom,
+    [switch]$Migrate,
+    [string]$BackupRoot,
+    [string]$PythonExe
 )
 $ErrorActionPreference = 'Stop'
+if ($Migrate -and ($Uninstall -or $Plugin)) {
+    throw 'Cannot combine -Migrate with -Uninstall or -Plugin.'
+}
 if ($UpgradeFrom -and ($Uninstall -or $ChainName)) {
     throw 'Cannot combine -UpgradeFrom with -Uninstall or -ChainName. Keep the existing entry mode.'
 }
@@ -40,6 +46,11 @@ $reservedChainNames = @(
     'V3ModFramework.dll',
     'v3mod_framework.dll',
     'V3PerformanceLoader.dll',
+    'v3_scheduler.dll',
+    'v3_memory.dll',
+    'v3_simulation.dll',
+    'v3_rendering.dll',
+    'v3_diagnostics.dll',
     'steam_api64.dll'
 )
 
@@ -288,8 +299,112 @@ if ((Get-FileHash -LiteralPath (Join-Path $bin 'victoria3.exe')).Hash -ne
     'E7FE351A1428A6FC402C3C3369E682671A3483C76CEBC1969DF50C84E8056A25') {
     throw 'Unsupported game build.'
 }
+if ($Migrate) {
+    $migrateScript = Join-Path $PSScriptRoot 'scripts\v3_migrate.py'
+    if (-not (Test-Path -LiteralPath $migrateScript -PathType Leaf)) {
+        throw "Migration script not found: $migrateScript. Use a full repository checkout; leaving existing files untouched."
+    }
+    $resolvedPython = $null
+    $pythonPrefix = @()
+    if ($PythonExe) {
+        if (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
+            throw "Python 3.11+ executable not found at -PythonExe '$PythonExe'. Required for scripts/v3_migrate.py; leaving existing files untouched."
+        }
+        $resolvedPython = (Get-Item -LiteralPath $PythonExe).FullName
+    } else {
+        foreach ($cand in 'python', 'python3') {
+            $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+            if ($cmd -and $cmd.Source) {
+                $resolvedPython = $cmd.Source
+                break
+            }
+        }
+        if (-not $resolvedPython) {
+            $pyLauncher = Get-Command 'py' -ErrorAction SilentlyContinue
+            if ($pyLauncher -and $pyLauncher.Source) {
+                $resolvedPython = $pyLauncher.Source
+                $pythonPrefix = @('-3')
+            }
+        }
+    }
+    if (-not $resolvedPython) {
+        throw 'Python 3.11+ is required to run scripts/v3_migrate.py for legacy migration. Install Python or pass -PythonExe; leaving existing files untouched.'
+    }
+    $pkgDir = $release
+    $stagedPkg = $null
+    $stagedPrevSums = $null
+    try {
+        if (-not (Test-Path -LiteralPath (Join-Path $release 'SHA256SUMS.txt') -PathType Leaf)) {
+            $stagedPkg = Join-Path ([IO.Path]::GetTempPath()) ('v3perf-mig-pkg-' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $stagedPkg | Out-Null
+            $sumLines = New-Object System.Collections.Generic.List[string]
+            foreach ($file in $files) {
+                $src = Join-Path $release $file
+                $digest = (Get-DeploymentHash $src).ToLowerInvariant()
+                $dst = Join-Path $stagedPkg $file
+                [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dst)) | Out-Null
+                [IO.File]::Copy($src, $dst, $false)
+                $posix = $file.Replace('\', '/')
+                $sumLines.Add("$digest  $posix")
+            }
+            [IO.File]::WriteAllText((Join-Path $stagedPkg 'SHA256SUMS.txt'),
+                (($sumLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+            $pkgDir = $stagedPkg
+        }
+        $effectiveBackup = if ($BackupRoot) { $BackupRoot } else { Join-Path $PSScriptRoot '.local\migrate-backups' }
+        $migArgs = @($pythonPrefix + @('-B', '-X', 'utf8', $migrateScript, 'apply', '--binaries', $bin, '--package', $pkgDir, '--backup-root', $effectiveBackup))
+        if ($ChainName) {
+            $migArgs += @('--preserve-version-dll-as', $ChainName)
+        }
+        if ($UpgradeFrom) {
+            Assert-RegularDirectory $UpgradeFrom
+            $previous = (Get-Item -LiteralPath $UpgradeFrom).FullName
+            if ($previous.TrimEnd('\') -eq $bin.TrimEnd('\')) {
+                throw 'Expected the previous release folder, not the live installation.'
+            }
+            $prevSums = Join-Path $previous 'SHA256SUMS.txt'
+            if (Test-Path -LiteralPath $prevSums) {
+                $null = Assert-RegularFile $prevSums
+                $migArgs += @('--previous-sums', $prevSums)
+            } else {
+                $prevFiles = Get-PreviousFiles $previous
+                $prevLines = New-Object System.Collections.Generic.List[string]
+                foreach ($file in $prevFiles) {
+                    $src = Join-Path $previous $file
+                    $digest = (Get-DeploymentHash $src).ToLowerInvariant()
+                    $posix = $file.Replace('\', '/')
+                    $prevLines.Add("$digest  $posix")
+                }
+                $stagedPrevSums = Join-Path ([IO.Path]::GetTempPath()) ('v3perf-prev-sums-' + [guid]::NewGuid().ToString('N') + '.txt')
+                [IO.File]::WriteAllText($stagedPrevSums,
+                    (($prevLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+                $migArgs += @('--previous-sums', $stagedPrevSums)
+            }
+        }
+        & $resolvedPython @migArgs
+        $migCode = $LASTEXITCODE
+    } finally {
+        if ($stagedPrevSums -and (Test-Path -LiteralPath $stagedPrevSums)) {
+            Remove-Item -LiteralPath $stagedPrevSums -Force -ErrorAction SilentlyContinue
+        }
+        if ($stagedPkg -and (Test-Path -LiteralPath $stagedPkg)) {
+            Remove-Item -LiteralPath $stagedPkg -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if ($migCode -eq 0) {
+        Write-Output "Migrated and verified installation in $bin via scripts/v3_migrate.py"
+        return
+    }
+    if ($migCode -eq 2) {
+        throw 'Migration completed with unresolved conflicts (exit 2). Both copies and the legacy root were preserved; resolve conflicts before removing the old folder.'
+    }
+    if ($migCode -eq 3) {
+        throw 'Migration preflight blocked (exit 3); leaving existing files untouched.'
+    }
+    throw "Migration failed (exit $migCode); check backup and state logs."
+}
 if (Test-Path -LiteralPath (Join-Path $bin 'V3ModFramework\install_receipt.json')) {
-    throw 'Existing legacy framework receipt. Rehearse migration before changing entries.'
+    throw 'Existing legacy framework receipt. Run deploy.ps1 -Migrate (requires Python 3.11+ and scripts/v3_migrate.py) or rehearse migration before changing entries.'
 }
 if ($Plugin) {
     $proxy = Join-Path $PSScriptRoot 'dist\version.dll'

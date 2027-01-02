@@ -426,6 +426,262 @@ class SteamLaunchSetupTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertNotIn("SHOULD_NOT_CHECK_STEAM_BEFORE_PLAY_EXE", r.stdout + r.stderr)
 
+    def test_auto_discover_v3modframework_play_exe_and_dynamic_tip(self) -> None:
+        id3 = 811
+        orig = _sample_vdf('\t\t\t\t\t"529340"\r\n\t\t\t\t\t{\r\n\t\t\t\t\t\t"LaunchOptions"\t\t"-v3mf"\r\n\t\t\t\t\t}')
+        _make_steam(self.steam, [(id3, "liam", "Liam", 1)], {id3: orig})
+        cfg = self.steam / "userdata" / str(id3) / "config" / "localconfig.vdf"
+
+        # 1. Discover V3ModFramework\Play.exe under primary Steam root (without passing -PlayExe).
+        fw_play = self.steam / "steamapps" / "common" / "Victoria 3" / "binaries" / "V3ModFramework" / "Play.exe"
+        fw_play.parent.mkdir(parents=True, exist_ok=True)
+        fw_play.write_bytes(b"MZ")
+        fw_play = fw_play.resolve()
+
+        standalone_script = self.tmp / "isolated_tool" / "setup_steam_launch.ps1"
+        standalone_script.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(SCRIPT, standalone_script)
+
+        r = subprocess.run(
+            [_shell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(standalone_script),
+             "-Action", "install", "-Lang", "en", "-SteamRoot", str(self.steam), "-SkipSteamCheck"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("V3ModFramework\\update_config.txt", r.stdout)
+        self.assertNotIn("V3Performance\\update_config.txt", r.stdout)
+        self.assertIn(_escape_vdf(str(fw_play)), cfg.read_text(encoding="utf-8"))
+
+        # 2. Discover V3ModFramework\Play.exe from a secondary library in libraryfolders.vdf.
+        fw_play.unlink()
+        lib2 = self.tmp / "SteamLib2"
+        lib2_play = lib2 / "steamapps" / "common" / "Victoria 3" / "binaries" / "V3ModFramework" / "Play.exe"
+        lib2_play.parent.mkdir(parents=True, exist_ok=True)
+        lib2_play.write_bytes(b"MZ")
+        lib2_play = lib2_play.resolve()
+        lib_vdf = self.steam / "steamapps" / "libraryfolders.vdf"
+        lib_vdf.parent.mkdir(parents=True, exist_ok=True)
+        lib_vdf.write_text(
+            '"libraryfolders"\r\n{\r\n\t"1"\r\n\t{\r\n'
+            f'\t\t"path"\t\t"{_escape_vdf(str(lib2))}"\r\n'
+            '\t}\r\n}\r\n',
+            encoding="utf-8",
+        )
+        r2 = subprocess.run(
+            [_shell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(standalone_script),
+             "-Action", "install", "-Lang", "zh", "-SteamRoot", str(self.steam), "-SkipSteamCheck"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertIn("V3ModFramework\\update_config.txt", r2.stdout)
+        self.assertIn(_escape_vdf(str(lib2_play)), cfg.read_text(encoding="utf-8"))
+
+        # 3. Uninstall copy has no hardcoded V3Performance wording.
+        ru = _run(["-Action", "uninstall", "-Lang", "en", "-SteamRoot", str(self.steam), "-SkipSteamCheck"])
+        self.assertEqual(ru.returncode, 0, ru.stdout + ru.stderr)
+        self.assertNotIn("V3Performance", ru.stdout)
+
+    def test_only_if_current_matches_guards_unwrapped_mismatch_and_switches_match(self) -> None:
+        id3 = 822
+        new_dir = self.tmp / "游戏 目录 (1)" / "V3ModFramework"
+        new_dir.mkdir(parents=True, exist_ok=True)
+        new_play = (new_dir / "Play.exe")
+        new_play.write_bytes(b"MZ")
+        new_play = new_play.resolve()
+        cfg = self.steam / "userdata" / str(id3) / "config" / "localconfig.vdf"
+        snap = self.tmp / "snaps" / "before_switch.vdf"
+
+        # Case A: Player never enabled Steam wrapper -> must NOT write VDF or create backup/snapshot.
+        unwrapped = _sample_vdf('\t\t\t\t\t"529340"\r\n\t\t\t\t\t{\r\n\t\t\t\t\t\t"LaunchOptions"\t\t"-debug_mode"\r\n\t\t\t\t\t}')
+        _make_steam(self.steam, [(id3, "mia", "Mia", 1)], {id3: unwrapped})
+        r_skip = _run([
+            "-Action", "install", "-SteamRoot", str(self.steam),
+            "-OnlyIfCurrentMatches", str(self.play_exe),
+            "-PlayExe", str(new_play), "-SnapshotPath", str(snap), "-SkipSteamCheck",
+        ])
+        self.assertEqual(r_skip.returncode, 0, r_skip.stdout + r_skip.stderr)
+        self.assertIn("SKIPPED=not_installed", r_skip.stdout)
+        self.assertEqual(cfg.read_bytes(), unwrapped.encode("utf-8"))
+        self.assertFalse(Path(str(cfg) + ".v3perf.bak").exists())
+        self.assertFalse(snap.exists())
+
+        # Case B: Wrapper points to a different Play.exe -> must NOT overwrite.
+        other_play = self.tmp / "OtherInstall" / "V3Performance" / "Play.exe"
+        other_play.parent.mkdir(parents=True, exist_ok=True)
+        other_play.write_bytes(b"MZ")
+        other_launch = f'"{other_play.resolve()}" --steam-wrap -- %command% -other'
+        mismatched = _sample_vdf(
+            f'\t\t\t\t\t"529340"\r\n\t\t\t\t\t{{\r\n\t\t\t\t\t\t"LaunchOptions"\t\t"{_escape_vdf(other_launch)}"\r\n\t\t\t\t\t}}'
+        )
+        _make_steam(self.steam, [(id3, "mia", "Mia", 1)], {id3: mismatched})
+        r_mis = _run([
+            "-Action", "install", "-SteamRoot", str(self.steam),
+            "-OnlyIfCurrentMatches", str(self.play_exe),
+            "-PlayExe", str(new_play), "-SnapshotPath", str(snap), "-SkipSteamCheck",
+        ])
+        self.assertEqual(r_mis.returncode, 0, r_mis.stdout + r_mis.stderr)
+        self.assertIn("SKIPPED=mismatch", r_mis.stdout)
+        self.assertEqual(cfg.read_bytes(), mismatched.encode("utf-8"))
+        self.assertFalse(snap.exists())
+
+        # Case C: Wrapper matches old Play.exe (case/slash normalized) -> switches cleanly & writes snapshot.
+        matched_launch = f'"{self.play_exe}" --no-update --steam-wrap -- %command% -debug_mode'
+        matched = _sample_vdf(
+            f'\t\t\t\t\t"529340"\r\n\t\t\t\t\t{{\r\n\t\t\t\t\t\t"LaunchOptions"\t\t"{_escape_vdf(matched_launch)}"\r\n\t\t\t\t\t}}'
+        )
+        _make_steam(self.steam, [(id3, "mia", "Mia", 1)], {id3: matched})
+        r_ok = _run([
+            "-Action", "install", "-SteamRoot", str(self.steam),
+            "-OnlyIfCurrentMatches", str(self.play_exe).replace("\\", "/").upper(),
+            "-PlayExe", str(new_play), "-SnapshotPath", str(snap), "-SkipSteamCheck",
+        ])
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        self.assertIn(f"SNAPSHOT={snap.resolve()}", r_ok.stdout)
+        self.assertTrue(snap.is_file())
+        self.assertEqual(snap.read_bytes(), matched.encode("utf-8"))
+        after_text = cfg.read_text(encoding="utf-8")
+        self.assertIn(_escape_vdf(f'"{new_play}" --no-update --steam-wrap -- %command% -debug_mode'), after_text)
+        self.assertEqual(after_text.count("--steam-wrap"), 1)
+
+        # Case D: Idempotent re-run when already switched to new_play.
+        raw_after = cfg.read_bytes()
+        r_idem = _run([
+            "-Action", "install", "-SteamRoot", str(self.steam),
+            "-OnlyIfCurrentMatches", str(self.play_exe),
+            "-PlayExe", str(new_play), "-SnapshotPath", str(snap), "-SkipSteamCheck",
+        ])
+        self.assertEqual(r_idem.returncode, 0, r_idem.stdout + r_idem.stderr)
+        self.assertEqual(cfg.read_bytes(), raw_after)
+
+    def test_snapshot_atomic_rollback_and_guards(self) -> None:
+        id3 = 833
+        new_play = self.tmp / "V3ModFramework" / "Play.exe"
+        new_play.parent.mkdir(parents=True, exist_ok=True)
+        new_play.write_bytes(b"MZ")
+        new_play = new_play.resolve()
+
+        old_launch = f'"{self.play_exe}" --steam-wrap -- %command% -keep_arg'
+        orig = _sample_vdf(
+            f'\t\t\t\t\t"529340"\r\n\t\t\t\t\t{{\r\n\t\t\t\t\t\t"LaunchOptions"\t\t"{_escape_vdf(old_launch)}"\r\n\t\t\t\t\t}}'
+        )
+        _make_steam(self.steam, [(id3, "noah", "Noah", 1)], {id3: orig})
+        cfg = self.steam / "userdata" / str(id3) / "config" / "localconfig.vdf"
+        snap = self.tmp / "rollback_snap.vdf"
+
+        # Switch and then roll back via explicit -SnapshotPath.
+        ri = _run([
+            "-Action", "install", "-SteamRoot", str(self.steam),
+            "-OnlyIfCurrentMatches", str(self.play_exe),
+            "-PlayExe", str(new_play), "-SnapshotPath", str(snap), "-SkipSteamCheck",
+        ])
+        self.assertEqual(ri.returncode, 0, ri.stdout + ri.stderr)
+        self.assertIn(_escape_vdf(str(new_play)), cfg.read_text(encoding="utf-8"))
+
+        # Steam running must block rollback with exit code 2 and leave VDF untouched.
+        switched_bytes = cfg.read_bytes()
+        harness = self.tmp / "mock_steam_rollback.ps1"
+        harness.write_text(
+            "function Get-Process { param($Name, $ErrorAction) "
+            "if ($Name -eq 'steam') { return @([pscustomobject]@{ Id = 99999; ProcessName = 'steam' }) } "
+            "return @() }\n"
+            f"& '{str(SCRIPT).replace(chr(39), chr(39)*2)}' "
+            f"-Action rollback -SteamRoot '{str(self.steam).replace(chr(39), chr(39)*2)}' "
+            f"-SnapshotPath '{str(snap).replace(chr(39), chr(39)*2)}'\n"
+            "exit $LASTEXITCODE\n",
+            encoding="utf-8-sig",
+        )
+        r_run = subprocess.run(
+            [_shell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        self.assertEqual(r_run.returncode, 2, r_run.stdout + r_run.stderr)
+        self.assertEqual(cfg.read_bytes(), switched_bytes)
+
+        # Corrupt snapshot must be rejected without modifying localconfig.vdf.
+        bad_snap = self.tmp / "corrupt.vdf"
+        bad_snap.write_text('"UserLocalConfigStore"\n{\n\t"broken"\n', encoding="utf-8")
+        r_bad = _run([
+            "-Action", "rollback", "-SteamRoot", str(self.steam),
+            "-SnapshotPath", str(bad_snap), "-SkipSteamCheck",
+        ])
+        self.assertEqual(r_bad.returncode, 1, r_bad.stdout + r_bad.stderr)
+        self.assertEqual(cfg.read_bytes(), switched_bytes)
+
+        # Missing snapshot must fail cleanly.
+        r_miss = _run([
+            "-Action", "rollback", "-SteamRoot", str(self.steam),
+            "-SnapshotPath", str(self.tmp / "missing.vdf"), "-SkipSteamCheck",
+        ])
+        self.assertEqual(r_miss.returncode, 1, r_miss.stdout + r_miss.stderr)
+        self.assertEqual(cfg.read_bytes(), switched_bytes)
+
+        # Valid snapshot restores byte-for-byte original VDF.
+        r_rb = _run([
+            "-Action", "rollback", "-SteamRoot", str(self.steam),
+            "-SnapshotPath", str(snap), "-SkipSteamCheck",
+        ])
+        self.assertEqual(r_rb.returncode, 0, r_rb.stdout + r_rb.stderr)
+        self.assertIn("ROLLED_BACK=", r_rb.stdout)
+        self.assertEqual(cfg.read_bytes(), orig.encode("utf-8"))
+
+        # Default snapshot path (.v3switch.snap) works and cleans itself up on rollback.
+        r_def = _run([
+            "-Action", "install", "-SteamRoot", str(self.steam),
+            "-PlayExe", str(new_play), "-SkipSteamCheck",
+        ])
+        self.assertEqual(r_def.returncode, 0, r_def.stdout + r_def.stderr)
+        def_snap = Path(str(cfg) + ".v3switch.snap")
+        self.assertTrue(def_snap.is_file())
+        r_def_rb = _run(["-Action", "rollback", "-SteamRoot", str(self.steam), "-SkipSteamCheck"])
+        self.assertEqual(r_def_rb.returncode, 0, r_def_rb.stdout + r_def_rb.stderr)
+        self.assertEqual(cfg.read_bytes(), orig.encode("utf-8"))
+        self.assertFalse(def_snap.exists())
+
+    def test_large_vdf_rollback_completes_quickly_with_sha256_verify(self) -> None:
+        import time
+
+        id3 = 844
+        new_play = self.tmp / "V3ModFramework" / "Play.exe"
+        new_play.parent.mkdir(parents=True, exist_ok=True)
+        new_play.write_bytes(b"MZ")
+        new_play = new_play.resolve()
+
+        # Construct a ~650 KB localconfig.vdf to ensure rollback verification never hits 30s timeout.
+        pad_entries = "".join(
+            f'\t\t\t\t\t"{100000 + i}"\r\n\t\t\t\t\t{{\r\n'
+            f'\t\t\t\t\t\t"LastPlayed"\t\t"1700000000"\r\n'
+            f'\t\t\t\t\t\t"LaunchOptions"\t\t"-pad_opt_{i} -extra_value_{i:06d}"\r\n'
+            f'\t\t\t\t\t}}\r\n'
+            for i in range(4500)
+        )
+        old_launch = f'"{self.play_exe}" --steam-wrap -- %command% -large_vdf'
+        large_vdf = _sample_vdf(
+            pad_entries
+            + f'\t\t\t\t\t"529340"\r\n\t\t\t\t\t{{\r\n'
+            + f'\t\t\t\t\t\t"LaunchOptions"\t\t"{_escape_vdf(old_launch)}"\r\n\t\t\t\t\t}}'
+        )
+        self.assertGreater(len(large_vdf.encode("utf-8")), 500_000)
+        _make_steam(self.steam, [(id3, "olivia", "Olivia", 1)], {id3: large_vdf})
+        cfg = self.steam / "userdata" / str(id3) / "config" / "localconfig.vdf"
+        snap = self.tmp / "large_snap.vdf"
+
+        ri = _run([
+            "-Action", "install", "-SteamRoot", str(self.steam),
+            "-OnlyIfCurrentMatches", str(self.play_exe),
+            "-PlayExe", str(new_play), "-SnapshotPath", str(snap), "-SkipSteamCheck",
+        ])
+        self.assertEqual(ri.returncode, 0, ri.stdout + ri.stderr)
+
+        t0 = time.monotonic()
+        r_rb = _run([
+            "-Action", "rollback", "-SteamRoot", str(self.steam),
+            "-SnapshotPath", str(snap), "-SkipSteamCheck",
+        ])
+        elapsed = time.monotonic() - t0
+        self.assertEqual(r_rb.returncode, 0, r_rb.stdout + r_rb.stderr)
+        self.assertEqual(cfg.read_bytes(), large_vdf.encode("utf-8"))
+        self.assertLess(elapsed, 10.0, f"Large VDF rollback took too long: {elapsed:.2f}s")
+
 
 if __name__ == "__main__":
     unittest.main()

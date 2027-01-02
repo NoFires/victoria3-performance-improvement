@@ -4,6 +4,8 @@
 #include "v3mf_data.h"
 
 typedef int (*DataAccess)(int navigate);
+/* Cache 24-byte site verification before profiler hooks can patch 0x36af840 / 0x36af950. */
+void v3mf_data_precheck(const V3MF_API *api);
 void v3mf_data_start(const V3MF_API *api, DataAccess permitted);
 const V3MF_Data *v3mf_data_service(void);
 /* Host-only localization of a literal key. No player context or navigation. */

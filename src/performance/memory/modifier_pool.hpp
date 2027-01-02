@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::modifier_pool {
 
@@ -60,7 +61,7 @@ inline bool configure(unsigned char* image) noexcept {
             "\x48\x81\xf9\x00\x00\x80\x00\x73\x0f\xb8\xff\xff\x03\x00\x48\x03\xc8\x48\xf7\xd0"
             "\x48\x23\xc1\xc3")) return false;
     return expand_if_empty(image + 0x5462450, reinterpret_cast<std::uintptr_t>(image + 0x46ac878),
-                           image + 0x5c9d578);
+                           image + v3::mp_state::kRvaMpRole);
 }
 
 } // namespace v3::modifier_pool

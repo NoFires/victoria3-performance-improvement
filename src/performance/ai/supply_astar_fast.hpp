@@ -6,6 +6,7 @@
 #include <memory>
 #include <new>
 #include "astar_fast.hpp"
+#include "../scheduling/mp_state.hpp"
 #ifdef V3_PROFILE
 #include "../scheduling/features.hpp"
 #endif
@@ -42,7 +43,7 @@ constexpr std::uintptr_t rva_state_get = 0x0735760;
 constexpr std::uintptr_t rva_seg_push = 0x0ceac20;
 constexpr std::uintptr_t rva_seg_reverse = 0x0ce41b0;
 
-constexpr std::uintptr_t rva_mp_flag = 0x5c9d578;
+constexpr std::uintptr_t rva_mp_flag = v3::mp_state::kRvaMpRole;
 constexpr std::uintptr_t rva_db_init_flag = 0x54658c8;
 constexpr std::uintptr_t rva_app_global = 0x5c70d70;
 constexpr std::uintptr_t rva_null_prov = 0x5c3f180;

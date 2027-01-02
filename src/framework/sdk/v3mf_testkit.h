@@ -33,15 +33,17 @@ extern "C" {
 typedef struct { v3mf_frame_fn fn; void *user; } V3mfTkFrame_;
 typedef struct { char name[128]; v3mf_event_fn fn; void *user; } V3mfTkEvent_;
 typedef struct { char name[128], help[256]; v3mf_command_fn fn; void *user; } V3mfTkCommand_;
-typedef struct { char name[128]; const void *table; } V3mfTkService_;
+typedef struct { char name[128], provider[128]; const void *table; } V3mfTkService_;
 
 typedef struct V3mfTestkitState_ {
     uint8_t *mapped_image;
     size_t   image_size;
     uint64_t exe_size;
+    char     exe_sha256[65];
     char     game_version[128];
     char     build_id[64];
     char     game_dir[1024];
+    int      early_phase;
     int      hooks_installed;
     int      commands_registered;
     int      events_subscribed;
@@ -65,10 +67,18 @@ static inline const char *v3mf_tk_loader_ver_(void) { return V3MF_LOADER_SEMVER;
 static inline int v3mf_tk_load_mode_(void) { return V3MF_MODE_OFFLINE_TESTKIT; }
 static inline uintptr_t v3mf_tk_base_(void) { return (uintptr_t)g_v3mf_tk_.mapped_image; }
 static inline size_t v3mf_tk_size_(void) { return g_v3mf_tk_.image_size; }
-/* The header-only testkit records raw file size but does not hash the file. */
-static inline const char *v3mf_tk_exe_sha256_(void) { return ""; }
+/* The header-only testkit records raw file size; tests may supply an explicit digest. */
+static inline const char *v3mf_tk_exe_sha256_(void) { return g_v3mf_tk_.exe_sha256; }
 static inline uint64_t v3mf_tk_exe_size_(void) { return g_v3mf_tk_.exe_size; }
-static inline int v3mf_tk_early_(void) { return 0; }
+static inline int v3mf_tk_early_(void) { return g_v3mf_tk_.early_phase; }
+static inline void v3mf_testkit_set_early_phase(int early) { g_v3mf_tk_.early_phase = early ? 1 : 0; }
+static inline void v3mf_testkit_set_exe_sha256(const char *hex64) {
+    if (!hex64 || !*hex64) {
+        g_v3mf_tk_.exe_sha256[0] = '\0';
+        return;
+    }
+    snprintf(g_v3mf_tk_.exe_sha256, sizeof(g_v3mf_tk_.exe_sha256), "%.64s", hex64);
+}
 static inline const char *v3mf_tk_game_ver_(void) { return g_v3mf_tk_.game_version; }
 static inline const char *v3mf_tk_build_id_(void) { return g_v3mf_tk_.build_id; }
 static inline uint32_t v3mf_tk_main_tid_(void) { return g_v3mf_tk_.main_tid; }
@@ -448,16 +458,32 @@ static inline const void *v3mf_tk_get_svc_(const char *name) {
     return NULL;
 }
 
-static inline int v3mf_testkit_provide(const char *name, const void *table) {
+static inline const void *v3mf_tk_get_svc_from_(const char *provider_id, const char *name) {
+    if (!v3mf_tk_name_(provider_id) || !v3mf_tk_name_(name)) return NULL;
+    for (int i = 0; i < g_v3mf_tk_.services_registered; ++i) {
+        const V3mfTkService_ *p = &g_v3mf_tk_.services[i];
+        if (p->provider[0] && !_stricmp(provider_id, p->provider) && !_stricmp(name, p->name))
+            return p->table;
+    }
+    return NULL;
+}
+
+static inline int v3mf_testkit_provide_from(const char *provider_id, const char *name, const void *table) {
     V3mfTestkitState_ *s = &g_v3mf_tk_;
     if (!v3mf_tk_name_(name) || strlen(name) >= 96 || !table) return V3MF_EARG;
+    if (provider_id && *provider_id && strlen(provider_id) >= 128) return V3MF_EARG;
     for (int i = 0; i < s->services_registered; ++i)
         if (!_stricmp(name, s->services[i].name)) return V3MF_EEXIST;
     if (s->services_registered >= V3MF_QUOTA_SERVICES) return V3MF_EQUOTA;
     V3mfTkService_ *p = &s->services[s->services_registered++];
     snprintf(p->name, sizeof(p->name), "%s", name);
+    snprintf(p->provider, sizeof(p->provider), "%s", (provider_id && *provider_id) ? provider_id : "");
     p->table = table;
     return V3MF_OK;
+}
+
+static inline int v3mf_testkit_provide(const char *name, const void *table) {
+    return v3mf_testkit_provide_from(NULL, name, table);
 }
 
 static inline int v3mf_testkit_withdraw(const char *name) {
@@ -485,12 +511,176 @@ static inline int v3mf_testkit_withdraw(const char *name) {
 static inline int v3mf_tk_builtin_(const char *name) {
     static const char *const reserved[] = {
         V3MF_LIFECYCLE_SERVICE, V3MF_GUI_SERVICE, V3MF_CONTENT_SERVICE, V3MF_CONFIG_SERVICE,
-        V3MF_DATA_SERVICE, V3MF_OBJECTS_SERVICE, V3MF_SCRIPT_SERVICE
+        V3MF_DATA_SERVICE, V3MF_OBJECTS_SERVICE, V3MF_SCRIPT_SERVICE,
+        V3MF_VFS_SERVICE, V3MF_GUI_VARS_SERVICE, V3MF_GFX_SERVICE,
+        V3MF_MAP_OVERLAY_SERVICE, V3MF_TASK_SERVICE, V3MF_MEMORY_SERVICE
     };
     if (!name) return 0;
     for (size_t i = 0; i < sizeof(reserved)/sizeof(*reserved); ++i)
         if (!_stricmp(name, reserved[i])) return 1;
     return 0;
+}
+
+/* Optional offline no-op / synthetic service stubs for the 6 PR #33 services.
+ * Opt-in via v3mf_testkit_provide_default_services() so plugin tests can still
+ * supply their own custom mock tables without colliding with V3MF_EEXIST. */
+static inline int v3mf_tk_vfs_mount_mem_(const char *p, const void *b, size_t n, uint32_t f) {
+    (void)b; (void)n; (void)f;
+    return (p && *p) ? V3MF_OK : V3MF_EARG;
+}
+static inline int v3mf_tk_vfs_mount_path_(const char *id, const char *path, uint32_t f) {
+    (void)f;
+    return (id && *id && path && *path) ? V3MF_OK : V3MF_EARG;
+}
+static inline int v3mf_tk_vfs_unmount_(void) { return V3MF_OK; }
+static inline int v3mf_tk_vfs_query_(const char *key, V3MF_VfsMountInfo *out) {
+    if (!key || !*key || !out || out->struct_size < sizeof(*out)) return V3MF_EARG;
+    return V3MF_ENOTFOUND;
+}
+static inline uint64_t v3mf_tk_vfs_invalidate_(void) { return 1u; }
+static inline const V3MF_Vfs *v3mf_testkit_default_vfs(void) {
+    static const V3MF_Vfs s = {
+        (uint32_t)sizeof(V3MF_Vfs), V3MF_VFS_VERSION,
+        v3mf_tk_vfs_mount_mem_, v3mf_tk_vfs_mount_path_, v3mf_tk_vfs_mount_path_,
+        v3mf_tk_vfs_unmount_, v3mf_tk_vfs_query_, v3mf_tk_vfs_invalidate_
+    };
+    return &s;
+}
+
+static inline int v3mf_tk_gv_set_text_(const char *k, const char *v) { return (k && *k && v) ? V3MF_OK : V3MF_EARG; }
+static inline int v3mf_tk_gv_get_text_(const char *k, char *out, size_t cap) {
+    if (!k || !*k || !out || !cap) return V3MF_EARG;
+    out[0] = '\0';
+    return V3MF_ENOTFOUND;
+}
+static inline int v3mf_tk_gv_set_bool_(const char *k, int v) { (void)v; return (k && *k) ? V3MF_OK : V3MF_EARG; }
+static inline int v3mf_tk_gv_get_bool_(const char *k, int *out) { return (k && *k && out) ? V3MF_ENOTFOUND : V3MF_EARG; }
+static inline int v3mf_tk_gv_set_i64_(const char *k, int64_t v) { (void)v; return (k && *k) ? V3MF_OK : V3MF_EARG; }
+static inline int v3mf_tk_gv_get_i64_(const char *k, int64_t *out) { return (k && *k && out) ? V3MF_ENOTFOUND : V3MF_EARG; }
+static inline int v3mf_tk_gv_remove_(const char *k) { return (k && *k) ? V3MF_ENOTFOUND : V3MF_EARG; }
+static inline void v3mf_tk_gv_dirty_(void) {}
+static inline uint64_t v3mf_tk_gv_epoch_(void) { return 0u; }
+static inline const V3MF_GuiVars *v3mf_testkit_default_gui_vars(void) {
+    static const V3MF_GuiVars s = {
+        (uint32_t)sizeof(V3MF_GuiVars), V3MF_GUI_VARS_VERSION,
+        v3mf_tk_gv_set_text_, v3mf_tk_gv_get_text_,
+        v3mf_tk_gv_set_bool_, v3mf_tk_gv_get_bool_,
+        v3mf_tk_gv_set_i64_, v3mf_tk_gv_get_i64_,
+        v3mf_tk_gv_remove_, v3mf_tk_gv_dirty_, v3mf_tk_gv_epoch_
+    };
+    return &s;
+}
+
+static inline int v3mf_tk_gfx_sub_present_(v3mf_gfx_present_fn fn, void *u, int32_t o, uint32_t p) {
+    (void)u; (void)o;
+    return (fn && (p == V3MF_GFX_PHASE_PRE || p == V3MF_GFX_PHASE_POST)) ? V3MF_OK : V3MF_EARG;
+}
+static inline int v3mf_tk_gfx_unsub_present_(v3mf_gfx_present_fn fn, void *u) { (void)u; return fn ? V3MF_OK : V3MF_EARG; }
+static inline int v3mf_tk_gfx_sub_resize_(v3mf_gfx_resize_fn fn, void *u) { (void)u; return fn ? V3MF_OK : V3MF_EARG; }
+static inline int v3mf_tk_gfx_sub_dev_(v3mf_gfx_device_fn fn, void *u) { (void)u; return fn ? V3MF_OK : V3MF_EARG; }
+static inline int v3mf_tk_gfx_sub_wnd_(v3mf_gfx_wndproc_fn fn, void *u, int32_t o) { (void)u; (void)o; return fn ? V3MF_OK : V3MF_EARG; }
+static inline int v3mf_tk_gfx_unsub_wnd_(v3mf_gfx_wndproc_fn fn, void *u) { (void)u; return fn ? V3MF_OK : V3MF_EARG; }
+static inline int v3mf_tk_gfx_hk_(uint32_t vk, uint32_t mods, v3mf_gfx_hotkey_fn fn, void *u) {
+    (void)mods; (void)u;
+    return (vk && fn) ? V3MF_OK : V3MF_EARG;
+}
+static inline int v3mf_tk_gfx_active_(void) { return 0; }
+static inline const V3MF_Gfx *v3mf_testkit_default_gfx(void) {
+    static const V3MF_Gfx s = {
+        (uint32_t)sizeof(V3MF_Gfx), V3MF_GFX_VERSION,
+        v3mf_tk_gfx_sub_present_, v3mf_tk_gfx_unsub_present_,
+        v3mf_tk_gfx_sub_resize_, v3mf_tk_gfx_sub_resize_,
+        v3mf_tk_gfx_sub_dev_, v3mf_tk_gfx_sub_dev_,
+        v3mf_tk_gfx_sub_wnd_, v3mf_tk_gfx_unsub_wnd_,
+        v3mf_tk_gfx_hk_, v3mf_tk_gfx_hk_, v3mf_tk_gfx_active_
+    };
+    return &s;
+}
+
+static inline int v3mf_tk_mo_acquire_(const V3MF_ArrowDesc *d, V3MF_ArrowHandle *h) {
+    if (!d || d->struct_size < sizeof(*d) || !h) return V3MF_EARG;
+    *h = (1ULL << 32);
+    return V3MF_OK;
+}
+static inline int v3mf_tk_mo_update_(V3MF_ArrowHandle h, const V3MF_ArrowDesc *d) {
+    return (h && d && d->struct_size >= sizeof(*d)) ? V3MF_OK : V3MF_EARG;
+}
+static inline int v3mf_tk_mo_release_(V3MF_ArrowHandle h) { return h ? V3MF_OK : V3MF_EARG; }
+static inline int v3mf_tk_mo_submit_(const V3MF_ArrowViewBatch *b, V3MF_ArrowHandle *out) {
+    if (!b || b->struct_size < sizeof(*b) || b->reserved) return V3MF_EARG;
+    if (out) {
+        for (uint32_t i = 0; i < b->count; ++i) out[i] = (1ULL << 32) | i;
+    }
+    return V3MF_OK;
+}
+static inline int v3mf_tk_mo_clear_(void) { return V3MF_OK; }
+static inline int v3mf_tk_mo_reset_(uint64_t gen) { (void)gen; return V3MF_OK; }
+static inline int v3mf_tk_mo_stats_(V3MF_MapOverlayStats *out) {
+    if (!out || out->struct_size < sizeof(*out)) return V3MF_EARG;
+    memset(out, 0, sizeof(*out));
+    out->struct_size = (uint32_t)sizeof(*out);
+    out->capacity = V3MF_MAP_ARROW_POOL_CAPACITY;
+    out->generation = 1u;
+    return V3MF_OK;
+}
+static inline const V3MF_MapOverlay *v3mf_testkit_default_map_overlay(void) {
+    static const V3MF_MapOverlay s = {
+        (uint32_t)sizeof(V3MF_MapOverlay), V3MF_MAP_OVERLAY_VERSION,
+        v3mf_tk_mo_acquire_, v3mf_tk_mo_update_, v3mf_tk_mo_release_,
+        v3mf_tk_mo_submit_, v3mf_tk_mo_clear_, v3mf_tk_mo_clear_,
+        v3mf_tk_mo_reset_, v3mf_tk_mo_stats_
+    };
+    return &s;
+}
+
+static inline int v3mf_tk_task_submit_(v3mf_task_fn fn, void *user, uint64_t *out_id) {
+    if (!fn) return V3MF_EARG;
+    fn(user);
+    if (out_id) *out_id = 1u;
+    return V3MF_OK;
+}
+static inline int v3mf_tk_task_wait_(uint64_t id, uint32_t timeout_ms) {
+    (void)timeout_ms;
+    return id ? V3MF_OK : V3MF_EARG;
+}
+static inline int v3mf_tk_task_cancel_(uint64_t id) { return id ? V3MF_EBUSY : V3MF_EARG; }
+static inline uint32_t v3mf_tk_task_workers_(void) { return 0u; }
+static inline const V3MF_Task *v3mf_testkit_default_task(void) {
+    static const V3MF_Task s = {
+        (uint32_t)sizeof(V3MF_Task), V3MF_TASK_VERSION,
+        v3mf_tk_task_submit_, v3mf_tk_task_wait_, v3mf_tk_task_cancel_, v3mf_tk_task_workers_
+    };
+    return &s;
+}
+
+static inline int v3mf_tk_mem_query_(V3MF_MemoryStats *out) {
+    if (!out || out->struct_size < sizeof(*out)) return V3MF_EARG;
+    memset(out, 0, sizeof(*out));
+    out->struct_size = (uint32_t)sizeof(*out);
+    return V3MF_OK;
+}
+static inline const V3MF_Memory *v3mf_testkit_default_memory(void) {
+    static const V3MF_Memory s = {
+        (uint32_t)sizeof(V3MF_Memory), V3MF_MEMORY_VERSION,
+        v3mf_tk_mem_query_
+    };
+    return &s;
+}
+
+static inline int v3mf_testkit_provide_default_services(void) {
+    int rc = v3mf_testkit_provide(V3MF_VFS_SERVICE, v3mf_testkit_default_vfs());
+    if (rc != V3MF_OK && rc != V3MF_EEXIST) return rc;
+    rc = v3mf_testkit_provide(V3MF_GUI_VARS_SERVICE, v3mf_testkit_default_gui_vars());
+    if (rc != V3MF_OK && rc != V3MF_EEXIST) return rc;
+    rc = v3mf_testkit_provide(V3MF_GFX_SERVICE, v3mf_testkit_default_gfx());
+    if (rc != V3MF_OK && rc != V3MF_EEXIST) return rc;
+    rc = v3mf_testkit_provide(V3MF_MAP_OVERLAY_SERVICE, v3mf_testkit_default_map_overlay());
+    if (rc != V3MF_OK && rc != V3MF_EEXIST) return rc;
+    rc = v3mf_testkit_provide(V3MF_TASK_SERVICE, v3mf_testkit_default_task());
+    if (rc != V3MF_OK && rc != V3MF_EEXIST) return rc;
+    rc = v3mf_testkit_provide(V3MF_MEMORY_SERVICE, v3mf_testkit_default_memory());
+    if (rc != V3MF_OK && rc != V3MF_EEXIST) return rc;
+    return V3MF_OK;
 }
 
 static inline int v3mf_tk_reg_svc_(const char *name, const void *table) {
@@ -555,6 +745,7 @@ static inline const V3MF_API *v3mf_tk_init_(void) {
     a->exe_sha256          = v3mf_tk_exe_sha256_;
     a->exe_size            = v3mf_tk_exe_size_;
     a->is_early_init_phase = v3mf_tk_early_;
+    a->get_service_from    = v3mf_tk_get_svc_from_;
     return a;
 }
 
@@ -562,9 +753,9 @@ static inline const V3MF_API *v3mf_tk_init_(void) {
 static inline const V3MF_API *v3mf_testkit_open_mock(int quiet) {
     v3mf_testkit_close();
     g_v3mf_tk_.quiet = quiet;
-    strcpy(g_v3mf_tk_.game_version, "offline");
-    strcpy(g_v3mf_tk_.build_id, "offline");
-    strcpy(g_v3mf_tk_.game_dir, "./");
+    snprintf(g_v3mf_tk_.game_version, sizeof(g_v3mf_tk_.game_version), "%s", "offline");
+    snprintf(g_v3mf_tk_.build_id, sizeof(g_v3mf_tk_.build_id), "%s", "offline");
+    snprintf(g_v3mf_tk_.game_dir, sizeof(g_v3mf_tk_.game_dir), "%s", "./");
     return v3mf_tk_init_();
 }
 
@@ -668,11 +859,14 @@ static inline const V3MF_API *v3mf_testkit_open_exe(const char *exe_path_utf8, i
         last_sep[1] = '\0';
         char branch_path[1152];
         snprintf(branch_path, sizeof(branch_path), "%s..\\caligula_branch.txt", g_v3mf_tk_.game_dir);
-        FILE *bf = MultiByteToWideChar(CP_UTF8, 0, branch_path, -1, wpath, 2048)
-            ? _wfopen(wpath, L"rb") : NULL;
-        if (bf) {
-            size_t bn = fread(g_v3mf_tk_.game_version, 1, sizeof(g_v3mf_tk_.game_version) - 1, bf);
-            fclose(bf);
+        HANDLE bf = MultiByteToWideChar(CP_UTF8, 0, branch_path, -1, wpath, 2048)
+            ? CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL)
+            : INVALID_HANDLE_VALUE;
+        if (bf != INVALID_HANDLE_VALUE) {
+            DWORD bn = 0;
+            BOOL rok = ReadFile(bf, g_v3mf_tk_.game_version, (DWORD)(sizeof(g_v3mf_tk_.game_version) - 1), &bn, NULL);
+            CloseHandle(bf);
+            if (!rok) bn = 0;
             g_v3mf_tk_.game_version[bn] = '\0';
             while (bn > 0 && (g_v3mf_tk_.game_version[bn - 1] == '\r' ||
                               g_v3mf_tk_.game_version[bn - 1] == '\n' ||

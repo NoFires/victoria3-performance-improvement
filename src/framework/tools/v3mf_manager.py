@@ -5,11 +5,11 @@ V3ModFramework (V3MF) 图形界面 / CLI 全功能管理器与 DLL Mod 脚手架
 
 零第三方 pip 依赖：
 - 无参数运行：启动全中文 Tkinter/ttk 图形管理器
-- 带子命令运行：作为无头 CLI 执行（status / install / uninstall / list-mods / list-plugins / toggle-plugin / new-mod / inject）
+- 带子命令运行：作为无头 CLI 执行（status / install / uninstall / migrate / list-mods / list-plugins / toggle-plugin / new-mod / inject）
 
 严格红线：
 - 打开 launcher-v2.sqlite 强制只读 URI (`?mode=ro`)，失败回退临时副本，绝不在用户目录产生写锁。
-- 检测到 V3Performance v0.5.4+ 时自动进入无缝共存模式，绝不覆盖 binaries/version.dll 或 V3Performance 文件。
+- 检测到内置宿主 V3Performance/V3ModFramework.dll 时，无论安装模式为何一律禁止写入第二宿主 v3mod_framework.dll；旧版 V3Performance 自动使用链式共存，绝不覆盖原有 binaries/version.dll 或 V3Performance 文件。
 - 远程注入器动态定位 LoadLibraryW 所属真实模块（kernel32.dll / kernelbase.dll），
   使用 CreateToolhelp32Snapshot 校验 64 位模块基址，并在超时时严禁 VirtualFreeEx。
 """
@@ -48,6 +48,25 @@ HOST_MANIFEST_SIZE = 72  # sizeof(V3MF_PluginManifest) on x64, checked in pe_ins
 V3MF_FLAG_REQUIRE_BUILD = 1
 V3MF_FLAG_EARLY_INIT = 1 << 2
 BUNDLED_PLUGIN_IDS = ("v3_scheduler", "v3_memory", "v3_simulation", "v3_rendering", "v3_diagnostics")
+# Exact 14 reserved DLL filenames (case-insensitive) synchronized across
+# version_chain.hpp, deploy.ps1, updater.cpp, v3_migrate.py, rehearse_upgrade.py,
+# install_runtime.ps1, and v3mf_manager.py.
+RESERVED_CHAIN_NAMES: frozenset[str] = frozenset({
+    "version.dll",
+    "v3performance.dll",
+    "v3scheduler.dll",
+    "v3taskqueue.dll",
+    "v3memory.dll",
+    "v3modframework.dll",
+    "v3mod_framework.dll",
+    "v3performanceloader.dll",
+    "v3_scheduler.dll",
+    "v3_memory.dll",
+    "v3_simulation.dll",
+    "v3_rendering.dll",
+    "v3_diagnostics.dll",
+    "steam_api64.dll",
+})
 FOREIGN_PROXY_NAMES = (
     "dinput8.dll",
     "dxgi.dll",
@@ -221,8 +240,17 @@ def is_bundled_manifest(pe: dict[str, Any], plugin_id: str) -> bool:
     """The release builder and the manager enforce the host's exact manifest contract."""
     required = dict(id=plugin_id, version="1.0.0", author="V3Performance", game_builds="*",
                     flags=V3MF_FLAG_EARLY_INIT, min_api_version=2, struct_size=HOST_MANIFEST_SIZE)
+    raw_caps = pe.get("capabilities")
+    if raw_caps is None or raw_caps == "":
+        caps_ok = True
+    elif isinstance(raw_caps, str):
+        caps_ok = raw_caps == "config"
+    elif isinstance(raw_caps, list):
+        caps_ok = raw_caps in ([], ["config"])
+    else:
+        caps_ok = False
     return (plugin_id in BUNDLED_PLUGIN_IDS and all(pe.get(key) == value for key, value in required.items())
-            and not pe.get("dependencies") and not pe.get("capabilities"))
+            and not pe.get("dependencies") and caps_ok)
 
 
 def _parse_bundle_table(data: bytes, offset: int | None) -> dict[str, tuple[str, str]]:
@@ -529,25 +557,30 @@ def _game_version(game_dir: Path) -> str:
     return "unknown"
 
 
-def _chain_partner(path: Path) -> str:
-    """Match version_chain.hpp: one DLL basename on the first non-comment line."""
+def _read_first_chain_line(path: Path) -> str:
+    """Read the first non-empty, non-comment UTF-8 line from chain_dll.txt."""
     with path.open("rb") as stream:
         raw = stream.read(4097)
     if len(raw) > 4096 or b"\0" in raw:
         raise ValueError("invalid chain_dll.txt")
-    reserved = {"version.dll", "v3performance.dll", "v3scheduler.dll", "v3taskqueue.dll",
-                "v3memory.dll", "v3modframework.dll", "v3performanceloader.dll", "steam_api64.dll"}
     for line in raw.removeprefix(b"\xef\xbb\xbf").split(b"\n"):
         line = line.removesuffix(b"\r").strip(b" \t")
         if not line or line.startswith(b"#"):
             continue
-        name = line.decode("utf-8")
-        if (not is_safe_rel_path(name) or "/" in name or "\\" in name or ".." in name or
-                len(name.encode("utf-16-le")) > 256 or len(name) <= 4 or
-                not name.lower().endswith(".dll") or name.lower() in reserved):
-            raise ValueError("invalid partner filename")
-        return name
+        return line.decode("utf-8")
     return ""
+
+
+def _chain_partner(path: Path) -> str:
+    """Match version_chain.hpp: one safe non-reserved DLL basename on the first non-comment line."""
+    name = _read_first_chain_line(path)
+    if not name:
+        return ""
+    if (not is_safe_rel_path(name) or "/" in name or "\\" in name or ".." in name or
+            len(name.encode("utf-16-le")) > 256 or len(name) <= 4 or
+            not name.lower().endswith(".dll") or name.lower() in RESERVED_CHAIN_NAMES):
+        raise ValueError("invalid partner filename")
+    return name
 
 
 def detect_v3performance(game_dir: Path) -> dict[str, Any]:
@@ -558,12 +591,17 @@ def detect_v3performance(game_dir: Path) -> dict[str, Any]:
     chain_txt = v3p_dir / "chain_dll.txt"
     chain_val = ""
     invalid_chain = False
+    legacy_chain_host = False
     try:
         chain_val = _chain_partner(chain_txt)
     except FileNotFoundError:
         pass
     except (OSError, ValueError):
         invalid_chain = True
+        try:
+            legacy_chain_host = _read_first_chain_line(chain_txt).lower() == FRAMEWORK_DLL_NAME
+        except (OSError, ValueError):
+            legacy_chain_host = False
     return {
         "installed": has_dll or has_play or (v3p_dir / "V3TaskQueue.dll").is_file(),
         "bundled": (v3p_dir / "V3ModFramework.dll").is_file(),
@@ -572,6 +610,7 @@ def detect_v3performance(game_dir: Path) -> dict[str, Any]:
         "has_play_exe": has_play,
         "chain_dll_txt": chain_val,
         "invalid_chain": invalid_chain,
+        "legacy_chain_host": legacy_chain_host,
         "chain_dll_txt_exists": chain_txt.is_file(),
     }
 
@@ -767,17 +806,21 @@ def install_framework(
     if not binaries.is_dir():
         raise FileNotFoundError(f"目标游戏 binaries 目录不存在: {binaries}")
 
-    v3p = detect_v3performance(game_dir)
-    if mode == "auto" and v3p["bundled"]:
-        # A second framework on the same chain would load the plugins twice.
-        return {"mode": "bundled", "installed_dll": str(binaries / "V3Performance" / "V3ModFramework.dll"),
-                "already_installed": True}
-    if mode == "auto":
-        chosen_mode = "chain" if v3p["installed"] else "standalone"
-    elif mode in ("chain", "standalone"):
-        chosen_mode = mode
-    else:
+    if mode not in ("auto", "chain", "standalone"):
         raise ValueError(f"未知安装模式: {mode}")
+
+    v3p = detect_v3performance(game_dir)
+    if v3p["bundled"]:
+        # Regardless of mode (auto/chain/standalone), never write a second host
+        # (binaries/v3mod_framework.dll or standalone version.dll) alongside the bundled host.
+        if mode == "auto":
+            return {"mode": "bundled", "installed_dll": str(binaries / "V3Performance" / "V3ModFramework.dll"),
+                    "already_installed": True}
+        raise ValueError(
+            f"检测到内置宿主 V3Performance/V3ModFramework.dll，禁止以 --mode {mode} 写入第二宿主 "
+            f"{FRAMEWORK_DLL_NAME} 或覆盖入口。请随 V3Performance 更新，或运行 migrate 迁移旧目录。"
+        )
+    chosen_mode = ("chain" if v3p["installed"] else "standalone") if mode == "auto" else mode
 
     fw_dir = binaries / "V3ModFramework"
     plugins_dir = fw_dir / "plugins"
@@ -1472,8 +1515,9 @@ def _load_policy(fw_dir: Path, p: dict[str, Any], build: str | None) -> str:
         return "unknown_build"
     if not p["id"] or re.search(r"[\t\r\n\x00]", p["id"]) or len(p["id"].encode()) >= 128:
         return "trust_invalid"
-    if p["official"] and not p["requested_capabilities"]:
+    if p["official"] and set(p["requested_capabilities"]).issubset({"config"}):
         p["authorized"] = True
+        p["granted_capabilities"] = list(p["requested_capabilities"])
         return "official"
     try:
         if allow.is_symlink():
@@ -1674,7 +1718,8 @@ def list_plugins(game_dir: Path, user_dir: Path | None = None, *, bundled: bool 
     menu = installed and config and _bool_value(ini.get(("config", "menu"), ""))
     menu = menu and all(_bool_value(ini.get((key, "enabled"), "")) for key in ("content", "gui"))
     content = menu or any(p["planned_phase"] and "content" in p["granted_capabilities"] for p in plugins)
-    defaults = dict(config=config, gui=menu, content=content, lifecycle=False, data=False, script=False)
+    gui_needed = menu or any(p["planned_phase"] and "gui" in p["granted_capabilities"] for p in plugins)
+    defaults = dict(config=config, gui=gui_needed, content=content, lifecycle=False, data=False, script=False)
     switches = {key: host_enabled and _bool_value(ini.get((key, "enabled"), ""), default)
                 for key, default in defaults.items()}
     switches["menu"] = host_enabled and menu
@@ -1880,25 +1925,67 @@ def run_doctor(
     loader = "plugins/V3PerformanceLoader.dll"
     chain_val = v3p["chain_dll_txt"]
     partner = chain_val or VERSION_ORIG_NAME
-    if v3p["invalid_chain"]:
+    legacy_fw_dir = binaries / "V3ModFramework"
+    has_legacy_dir = False
+    has_legacy_receipt = False
+    has_legacy_trust = False
+    has_legacy_plugins = False
+    has_legacy_ini = False
+    try:
+        has_legacy_dir = legacy_fw_dir.is_dir()
+        if has_legacy_dir:
+            has_legacy_receipt = (legacy_fw_dir / RECEIPT_FILE).is_file()
+            has_legacy_ini = (legacy_fw_dir / "framework.ini").is_file()
+            legacy_trust_dir = legacy_fw_dir / "trust"
+            if legacy_trust_dir.is_dir():
+                has_legacy_trust = any(legacy_trust_dir.glob("*.allow"))
+            legacy_plugins_dir = legacy_fw_dir / "plugins"
+            if legacy_plugins_dir.is_dir():
+                has_legacy_plugins = any(legacy_plugins_dir.iterdir())
+    except OSError:
+        pass
+    dual_roots = v3p["installed"] and has_legacy_dir
+    trust_reapproval_hint = (
+        " Migrating third-party plugins between roots changes path keys and host_source, "
+        "invalidating existing trust/*.allow grants; review and re-approve migrated plugins in trust/ after migration."
+    )
+    if v3p["bundled"] and (
+        v3p.get("legacy_chain_host")
+        or partner.lower() == FRAMEWORK_DLL_NAME
+        or ((binaries / partner).is_file() and _dll_has_v3mf_api(binaries / partner))
+    ):
+        offending = FRAMEWORK_DLL_NAME if v3p.get("legacy_chain_host") else partner
+        add("D002", "entry_and_layout", "PROBLEM",
+            f"{offending} can preempt bundled V3Performance/V3ModFramework.dll"
+            + ("; dual roots detected (V3Performance + V3ModFramework)" if dual_roots else ""),
+            "Verify the existing chain and its install receipt, then run 'v3mf_manager.py migrate' "
+            "before switching to the bundled host." + trust_reapproval_hint)
+    elif v3p["invalid_chain"]:
         add("D002", "entry_and_layout", "PROBLEM", "Invalid or unreadable V3Performance/chain_dll.txt",
-            "Use a single UTF-8 partner DLL filename with no path separators.")
+            "Use a single UTF-8 partner DLL filename with no path separators or reserved names.")
     elif chain_val and not (binaries / chain_val).is_file():
         add("D002", "entry_and_layout", "PROBLEM", f"V3Performance/chain_dll.txt partner missing: {chain_val}",
             "Check the custom -ChainName and restore the matching partner DLL.")
-    elif v3p["bundled"] and (partner.lower() == FRAMEWORK_DLL_NAME or
-                            ((binaries / partner).is_file() and _dll_has_v3mf_api(binaries / partner))):
-        add("D002", "entry_and_layout", "PROBLEM", f"{partner} can preempt bundled V3Performance/V3ModFramework.dll",
-            "Verify the existing chain and its install receipt before switching to the bundled host.")
     elif listing["early_export_missing"]:
         add("D002", "entry_and_layout", "WARN", "Bundled host lacks v3mf_host_init_early_sync",
             "Update the bundled host. The compatibility entry cannot guarantee pre-VFS initialization.")
     elif v3p["installed"]:
         layout = "bundled" if v3p["bundled"] else ("chained" if chain_val else "v3perf_no_fw")
         version = (binaries / VERSION_PROXY_NAME).is_file()
-        status = "OK" if version or (binaries / loader).is_file() else "WARN"
-        add("D002", "entry_and_layout", status,
-            f"v3perf=yes, layout={layout}, version_dll={version}, -ChainName={chain_val or 'default'}")
+        if dual_roots:
+            detail = (
+                f"v3perf=yes, layout={layout}, version_dll={version}, -ChainName={chain_val or 'default'}, "
+                "dual_roots=yes (V3Performance + V3ModFramework"
+                + (", legacy install_receipt.json present" if has_legacy_receipt else "")
+                + ")"
+            )
+            add("D002", "entry_and_layout", "WARN", detail,
+                "Both binaries/V3Performance and binaries/V3ModFramework exist; active data root stays on "
+                "V3ModFramework until unified via 'v3mf_manager.py migrate'." + trust_reapproval_hint)
+        else:
+            status = "OK" if version or (binaries / loader).is_file() else "WARN"
+            add("D002", "entry_and_layout", status,
+                f"v3perf=yes, layout={layout}, version_dll={version}, -ChainName={chain_val or 'default'}")
     elif (binaries / FRAMEWORK_DLL_NAME).is_file() or (fw_dir / RECEIPT_FILE).is_file():
         add("D002", "entry_and_layout", "OK", "standalone V3ModFramework detected")
     else:
@@ -1911,12 +1998,19 @@ def run_doctor(
     foreign = [n for n in entries if (binaries / n).is_file()]
     if v3p["bundled"] and (binaries / FRAMEWORK_DLL_NAME).is_file():
         foreign.append(FRAMEWORK_DLL_NAME)
+    if dual_roots:
+        if has_legacy_receipt:
+            foreign.append("V3ModFramework/install_receipt.json")
+        if has_legacy_receipt or has_legacy_plugins or has_legacy_trust or has_legacy_ini:
+            foreign.append("dual_roots(V3Performance+V3ModFramework)")
     for p in listing["shadowed"]:
         if p["host_source"] == "legacy":
             foreign.append(f"V3ModFramework/plugins duplicate ID {p['id']}")
     if foreign:
-        add("D003", "foreign_proxies", "WARN", f"Check installed proxies and legacy entries: {', '.join(foreign)}",
-            "Confirm the active entry in the startup log. Back up custom partners and plugins before migration.")
+        hint = "Confirm the active entry in the startup log. Back up custom partners and plugins before migration."
+        if dual_roots or has_legacy_trust or has_legacy_plugins or (binaries / FRAMEWORK_DLL_NAME).is_file():
+            hint += trust_reapproval_hint
+        add("D003", "foreign_proxies", "WARN", f"Check installed proxies and legacy entries: {', '.join(foreign)}", hint)
     else:
         add("D003", "foreign_proxies", "OK", "no other common proxy DLLs next to victoria3.exe")
 
@@ -2116,13 +2210,14 @@ _TEMPLATES = {
     "config": ("布尔配置项", ("config",), ("config",)),
     "gui": ("本地化主菜单按钮", ("gui", "content"), ("gui", "content")),
     "service": ("版本化服务", (), ()),
+    "gfx": ("图形调试覆盖层 (D3D11/ImGui 宿主接口)", ("gfx",), ()),
 }
 
 
-def _template_code(kind: str, stem: str, token: str) -> tuple[str, str]:
-    """Shared C11/C++20 source. Return declarations and the load function body."""
+def _template_code(kind: str, stem: str, token: str) -> tuple[str, str, str]:
+    """Shared C11/C++20 source. Return (extra_includes, declarations, setup_body)."""
     if kind == "lifecycle":
-        return """
+        return "", """
 static void on_save(const char *name, void *data, void *user) {
     (void)name; (void)user;
     const V3MF_LifecycleEvent *ev = (const V3MF_LifecycleEvent *)data;
@@ -2149,10 +2244,12 @@ static int is_state(const V3MF_ScriptScope *root, const char *value, void *user)
     if (!rc) host->log(V3MF_LOG_INFO, TAG, "country=%s", country);"""
         setup = """    const V3MF_Script *script = v3mf_script_get(api);
     if (!script) return unavailable("script");
-    rc = script->register_trigger(KEY, is_state, NULL);
-    if (rc) return rc;
+    {
+        int s_rc = script->register_trigger(KEY, is_state, NULL);
+        if (s_rc) return s_rc;
+    }
 """ if scoped else ""
-        return prefix + """
+        return "", prefix + """
 static const V3MF_Objects *objects;
 static void read_once(void *user) {
     static ULONGLONG next;
@@ -2171,7 +2268,7 @@ static void read_once(void *user) {
     if (!V3MF_HAS(api, on_frame) || !V3MF_HAS(api, off_frame)) return V3MF_ENOTFOUND;
 """ + setup + "    return api->on_frame(read_once, NULL);"
     if kind == "config":
-        return """
+        return "", """
 static void report_setting(const char *event, void *data, void *user) {
     (void)event; (void)data; (void)user;
     int32_t active = 0;
@@ -2188,12 +2285,14 @@ static void report_setting(const char *event, void *data, void *user) {
     option.key = "enabled";
     option.label = "V3MF_""" + token + """_ENABLED";
     option.initial = 1;
-    rc = config->define(&option);
-    if (rc) return rc;
+    {
+        int c_rc = config->define(&option);
+        if (c_rc) return c_rc;
+    }
     report_setting(NULL, NULL, NULL);
     return api->on_event(V3MF_EVENT_CONFIG_CHANGED, report_setting, NULL);"""
     if kind == "gui":
-        return f'#define WIDGET "V3MF{token}Panel"\n#define ACTION "V3MF{token}Click"\n' + """
+        return "", f'#define WIDGET "V3MF{token}Panel"\n#define ACTION "V3MF{token}Click"\n' + """
 static void click(void *user) {
     (void)user;
     host->log(V3MF_LOG_INFO, TAG, "button clicked");
@@ -2207,44 +2306,202 @@ static void mount(const char *event, void *data, void *user) {
 }
 """, """    const V3MF_Gui *gui = v3mf_gui_get(api);
     if (!gui || !v3mf_content_get(api)) return unavailable("gui/content");
-    rc = gui->register_action(ACTION, click, NULL);
-    if (rc) return rc;
+    {
+        int g_rc = gui->register_action(ACTION, click, NULL);
+        if (g_rc) return g_rc;
+    }
     return api->on_event(V3MF_EVENT_VFS_READY, mount, NULL);"""
     if kind == "service":
-        return f'#include "{stem}_api.h"\n' + """
+        return f'#include "{stem}_api.h"\n', """
 static int answer(void) { return 42; }
 static const DemoService service = {sizeof(DemoService), 1u, answer};
 """, """    if (!V3MF_HAS(api, register_service)) return V3MF_ENOTFOUND;
     return api->register_service(DEMO_SERVICE, &service);"""
-    return "", "    return V3MF_OK;"
+    if kind == "gfx":
+        return '#include "v3mf_gfx.h"\n', """
+static int gfx_overlay_visible = 1;
+static int gfx_subscribed = 0;
+
+static void on_present(const V3MF_GfxFrame *frame, void *user) {
+    (void)user;
+    if (!frame || frame->struct_size < sizeof(*frame) || !gfx_overlay_visible) return;
+    /* Borrowed D3D11/DXGI handles: frame->device, frame->device_context, frame->swap_chain, frame->hwnd.
+     * Keep any ImGuiContext* private to this DLL (never share across DLL boundaries).
+     * Enable -DV3MF_WITH_IMGUI=ON in CMakeLists.txt after placing ImGui sources under third_party/imgui/. */
+}
+
+static void on_resize(uint32_t width, uint32_t height, int is_before, void *user) {
+    (void)width; (void)height; (void)is_before; (void)user;
+    /* Release back-buffer RTVs when is_before != 0; recreate lazily after resize completes. */
+}
+
+static void on_device_reset(int is_lost, void *user) {
+    (void)user;
+    if (is_lost) {
+        /* Release plugin-owned D3D11/ImGui resources only; never release borrowed host COM pointers. */
+    }
+}
+
+static void on_wndproc(void *hwnd, uint32_t msg, uintptr_t wparam, intptr_t lparam,
+                       V3MF_GfxInputResult *result, void *user) {
+    (void)hwnd; (void)msg; (void)wparam; (void)lparam; (void)user;
+    if (!result || !gfx_overlay_visible) return;
+    /* Set result->want_capture_mouse / want_capture_keyboard / consumed when your UI owns input. */
+}
+
+static int on_hotkey(uint32_t vk, uint32_t modifiers, int is_down, void *user) {
+    (void)vk; (void)modifiers; (void)user;
+    if (is_down) {
+        gfx_overlay_visible = !gfx_overlay_visible;
+        host->log(V3MF_LOG_INFO, TAG, "overlay visible=%d", gfx_overlay_visible);
+        return 1;
+    }
+    return 0;
+}
+
+static void gfx_unsubscribe_all(const V3MF_API *api) {
+    if (!gfx_subscribed) return;
+    gfx_subscribed = 0;
+    const V3MF_Gfx *gfx = v3mf_gfx_get(api);
+    if (!gfx) return;
+    gfx->unregister_hotkey(VK_F8, V3MF_GFX_MOD_ALT, on_hotkey, NULL);
+    gfx->unsubscribe_wndproc(on_wndproc, NULL);
+    gfx->unsubscribe_device_reset(on_device_reset, NULL);
+    gfx->unsubscribe_resize(on_resize, NULL);
+    gfx->unsubscribe_present(on_present, NULL);
+}
+
+static void on_gfx_service_removed(const char *event, void *data, void *user) {
+    (void)event; (void)user;
+    const V3MF_ServiceRemoved *ev = (const V3MF_ServiceRemoved *)data;
+    if (ev && ev->struct_size >= sizeof(*ev) && strcmp(ev->name, V3MF_GFX_SERVICE) == 0) {
+        gfx_subscribed = 0;
+        host->log(V3MF_LOG_WARN, TAG, "v3mf.gfx.v1 removed, overlay detached");
+    }
+}
+
+static void on_gfx_exit(const char *event, void *data, void *user) {
+    (void)event; (void)data; (void)user;
+    gfx_unsubscribe_all(host);
+}
+""", """    const V3MF_Gfx *gfx = v3mf_gfx_get(api);
+    if (!gfx) return unavailable("gfx");
+    {
+        int g_rc = gfx->subscribe_present(on_present, NULL, 0, V3MF_GFX_PHASE_POST);
+        if (!g_rc) g_rc = gfx->subscribe_resize(on_resize, NULL);
+        if (!g_rc) g_rc = gfx->subscribe_device_reset(on_device_reset, NULL);
+        if (!g_rc) g_rc = gfx->subscribe_wndproc(on_wndproc, NULL, 0);
+        if (!g_rc) g_rc = gfx->register_hotkey(VK_F8, V3MF_GFX_MOD_ALT, on_hotkey, NULL);
+        if (g_rc) {
+            gfx_subscribed = 1;
+            gfx_unsubscribe_all(api);
+            return g_rc;
+        }
+        gfx_subscribed = 1;
+    }
+    api->on_event(V3MF_EVENT_SERVICE_REMOVED, on_gfx_service_removed, NULL);
+    api->on_event(V3MF_EVENT_PROCESS_EXIT, on_gfx_exit, NULL);
+    return V3MF_OK;"""
+    return "", "", "    return V3MF_OK;"
+
+
+def _rc_ascii_escape(value: str, fallback: str) -> str:
+    cleaned = "".join(ch if 0x20 <= ord(ch) <= 0x7E else "_" for ch in value).strip("_ ")
+    if not cleaned:
+        cleaned = fallback
+    return cleaned.replace("\\", "\\\\").replace('"', '""')
+
+
+def _resource_rc(mod_id: str, stem: str, title: str, author: str) -> str:
+    safe_id = _rc_ascii_escape(mod_id, stem)
+    safe_desc = _rc_ascii_escape(title, safe_id)
+    safe_author = _rc_ascii_escape(author, "ModAuthor")
+    return f"""#include <winver.h>
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,0,0,0
+ PRODUCTVERSION 1,0,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS__WINDOWS32
+ FILETYPE VFT_DLL
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "{safe_author}\\0"
+            VALUE "FileDescription", "{safe_desc}\\0"
+            VALUE "FileVersion", "1.0.0.0\\0"
+            VALUE "InternalName", "{safe_id}\\0"
+            VALUE "OriginalFilename", "{stem}.dll\\0"
+            VALUE "ProductName", "{safe_id}\\0"
+            VALUE "ProductVersion", "1.0.0.0\\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+"""
 
 
 def _project_files(mod_id: str, stem: str, title: str, author: str, kind: str,
-                   lang: str, with_mod: bool) -> dict[str, str]:
+                   lang: str, with_mod: bool, *, min_api_version: int = 1,
+                   early_init: bool = False, profile: str = "lite") -> dict[str, str]:
     _, caps, sections = _TEMPLATES[kind]
     token = hashlib.sha256(mod_id.encode()).hexdigest()[:12].upper()
     command = (stem if len(stem) <= 56 else stem[:42] + "_" + token.lower()) + ".status"
     build = "release/1.15.3" if sections else "*"
-    flags = "V3MF_FLAG_REQUIRE_BUILD" if sections else "V3MF_FLAG_NONE"
+    flag_parts: list[str] = []
+    if sections:
+        flag_parts.append("V3MF_FLAG_REQUIRE_BUILD")
+    if early_init:
+        flag_parts.append("V3MF_FLAG_EARLY_INIT")
+    flags = " | ".join(flag_parts) if flag_parts else "V3MF_FLAG_NONE"
+
     def literal(value: str) -> str:
         return json.dumps(value, ensure_ascii=False)
-    declarations, load = _template_code(kind, stem, token)
-    if sections:
+
+    extra_includes, declarations, setup_body = _template_code(kind, stem, token)
+    if sections or kind == "gfx":
         declarations += """
 static int unavailable(const char *name) {
     host->log(V3MF_LOG_WARN, TAG, "missing service=%s, check framework.ini and grants", name);
     return V3MF_OK; /* Keep the diagnostic command usable. */
 }
 """
+    if early_init:
+        declarations += f"""
+static int setup_runtime_services(const V3MF_API *api) {{
+    (void)api;
+{setup_body}
+}}
+
+static void on_main_ready(const char *event, void *data, void *user) {{
+    (void)event; (void)data; (void)user;
+    int s_rc = setup_runtime_services(host);
+    if (s_rc) host->log(V3MF_LOG_WARN, TAG, "main_ready setup rc=%d %s", s_rc, v3mf_result_name(s_rc));
+}}
+"""
+        load = """    if (V3MF_HAS(api, is_early_init_phase) && api->is_early_init_phase()) {
+        return api->on_event(V3MF_EVENT_MAIN_READY, on_main_ready, NULL);
+    }
+    return setup_runtime_services(api);"""
+    else:
+        load = setup_body
+
     log = ('v3mf::Context(api, TAG).info("services=0x%x", v3mf_sdk_services(api));' if lang == "cpp"
            else 'api->log(V3MF_LOG_INFO, TAG, "services=0x%x", v3mf_sdk_services(api));')
     src = f"""#include <windows.h>
 #include "v3mf_sdk.h"
-
+{extra_includes}
 #define TAG "{mod_id}"
 #define STATUS "{command}"
 V3MF_PLUGIN_MANIFEST_EX(TAG, "1.0.0", {literal(author)}, {literal(title)},
-                        "{build}", NULL, "{' '.join(caps) or 'none'}", {flags}, 1u);
+                        "{build}", NULL, "{' '.join(caps) or 'none'}", {flags}, {min_api_version}u);
 
 static const V3MF_API *host;
 static void status(const char *args, void *user) {{
@@ -2254,7 +2511,7 @@ static void status(const char *args, void *user) {{
 {declarations}
 V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {{
     if (!V3MF_HAS(api, log) || !V3MF_HAS(api, print) || !V3MF_HAS(api, register_command) ||
-        !V3MF_HAS(api, on_event) || api->api_version < 1u) return V3MF_EARG;
+        !V3MF_HAS(api, on_event) || api->api_version < {min_api_version}u) return V3MF_EARG;
     host = api;
     {log}
     int rc = api->register_command(STATUS, "Plugin status", status, NULL);
@@ -2263,10 +2520,24 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {{
 }}
 """
     files = {f"native/{stem}.{lang}": src}
-    meta = {"id": mod_id, "version": "1.0.0", "name": title, "author": author, "description": title,
-            "dll": stem + ".dll", "dll_sha256": "", "game_builds": build,
-            "dependencies": [], "capabilities": list(caps)}
+    meta: dict[str, Any] = {
+        "id": mod_id,
+        "version": "1.0.0",
+        "name": title,
+        "author": author,
+        "description": title,
+        "dll": stem + ".dll",
+        "dll_sha256": "",
+        "game_builds": build,
+        "dependencies": [],
+        "capabilities": list(caps),
+    }
+    if min_api_version >= 2 or early_init or profile == "heavy":
+        meta["min_api_version"] = min_api_version
+        meta["early_init"] = bool(early_init)
     files["native/plugin.json"] = json.dumps(meta, ensure_ascii=False, indent=2) + "\n"
+    if profile == "heavy" and kind == "gfx":
+        files["native/plugin.rc"] = _resource_rc(mod_id, stem, title, author)
     test_include = extra_test = ""
     if kind == "service":
         files[f"native/{stem}_api.h"] = f"""#pragma once
@@ -2316,6 +2587,7 @@ static inline const DemoService *demo_service(const V3MF_API *api) {{
             files[f"localization/{locale}/{stem}_l_{locale}.yml"] = (
                 f'l_{locale}:\n {stem}_mod_name:0 {literal(title)}\n V3MF_{token}_ENABLED:0 "{text}"\n')
 
+    early_emit = "    if (v3mf_testkit_emit(V3MF_EVENT_MAIN_READY, NULL)) return 1;\n" if early_init else ""
     files[f"tests/test_{stem}.{lang}"] = f"""#include "v3mf_testkit.h"
 #include "v3mf_sdk.h"
 {test_include}
@@ -2332,7 +2604,7 @@ int main(void) {{
     const V3MF_API *api = v3mf_testkit_open_env(0);
     if (!api) return 1;
     V3MF_API compatible = *api;
-    compatible.api_version = 0u;
+    compatible.api_version = {min_api_version - 1}u;
     if (v3mf_plugin_load(&compatible) != V3MF_EARG) return 1;
     compatible.api_version = 2u;
     int rc = v3mf_plugin_load(&compatible);
@@ -2341,7 +2613,7 @@ int main(void) {{
         return 1;
     }}
     int seen = 0;
-    if (v3mf_testkit_emit(V3MF_EVENT_PLUGINS_LOADED, NULL) || v3mf_testkit_step() ||
+{early_emit}    if (v3mf_testkit_emit(V3MF_EVENT_PLUGINS_LOADED, NULL) || v3mf_testkit_step() ||
         api->exec_capture("{command}", capture, &seen) || !seen) return 1;
 {extra_test}    printf("PASS {mod_id} entry / dispatch / status (%s)\\n", api->game_build_id());
     v3mf_testkit_close();
@@ -2351,13 +2623,39 @@ int main(void) {{
     return files
 
 
-def _cmake_project(stem: str, lang: str) -> str:
+def _cmake_project(stem: str, lang: str, *, template: str = "basic") -> str:
+    gfx_block = ""
+    if template == "gfx":
+        gfx_block = """
+option(V3MF_WITH_IMGUI "Compile optional local ImGui + D3D11 overlay sources under third_party/imgui" OFF)
+if(V3MF_WITH_IMGUI)
+    # Place upstream Dear ImGui sources (imgui.cpp, imgui_draw.cpp, imgui_tables.cpp,
+    # imgui_widgets.cpp, backends/imgui_impl_win32.cpp, backends/imgui_impl_dx11.cpp)
+    # in third_party/imgui/ and keep ImGuiContext* strictly private to this DLL.
+    set(_imgui_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui")
+    if(NOT EXISTS "${_imgui_dir}/imgui.cpp")
+        message(FATAL_ERROR "V3MF_WITH_IMGUI=ON requires Dear ImGui sources in ${_imgui_dir}")
+    endif()
+    target_sources(plugin PRIVATE
+        "${_imgui_dir}/imgui.cpp"
+        "${_imgui_dir}/imgui_draw.cpp"
+        "${_imgui_dir}/imgui_tables.cpp"
+        "${_imgui_dir}/imgui_widgets.cpp"
+        "${_imgui_dir}/backends/imgui_impl_win32.cpp"
+        "${_imgui_dir}/backends/imgui_impl_dx11.cpp"
+    )
+    target_include_directories(plugin PRIVATE "${_imgui_dir}" "${_imgui_dir}/backends")
+    target_compile_definitions(plugin PRIVATE V3MF_WITH_IMGUI=1)
+    # Allowed only when both PE manifest and plugin.json declare the "gfx" capability:
+    target_link_libraries(plugin PRIVATE d3d11 dxgi)
+endif()
+"""
     return """cmake_minimum_required(VERSION 3.20)
 project(v3mf_plugin LANGUAGES @LANG@)
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Select a Win64 toolchain")
 endif()
-find_package(V3mfSdk CONFIG REQUIRED HINTS "$ENV{V3MF_SDK}/cmake")
+find_package(V3mfSdk 1.0 CONFIG REQUIRED HINTS "$ENV{V3MF_SDK}/cmake")
 find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
 add_library(plugin SHARED native/@STEM@.@EXT@)
 target_link_libraries(plugin PRIVATE V3MF::SDK)
@@ -2366,14 +2664,18 @@ set_target_properties(plugin PROPERTIES PREFIX "" OUTPUT_NAME "@STEM@"
     RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/plugin>")
 if(MSVC)
     set_property(TARGET plugin PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
-    target_compile_options(plugin PRIVATE /utf-8)
-elseif(MINGW)
-    target_link_options(plugin PRIVATE -static -static-libgcc -static-libstdc++)
+    target_compile_options(plugin PRIVATE /utf-8 /W4 /WX)
+else()
+    target_compile_options(plugin PRIVATE -Wall -Wextra -Werror)
+    if(MINGW)
+        target_link_options(plugin PRIVATE -static -static-libgcc -static-libstdc++)
+    endif()
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/native/plugin.rc")
+    # Uses MSVC rc.exe on Visual Studio toolchains or windres on MinGW/UCRT64 toolchains.
     enable_language(RC)
     target_sources(plugin PRIVATE native/plugin.rc)
-endif()
+endif()@GFX_BLOCK@
 if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/native/content_packs")
     add_custom_target(content ALL COMMAND "${CMAKE_COMMAND}" -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/native/content_packs" "$<TARGET_FILE_DIR:plugin>/content_packs" VERBATIM)
@@ -2385,8 +2687,25 @@ add_custom_target(check_plugin ALL
     COMMAND "${Python3_EXECUTABLE}" -B -X utf8 "${V3mfSdk_DIR}/../tools/v3mf_build.py"
             --check-plugin "$<TARGET_FILE_DIR:plugin>"
     DEPENDS plugin VERBATIM)
+
+enable_testing()
+add_executable(test_@STEM@ tests/test_@STEM@.@EXT@ native/@STEM@.@EXT@)
+target_link_libraries(test_@STEM@ PRIVATE V3MF::SDK)
+target_compile_features(test_@STEM@ PRIVATE @STD@)
+if(MSVC)
+    set_property(TARGET test_@STEM@ PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    target_compile_options(test_@STEM@ PRIVATE /utf-8 /W4 /WX)
+else()
+    target_compile_options(test_@STEM@ PRIVATE -Wall -Wextra -Werror)
+    if(MINGW)
+        target_link_options(test_@STEM@ PRIVATE -static -static-libgcc -static-libstdc++)
+    endif()
+endif()
+add_test(NAME @STEM@_offline COMMAND $<TARGET_FILE:test_@STEM@>)
 """.replace("@STEM@", stem).replace("@EXT@", lang).replace(
-        "@LANG@", "CXX" if lang == "cpp" else "C").replace("@STD@", "cxx_std_20" if lang == "cpp" else "c_std_11")
+        "@LANG@", "CXX" if lang == "cpp" else "C").replace(
+        "@STD@", "cxx_std_20" if lang == "cpp" else "c_std_11").replace(
+        "@GFX_BLOCK@", gfx_block)
 
 
 def scaffold_new_mod(
@@ -2399,6 +2718,8 @@ def scaffold_new_mod(
     display_name: str | None = None,
     template: str = "basic",
     profile: str = "lite",
+    min_api_version: int | None = None,
+    early_init: bool = False,
 ) -> dict[str, Any]:
     mod_id = mod_id.strip().lower()
     if not MOD_ID_RE.fullmatch(mod_id) or mod_id.endswith("."):
@@ -2407,6 +2728,14 @@ def scaffold_new_mod(
         raise ValueError("未知的插件语言或工程模板")
     if profile not in ("lite", "heavy"):
         raise ValueError("未知编译档位")
+    if min_api_version is None:
+        resolved_min_api = 2 if (profile == "heavy" or early_init or template == "gfx") else 1
+    else:
+        if type(min_api_version) is not int or min_api_version not in (1, 2):
+            raise ValueError("min_api_version 仅支持 1 或 2")
+        resolved_min_api = min_api_version
+    if early_init and resolved_min_api < 2:
+        raise ValueError("early_init 依赖 API v2，min_api_version 必须为 2")
     stem = re.sub(r"[.-]", "_", mod_id)
     if re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", stem):
         raise ValueError("请避开 Windows 保留文件名")
@@ -2422,7 +2751,10 @@ def scaffold_new_mod(
     root = parent / stem
     if os.path.lexists(root):
         raise FileExistsError(f"工程路径已存在，未覆盖任何文件。请更换 ID 或输出目录。{root}")
-    files = _project_files(mod_id, stem, title, author, template, lang, with_paradox_mod)
+    files = _project_files(
+        mod_id, stem, title, author, template, lang, with_paradox_mod,
+        min_api_version=resolved_min_api, early_init=bool(early_init), profile=profile,
+    )
     label, caps, sections = _TEMPLATES[template]
     tasks = []
     for name, action in (("Build", "--plugin"), ("Check", "--check-project"),
@@ -2431,8 +2763,8 @@ def scaffold_new_mod(
                       "args": ["-B", "-X", "utf8", "${env:V3MF_SDK}/tools/v3mf_build.py",
                                action, "${workspaceFolder}", "--werror"], "problemMatcher": []})
     if profile == "heavy":
-        files["CMakeLists.txt"] = _cmake_project(stem, lang)
-        tasks[:2] = [
+        files["CMakeLists.txt"] = _cmake_project(stem, lang, template=template)
+        tasks[:3] = [
             {"label": "V3MF Configure", "type": "process", "command": "cmake",
              "args": ["-S", ".", "-B", ".local/build", "-DCMAKE_BUILD_TYPE=Release"]},
             {"label": "V3MF Build", "type": "process", "command": "cmake", "dependsOn": "V3MF Configure",
@@ -2440,6 +2772,8 @@ def scaffold_new_mod(
             {"label": "V3MF Check", "type": "process", "command": "python",
              "args": ["-B", "-X", "utf8", "${env:V3MF_SDK}/tools/v3mf_build.py", "--check-plugin",
                       ".local/build/plugin"]},
+            {"label": "V3MF CTest", "type": "process", "command": "ctest", "dependsOn": "V3MF Build",
+             "args": ["--test-dir", ".local/build", "-C", "Release", "--output-on-failure"]},
         ]
     files[".vscode/tasks.json"] = json.dumps({"version": "2.0.0", "tasks": tasks}, indent=2) + "\n"
     files[".vscode/launch.json"] = json.dumps({"version": "0.2.0", "configurations": [{
@@ -2453,12 +2787,13 @@ def scaffold_new_mod(
     files[".gitignore"] = ".local/\n*.dll\n*.pdb\n*.obj\n*.lib\n*.exp\n"
     setup = "、".join(f"`[{x}] enabled=1`" for x in sections) or "无需额外服务"
     build_steps = ("""cmake -S . -B .local/build -DCMAKE_BUILD_TYPE=Release
-cmake --build .local/build --config Release""" if profile == "heavy" else
+cmake --build .local/build --config Release
+ctest --test-dir .local/build -C Release --output-on-failure""" if profile == "heavy" else
                    """python -B -X utf8 "$env:V3MF_SDK/tools/v3mf_build.py" --plugin . --werror""")
     package = ".local/build/plugin" if profile == "heavy" else "native"
     files["README_CN.md"] = f"""# {title}
 
-`{mod_id}` 使用{label}模板。申请的接口权限为 {', '.join(caps) or '无'}。{setup}。在游戏中加载 DLL 仍需单独审核授权。
+`{mod_id}` 使用{label}模板（最低 API v{resolved_min_api}，early_init={'是' if early_init else '否'}）。申请的接口权限为 {', '.join(caps) or '无'}。{setup}。在游戏中加载 DLL 仍需单独审核授权。
 在克隆仓库的 `src/framework/` 目录设置 `$env:V3MF_SDK = (Get-Location).Path`，进入本工程目录后执行下列命令。
 
 ```powershell
@@ -2478,9 +2813,136 @@ VS Code 继承 `V3MF_SDK` 后，安装 C/C++ 扩展，用 F5 调试离线入口�
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8-sig" if rel.endswith(".yml") else "utf-8", newline="\n")
         project.rename(root)
-    return {"ok": True, "mod_id": mod_id, "profile": profile, "mod_root": str(root), "lang": lang, "template": template,
-            "capabilities": list(caps), "services": list(sections), "with_paradox_mod": with_paradox_mod,
-            "created_files": [str(root / name) for name in files]}
+    return {
+        "ok": True,
+        "mod_id": mod_id,
+        "profile": profile,
+        "mod_root": str(root),
+        "lang": lang,
+        "template": template,
+        "min_api_version": resolved_min_api,
+        "early_init": bool(early_init),
+        "capabilities": list(caps),
+        "services": list(sections),
+        "with_paradox_mod": with_paradox_mod,
+        "created_files": [str(root / name) for name in files],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 延迟加载事务性目录迁移引擎（稀疏检出防护：严禁顶层 import v3_migrate）
+# ---------------------------------------------------------------------------
+
+def _locate_v3_migrate_script(script_path: Path | None = None) -> Path:
+    if script_path is not None:
+        candidate = Path(script_path)
+    else:
+        env_path = os.environ.get("V3MF_MIGRATE_SCRIPT")
+        if env_path:
+            candidate = Path(env_path)
+        else:
+            candidate = _repo_root().parent.parent / "scripts" / "v3_migrate.py"
+    try:
+        info = candidate.lstat()
+    except OSError as exc:
+        raise FileNotFoundError(
+            f"未找到迁移引擎 scripts/v3_migrate.py（探测路径: {candidate}）。"
+            "当前可能处于 src/framework 稀疏检出或独立运行包环境，请使用完整仓库执行 migrate；"
+            "status / list-plugins / doctor / new-mod / GUI 等其他命令不受影响。"
+        ) from exc
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0) & reparse_flag) or not stat.S_ISREG(info.st_mode):
+        raise FileNotFoundError(f"迁移引擎路径不是常规文件或为重解析点，已拒绝加载: {candidate}")
+    return candidate
+
+
+def _load_v3_migrate_module(script_path: Path | None = None):
+    import importlib.util
+
+    located = _locate_v3_migrate_script(script_path)
+    spec = importlib.util.spec_from_file_location("v3_migrate_lazy", located)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"无法为迁移引擎创建模块加载规格: {located}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def run_migrate(
+    action: str,
+    *,
+    game_dir: Path | None = None,
+    binaries: Path | None = None,
+    target_root: str | None = None,
+    package_dir: Path | None = None,
+    previous_sums: Path | None = None,
+    legacy_loader_sha256: list[str] | None = None,
+    legacy_loader_sums: Path | None = None,
+    backup_root: Path | None = None,
+    preserve_version_dll_as: str | None = None,
+    state_file: Path | None = None,
+    script_path: Path | None = None,
+) -> dict[str, Any]:
+    if action not in ("plan", "apply", "resume", "rollback", "status"):
+        raise ValueError(f"未知 migrate 子动作: {action!r}")
+    mod = _load_v3_migrate_module(script_path=script_path)
+    resolved_bins = mod.resolve_binaries_dir(game_dir, binaries)
+    if action == "plan":
+        return mod.run_plan(
+            resolved_bins,
+            target_root=target_root,
+            package_dir=package_dir,
+            previous_sums=previous_sums,
+            legacy_loader_sha256=legacy_loader_sha256,
+            legacy_loader_sums=legacy_loader_sums,
+            backup_root=backup_root,
+            preserve_version_dll_as=preserve_version_dll_as,
+            state_file=state_file,
+        )
+    if action == "apply":
+        return mod.run_apply(
+            resolved_bins,
+            target_root=target_root,
+            package_dir=package_dir,
+            previous_sums=previous_sums,
+            legacy_loader_sha256=legacy_loader_sha256,
+            legacy_loader_sums=legacy_loader_sums,
+            backup_root=backup_root,
+            preserve_version_dll_as=preserve_version_dll_as,
+            state_file=state_file,
+        )
+    if action == "resume":
+        return mod.run_resume(resolved_bins, target_root=target_root, state_file=state_file)
+    if action == "rollback":
+        return mod.run_rollback(resolved_bins, target_root=target_root, state_file=state_file)
+    return mod.run_status(resolved_bins, target_root=target_root, state_file=state_file)
+
+
+def format_migrate_text(result: dict[str, Any]) -> str:
+    lines = [
+        f"[migrate {result.get('command', '?')}] status={result.get('status')} "
+        f"phase={result.get('phase')} exit_code={result.get('exit_code')}"
+    ]
+    if result.get("target_root"):
+        lines.append(f"  target_root: {result['target_root']}")
+    if result.get("backup_dir"):
+        lines.append(f"  backup_dir: {result['backup_dir']}")
+    conflicts = result.get("conflicts") or []
+    if conflicts:
+        lines.append(f"  unresolved_conflicts ({len(conflicts)}):")
+        for c in conflicts:
+            lines.append(f"    - {c.get('relative_path')} -> {c.get('conflict_copy_path')}")
+    reapprove = result.get("reapproval_required") or []
+    if reapprove:
+        lines.append(
+            f"  reapproval_required ({len(reapprove)}) — 请迁移后通过 trust-plugin 或管理器 GUI 重新审核 trust/ 授权:"
+        )
+        for item in reapprove:
+            label = item.get("plugin_id") or item.get("relative_path")
+            lines.append(f"    - {label} ({item.get('reason')})")
+    for err in result.get("errors") or []:
+        lines.append(f"  error [{err.get('code')}]: {err.get('message')}")
+    return "\n".join(lines) + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -2750,6 +3212,8 @@ def launch_gui() -> int:
     new_name_var = tk.StringVar(value="我的原生插件")
     new_author_var = tk.StringVar(value="ModAuthor")
     new_lang_var = tk.StringVar(value="cpp")
+    new_profile_var = tk.StringVar(value="lite")
+    new_early_var = tk.BooleanVar(value=False)
     new_out_var = tk.StringVar(value=str(_repo_root() / ".local" / "mods"))
     new_with_pdx_var = tk.BooleanVar(value=True)
     inject_pid_var = tk.StringVar(value="")
@@ -3081,7 +3545,11 @@ def launch_gui() -> int:
     ttk.Label(opt_row, text="语言:").pack(side="left")
     ttk.Radiobutton(opt_row, text="C++20", variable=new_lang_var, value="cpp").pack(side="left", padx=8)
     ttk.Radiobutton(opt_row, text="C11", variable=new_lang_var, value="c").pack(side="left", padx=8)
-    ttk.Checkbutton(opt_row, text="同时生成配套 P 社普通 Mod 目录结构", variable=new_with_pdx_var).pack(side="left", padx=16)
+    ttk.Label(opt_row, text="档位:").pack(side="left", padx=(12, 0))
+    ttk.Radiobutton(opt_row, text="Lite (Zig)", variable=new_profile_var, value="lite").pack(side="left", padx=6)
+    ttk.Radiobutton(opt_row, text="Heavy (CMake/CTest)", variable=new_profile_var, value="heavy").pack(side="left", padx=6)
+    ttk.Checkbutton(opt_row, text="早期初始化 (API v2)", variable=new_early_var).pack(side="left", padx=8)
+    ttk.Checkbutton(opt_row, text="同时生成配套 P 社普通 Mod 目录结构", variable=new_with_pdx_var).pack(side="left", padx=8)
 
     template_row = ttk.Frame(tab_new)
     template_row.pack(anchor="w", pady=4)
@@ -3098,7 +3566,9 @@ def launch_gui() -> int:
                 new_id_var.get(),
                 Path(new_out_var.get()),
                 lang=new_lang_var.get(),
+                profile=new_profile_var.get(),
                 template=template_choice.get().split()[0],
+                early_init=new_early_var.get(),
                 with_paradox_mod=new_with_pdx_var.get(),
                 author=new_author_var.get(),
                 display_name=new_name_var.get(),
@@ -3191,6 +3661,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_uninstall = sub.add_parser("uninstall", help="根据 install_receipt.json 无痕卸载并还原")
     p_uninstall.add_argument("--game-dir", type=str, required=True)
 
+    p_migrate = sub.add_parser("migrate", help="延迟调用 scripts/v3_migrate.py 执行事务性目录迁移/演练/恢复/回滚")
+    p_migrate.add_argument("action", choices=["plan", "apply", "resume", "rollback", "status"])
+    p_migrate.add_argument("--game-dir", type=Path, default=None, help="Victoria 3 游戏根目录或 binaries/ 目录")
+    p_migrate.add_argument("--binaries", type=Path, default=None, help="Victoria 3 binaries/ 目录（与 --game-dir 二选一）")
+    p_migrate.add_argument("--target-root", choices=["V3Performance", "V3ModFramework"], default=None)
+    p_migrate.add_argument("--package", type=Path, default=None, help="解压后的标准发行包根目录（含 SHA256SUMS.txt）")
+    p_migrate.add_argument("--previous-sums", type=Path, default=None, help="旧安装对应的 SHA256SUMS.txt")
+    p_migrate.add_argument("--legacy-loader-sha256", action="append", default=[], help="可信旧版 V3PerformanceLoader.dll SHA-256")
+    p_migrate.add_argument("--legacy-loader-sums", type=Path, default=None, help="含 V3PerformanceLoader.dll 的历史 SHA256SUMS.txt")
+    p_migrate.add_argument("--backup-root", type=Path, default=None, help="游戏目录外的 S1 备份目录")
+    p_migrate.add_argument("--preserve-version-dll-as", type=str, default=None, help="保留现有第三方 version.dll 的安全伙伴文件名")
+    p_migrate.add_argument("--state-file", type=Path, default=None, help="覆盖 .migration_state.json 路径")
+    p_migrate.add_argument("--format", choices=["json", "text"], default="json")
+    p_migrate.add_argument("--json", action="store_true", dest="as_json", help="输出机器可读 JSON（等同 --format json）")
+
     p_mods = sub.add_parser("list-mods", help="只读读取 launcher-v2.sqlite 播放集与已启用 Mod")
     p_mods.add_argument("--user-dir", type=str, default=None)
 
@@ -3239,6 +3724,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--lang", choices=["c", "cpp"], default="c")
     p_new.add_argument("--with-paradox-mod", action="store_true")
     p_new.add_argument("--template", choices=list(_TEMPLATES), default="basic")
+    p_new.add_argument("--min-api-version", type=int, choices=[1, 2], default=None,
+                       help="最低宿主 API 版本（1 或 2；heavy 档位、gfx 模板与 --early-init 默认为 2）")
+    p_new.add_argument("--early-init", action="store_true",
+                       help="声明 V3MF_FLAG_EARLY_INIT（两阶段早期初始化，要求 API v2）")
     p_new.add_argument("--author", type=str, default="ModAuthor")
     p_new.add_argument("--name", type=str, default=None)
 
@@ -3277,6 +3766,27 @@ def main(argv: list[str] | None = None) -> int:
             res = uninstall_framework(Path(args.game_dir))
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
+
+        if args.command == "migrate":
+            res = run_migrate(
+                args.action,
+                game_dir=args.game_dir,
+                binaries=args.binaries,
+                target_root=args.target_root,
+                package_dir=args.package,
+                previous_sums=args.previous_sums,
+                legacy_loader_sha256=args.legacy_loader_sha256,
+                legacy_loader_sums=args.legacy_loader_sums,
+                backup_root=args.backup_root,
+                preserve_version_dll_as=args.preserve_version_dll_as,
+                state_file=args.state_file,
+            )
+            use_json = args.as_json or args.format == "json"
+            if use_json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(format_migrate_text(res), end="")
+            return int(res.get("exit_code", 1))
 
         if args.command == "list-mods":
             res = list_mods(find_user_dir(args.user_dir))
@@ -3331,6 +3841,8 @@ def main(argv: list[str] | None = None) -> int:
                 lang=args.lang,
                 template=args.template,
                 profile=args.profile,
+                min_api_version=args.min_api_version,
+                early_init=bool(args.early_init),
                 with_paradox_mod=bool(args.with_paradox_mod),
                 author=args.author,
                 display_name=args.name,

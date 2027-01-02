@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::employment_soa_fast {
 
@@ -17,7 +18,7 @@ constexpr std::uintptr_t kRvaKeySig = 0x0bbd430u;
 constexpr std::uintptr_t kRvaDefProfSig = 0x0bbd47eu;
 constexpr std::uintptr_t kRvaCapSig = 0x0bbd538u;
 constexpr std::uintptr_t kRvaDefaultProf = 0x5caac90u;
-constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
+constexpr std::uintptr_t kRvaMpFlag = v3::mp_state::kRvaMpRole;
 
 // Phase 2 (0xbbe860) RVAs for Victoria 3 1.15.3.
 constexpr std::uintptr_t kRvaHireFireMain = 0x0bbe860u;

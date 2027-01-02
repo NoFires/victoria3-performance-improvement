@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <atomic>
 
+struct V3PerfRenderingV1;
+
 namespace v3::pace {
 
 // One atomic read covers both the generation and up to 65535 concurrent/nested calls.
@@ -302,5 +304,7 @@ uint64_t command_epoch() noexcept;
 unsigned mp_pace_ms() noexcept;
 unsigned long long fast_skip_count() noexcept;
 bool is_past_startup_grace() noexcept;
+bool prepare(unsigned char* base, uint64_t mode, const V3PerfRenderingV1* policy);
+bool prepare(unsigned char* base, uint64_t mode, const V3PerfRenderingV1& policy);
 
 } // namespace v3::pace

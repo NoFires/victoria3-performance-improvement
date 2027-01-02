@@ -151,6 +151,7 @@ inline bool is_safe_partner_dll_name(std::wstring_view name) noexcept {
         L"V3TaskQueue.dll",
         L"V3Memory.dll",
         L"V3ModFramework.dll",
+        L"v3mod_framework.dll",
         L"V3PerformanceLoader.dll",
         L"v3_scheduler.dll",
         L"v3_memory.dll",

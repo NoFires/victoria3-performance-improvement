@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include "market_delta_fast.hpp"
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::invest_priority_fast {
 
@@ -46,7 +47,7 @@ constexpr std::uintptr_t kRvaCountryRelCheck = 0x09411a0u;
 constexpr std::uintptr_t kRvaResolveMarket = 0x09895b0u;
 
 // Data / vtable RVAs
-constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
+constexpr std::uintptr_t kRvaMpFlag = v3::mp_state::kRvaMpRole;
 constexpr std::uintptr_t kRvaScopeVtblA = 0x46e0d80u;
 constexpr std::uintptr_t kRvaScopeVtblB = 0x46de1a0u;
 constexpr std::uintptr_t kRvaEvalVtbl = 0x479cfb0u;

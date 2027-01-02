@@ -28,7 +28,7 @@ When using [built-in chain forwarding](../../README.en.md#chain-forwarding), fin
 
 - Compare `Hash` with the line for **that ZIP filename** in the checksum file, ignoring case. If they differ, stop and download the archive again. Each DLL has its own checksum in the same file.
 - **Released version `v0.5.7`.** The [standard package](../../README.en.md#standard-package) contains **10 files**. Check that `victoria3.exe`, `version.dll` and `V3Performance\` sit directly inside `binaries\`. Preserve any third-party `version.dll`.
-- **Development build (unreleased).** The **20-file** player package ends in `-1.15.3-runtime.zip`. Older updaters expect `-1.15.3.zip`, so [upgrade manually](../../README.en.md#upgrading-and-uninstalling) the first time. Keep settings, approvals, third-party plugins, user data and backups. Use the DLLs and manifests from one build.
+- **Development build (unreleased).** The **20-file** player package uses `V3Performance-<tag>-win64-v3-1.15.3.zip` (without the `-runtime` suffix; `-v3-1.15.3` indicates the target game version, with no separate trampoline archive needed). Standard `v0.5.4–v0.5.7` installs update automatically and complete missing files on the next launch. Manual overwrites of `v0.1.0–v0.5.3` clean up the three retired DLLs and `MinHook-LICENSE.txt` offline once the package is complete. The updater is not locked to one game version, so future releases still update automatically after game updates. Keep settings, approvals, third-party plugins, user data and backups, and use DLLs and manifests from one build.
 
 ## Development plugin settings
 
@@ -51,7 +51,7 @@ v3_diagnostics=0
 
 ## Auto-updater, Steam one-click setup and screen tearing
 
-- **Silent auto-updater (default ON).** Only `Play.exe` checks GitHub in the background; game DLLs never access the network. Logs go to `V3Performance\updater.log` (no proxy credentials or personal paths). Any swap failure rolls back cleanly without affecting gameplay.
+- **Silent auto-updater (default ON).** Only `Play.exe` checks GitHub in the background; game DLLs never access the network. Logs go to `V3Performance\updater.log` (no proxy credentials or personal paths). Any swap failure rolls back cleanly without affecting gameplay. When files are missing or the game build mismatches, `Play.exe` waits up to 5 seconds to try synchronous prelaunch repair (continuing in the background on timeout or offline without blocking launch); two consecutive same-version failures record `.repair_cooldown.txt` to avoid loops and clear it on success.
   - **How to disable:** add `--no-update` (or `-no-update`) **before `--`** in Steam Launch Options, set `V3PERF_NO_UPDATE=1`, or add `auto_update=off` to `V3Performance\update_config.txt`.
   - **Multiplayer note:** updates apply after game exit. **Keep the host and all clients on the same version for multiplayer.**
 - **Bilingual Steam launch-option script.** Exit Steam completely first, then double-click `V3Performance\Setup_Steam_Launch.cmd` (English) or `设置Steam一键启动.cmd` (Chinese) to install or uninstall. It saves a one-time `localconfig.vdf.v3perf.bak` backup and preserves existing arguments. Exit code `2` means Steam is still running.

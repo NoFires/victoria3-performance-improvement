@@ -121,6 +121,8 @@ inline std::size_t format_summary(char* buf, std::size_t cap,
 }
 
 bool prepare(unsigned char* base, bool enable);
+bool rollback() noexcept;
+bool is_hooked() noexcept;
 std::size_t summary(char* buf, std::size_t cap);
 
 } // namespace v3::gfx_driver_opt

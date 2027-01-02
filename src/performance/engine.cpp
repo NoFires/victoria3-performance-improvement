@@ -1,9 +1,11 @@
 #include "../shared/build_id.hpp"
 #include "../shared/diag_log.hpp"
 #include "diag/runtime_diag.hpp"
+#include "memory/gfx_driver_opt.hpp"
 #include "memory/options.hpp"
 #include "memory/token_lookup_fast.hpp"
 #include "scheduling/features.hpp"
+#include "scheduling/session_reset.hpp"
 #include "scheduling/task_selection.hpp"
 #include "../framework/include/v3mf.h"
 #include "../framework/sdk/v3mf_performance.h"
@@ -92,11 +94,15 @@ const V3MF_API* load_framework(const std::wstring& log_dir, const BuildCheck& ch
 }
 } // namespace
 
-BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
+BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(self);
     } else if (reason == DLL_PROCESS_DETACH) {
+        v3::diag::set_host_logger(nullptr);
         v3::diag::runtime::log_session_exit();
+        if (!reserved) {
+            v3::gfx_driver_opt::rollback();
+        }
         v3::token_lookup_fast::shutdown();
     }
     return TRUE;
@@ -165,16 +171,28 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
         signal_tasks_ready_event();
         return;
     }
+    if (V3MF_HAS(api, log)) {
+        v3::diag::set_host_logger(api->log);
+    }
+    auto* const exe_image = reinterpret_cast<unsigned char*>(GetModuleHandleW(nullptr));
+    // Install the 5 public session_reset hooks unconditionally so v3perf.session.v1
+    // and V3MF_EVENT_SESSION_RESET remain live even when all 5 built-in plugins are
+    // disabled or memory_only skips V3StartTasks.
+    if (!v3::session_reset::install_standalone(exe_image)) {
+        v3::diag::append_error_log(log_dir, "v3run", "session_reset_install_failed", GetLastError(), {});
+    }
     const auto* memory = service<V3PerfMemoryV1>(api, "v3_memory", V3PERF_MEMORY_SERVICE);
     const auto* simulation = service<V3PerfSimulationV1>(api, "v3_simulation", V3PERF_SIMULATION_SERVICE);
     const auto* rendering = service<V3PerfRenderingV1>(api, "v3_rendering", V3PERF_RENDERING_SERVICE);
     const auto* diagnostics = service<V3PerfDiagnosticsV1>(api, "v3_diagnostics", V3PERF_DIAGNOSTICS_SERVICE);
-    mode = boot.requested & ((memory ? memory->mask : 0) | (simulation ? simulation->mask : 0) |
-                             (rendering ? rendering->mask : 0) | (diagnostics ? diagnostics->mask : 0));
+    mode = v3::feature::sanitize_subset(
+        boot.requested & ((memory ? memory->mask : 0) | (simulation ? simulation->mask : 0) |
+                          (rendering ? rendering->mask : 0) | (diagnostics ? diagnostics->mask : 0)));
     const bool run_tasks = mode && mode != v3::feature::memory_only;
     v3::diag::runtime::install(log_dir, mode, &V3TaskStats, &V3ExtraStats, &V3FormatDiagSummary);
     const v3::TaskSelection selected{memory != nullptr, diagnostics != nullptr, simulation,
-                                     rendering && rendering->scene_caches ? rendering : nullptr};
+                                     rendering && rendering->scene_caches ? rendering : nullptr,
+                                     boot.requested};
     if (run_tasks && !V3StartTasks(mode, record, selected)) {
         char buf[128]{};
         std::snprintf(buf, sizeof(buf), "mode=%llu\nrecord=%d\n",

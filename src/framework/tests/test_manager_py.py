@@ -31,6 +31,12 @@ if str(ROOT) not in sys.path:
 
 from tools import v3mf_manager as mgr
 
+_HAS_NATIVE_DIST = (
+    (ROOT / "dist" / "v3mod_framework.dll").is_file()
+    and (ROOT / "dist" / "version.dll").is_file()
+    and (ROOT / "examples" / "01_hello_tick_c" / "hello_tick.dll").is_file()
+)
+
 
 def _approve_fixtures(game, user=None):
     """Explicitly authorize the selected test DLLs without skipping host policy."""
@@ -50,6 +56,7 @@ class TestV3MFManagerReal(unittest.TestCase):
         self.assertFalse(mgr.is_safe_rel_path("C:\\Windows\\System32\\cmd.exe"))
         self.assertFalse(mgr.is_safe_rel_path("/abs/path.dll"))
 
+    @unittest.skipUnless(_HAS_NATIVE_DIST, "requires native build (v3mf_build.py --host --examples)")
     def test_parse_pe_summary_on_real_artifacts(self) -> None:
         host_dll = ROOT / "dist" / "v3mod_framework.dll"
         ver_dll = ROOT / "dist" / "version.dll"
@@ -74,6 +81,7 @@ class TestV3MFManagerReal(unittest.TestCase):
         self.assertIsNotNone(sample_info["manifest"])
         self.assertEqual(sample_info["manifest"]["id"], "example.hello_tick")
 
+    @unittest.skipUnless(_HAS_NATIVE_DIST, "requires native build (v3mf_build.py --host --examples)")
     def test_v3performance_chain_install_idempotent_and_uninstall(self) -> None:
         with tempfile.TemporaryDirectory(prefix="v3mf_v3p_") as td:
             game_dir = Path(td) / "Victoria 3"
@@ -109,6 +117,7 @@ class TestV3MFManagerReal(unittest.TestCase):
             self.assertEqual(chain_txt.read_text(encoding="utf-8").strip(), "other_overlay.dll")
             self.assertEqual(fake_v3p_version.read_bytes(), b"V3PERF_ORIGINAL_VERSION_DLL")
 
+    @unittest.skipUnless(_HAS_NATIVE_DIST, "requires native build (v3mf_build.py --host --examples)")
     def test_standalone_install_and_uninstall_backup_restore(self) -> None:
         with tempfile.TemporaryDirectory(prefix="v3mf_sa_") as td:
             game_dir = Path(td) / "Victoria 3"
@@ -126,6 +135,7 @@ class TestV3MFManagerReal(unittest.TestCase):
             self.assertEqual((binaries / "version.dll").read_bytes(), b"LEGACY_THIRD_PARTY_DLL")
             self.assertFalse((binaries / "version_orig.dll").exists())
 
+    @unittest.skipUnless(_HAS_NATIVE_DIST, "requires native build (v3mf_build.py --host --examples)")
     def test_list_mods_readonly_sqlite_and_chinese_content_load(self) -> None:
         with tempfile.TemporaryDirectory(prefix="v3mf_ud_") as td:
             user_dir = Path(td)
@@ -162,6 +172,7 @@ class TestV3MFManagerReal(unittest.TestCase):
             self.assertTrue(res["enabled_mods"][0]["has_native_dll"])
             self.assertIn(str(mod_dir), res["content_load_enabled_paths"])
 
+    @unittest.skipUnless(_HAS_NATIVE_DIST, "requires native build (v3mf_build.py --host --examples)")
     @mock.patch.dict(os.environ, V3MF_FRAMEWORK_DIR="")
     def test_list_plugins_toggle_and_scaffold(self) -> None:
         with tempfile.TemporaryDirectory(prefix="v3mf_pl_") as td:
@@ -961,6 +972,7 @@ class TestV3MFHostParityAndDoctor(unittest.TestCase):
                 self.assertIn("struct_size=48", d004["message"])
 
 
+@unittest.skipUnless(_HAS_NATIVE_DIST, "requires native build (v3mf_build.py --host --examples)")
 class TestPluginDiscovery(unittest.TestCase):
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
@@ -1570,6 +1582,439 @@ class TestPluginDevelopment(unittest.TestCase):
                     self.assertIn(mgr.parse_pe_build_id_fast(image).encode(), output)
                 if tc.kind.startswith("py_zig"):
                     self.assertTrue(exe.with_suffix(".pdb").is_file())
+
+
+class TestPR33ManagerExtensions(unittest.TestCase):
+    """PR #33 Slice C/D coverage: bundled config cap, :771 fix, 14 reserved names,
+    D002/D003 dual-root + trust re-approval hints, heavy gfx/CTest scaffold, and lazy migrate."""
+
+    def _make_bundled_game(self, root: Path, *, with_legacy_v3mf: bool = False) -> Path:
+        game = root / "Victoria 3"
+        binaries = game / "binaries"
+        v3p = binaries / "V3Performance"
+        v3p.mkdir(parents=True)
+        (binaries / "victoria3.exe").write_bytes(_build_min_pe64_dll())
+        (binaries / "version.dll").write_bytes(b"ORIG_V3P_VERSION_DLL")
+        (v3p / "Play.exe").write_bytes(b"play")
+        (v3p / "V3TaskQueue.dll").write_bytes(b"taskqueue")
+        (v3p / "V3ModFramework.dll").write_bytes(
+            _build_min_pe64_dll(exports=["v3mf_get_api", "v3mf_host_init_early_sync"])
+        )
+        (game / "caligula_branch.txt").write_text("release/1.15.3\n", encoding="utf-8")
+        if with_legacy_v3mf:
+            legacy = binaries / "V3ModFramework"
+            (legacy / "plugins").mkdir(parents=True)
+            (legacy / "trust").mkdir(parents=True)
+            legacy_dll = binaries / "v3mod_framework.dll"
+            legacy_dll.write_bytes(_build_min_pe64_dll(exports=["v3mf_get_api"]))
+            (legacy / "install_receipt.json").write_text(json.dumps({
+                "schema_version": 1,
+                "mode": "chain",
+                "installed_dll_name": "v3mod_framework.dll",
+                "installed_dll_sha256": mgr._sha256_file(legacy_dll),
+            }), encoding="utf-8")
+            (legacy / "trust" / ("a" * 64 + ".allow")).write_text("legacy-grant\n", encoding="utf-8")
+            (legacy / "plugins" / "third.dll").write_bytes(
+                _build_min_pe64_dll(exports=["v3mf_plugin_load"], manifest_id="third.mod")
+            )
+        return game
+
+    def _make_full_20_release_tree(self, binaries: Path) -> None:
+        v3p = binaries / "V3Performance"
+        (v3p / "content_packs/v3mf.settings/gui").mkdir(parents=True, exist_ok=True)
+        (v3p / "content_packs/v3mf.settings/localization/english").mkdir(parents=True, exist_ok=True)
+        (v3p / "content_packs/v3mf.settings/localization/simp_chinese").mkdir(parents=True, exist_ok=True)
+        (binaries / "version.dll").write_bytes(b"V3P_ENTRY_DLL")
+        (v3p / "Play.exe").write_bytes(b"V3P_PLAY")
+        (v3p / "V3TaskQueue.dll").write_bytes(b"V3P_TASKQUEUE")
+        (v3p / "V3ModFramework.dll").write_bytes(
+            _build_min_pe64_dll(exports=["v3mf_get_api", "v3mf_host_init_early_sync"])
+        )
+        for script_name in ("设置Steam一键启动.cmd", "Setup_Steam_Launch.cmd", "setup_steam_launch.ps1"):
+            (v3p / script_name).write_bytes(b"script")
+        (v3p / "content_packs/v3mf.settings/gui/V3MFSettings.gui").write_bytes(b"gui")
+        (v3p / "content_packs/v3mf.settings/localization/english/v3mf_settings_l_english.yml").write_bytes(b"en")
+        (v3p / "content_packs/v3mf.settings/localization/simp_chinese/v3mf_settings_l_simp_chinese.yml").write_bytes(b"zh")
+        for pid in mgr.BUNDLED_PLUGIN_IDS:
+            pdir = v3p / "plugins" / pid
+            pdir.mkdir(parents=True, exist_ok=True)
+            dll = pdir / f"{pid}.dll"
+            dll.write_bytes(_build_min_pe64_dll(
+                exports=["v3mf_plugin_load"], manifest_id=pid,
+                manifest_author="V3Performance", manifest_caps="config" if pid == "v3_rendering" else "",
+                manifest_min_api=2, manifest_flags=mgr.V3MF_FLAG_EARLY_INIT,
+            ))
+            (pdir / "plugin.json").write_text(json.dumps({
+                "id": pid, "dll": dll.name, "dll_sha256": mgr._sha256_file(dll),
+                "capabilities": ["config"] if pid == "v3_rendering" else [],
+            }), encoding="utf-8")
+
+    @mock.patch.dict(os.environ, V3MF_FRAMEWORK_DIR="", V3PERF_TEST_TRACE="", V3PERF_MOD_FRAMEWORK="1")
+    def test_is_bundled_manifest_allows_empty_or_config_only(self) -> None:
+        base = dict(
+            id="v3_rendering",
+            version="1.0.0",
+            author="V3Performance",
+            game_builds="*",
+            flags=mgr.V3MF_FLAG_EARLY_INIT,
+            min_api_version=2,
+            struct_size=mgr.HOST_MANIFEST_SIZE,
+            dependencies=None,
+        )
+        for allowed in (None, "", [], "config", ["config"]):
+            self.assertTrue(mgr.is_bundled_manifest({**base, "capabilities": allowed}, "v3_rendering"), allowed)
+        for forbidden in ("hook", "patch", "exec", "gfx", "all", "*", "none", "config,hook", "config hook",
+                          "CONFIG", ["config", "hook"], ["hook"], ["CONFIG"]):
+            self.assertFalse(mgr.is_bundled_manifest({**base, "capabilities": forbidden}, "v3_rendering"), forbidden)
+        self.assertFalse(mgr.is_bundled_manifest({**base, "id": "v3_thirdparty", "capabilities": "config"}, "v3_thirdparty"))
+
+        # End-to-end bundled host: official plugin with ["config"] is authorized without trust/,
+        # while the settings menu stays hidden when no third-party plugins exist (RFC §3.2).
+        with tempfile.TemporaryDirectory() as td:
+            game = self._make_bundled_game(Path(td))
+            core = game / "binaries/V3Performance"
+            table = "V3MF_BUNDLE_V1\n"
+            for name in mgr.BUNDLED_PLUGIN_IDS:
+                folder = core / "plugins" / name
+                folder.mkdir(parents=True)
+                dll = folder / f"{name}.dll"
+                caps_str = "config" if name in ("v3_rendering", "v3_memory", "v3_scheduler") else ""
+                caps_list = ["config"] if caps_str else []
+                dll.write_bytes(_build_min_pe64_dll(
+                    exports=["v3mf_plugin_load"], manifest_id=name,
+                    manifest_author="V3Performance", manifest_caps=caps_str,
+                    manifest_min_api=2, manifest_flags=mgr.V3MF_FLAG_EARLY_INIT,
+                ))
+                digest = mgr._sha256_file(dll)
+                meta = folder / "plugin.json"
+                meta.write_text(json.dumps({
+                    "id": name, "dll": dll.name, "dll_sha256": digest,
+                    "min_api_version": 2, "early_init": True, "capabilities": caps_list,
+                }), encoding="utf-8")
+                table += f"{name}\t{digest}\t{mgr._sha256_file(meta)}\n"
+            (core / "V3ModFramework.dll").write_bytes(_build_min_pe64_dll(
+                exports=["v3mf_get_api", "v3mf_host_init_early_sync"],
+                bundle=table + "V3MF_BUNDLE_END\n",
+            ))
+
+            listing = mgr.list_plugins(game)
+            by_id = {p["id"]: p for p in listing["plugins"]}
+            self.assertTrue(by_id["v3_rendering"]["official"])
+            self.assertTrue(by_id["v3_rendering"]["authorized"])
+            self.assertEqual(by_id["v3_rendering"]["trust"], "official")
+            self.assertEqual(by_id["v3_rendering"]["granted_capabilities"], ["config"])
+            self.assertEqual(by_id["v3_simulation"]["granted_capabilities"], [])
+            self.assertFalse(listing["switches"]["menu"])
+            d004 = next(c for c in mgr.run_doctor(game, check_process=False)["checks"] if c["id"] == "D004")
+            self.assertEqual(d004["status"], "OK")
+
+            # Tampering an official plugin to request hook must be rejected even if the bundle table matches.
+            bad_folder = core / "plugins/v3_rendering"
+            bad_dll = bad_folder / "v3_rendering.dll"
+            bad_dll.write_bytes(_build_min_pe64_dll(
+                exports=["v3mf_plugin_load"], manifest_id="v3_rendering",
+                manifest_author="V3Performance", manifest_caps="config,hook",
+                manifest_min_api=2, manifest_flags=mgr.V3MF_FLAG_EARLY_INIT,
+            ))
+            bad_meta = bad_folder / "plugin.json"
+            bad_meta.write_text(json.dumps({
+                "id": "v3_rendering", "dll": bad_dll.name, "dll_sha256": mgr._sha256_file(bad_dll),
+                "min_api_version": 2, "early_init": True, "capabilities": ["config", "hook"],
+            }), encoding="utf-8")
+            bad_rows = []
+            for name in mgr.BUNDLED_PLUGIN_IDS:
+                f = core / "plugins" / name
+                bad_rows.append(f"{name}\t{mgr._sha256_file(f / (name + '.dll'))}\t{mgr._sha256_file(f / 'plugin.json')}\n")
+            (core / "V3ModFramework.dll").write_bytes(_build_min_pe64_dll(
+                exports=["v3mf_get_api", "v3mf_host_init_early_sync"],
+                bundle="V3MF_BUNDLE_V1\n" + "".join(bad_rows) + "V3MF_BUNDLE_END\n",
+            ))
+            rejected = mgr.list_plugins(game)
+            self.assertNotIn("v3_rendering", rejected["load_order"])
+            self.assertTrue(any(p["id"] == "v3_rendering" and p["reason"] == "bundle_mismatch" for p in rejected["rejected"]))
+
+    def test_install_framework_blocks_second_host_for_all_modes_when_bundled(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            game = self._make_bundled_game(root)
+            binaries = game / "binaries"
+            fake_dist = root / "dist"
+            fake_dist.mkdir()
+            (fake_dist / "v3mod_framework.dll").write_bytes(b"SECOND_HOST")
+            (fake_dist / "version.dll").write_bytes(b"STANDALONE_PROXY")
+
+            # auto returns bundled without touching disk
+            res_auto = mgr.install_framework(game, mode="auto", dist_dir=fake_dist)
+            self.assertEqual(res_auto["mode"], "bundled")
+            self.assertTrue(res_auto["already_installed"])
+            self.assertFalse((binaries / "v3mod_framework.dll").exists())
+            self.assertFalse((binaries / "V3Performance/chain_dll.txt").exists())
+
+            # explicit chain and standalone MUST refuse and write zero files (:771 vulnerability fix)
+            for forbidden_mode in ("chain", "standalone"):
+                with self.assertRaises(ValueError):
+                    mgr.install_framework(game, mode=forbidden_mode, dist_dir=fake_dist)
+                self.assertFalse((binaries / "v3mod_framework.dll").exists())
+                self.assertFalse((binaries / "V3Performance/chain_dll.txt").exists())
+                self.assertFalse((binaries / "V3ModFramework").exists())
+                self.assertEqual((binaries / "version.dll").read_bytes(), b"ORIG_V3P_VERSION_DLL")
+
+            with mock.patch("sys.stderr"):
+                rc_chain = mgr.main(["install", "--game-dir", str(game), "--mode", "chain", "--dist-dir", str(fake_dist)])
+                rc_standalone = mgr.main(["install", "--game-dir", str(game), "--mode", "standalone", "--dist-dir", str(fake_dist)])
+            self.assertEqual(rc_chain, 1)
+            self.assertEqual(rc_standalone, 1)
+            self.assertFalse((binaries / "v3mod_framework.dll").exists())
+
+    def test_reserved_chain_names_all_14_rejected(self) -> None:
+        expected_14 = {
+            "version.dll", "v3performance.dll", "v3scheduler.dll", "v3taskqueue.dll",
+            "v3memory.dll", "v3modframework.dll", "v3mod_framework.dll", "v3performanceloader.dll",
+            "v3_scheduler.dll", "v3_memory.dll", "v3_simulation.dll", "v3_rendering.dll",
+            "v3_diagnostics.dll", "steam_api64.dll",
+        }
+        self.assertEqual(set(mgr.RESERVED_CHAIN_NAMES), expected_14)
+        with tempfile.TemporaryDirectory() as td:
+            game = self._make_bundled_game(Path(td))
+            chain = game / "binaries/V3Performance/chain_dll.txt"
+            for name in expected_14:
+                chain.write_text(name.upper() + "\n", encoding="utf-8")
+                with self.assertRaises(ValueError, msg=name):
+                    mgr._chain_partner(chain)
+                v3p = mgr.detect_v3performance(game)
+                self.assertTrue(v3p["invalid_chain"], name)
+                self.assertEqual(v3p["legacy_chain_host"], name == "v3mod_framework.dll", name)
+            chain.write_text("custom_partner.dll\n", encoding="utf-8")
+            self.assertEqual(mgr._chain_partner(chain), "custom_partner.dll")
+
+    @mock.patch.dict(os.environ, V3MF_FRAMEWORK_DIR="", V3PERF_MOD_FRAMEWORK="1")
+    def test_doctor_d002_d003_dual_roots_and_trust_reapproval_hints(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            game = self._make_bundled_game(Path(td), with_legacy_v3mf=True)
+            checks = {c["id"]: c for c in mgr.run_doctor(game, check_process=False)["checks"]}
+            self.assertEqual(checks["D002"]["status"], "WARN")
+            self.assertIn("dual_roots=yes", checks["D002"]["message"])
+            self.assertIn("trust/", checks["D002"]["hint"])
+            self.assertIn("migrate", checks["D002"]["hint"])
+            self.assertEqual(checks["D003"]["status"], "WARN")
+            self.assertIn("V3ModFramework/install_receipt.json", checks["D003"]["message"])
+            self.assertIn("dual_roots", checks["D003"]["message"])
+            self.assertIn("trust/", checks["D003"]["hint"])
+
+            # Adding a preempting chain_dll.txt upgrades D002 to PROBLEM while keeping trust/ hint.
+            (game / "binaries/V3Performance/chain_dll.txt").write_text("v3mod_framework.dll\n", encoding="utf-8")
+            checks2 = {c["id"]: c for c in mgr.run_doctor(game, check_process=False)["checks"]}
+            self.assertEqual(checks2["D002"]["status"], "PROBLEM")
+            self.assertIn("v3mod_framework.dll", checks2["D002"]["message"])
+            self.assertIn("dual roots", checks2["D002"]["message"])
+            self.assertIn("trust/", checks2["D002"]["hint"])
+
+    @mock.patch.dict(os.environ, V3MF_FRAMEWORK_DIR="", V3PERF_MOD_FRAMEWORK="1")
+    def test_menu_off_preserves_third_party_gui_service(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            game = self._make_bundled_game(Path(td))
+            core = game / "binaries/V3Performance"
+            (core / "plugins").mkdir(exist_ok=True)
+            dll = core / "plugins/ui_mod.dll"
+            dll.write_bytes(_build_min_pe64_dll(exports=["v3mf_plugin_load"], manifest_id="demo.ui", manifest_caps="gui"))
+            (core / "framework.ini").write_text("[config]\nmenu=0\n", encoding="utf-8")
+            mgr.plugin_decision(game, "demo.ui", "trust-plugin", mgr._sha256_file(dll), allow="gui")
+            listing = mgr.list_plugins(game)
+            self.assertFalse(listing["switches"]["menu"])
+            self.assertTrue(listing["switches"]["gui"])
+
+    def test_heavy_gfx_template_early_init_min_api_and_ctest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            for lang in ("c", "cpp"):
+                res = mgr.scaffold_new_mod(
+                    f"demo.gfx_{lang}", out, lang=lang, template="gfx",
+                    profile="heavy", early_init=True, display_name='演示 "Gfx"',
+                )
+                self.assertEqual(res["min_api_version"], 2)
+                self.assertTrue(res["early_init"])
+                self.assertEqual(res["capabilities"], ["gfx"])
+                proj = Path(res["mod_root"])
+                meta = json.loads((proj / "native/plugin.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta["min_api_version"], 2)
+                self.assertTrue(meta["early_init"])
+                self.assertEqual(meta["capabilities"], ["gfx"])
+                src = (proj / f"native/demo_gfx_{lang}.{lang}").read_text(encoding="utf-8")
+                self.assertIn('#include "v3mf_gfx.h"', src)
+                self.assertIn("V3MF_FLAG_EARLY_INIT", src)
+                self.assertIn("V3MF_EVENT_MAIN_READY", src)
+                self.assertIn("v3mf_gfx_get", src)
+                rc_path = proj / "native/plugin.rc"
+                self.assertTrue(rc_path.is_file())
+                self.assertIn("VS_VERSION_INFO", rc_path.read_text(encoding="utf-8"))
+                cmake = (proj / "CMakeLists.txt").read_text(encoding="utf-8")
+                for token in ("V3MF::SDK", "enable_language(RC)", "V3MF_WITH_IMGUI", "d3d11",
+                              "--check-plugin", "enable_testing()", "add_test("):
+                    self.assertIn(token, cmake)
+                tasks = json.loads((proj / ".vscode/tasks.json").read_text(encoding="utf-8"))["tasks"]
+                self.assertTrue(any(t["label"] == "V3MF CTest" for t in tasks))
+
+            with self.assertRaises(ValueError):
+                mgr.scaffold_new_mod("bad.api", out, min_api_version=1, early_init=True)
+            with self.assertRaises(ValueError):
+                mgr.scaffold_new_mod("bad.api2", out, min_api_version=3)
+
+            with mock.patch("sys.stdout"):
+                rc = mgr.main([
+                    "new-mod", "cli.gfx_demo", "--out", str(out),
+                    "--profile", "heavy", "--lang", "cpp", "--template", "gfx",
+                    "--min-api-version", "2", "--early-init",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertTrue((out / "cli_gfx_demo/native/plugin.rc").is_file())
+
+    def test_migrate_lazy_import_sparse_checkout_safety_and_cli_roundtrip(self) -> None:
+        import ast
+        import io
+
+        # 1. Sparse-checkout invariant (#27.4): zero top-level v3_migrate import.
+        tree = ast.parse((ROOT / "tools/v3mf_manager.py").read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn("v3_migrate", alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                self.assertNotIn("v3_migrate", node.module or "")
+        self.assertNotIn("v3_migrate", sys.modules)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            game = self._make_bundled_game(root)
+            binaries = game / "binaries"
+            self._make_full_20_release_tree(binaries)
+
+            # 2. Missing scripts/v3_migrate.py gives a clear error without breaking list-plugins/doctor.
+            missing_script = root / "nonexistent" / "v3_migrate.py"
+            with mock.patch.dict(os.environ, V3MF_MIGRATE_SCRIPT=str(missing_script)):
+                with self.assertRaises(FileNotFoundError) as ctx:
+                    mgr.run_migrate("status", game_dir=game)
+                self.assertIn("scripts/v3_migrate.py", str(ctx.exception))
+                err_buf = io.StringIO()
+                with mock.patch("sys.stderr", err_buf):
+                    rc_missing = mgr.main(["migrate", "status", "--game-dir", str(game)])
+                self.assertEqual(rc_missing, 1)
+                self.assertIn("scripts/v3_migrate.py", err_buf.getvalue())
+                # Other commands keep working cleanly in sparse-checkout mode.
+                self.assertTrue(mgr.detect_environment(str(game), calc_sha256=False)["found"])
+                self.assertIsInstance(mgr.list_plugins(game), dict)
+                self.assertIsInstance(mgr.run_doctor(game, check_process=False), dict)
+
+            # 3. Full repo roundtrip: status(0), preflight_blocked(3), conflict_preserved(2), rollback(0), clean apply(0).
+            out_buf = io.StringIO()
+            with mock.patch("sys.stdout", out_buf):
+                rc_status = mgr.main(["migrate", "status", "--game-dir", str(game)])
+            self.assertEqual(rc_status, 0)
+            self.assertEqual(json.loads(out_buf.getvalue())["status"], "no_state")
+
+            # Unverified V3ModFramework/ (no install_receipt.json) -> exit code 3.
+            legacy = binaries / "V3ModFramework"
+            legacy.mkdir()
+            (legacy / "mystery.txt").write_text("unknown", encoding="utf-8")
+            out_buf = io.StringIO()
+            with mock.patch("sys.stdout", out_buf):
+                rc_blocked = mgr.main(["migrate", "plan", "--game-dir", str(game)])
+            self.assertEqual(rc_blocked, 3)
+            self.assertEqual(json.loads(out_buf.getvalue())["status"], "preflight_blocked")
+            (legacy / "mystery.txt").unlink()
+
+            # Valid legacy V3ModFramework + conflict + third-party plugin + trust grant -> exit code 2.
+            legacy_dll = binaries / "v3mod_framework.dll"
+            legacy_dll.write_bytes(b"LEGACY_CHAIN_HOST_DLL")
+            (binaries / "V3Performance/chain_dll.txt").write_text("v3mod_framework.dll\n", encoding="utf-8")
+            (legacy / "install_receipt.json").write_text(json.dumps({
+                "schema_version": 1,
+                "mode": "chain",
+                "installed_dll_name": "v3mod_framework.dll",
+                "installed_dll_sha256": mgr._sha256_file(legacy_dll),
+            }), encoding="utf-8")
+            (legacy / "framework.ini").write_text("[general]\nlog_level = debug\n", encoding="utf-8")
+            (binaries / "V3Performance/framework.ini").write_text("[general]\nlog_level = info\n", encoding="utf-8")
+            (legacy / "plugins/user_mod").mkdir(parents=True)
+            mod_dll = legacy / "plugins/user_mod/user_mod.dll"
+            mod_dll.write_bytes(b"USER_MOD_BINARY")
+            (legacy / "trust").mkdir()
+            (legacy / "trust" / f"{mgr._path_key(str(mod_dll))}.allow").write_text("old-grant\n", encoding="utf-8")
+            backup_root = root / "external_backups"
+
+            out_buf = io.StringIO()
+            with mock.patch("sys.stdout", out_buf):
+                rc_conflict = mgr.main([
+                    "migrate", "apply", "--game-dir", str(game),
+                    "--backup-root", str(backup_root), "--json",
+                ])
+            self.assertEqual(rc_conflict, 2)
+            payload_c = json.loads(out_buf.getvalue())
+            self.assertEqual(payload_c["schema_version"], 1)
+            self.assertTrue(payload_c["has_unresolved_conflicts"])
+            self.assertTrue(payload_c["reapproval_required"])
+            self.assertTrue(legacy.is_dir())  # conflict preserves old root
+            self.assertFalse((binaries / "V3Performance/trust").exists())  # never forge trust/
+            rendered_text = mgr.format_migrate_text(payload_c)
+            self.assertIn("reapproval_required", rendered_text)
+            self.assertIn("trust/", rendered_text)
+
+            # Rollback -> exit code 0
+            out_buf = io.StringIO()
+            with mock.patch("sys.stdout", out_buf):
+                rc_rb = mgr.main(["migrate", "rollback", "--game-dir", str(game)])
+            self.assertEqual(rc_rb, 0)
+
+            # Remove conflicting target framework.ini and re-run clean apply -> exit code 0
+            (binaries / "V3Performance/framework.ini").unlink()
+            out_buf = io.StringIO()
+            with mock.patch("sys.stdout", out_buf):
+                rc_ok = mgr.main([
+                    "migrate", "apply", "--game-dir", str(game),
+                    "--backup-root", str(backup_root), "--format", "text",
+                ])
+            self.assertEqual(rc_ok, 0)
+            self.assertIn("reapproval_required", out_buf.getvalue())
+            self.assertFalse(legacy.exists())
+            self.assertTrue((binaries / "V3Performance/plugins/user_mod/user_mod.dll").is_file())
+            self.assertFalse((binaries / "V3Performance/trust").exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows PowerShell runtime installer test")
+    def test_install_runtime_ps1_status_and_bundled_guard(self) -> None:
+        script = ROOT / "tools/install_runtime.ps1"
+        with tempfile.TemporaryDirectory() as td:
+            game = self._make_bundled_game(Path(td))
+            self._make_full_20_release_tree(game / "binaries")
+            proc_status = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                 "-File", str(script), "-Action", "status", "-GameDir", str(game)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            )
+            self.assertEqual(proc_status.returncode, 0, proc_status.stderr)
+            self.assertIn("V3TaskQueue.dll", proc_status.stdout)
+            self.assertIn("20 / 20", proc_status.stdout)
+            self.assertNotIn("v0.5.4", proc_status.stdout)
+
+            proc_install = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                 "-File", str(script), "-Action", "install", "-GameDir", str(game)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            )
+            self.assertEqual(proc_install.returncode, 0, proc_install.stderr)
+            self.assertFalse((game / "binaries/v3mod_framework.dll").exists())
+
+            # Verify V3TaskQueue.dll alone is recognized as a V3Performance install (not standalone).
+            tq_only = Path(td) / "tq_only"
+            (tq_only / "binaries/V3Performance").mkdir(parents=True)
+            (tq_only / "binaries/victoria3.exe").write_bytes(b"MZ")
+            (tq_only / "binaries/V3Performance/V3TaskQueue.dll").write_bytes(b"tq")
+            proc_tq = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                 "-File", str(script), "-Action", "status", "-GameDir", str(tq_only)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            )
+            self.assertEqual(proc_tq.returncode, 0, proc_tq.stderr)
+            self.assertIn("V3TaskQueue.dll", proc_tq.stdout)
+            self.assertIn("chain_dll.txt", proc_tq.stdout)
 
 
 if __name__ == "__main__":

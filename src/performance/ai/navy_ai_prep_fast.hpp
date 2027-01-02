@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::navy_ai_prep_fast {
 
@@ -13,7 +14,7 @@ constexpr std::uintptr_t kRvaSite165be50 = 0x165be50u;
 constexpr std::uintptr_t kRvaRet165be55 = 0x165be55u;
 constexpr std::uintptr_t kRvaGetDivisor = 0x161a670u;
 constexpr std::uintptr_t kRvaArrayAssign = 0x0681760u;
-constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
+constexpr std::uintptr_t kRvaMpFlag = v3::mp_state::kRvaMpRole;
 
 constexpr std::size_t kCountryAiEntriesOff = 0xf0u;
 constexpr std::size_t kCountryAiCountOff = 0xfcu;

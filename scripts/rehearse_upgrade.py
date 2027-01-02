@@ -28,8 +28,25 @@ WITH_MENU = WITH_HOST | {'content_packs/v3mf.settings/gui/V3MFSettings.gui',
 OFFICIAL = ('v3_scheduler', 'v3_memory', 'v3_simulation', 'v3_rendering', 'v3_diagnostics')
 FULL = (WITH_MENU - RETIRED) | {f'plugins/{plugin}/{file}' for plugin in OFFICIAL
                                for file in ('plugin.json', plugin + '.dll')}
-RESERVED = {name.lower() for name in WITH_HOST} | {
-    'version.dll', 'v3mod_framework.dll', 'v3performanceloader.dll', 'steam_api64.dll'}
+# Exact 14 reserved DLL filenames (case-insensitive) synced across version_chain.hpp,
+# deploy.ps1, v3mf_manager.py, v3_migrate.py, and rehearse_upgrade.py.
+RESERVED = {
+    'version.dll',
+    'v3performance.dll',
+    'v3scheduler.dll',
+    'v3taskqueue.dll',
+    'v3memory.dll',
+    'v3modframework.dll',
+    'v3mod_framework.dll',
+    'v3performanceloader.dll',
+    'v3_scheduler.dll',
+    'v3_memory.dll',
+    'v3_simulation.dll',
+    'v3_rendering.dll',
+    'v3_diagnostics.dll',
+    'steam_api64.dll',
+}
+CURRENT_INSTALL_MARKERS = {'play.exe', 'v3taskqueue.dll'}
 
 
 def _regular(path, directory=False):
@@ -80,6 +97,10 @@ def _release_file(base, relative):
 
 
 def _legacy_partner(binaries, previous):
+    legacy_dir = _regular(binaries / FRAMEWORK, directory=True)
+    for item in legacy_dir.iterdir():
+        if item.name.lower() in CURRENT_INSTALL_MARKERS:
+            raise ValueError(f'V3ModFramework contains current installation binary: {item.name}')
     receipt = json.loads(_regular(binaries / RECEIPT).read_text(encoding='utf-8-sig'))
     mode, entry = ('chain', 'v3mod_framework.dll') if previous else ('standalone', 'version.dll')
     if (not isinstance(receipt, dict) or receipt.get('schema_version') != 1 or receipt.get('mode') != mode
@@ -188,13 +209,63 @@ def rehearse(binaries, package, previous_sums=None):
         yield stage
 
 
+@contextmanager
+def rehearse_migration(binaries, package=None, previous_sums=None, *,
+                       target_root=None, legacy_loader_sha256=None, legacy_loader_sums=None,
+                       preserve_version_dll_as=None):
+    """Clone binaries into a disposable sandbox and run the full 5-phase v3_migrate engine."""
+    try:
+        from scripts import v3_migrate
+    except ImportError:
+        import v3_migrate  # type: ignore[no-redef]
+
+    _regular(binaries, directory=True)
+    with tempfile.TemporaryDirectory(prefix='v3-migrate-rehearse-') as tmp:
+        sandbox_root = Path(tmp) / 'game'
+        sandbox_bin = sandbox_root / 'binaries'
+        backup_root = Path(tmp) / 'backups'
+        shutil.copytree(binaries, sandbox_bin, symlinks=True)
+        result = v3_migrate.run_apply(
+            sandbox_bin,
+            target_root=target_root,
+            package_dir=package,
+            previous_sums=previous_sums,
+            legacy_loader_sha256=legacy_loader_sha256,
+            legacy_loader_sums=legacy_loader_sums,
+            backup_root=backup_root,
+            preserve_version_dll_as=preserve_version_dll_as,
+        )
+        yield sandbox_bin, result
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binaries', type=Path)
     parser.add_argument('package', type=Path, help='Unpacked release with trusted SHA256SUMS.txt')
     parser.add_argument('--previous-sums', type=Path, help='Installed release SHA256SUMS.txt')
+    parser.add_argument('--migrate-rehearsal', action='store_true',
+                        help='Run full 5-phase v3_migrate rehearsal in a disposable clone')
+    parser.add_argument('--legacy-loader-sha256', action='append', default=[],
+                        help='Trusted SHA-256 hex for legacy plugins/V3PerformanceLoader.dll')
+    parser.add_argument('--legacy-loader-sums', type=Path, default=None,
+                        help='SHA256SUMS.txt containing legacy plugins/V3PerformanceLoader.dll')
+    parser.add_argument('--json', action='store_true', dest='as_json',
+                        help='Emit JSON result when --migrate-rehearsal is set')
     args = parser.parse_args()
     try:
+        if args.migrate_rehearsal:
+            with rehearse_migration(
+                args.binaries,
+                args.package,
+                args.previous_sums,
+                legacy_loader_sha256=args.legacy_loader_sha256,
+                legacy_loader_sums=args.legacy_loader_sums,
+            ) as (_, result):
+                if args.as_json:
+                    print(json.dumps(result, ensure_ascii=False, indent=2))
+                else:
+                    print(f"Rehearsal status={result['status']} exit_code={result['exit_code']}. No changes made.")
+                raise SystemExit(int(result['exit_code']))
         with rehearse(args.binaries, args.package, args.previous_sums) as staged:
             print(f'Verified {sum(p.is_file() for p in staged.rglob("*"))} files. No changes made.')
     except (OSError, ValueError) as error:

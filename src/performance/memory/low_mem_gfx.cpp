@@ -326,6 +326,13 @@ void prepare_trim_hooks(unsigned char* base, bool want_trim) noexcept {
 } // namespace
 
 bool prepare(unsigned char* base, bool enabled, bool graphics_tick) noexcept {
+    g_low_mem_active = false;
+    g_want_tex_stream = false;
+    g_tex_hooked = false;
+    g_tex_late = false;
+    g_trim_hooks_ok = false;
+    g_tex_share_hooked = false;
+    g_trim_enabled.store(false, std::memory_order_release);
     if (!enabled || !base) return true;
     g_image = base;
 
@@ -344,7 +351,8 @@ bool prepare(unsigned char* base, bool enabled, bool graphics_tick) noexcept {
                            (g_low_mem_active || (has_trim && env_is_one(opt)));
 
     prepare_tex_stream(base, want_tex, g_low_mem_active);
-    prepare_trim_hooks(base, want_trim);
+    // Avoid installing dead DX11 trim/lifecycle hooks when no render-thread tick will pump them.
+    prepare_trim_hooks(base, want_trim && graphics_tick);
     tex_upload_pace::prepare(base, want_tex || g_low_mem_active);
     if (g_low_mem_active && g_trim_hooks_ok && graphics_tick) {
         prepare_mesh(base);

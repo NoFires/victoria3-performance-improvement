@@ -153,7 +153,7 @@ static int cfg_check(void *user) {
     case UI_Details: return p != NULL;
     case UI_Extra: return cfg.ui.custom && p && !p->fault;
     case UI_More: return cfg.ui.open && cfg_more(p);
-    case UI_Empty: return !p || p->fault || !p->count;
+    case UI_Empty: return !p || p->fault || (!p->count && !cfg.ui.custom);
     case UI_Available: return cfg.ui.dropdown && i <= cfg.ui.dropdown->high;
     case UI_List: return cfg.ui.dropdown != NULL;
     case UI_Row: return o != NULL;
@@ -225,13 +225,13 @@ static void cfg_text(char *out, size_t n, void *user) {
 }
 
 static int cfg_register_menu(void) {
-#define CFG_ADD(name,type,n) {#name, #type[0], n, UI_##name},
-    static const struct { const char *name; char type; int count, id; } entries[] = {
+#define CFG_ADD(name,type,n) {#name, #type, n, UI_##name},
+    static const struct { const char *name, *type; int count, id; } entries[] = {
         CFG_BINDINGS(CFG_ADD)
     };
 #undef CFG_ADD
     for (size_t j = 0; j < sizeof(entries)/sizeof(entries[0]); ++j) {
-        char type = entries[j].type;
+        char type = entries[j].type[0];
         for (int i = 0; i < entries[j].count; ++i) {
             char name[64];
             snprintf(name, sizeof(name), "V3MFSettings%s%s", entries[j].name,

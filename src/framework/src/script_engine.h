@@ -14,7 +14,7 @@ enum {
     SC_EFFECT_ENTRY = 0x4aa2200, SC_TRIGGER_ENTRY = 0x4aa1b68,
     SC_EFFECT_TABLE = 0x4aa9378, SC_TRIGGER_TABLE = 0x4a9f348,
     SC_KEY_TABLE = 0x5c72830, SC_APP = 0x5c70d70, SC_READY = 0x5c9d6db,
-    SC_ROLE = 0x5c9d578, SC_RNG = 0x5439e60, SC_RNG_RECORD = 0x5439e80,
+    SC_ROLE = 0x5c9d578, SC_MP_ALT = 0x5c9d6d0, SC_RNG = 0x5439e60, SC_RNG_RECORD = 0x5439e80,
     SC_IMAGE_SIZE = 0x612f000
 };
 #undef SC_SITE
@@ -117,7 +117,8 @@ static const char *sc_chars(const ScString *s) {
 }
 
 static int sc_multiplayer(const ScEngine *e) {
-    return *(volatile uint8_t *)(e->base + SC_ROLE) != 0;
+    return *(volatile uint8_t *)(e->base + SC_ROLE) != 0 ||
+           *(volatile uint32_t *)(e->base + SC_MP_ALT) != 0;
 }
 
 static int sc_registration_open(const ScEngine *e) {

@@ -29,13 +29,13 @@ Steam 版 `1.15.3` · Windows x64
 
 > [!IMPORTANT]
 > **v0.5.7 安装与升级提示**
-> - **升级方式**　`v0.5.5` 与 `v0.5.6` 标准版可正常自动更新。仍在使用 `v0.5.4` 的玩家请[手动安装完整包](#升级与卸载)，以免旧更新器漏装 `V3ModFramework.dll`。
+> - **升级方式**　`v0.5.4–v0.5.7` 标准版可自动升级：旧更新器直接换入新版 `Play.exe` 后，下次启动会自动补齐全部 20 个文件；断网时安全跳过，不影响游玩。手动覆盖 `v0.1.0–v0.5.3` 时，文件齐备后会自动离线清理旧版文件。
 > - **第三方原生插件**　首次使用或升级后，请先在[插件管理器](src/framework/README.md#授权与解除隔离)审核授权。框架默认扫描 `binaries\V3Performance\plugins\` 和旧目录 `binaries\V3ModFramework\plugins\`。若需扫描已启用 Mod 的 `native\` 目录，在 `framework.ini` 的 `[discovery]` 节设置 `scan_enabled_mods=1`。只加载可信插件。
 > - **自动更新**　标准版的 `Play.exe` 默认在后台检查更新，游戏退出后安装。普通插件版跳过标准包自动更新。**联机时请保持所有玩家的补丁和插件版本一致。**
 > - **画面防撕裂**：建议在游戏图形设置中开启 **垂直同步（VSync）**，避免五速与操作切换高帧率时出现画面撕裂。
 > - **双语 Steam 一键启动**：包内附带 `设置Steam一键启动.cmd` 与 `Setup_Steam_Launch.cmd`，可自动备份并配置或还原 Steam 启动项。
 
-**开发分支（尚未发布）**　五个内置性能插件随包提供，与第三方插件共用公共插件接口。旧版需[手动升级](#升级与卸载)。下方实测数据来自标注的历史版本。
+**开发分支（尚未发布）**　五个内置性能插件随包提供，与第三方插件共用公共插件接口。`v0.5.4–v0.5.7` 标准版支持自动升级，[升级说明见下文](#升级与卸载)。下方实测数据来自标注的历史版本。
 
 开发版中，`V3PERF_MOD_FRAMEWORK=0` 或 `framework.ini` 的 `[general] enabled=0` 仅禁用第三方原生插件。内置插件在 `[plugins]` 中[逐个启停](docs/TROUBLESHOOTING.md#开发版插件设置)，诊断按需开启。仅有内置插件或普通工坊 Mod 时隐藏[模组设置](src/framework/README.md#启用模组设置)。
 
@@ -173,11 +173,15 @@ Victoria 3\binaries\
 
 退出游戏和启动器，在游戏目录外备份旧包、日志、配置和用户数据。切换入口前按下表卸载原入口。若从源码升级同一种入口，先保留旧构建，再按[贡献指南](docs/CONTRIBUTING.md#常用命令)使用 `-UpgradeFrom`。
 
-从 `v0.5.4` 自动升级后，请检查 `binaries\V3Performance\V3ModFramework.dll`。旧更新器只处理原有 9 个文件。缺少框架时，请按上面的[标准版步骤](#标准版)安装完整包，保留原有第三方组件。
+**从旧版升级到开发版**　玩家主发布包名为 `V3Performance-<版本>-win64-v3-1.15.3.zip`（去掉 `-runtime` 后缀，保留 `-v3-1.15.3` 用于提示适用游戏版本，无需额外跳板包）。自动更新器不锁死单一游戏版本，游戏后续更新并有对应新版发布时仍可自动升级。
 
-**从旧版切换到开发版**　标准包采用 `V3Performance-<版本>-win64-v3-1.15.3-runtime.zip`，与旧包的 `-1.15.3.zip` 区分，避免旧更新器只装部分文件。首次切换需手动完成。
+- **`v0.5.4–v0.5.7` 自动升级**：旧更新器会直接换入新版 `Play.exe`。下次启动时，`Play.exe` 最多等待 5 秒尝试自动下载并补齐缺失的内置插件与菜单资源（断网或超时则转入后台继续，不阻塞进游戏，退出后落盘）。
+- **手动覆盖 `v0.1.0–v0.5.3`**：全部必需文件就绪后，`Play.exe` 会自动离线清理已退役的 `V3Performance.dll`、`V3Memory.dll`、`V3Scheduler.dll` 与 `MinHook-LICENSE.txt`（文件尚未齐备时不会误删旧文件）。
+- **目录切换与插件授权**：后续版本切换至 `V3ModFramework\` 目录时，自动更新器会自动兼容转发并按系统语言提示；已迁移的第三方插件只要实际 DLL 的 SHA-256 一致且无隔离标记，原有 `trust\` 授权会自动续期（哈希变化或被隔离的插件仍需在管理器重新审核，原 `trust\` 会保留备份）。
 
-1. 对照旧包和校验清单，只移出归属明确的旧文件，包括已停用的 `V3Performance.dll`、`V3Memory.dll` 和 `V3Scheduler.dll`。保留 `V3Performance\` 和 `V3ModFramework\` 里的用户配置、授权、第三方插件和备份。若仍有旧独立框架收据或链式入口指向旧宿主，先停止升级，避免重复加载宿主。
+需要手动核对或处理旧独立框架收据时，按以下步骤操作：
+
+1. 对照旧包和校验清单，仅移出归属明确的旧文件。保留 `V3Performance\` 和 `V3ModFramework\` 里的用户配置、授权、第三方插件和备份；核心运行日志（`v3perf_error.log`、`v3mf.log`、`updater.log`）保留在数据根目录，`logs\` 与 `cache\` 作为扩展/插件保留子目录一并留存。若仍有旧独立框架收据或链式入口指向 `v3mod_framework.dll`，请先停止手工覆盖，使用完整仓库中的 `scripts/v3_migrate.py`（或 `v3mf_manager.py migrate`）完成校验迁移，避免重复加载第二宿主。
 2. 按[开发版目录](#标准版)复制同一构建的全部 20 个文件。遇到未确认的同名文件就停止。验证启动和用户配置前保留原件，失败时移出本次新增文件并还原备份。
 
 | 目前安装的版本 | 如何移除 |
@@ -194,7 +198,7 @@ Victoria 3\binaries\
 | 日志中的 `reason` / 现象 | 含义与自查方式 |
 |---|---|
 | `smart_app_control_blocked`（`0xc0e90002` / Win32 `4551`、`577`） | Windows 11 智能应用控制拦截了 DLL。请核对下载来源和 Windows 安全中心的保护历史记录。 |
-| `dll_corrupt_or_blocked` | 检查 `version.dll` 和 `V3Performance\` 下的 4 个核心 DLL 是否缺失、为空或被隔离。核对日志中的文件名、大小和 SHA-256。按原安装方式修复，勿混用不同入口的文件。 |
+| `dll_corrupt_or_blocked` | 检查 `version.dll` 和 `V3Performance\` 下的核心 DLL（`v0.5.7` 正式版为 5 个核心 DLL；开发版为 `V3TaskQueue.dll`、`V3ModFramework.dll` 及 `plugins\` 下已启用的内置插件 DLL）是否缺失、为空或被隔离。核对日志中的文件名、大小和 SHA-256。按原安装方式修复，勿混用不同入口的文件。 |
 | `exe_not_found` | 检查解压时是否多套了一层目录。`Play.exe` 的上级目录应包含 `victoria3.exe`。 |
 | `version_dll_missing`（旧版） | 先确认安装方式。仅标准版从匹配的标准包补回缺失的 `version.dll`。其他版本请查原安装包和备份。 |
 | `chain_config_invalid` 或 `partner_*`（链式转发） | 检查 `V3Performance\chain_dll.txt` 格式（单行安全 `.dll` 文件名、UTF-8、无路径或保留名）及对应文件是否存在、可加载；转发失败不会阻断 `V3Performance` 启动。 |
@@ -327,7 +331,7 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 | | `military_gui_cache` | 对 7 处（`v0.5.4` 由 4 处扩至 7 处）未缓存军事编队只读 GUI 查询启用零堆分配线程本地缓存，命令或选择变化时立即失效 |
 | | `compact_save` | 预估压缩存档总长以降低写入期间的多余缓冲区扩容峰值 |
 
-- **启动自检与只读诊断（`v0.4.2`）**：`Play.exe` 启动前预检全部 5 个 DLL（含 Smart App Control 识别）并在启动异常时提供一键直启回退；内置 `mp_gui_diag` 只读遥测自动记录过周耗时拆解、卡顿峰值及 GUI/联机错误到 `v3perf_error.log`，零玩法改动、不计入上述 27 项特性位。
+- **启动自检与只读诊断（`v0.4.2` 起）**：`Play.exe` 启动前预检入口、核心运行库及已启用模块 DLL（`v0.4.2`–`v0.5.4` 为 5 个核心 DLL，开发版同步校验 `V3TaskQueue.dll`、`V3ModFramework.dll` 及已启用内置插件清单，含 Smart App Control 识别）并在启动异常时提供一键直启回退；内置 `mp_gui_diag` 只读遥测自动记录过周耗时拆解、卡顿峰值及 GUI/联机错误到 `v3perf_error.log`，零玩法改动、不计入上述 27 项特性位。
 
 <details>
 <summary><b>查看开发版标准包文件清单（20 个文件，尚未发布）</b></summary>

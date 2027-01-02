@@ -5,6 +5,10 @@
 #include <string.h>
 #include <wchar.h>
 
+#ifndef V3MF_CAP_CONFIG
+#define V3MF_CAP_CONFIG (1u << 7)
+#endif
+
 /* Keep the ASCII-only fold in sync with the manager's _path_key. */
 void v3mf_policy_key(V3mfPolicy *policy, const wchar_t *file) {
     wchar_t full[1024];
@@ -52,7 +56,10 @@ const char *v3mf_policy_check(V3mfPolicy *p, const wchar_t *dir, const char *sou
     if (exists_or_inaccessible(path)) return "quarantined";
     if (!path_for(path, dir, p->path_key, sha, L"pending")) return "trust_invalid";
     if (exists_or_inaccessible(path)) return "quarantined";
-    if (p->bundled && !p->requested) return NULL;
+    if (p->bundled && (p->requested & ~V3MF_CAP_CONFIG) == 0) {
+        p->granted = p->requested;
+        return NULL;
+    }
     if (!path_for(path, dir, p->path_key, NULL, L"allow")) return "trust_invalid";
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
                               FILE_FLAG_OPEN_REPARSE_POINT, NULL);

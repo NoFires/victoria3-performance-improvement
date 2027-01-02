@@ -4,6 +4,7 @@
 #include <MinHook.h>
 #include <cstdint>
 #include <cstring>
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::state_adjacency {
 
@@ -34,7 +35,7 @@ __attribute__((noinline)) inline void* WINAPI lookup(void* table, void* out, uns
     if (__builtin_return_address(0) == image + 0xcb70c3) {
         const auto sp = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)) + 16;
         reset_candidates(sp, out, key, reinterpret_cast<std::uintptr_t>(image + 0x5439dc0),
-                         __atomic_load_n(image + 0x5c9d578, __ATOMIC_ACQUIRE));
+                         v3::mp_state::role_acquire(image));
     }
     return original(table, out, hash, key);
 }

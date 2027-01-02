@@ -225,6 +225,13 @@ int main(void) {
     image[SC_ROLE]=1;
     assert(s->run_effect_text("x",NULL,0)==V3MF_SCRIPT_EMP);
     image[SC_ROLE]=0;
+    /* Dual MP check on 0x5c9d6d0 (32-bit nonzero, including upper bytes). */
+    *(uint32_t *)(image+SC_MP_ALT)=1u;
+    assert(s->run_effect_text("x",NULL,0)==V3MF_SCRIPT_EMP);
+    *(uint32_t *)(image+SC_MP_ALT)=0x00010000u;
+    assert(s->run_effect_text("x",NULL,0)==V3MF_SCRIPT_EMP);
+    assert(!sc_registration_open(&sc.engine));
+    *(uint32_t *)(image+SC_MP_ALT)=0u;
     LONG *tid=(LONG *)(image+SC_RNG+16);
     void **slot=(void **)(image+SC_RNG_RECORD);
     *tid=42;
@@ -242,6 +249,9 @@ int main(void) {
     image[SC_ROLE]=1;
     assert(v3mf_script_at(&expected,"x",&v,NULL,0)==V3MF_SCRIPT_EMP && !v);
     image[SC_ROLE]=0;
+    *(uint32_t *)(image+SC_MP_ALT)=0x80000000u;
+    assert(v3mf_script_at(&expected,"x",&v,NULL,0)==V3MF_SCRIPT_EMP && !v);
+    *(uint32_t *)(image+SC_MP_ALT)=0u;
     assert(v3mf_script_at(&expected,"x",&v,NULL,0)==0 && v);
     assert(v3mf_script_at(&expected,"x",NULL,NULL,0)==0);
     assert(calls==4 && top_frees==2 && deletes==4 && !*tid && !*slot);

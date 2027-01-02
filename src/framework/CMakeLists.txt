@@ -102,4 +102,23 @@ if(V3MF_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests")
         target_link_libraries("${_test_name}" PRIVATE kernel32 user32 advapi32 shell32)
         add_test(NAME "${_test_name}" COMMAND "${_test_name}")
     endforeach()
+
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        foreach(_py_test
+            test_manager_py.py
+            test_bundled_plugins.py
+            test_settings_visibility.py
+            test_sdk_matrix.py
+        )
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_py_test}")
+                get_filename_component(_py_name "${_py_test}" NAME_WE)
+                add_test(
+                    NAME "${_py_name}"
+                    COMMAND "${Python3_EXECUTABLE}" -B -X utf8 "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_py_test}"
+                    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+                )
+            endif()
+        endforeach()
+    endif()
 endif()

@@ -16,6 +16,7 @@ inline constexpr std::uint64_t max_recorded_gen = 0xffffff;
 inline std::atomic<std::uint64_t> history[history_size]{};
 inline std::atomic<unsigned> active_hotjoins{};
 inline std::atomic<bool> resync_pending{false};
+inline std::atomic<std::uint64_t> mi_worker_resets{};
 
 inline std::uint64_t generation() noexcept {
     return g_session_gen.load(std::memory_order_acquire);
@@ -41,5 +42,14 @@ inline constexpr Signature hooks[] = {
     {0x2ddd900, "\x4c\x8b\xdc\x49\x89\x5b\x08\x49\x89\x6b\x18\x49\x89\x73\x20\x57\x48\x81\xec\x80\x00\x00\x00\x48"},
 };
 
+inline constexpr bool is_session_hook_rva(std::uintptr_t rva) noexcept {
+    for (const auto& h : hooks) {
+        if (h.rva == rva) return true;
+    }
+    return false;
+}
+
 bool prepare(unsigned char* image, bool enabled);
+bool install_standalone(unsigned char* image) noexcept;
+bool is_installed() noexcept;
 } // namespace v3::session_reset

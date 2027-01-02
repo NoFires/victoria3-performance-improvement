@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include "../scheduling/features.hpp"
+#include "../scheduling/mp_state.hpp"
 #include "pop_fast.hpp"
 
 namespace v3::pop_fast {
@@ -34,7 +35,7 @@ bool matches(const unsigned char* base, size_t rva, const char (&bytes)[N]) noex
 
 void WINAPI on_qual(unsigned char* a, unsigned char* b,
                     const unsigned char* const* pair, const int64_t* moved_ptr) {
-    const auto role = image ? __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) : 3;
+    const auto role = v3::mp_state::role_relaxed(image);
     if (a && b && pair && moved_ptr && pair[0] && pair[1] && role <= 2) {
         const auto* const* db_slot = native_db_slot();
         const unsigned char* db = db_slot ? *db_slot : nullptr;

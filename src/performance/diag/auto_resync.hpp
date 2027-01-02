@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <cstring>
 #include "../population/migration_commit.hpp"
+#include "../scheduling/mp_state.hpp"
 #include "../scheduling/pace.hpp"
 #include "../scheduling/session_reset.hpp"
 
@@ -108,7 +109,7 @@ inline unsigned char* current_window(const unsigned char* base, const unsigned c
     using Ptr = const unsigned char*;
     if (!owner || read<Ptr>(owner,0) != base+0x4884590 || read<int>(owner,8) != 2 ||
         read<int>(base,0x54658c8) != 1 || base[0x5c408cd] != 1 || base[0x5c88119] != 1 ||
-        base[0x5c9d578] != 2 || !read<int>(base,0x5c9d6d0) || read<int>(base,0x5c9d6d4) != 1 ||
+        v3::mp_state::role_relaxed(base) != 2u || v3::mp_state::flag_alt_relaxed(base) != 1u || read<int>(base,0x5c9d6d4) != 1 ||
         !base[0x5c9d6db] || session_reset::active_hotjoins.load()) return nullptr;
     const auto app = read<Ptr>(base,0x5c70d70);
     if (!app || app != read<Ptr>(owner,0x50) || read<DWORD>(app,0x5d8) != GetCurrentThreadId() ||

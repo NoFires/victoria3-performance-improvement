@@ -8,6 +8,7 @@
 #include <cstring>
 #include <immintrin.h>
 #include "../scheduling/features.hpp"
+#include "../scheduling/mp_state.hpp"
 #include "../wait/policy.hpp"
 
 namespace {
@@ -127,7 +128,7 @@ bool prepare_search(unsigned char* base, unsigned mode) {
         !check(0x3e21092, "\x41\x0f\xb6\x46\x13\x3c\x02\x75\x16") ||
         !check(0x3e210c3, "\x8b\x46\x40\x85\xc0\x0f\x8f\x95\x00\x00\x00")) return false;
     image = base;
-    multiplayer = combined ? base + 0x5c9d578 : nullptr;
+    multiplayer = combined ? base + v3::mp_state::kRvaMpRole : nullptr;
     fixed_delay = (selected & v3::feature::pause_search) ? 2 : 0;
     retry_limit = (selected & v3::feature::adaptive_search)
         ? v3::wait::retry_cap(v3::wait::calibrate().pause_ns) : 0;

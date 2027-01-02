@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include "employment_commit_fast.hpp"
+#include "../scheduling/mp_state.hpp"
 
 // Clean-room MinHook implementation for Victoria 3 1.15.3 (role <= 2 active, role > 2 fallback).
 // Hooks:
@@ -16,7 +17,6 @@
 namespace v3::employment_commit_fast {
 namespace {
 
-constexpr std::size_t rva_mp_flag = 0x5c9d578;
 constexpr std::size_t rva_pop_db = 0x5cacfa0;
 constexpr std::size_t rva_dep_ratio = 0x5c44a90;
 constexpr std::size_t rva_dep_divisor = 0x5c45350;
@@ -69,7 +69,7 @@ bool matches(const unsigned char* base, std::size_t rva, const char (&bytes)[N])
 }
 
 inline bool mp_blocked() noexcept {
-    return !g_image || __atomic_load_n(g_image + rva_mp_flag, __ATOMIC_ACQUIRE) > 2;
+    return !g_image || v3::mp_state::role_acquire(g_image) > 2u;
 }
 
 inline std::int64_t read_pop_size_inline(unsigned char* pop) noexcept {

@@ -9,7 +9,7 @@
 #include <string.h>
 #include "hook_registry.h"
 
-#define ENTRY_LIMIT 1024u
+#define ENTRY_LIMIT 2048u
 typedef struct {
     V3MF_HookInfo info;
     const void *manager;

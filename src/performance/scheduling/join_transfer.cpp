@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include "join_transfer.hpp"
+#include "mp_state.hpp"
 #include "../diag/mp_gui_diag.hpp"
 #ifdef V3_PROFILE
 #include "../memory/join_deflate.hpp"
@@ -89,7 +90,7 @@ const Config* WINAPI on_config(int iface) {
         iface != 2 || creating != 1 || __builtin_return_address(0) != image + 0x366bc65) return cfg;
     Config adjusted;
     std::memcpy(&adjusted, cfg, sizeof(adjusted));
-    if (!tune(adjusted, iface, __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED))) return cfg;
+    if (!tune(adjusted, iface, v3::mp_state::role_relaxed(image))) return cfg;
     // The sole caller copies both fields before returning. Leave the engine presets untouched.
     thread_local Config local;
     std::memcpy(&local, &adjusted, sizeof(local));
@@ -168,7 +169,7 @@ bool active() noexcept {
     if (!image || !g_mp_net_opt_ready.load(std::memory_order_acquire)) return false;
     if (__atomic_load_n(reinterpret_cast<const int*>(image + 0x544cf90 + 0x5c),
                         __ATOMIC_RELAXED) <= 0) return false;
-    const auto role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
+    const auto role = v3::mp_state::role_relaxed(image);
     return role == 1 || role == 2;
 }
 

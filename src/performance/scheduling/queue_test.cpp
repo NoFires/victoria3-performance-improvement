@@ -131,6 +131,29 @@ static_assert(!v3::feature::valid(v3::feature::opt_probe));
 static_assert(!v3::feature::valid(v3::feature::adaptive_search));
 static_assert(!v3::feature::valid(v3::feature::timing));
 #endif
+// sanitize_subset closure & pruning assertions.
+static_assert(v3::feature::sanitize_subset(0) == 0);
+static_assert(v3::feature::sanitize_subset(v3::feature::memory_only) == v3::feature::memory_only);
+static_assert(v3::feature::sanitize_subset(v3::feature::player) == v3::feature::player);
+static_assert(v3::feature::sanitize_subset(v3::feature::adaptive_pace | v3::feature::gui_update_skip |
+                                           v3::feature::smart_lock_gate) == 0);
+static_assert(v3::feature::sanitize_subset(v3::feature::wait | v3::feature::adaptive_pace |
+                                           v3::feature::gui_update_skip) == v3::feature::wait);
+static_assert(v3::feature::sanitize_subset(v3::feature::migration_direct_lookup | v3::feature::wait) ==
+              v3::feature::wait);
+static_assert(v3::feature::sanitize_subset(v3::feature::mp_join_fast) == 0);
+#ifdef V3_PROFILE
+static_assert(v3::feature::sanitize_subset(v3::feature::timing | v3::feature::audit_lookup |
+                                           v3::feature::direct_lookup) == v3::feature::timing);
+static_assert(v3::feature::sanitize_subset(v3::feature::timing | v3::feature::country_grain |
+                                           v3::feature::widget_counts) == v3::feature::timing);
+static_assert(v3::feature::sanitize_subset(v3::feature::observe_calls | v3::feature::country_grain) == 0);
+static_assert(v3::feature::sanitize_subset(v3::feature::player | v3::feature::mp_resync_guard |
+                                           v3::feature::mp_join_fast) ==
+              (v3::feature::player | v3::feature::mp_resync_guard | v3::feature::mp_join_fast));
+#else
+static_assert(v3::feature::sanitize_subset(v3::feature::timing | v3::feature::wait) == v3::feature::wait);
+#endif
 #include <cassert>
 #include <cstdio>
 #include <vector>

@@ -12,6 +12,7 @@
 #include "auto_resync.hpp"
 #include "../economy/queue_eval_fast.hpp"
 #include "../scheduling/features.hpp"
+#include "../scheduling/mp_state.hpp"
 #include "../scheduling/session_reset.hpp"
 #ifdef V3_PROFILE
 #include "../profiling/weekly_cost.hpp"
@@ -95,7 +96,7 @@ void WINAPI hook_oos_detected(void* ctx) {
     g_state.on_oos_detected(already_latched, qpc_now(), g_qpf);
 #ifndef V3_PROFILE
     if (!already_latched && g_image) {
-        const auto role = __atomic_load_n(g_image + 0x5c9d578, __ATOMIC_RELAXED);
+        const auto role = mp_state::role_relaxed(g_image);
         g_state.record_oos_context(g_state.last_tick_hours.load(std::memory_order_relaxed),
                                    role, generation);
     }
@@ -104,7 +105,7 @@ void WINAPI hook_oos_detected(void* ctx) {
     // The first native call returns after writing the dump and dispatching the GUI event.
     if (orig_interface_update && mgr && !already_latched && generation == session_reset::generation() &&
         mgr == load_pod<const unsigned char*>(g_image + 0x5c45ae8) &&
-        __atomic_load_n(g_image + 0x5c9d578, __ATOMIC_RELAXED) == 2)
+        mp_state::role_relaxed(g_image) == 2u)
         resync_request.arm(generation);
 }
 
@@ -133,7 +134,7 @@ std::optional<std::int32_t> sync_hour(std::uint64_t generation, unsigned role=1)
         !logic || !ReadProcessMemory(self, reinterpret_cast<const void*>(logic + 8), &hour, sizeof(hour), nullptr) ||
         !ReadProcessMemory(self, reinterpret_cast<const void*>(app + 0x608), &again, sizeof(again), nullptr) ||
         again != logic || __atomic_load_n(app_slot, __ATOMIC_ACQUIRE) != app ||
-        __atomic_load_n(g_image + 0x5c9d578, __ATOMIC_RELAXED) != role ||
+        mp_state::role_relaxed(g_image) != role ||
         session_reset::generation() != generation) return {};
     return hour;
 }
@@ -143,7 +144,7 @@ void signal_pop(auto_resync::Signal& event) noexcept {
     const auto error = GetLastError();
     if (!event.hour || event.hour%6 || event.hour>INT32_MAX ||
         event.generation != session_reset::generation() || session_reset::active_hotjoins.load() ||
-        __atomic_load_n(g_image + 0x5c9d578, __ATOMIC_RELAXED) != event.role ||
+        mp_state::role_relaxed(g_image) != event.role ||
         g_state.discon_total.load() || g_state.invalid_cmd_oos_count.load() || g_state.oos_detail_lost.load())
         event.reason = auto_resync::Signal::context;
     if (!formation_trace::write_frame(L"pop-sync",&event,sizeof(event),event.role,1))
@@ -179,7 +180,7 @@ void WINAPI hook_interface_update(unsigned char* owner) {
 
 void WINAPI hook_oos_dump(void* mgr_v, const void* remote_v, const void* meta) {
 #ifdef V3_PROFILE
-    const bool track = g_state.track_checks() && g_image && __atomic_load_n(g_image + 0x5c9d578, __ATOMIC_RELAXED) == 1;
+    const bool track = g_state.track_checks() && g_image && mp_state::role_relaxed(g_image) == 1u;
     const DWORD saved_error = track ? GetLastError() : 0;
     bool checked = false;
     std::optional<auto_resync::Signal> event;
@@ -220,7 +221,7 @@ void WINAPI hook_oos_dump(void* mgr_v, const void* remote_v, const void* meta) {
             }
 #else
             if (g_image) {
-                const auto role = __atomic_load_n(g_image + 0x5c9d578, __ATOMIC_RELAXED);
+                const auto role = mp_state::role_relaxed(g_image);
                 if (role == 1u || differs) {
                     const auto hour = g_state.last_tick_hours.load(std::memory_order_relaxed);
                     g_state.on_rel_sync_check(!differs, sync_tick, hour, role,
@@ -312,7 +313,7 @@ std::uint32_t WINAPI hook_sess_cmd_exec(void* session, std::uint8_t flag) {
     // M2 without smart_pace has no graphics callback to sample the multiplayer role.
     const auto mode = g_state.active_mode.load(std::memory_order_relaxed);
     if (g_image && (mode & (feature::mp_resync_guard | feature::smart_pace)) == feature::mp_resync_guard)
-        g_state.observe_role(__atomic_load_n(g_image + 0x5c9d578, __ATOMIC_RELAXED));
+        g_state.observe_role(mp_state::role_relaxed(g_image));
     const std::uint64_t t0 = qpc_now();
     const auto res = orig_sess_cmd_exec(session, flag);
     const std::uint64_t t1 = qpc_now();
@@ -413,7 +414,7 @@ void set_inv_score_167_delegate(InvScore167Delegate cb) noexcept {
     g_inv_score_167_delegate.store(cb, std::memory_order_release);
 }
 
-std::uint32_t prepare(unsigned char* base, std::uint64_t mode) noexcept {
+std::uint32_t prepare(unsigned char* base, std::uint64_t mode, bool player_paths) noexcept {
     g_inv_score_167_delegate.store(nullptr, std::memory_order_release);
     if (!base) return 0;
     g_image = base;
@@ -475,7 +476,7 @@ std::uint32_t prepare(unsigned char* base, std::uint64_t mode) noexcept {
     }
 
     wchar_t opt[2]{};
-    if ((feature::player_paths(mode) || (mode & feature::mp_resync_guard)) &&
+    if ((player_paths || (mode & feature::mp_resync_guard)) &&
         GetEnvironmentVariableW(L"V3PERF_CHECK_RESYNC", opt, 2) == 1 && opt[0] == L'1') {
         std::uint32_t installed = 0;
         constexpr auto needed = kHookOosDetected | kHookNakamaFin | kHookNakamaHandle | kHookSteamP2PFail;
@@ -493,6 +494,10 @@ std::uint32_t prepare(unsigned char* base, std::uint64_t mode) noexcept {
 #endif
     g_state.hooks_mask.store(mask, std::memory_order_release);
     return mask;
+}
+
+std::uint32_t prepare(unsigned char* base, std::uint64_t mode) noexcept {
+    return prepare(base, mode, feature::player_paths(mode));
 }
 
 bool is_167fca0_hooked() noexcept {

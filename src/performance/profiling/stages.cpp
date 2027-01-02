@@ -8,7 +8,10 @@
 #include "predictions.hpp"
 #include "formations.hpp"
 #include "../scheduling/features.hpp"
+#include "../scheduling/mp_state.hpp"
 #include "../population/growth.hpp"
+#include "../../shared/diag_log.hpp"
+#include "../../framework/src/hook_registry.h"
 
 bool prepare_ai(unsigned char*, unsigned);
 
@@ -105,7 +108,7 @@ void (WINAPI *update_fleet)(Byte*);
 void WINAPI on_fleet(Byte* manager) {
     if (__builtin_return_address(0) != image + 0x28afb5e || !manager ||
         manager != moving_map.load(std::memory_order_acquire) ||
-        __atomic_load_n(image + 0x5c9d578, __ATOMIC_ACQUIRE) ||
+        v3::mp_state::role_acquire(image) != 0u ||
         load<int>(image + 0x54658c8) != 1) return update_fleet(manager);
     const auto app = load<Byte*>(image + 0x5c70d70);
     const auto game = app ? load<Byte*>(app + 0x608) : nullptr;
@@ -229,7 +232,7 @@ void (WINAPI *person)(P, P);
 void WINAPI on_person(P context, P character) {
     if (__builtin_return_address(0) != image + 0xbcd7f4) return person(context, character);
     Span timer{20, 58};
-    if (image[0x5c9d578] || !v3::prediction::inactive(image + 0x46a3fc0,
+    if (v3::mp_state::role_relaxed(image) != 0u || !v3::prediction::inactive(image + 0x46a3fc0,
             static_cast<Byte*>(context), static_cast<Byte*>(character))) return person(context, character);
     count(inactive);
     if (filter_pulses) return count(skipped);
@@ -249,7 +252,7 @@ void WINAPI on_pulse(P a, P b, P c) {
 int64_t* (WINAPI *rate)(int64_t*, int);
 int64_t* WINAPI on_rate(int64_t* out, int level) {
     int64_t expected;
-    if (__builtin_return_address(0) != image + 0xe7bc00 || !out || image[0x5c9d578] ||
+    if (__builtin_return_address(0) != image + 0xe7bc00 || !out || v3::mp_state::role_relaxed(image) != 0u ||
         !v3::prediction::rate(image + 0x5c44900, level, expected)) return rate(out, level);
     count(predicted);
     if (apply_rates) {
@@ -285,7 +288,7 @@ struct CountryRange {
     using Desc = v3::growth::Desc;
     static inline void (WINAPI *original)(Desc*, P, P, P, P);
     static void WINAPI run(Desc* d, P job, P a, P b, P source) {
-        if (__builtin_return_address(0) != image + caller || !d || image[0x5c9d578])
+        if (__builtin_return_address(0) != image + caller || !d || v3::mp_state::role_relaxed(image) != 0u)
             return original(d, job, a, b, source);
         Desc work = *d;
         if constexpr (kind == 56 || kind == 103) {
@@ -581,6 +584,27 @@ void WINAPI on_wait(P p) {
     wait(p);
 }
 
+std::atomic<unsigned> g_access_hooks_skipped{0};
+
+bool skip_access_hooks_env() noexcept {
+    char buf[8]{};
+    const DWORD n = GetEnvironmentVariableA("V3PERF_SKIP_ACCESS_HOOKS", buf, sizeof(buf));
+    return n == 1u && buf[0] == '1';
+}
+
+bool access_hook_claimed(const void* target) noexcept {
+    V3MF_HookInfo info{};
+    info.struct_size = sizeof(info);
+    return v3_hook_query(target, &info) == V3MF_OK;
+}
+
+void note_access_hook_skipped(unsigned rva, const char* cause) noexcept {
+    g_access_hooks_skipped.fetch_add(1u, std::memory_order_relaxed);
+    char detail[96]{};
+    std::snprintf(detail, sizeof(detail), "rva=0x%x cause=%s", rva, cause);
+    v3::diag::mirror_to_host_log(v3::diag::kHostLogWarn, "stages", "access_hook_skipped", 0, detail);
+}
+
 template<class T, size_t N> bool watch(unsigned rva, const char (&bytes)[N], T wrapper, T& original) {
     return !std::memcmp(image + rva, bytes, N - 1) &&
            MH_CreateHook(image + rva, reinterpret_cast<P>(wrapper),
@@ -589,9 +613,47 @@ template<class T, size_t N> bool watch(unsigned rva, const char (&bytes)[N], T w
 template<class T, size_t N> bool watch(unsigned rva, const char (&bytes)[N]) {
     return watch(rva, bytes, T::run, T::original);
 }
+template<class T, size_t N> bool watch_optional_access(unsigned rva, const char (&bytes)[N],
+                                                       T wrapper, T& original) {
+    if (skip_access_hooks_env()) {
+        note_access_hook_skipped(rva, "env_skip");
+        return true;
+    }
+    if (access_hook_claimed(image + rva)) {
+        note_access_hook_skipped(rva, "already_claimed");
+        return true;
+    }
+    if (std::memcmp(image + rva, bytes, N - 1) != 0) return false;
+    const MH_STATUS st = MH_CreateHook(image + rva, reinterpret_cast<P>(wrapper),
+                                       reinterpret_cast<P*>(&original));
+    if (st == MH_OK) return true;
+    if (st == MH_ERROR_ALREADY_CREATED) {
+        note_access_hook_skipped(rva, "already_created");
+        return true;
+    }
+    return false;
+}
 } // namespace
 
+unsigned stages_access_hooks_skipped() noexcept {
+    return g_access_hooks_skipped.load(std::memory_order_relaxed);
+}
+
+bool prepare_stages_access_hooks(Byte* base) {
+    image = base;
+    g_access_hooks_skipped.store(0u, std::memory_order_relaxed);
+    return watch_optional_access(
+               0x36af840,
+               "\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x30\xc6\x01\0\x48\x8d\x05\x74\x60\xdb\x01\x48\x89\x41\x08",
+               on_access, access_state) &&
+           watch_optional_access(
+               0x36af950,
+               "\x40\x53\x48\x83\xec\x20\x48\x8b\xd9\x48\x8b\x0d\x10\x14\x5c\x02\x48\x8b\x01\x80\x7b\x20\x00\x74",
+               Stage<53, 0x23dc948, void, P>::run, Stage<53, 0x23dc948, void, P>::original);
+}
+
 bool prepare_stages(Byte* base, unsigned mode, long long hz) {
+    g_access_hooks_skipped.store(0u, std::memory_order_relaxed);
     if (!prepare_ai(base, mode)) return false;
     constexpr char range_head[] = "\x48\x89\x5c\x24\x08\x48\x89\x74\x24\x10\x48\x89\x7c\x24\x18\x4c\x89\x4c\x24\x20\x55\x48\x8d\xac";
     image = base;
@@ -697,7 +759,7 @@ bool prepare_stages(Byte* base, unsigned mode, long long hz) {
            !std::memcmp(base + 0xceaef3, "\xba\x22\x5b\0\0\xe9\x73\xcd\x3a\0", 10) &&
            !std::memcmp(base + 0x15fb596, "\xe8\xd5\x42\xf5\xff", 5) &&
            watch(0x1097c70, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x55\x57\x41\x54\x41\x56\x41\x57\x48\x8d\x6c\x24\xd0\x48", on_command, command) &&
-           watch(0x36af840, "\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x30\xc6\x01\0\x48\x8d\x05\x74\x60\xdb\x01\x48\x89\x41\x08", on_access, access_state) &&
+           prepare_stages_access_hooks(base) &&
            watch<Stage<35, 0x1097f1b, void, P>>(0x1464db0, "\x48\x8b\xc4\x48\x89\x58\x18\x48\x89\x48\x08\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d") &&
            watch<Stage<36, 0x1097f5b, void, P, P, P>>(0x1567590, "\x48\x89\x6c\x24\x10\x4c\x89\x44\x24\x18\x56\x57\x41\x56\x48\x83\xec\x20\x48\x8b\xea\x4c\x8d\x81") &&
            watch(0x147be00, "\x48\x81\xec\xa8\0\0\0\x80\x3d\xbf\x45\x7c\x04\0\x74\x0d\x80\x3d\x5d\xe7\xfb\x03\x00\x74", on_render_check, render_check) &&
@@ -717,7 +779,6 @@ bool prepare_stages(Byte* base, unsigned mode, long long hz) {
            watch<Stage<50, 0x1464f81, void, Byte>>(0x14893d0, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x57\x48\x83\xec\x30\x83\x3d\xe2\xc4\xfd\x03\x02\x0f\xb6") &&
            watch<Stage<51, 0x14ec87a, int, P, P>>(0x1575070, "\x48\x89\x5c\x24\x18\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8b\xec\x48\x81\xec\x80\x00") &&
            watch<Stage<52, 0x14ec8ab, void, P>>(0x14ee2b0, "\x48\x8b\xc4\x48\x89\x48\x08\x55\x53\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\xa8\x98\xfe") &&
-           watch<Stage<53, 0x23dc948, void, P>>(0x36af950, "\x40\x53\x48\x83\xec\x20\x48\x8b\xd9\x48\x8b\x0d\x10\x14\x5c\x02\x48\x8b\x01\x80\x7b\x20\x00\x74") &&
            !std::memcmp(base + 0x1489443, "\xe8\x58\0\0\0", 5) &&
            !std::memcmp(base + 0x148957c, "\xe8\x1f\x77\x02\0", 5) &&
            watch(0x14894a0, "\x48\x89\x5c\x24\x10\x48\x89\x7c\x24\x20\x4c\x89\x44\x24\x18\x55\x48\x8d\x6c\x24\xa9\x48\x81\xec", on_prices, prices) &&
