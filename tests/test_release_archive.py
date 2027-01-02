@@ -122,10 +122,12 @@ class ReleaseArchiveTest(unittest.TestCase):
     def test_standard_archive_and_updater_checksums(self):
         result = self.package()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.name, 'V3Performance-v0.5.6-win64-v3-1.15.3-runtime.zip')
+        self.assertEqual(self.name, 'V3Performance-v0.5.6-win64-v3-1.15.3.zip')
+        workflow = (ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8')
+        self.assertNotIn('-runtime.zip', workflow)
         self.assertEqual(len(MEMBERS), 20)
         output = self.root / 'release_out'
-        self.assertFalse((output / 'V3Performance-v0.5.6-win64-v3-1.15.3.zip').exists())
+        self.assertFalse((output / 'V3Performance-v0.5.6-win64-v3-1.15.3-runtime.zip').exists())
         archive = output / self.name
         data = {self.name: archive.read_bytes()}
         with zipfile.ZipFile(archive) as z:
@@ -369,5 +371,6 @@ class CheckDocsSluggerRegressionTest(unittest.TestCase):
                         j += 1
                 self.assertEqual(check_docs._SLUG_SINGLE_TABLE, expected_table)
 
-        # Full repository Markdown link & anchor validation must pass cleanly.
-        check_docs.check_links()
+        # Full repository Markdown link & anchor validation runs when markdown_it is installed.
+        if check_docs.MarkdownIt is not None:
+            check_docs.check_links()

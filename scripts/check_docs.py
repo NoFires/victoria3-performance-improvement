@@ -5,7 +5,10 @@ from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from markdown_it import MarkdownIt
+try:
+    from markdown_it import MarkdownIt
+except ImportError:
+    MarkdownIt = None
 
 try:
     from github_slugger import GithubSlugger as _ExternalGithubSlugger
@@ -302,6 +305,8 @@ def read(name):
 
 
 def check_links():
+    if MarkdownIt is None:
+        raise ModuleNotFoundError("markdown_it is required for check_links(); install scripts/docs-requirements.txt")
     parser = MarkdownIt().enable("table")
     pages = [*ROOT.glob("*.md"), *(ROOT / "docs").rglob("*.md"),
              *(ROOT / ".github").rglob("*.md"),

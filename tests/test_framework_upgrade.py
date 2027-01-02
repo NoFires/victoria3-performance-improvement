@@ -37,7 +37,7 @@ def make_release(folder, root, sums, *, previous_count=None):
         if previous_count < 10:
             members.remove('V3Performance/V3ModFramework.dll')
         assert len(members) == previous_count
-    lines = ['0' * 64 + ('  release.zip' if previous_count else '  release-runtime.zip')]
+    lines = ['0' * 64 + '  release.zip']
     for item in members:
         name = item.replace('V3Performance/', root + '/')
         digest = put(folder / name, name.encode())
@@ -575,10 +575,31 @@ class V3MigrateStateMachineTest(unittest.TestCase):
         self.assertEqual((sub_bin / 'plugins/Other.dll').read_bytes(), b'THIRD_PARTY_LOADER')
         self.assertTrue(any('other.dll' in p.lower() for p in d_keep['protected_paths']))
 
-    def test_trust_not_forged_and_reapproval_required_reported(self):
+    def test_trust_sha256_renewal_and_rejections(self):
+        # 1. Valid migrated plugin grant (source=legacy -> primary, new path_key) + valid external mod grant.
         make_release(self.bin, 'V3Performance', self.previous)
-        self._setup_legacy_v3mf('chain', partner='custom.dll', with_trust=True)
+        self._setup_legacy_v3mf('chain', partner='custom.dll')
         put(self.v3p / 'chain_dll.txt', b'v3mod_framework.dll\n')
+        dll = self.legacy / 'plugins/third_party_mod/third_party_mod.dll'
+        dll_sha = put(dll, b'MZ_THIRD_PARTY_PLUGIN')
+        put(
+            self.legacy / 'plugins/third_party_mod/plugin.json',
+            json.dumps({'id': 'third_party_mod', 'dll': 'third_party_mod.dll', 'dll_sha256': dll_sha}).encode(),
+        )
+        old_key = v3_migrate._v3mf_path_key(dll)
+        new_dll = self.v3p / 'plugins/third_party_mod/third_party_mod.dll'
+        new_key = v3_migrate._v3mf_path_key(new_dll)
+        put(
+            self.legacy / 'trust' / f'{old_key}.allow',
+            f'V3MF1\t{old_key}\tlegacy\tthird_party_mod\t{dll_sha}\t1.15.3\t01\t01\n'.encode('ascii'),
+        )
+        ext_dll = self.root / 'workshop/ext_mod/native/ext_mod.dll'
+        ext_sha = hashlib.sha256(b'EXT_MOD_DLL').hexdigest()
+        ext_key = v3_migrate._v3mf_path_key(ext_dll)
+        ext_line = f'V3MF1\t{ext_key}\tmod\text_mod\t{ext_sha}\t1.15.3\t03\t01\n'.encode('ascii')
+        put(self.legacy / 'trust' / f'{ext_key}.allow', ext_line)
+        # Invalid/forged grant must stay rejected.
+        put(self.legacy / 'trust' / ('a' * 64 + '.allow'), b'V3MF1\text\tlegacy\text_mod\t' + b'0' * 64 + b'\t1.15.3\t01\t01\n')
 
         r_apply = _run_migrate_cli([
             'apply', '--binaries', str(self.bin),
@@ -587,20 +608,283 @@ class V3MigrateStateMachineTest(unittest.TestCase):
         ])
         self.assertEqual(r_apply.returncode, v3_migrate.EXIT_OK, r_apply.stdout + r_apply.stderr)
         data = json.loads(r_apply.stdout)
-        # Third-party plugin migrated, but trust/ MUST NOT be copied or forged in V3Performance/trust/.
-        self.assertTrue((self.v3p / 'plugins/third_party_mod/third_party_mod.dll').is_file())
-        self.assertFalse((self.v3p / 'trust').exists())
-        # Original trust grants must be preserved in backup_dir.
+        self.assertTrue(new_dll.is_file())
+        self.assertEqual(data['trust_grants_renewed'], 2)
+        expected_renewed = f'V3MF1\t{new_key}\tprimary\tthird_party_mod\t{dll_sha}\t1.15.3\t01\t01\n'.encode('ascii')
+        self.assertEqual((self.v3p / 'trust' / f'{new_key}.allow').read_bytes(), expected_renewed)
+        self.assertEqual((self.v3p / 'trust' / f'{ext_key}.allow').read_bytes(), ext_line)
+        self.assertFalse((self.v3p / 'trust' / ('a' * 64 + '.allow')).exists())
         backup_trust = Path(data['backup_dir']) / 'files/V3ModFramework/trust'
         self.assertTrue(backup_trust.is_dir())
-        self.assertEqual(len(list(backup_trust.glob('*.allow'))), 2)
-        # reapproval_required must list both migrated plugin and remaining legacy grant.
-        reapp = data['reapproval_required']
-        migrated = [item for item in reapp if item.get('plugin_id') == 'third_party_mod']
-        self.assertEqual(len(migrated), 1)
-        self.assertTrue(migrated[0]['had_legacy_grant'])
-        self.assertTrue(migrated[0]['backup_trust_files'])
-        self.assertTrue(any(item['kind'] == 'legacy_trust_grant' for item in reapp))
+        self.assertEqual(len(list(backup_trust.glob('*.allow'))), 3)
+        self.assertEqual(len(data['reapproval_required']), 1)
+        self.assertEqual(data['reapproval_required'][0]['kind'], 'legacy_trust_grant')
+
+        # 2. SHA-256 mismatch (and privilege escalation) must NOT be renewed.
+        sub_root = self.root / 'trust_mismatch'
+        sub_bin = sub_root / 'game/binaries'
+        put(sub_bin / 'victoria3.exe', b'inert')
+        prev = sub_root / 'prev.txt'
+        make_release(sub_bin, 'V3Performance', prev)
+        leg = sub_bin / 'V3ModFramework'
+        host_sha = put(sub_bin / 'v3mod_framework.dll', b'host_m')
+        put(sub_bin / 'partner.dll', b'partner_m')
+        put(leg / 'install_receipt.json', json.dumps({
+            'schema_version': 1, 'mode': 'chain',
+            'installed_dll_name': 'v3mod_framework.dll',
+            'installed_dll_sha256': host_sha,
+            'chained_next_dll': 'partner.dll',
+        }).encode())
+        put(sub_bin / 'V3Performance/chain_dll.txt', b'v3mod_framework.dll\n')
+        p_bad = leg / 'plugins/bad_mod/bad_mod.dll'
+        put(p_bad, b'ACTUAL_BYTES')
+        wrong_sha = hashlib.sha256(b'DIFFERENT_BYTES').hexdigest()
+        bad_key = v3_migrate._v3mf_path_key(p_bad)
+        put(leg / 'trust' / f'{bad_key}.allow',
+            f'V3MF1\t{bad_key}\tlegacy\tbad_mod\t{wrong_sha}\t1.15.3\t01\t01\n'.encode('ascii'))
+        p_esc = leg / 'plugins/esc_mod/esc_mod.dll'
+        esc_sha = put(p_esc, b'ESC_BYTES')
+        esc_key = v3_migrate._v3mf_path_key(p_esc)
+        put(leg / 'trust' / f'{esc_key}.allow',
+            f'V3MF1\t{esc_key}\tlegacy\tesc_mod\t{esc_sha}\t1.15.3\t01\t03\n'.encode('ascii'))
+
+        r_bad = _run_migrate_cli([
+            'apply', '--binaries', str(sub_bin),
+            '--package', str(self.package), '--previous-sums', str(prev),
+            '--backup-root', str(sub_root / 'backups'), '--json',
+        ])
+        self.assertEqual(r_bad.returncode, v3_migrate.EXIT_OK, r_bad.stdout + r_bad.stderr)
+        d_bad = json.loads(r_bad.stdout)
+        self.assertEqual(d_bad['trust_grants_renewed'], 0)
+        self.assertFalse((sub_bin / 'V3Performance/trust').exists())
+        self.assertEqual({item['plugin_id'] for item in d_bad['reapproval_required']}, {'bad_mod', 'esc_mod'})
+
+        # 3. Quarantined (.fault / .pending) grants must NOT be renewed.
+        for marker_ext in ('.fault', '.pending'):
+            with self.subTest(marker=marker_ext):
+                q_root = self.root / f'trust_q_{marker_ext[1:]}'
+                q_bin = q_root / 'game/binaries'
+                put(q_bin / 'victoria3.exe', b'inert')
+                q_prev = q_root / 'prev.txt'
+                make_release(q_bin, 'V3Performance', q_prev)
+                q_leg = q_bin / 'V3ModFramework'
+                qh_sha = put(q_bin / 'v3mod_framework.dll', b'host_q')
+                put(q_bin / 'partner.dll', b'partner_q')
+                put(q_leg / 'install_receipt.json', json.dumps({
+                    'schema_version': 1, 'mode': 'chain',
+                    'installed_dll_name': 'v3mod_framework.dll',
+                    'installed_dll_sha256': qh_sha,
+                    'chained_next_dll': 'partner.dll',
+                }).encode())
+                put(q_bin / 'V3Performance/chain_dll.txt', b'v3mod_framework.dll\n')
+                q_dll = q_leg / 'plugins/q_mod/q_mod.dll'
+                q_sha = put(q_dll, b'Q_BYTES')
+                q_key = v3_migrate._v3mf_path_key(q_dll)
+                gkey = v3_migrate._trust_guard_key(q_key, q_sha)
+                put(q_leg / 'trust' / f'{q_key}.allow',
+                    f'V3MF1\t{q_key}\tlegacy\tq_mod\t{q_sha}\t1.15.3\t01\t01\n'.encode('ascii'))
+                put(q_leg / 'trust' / f'{gkey}{marker_ext}', b'load\tdeadbeef\n')
+
+                r_q = _run_migrate_cli([
+                    'apply', '--binaries', str(q_bin),
+                    '--package', str(self.package), '--previous-sums', str(q_prev),
+                    '--backup-root', str(q_root / 'backups'), '--json',
+                ])
+                self.assertEqual(r_q.returncode, v3_migrate.EXIT_OK, r_q.stdout + r_q.stderr)
+                d_q = json.loads(r_q.stdout)
+                self.assertEqual(d_q['trust_grants_renewed'], 0)
+                self.assertEqual(list((q_bin / 'V3Performance/trust').glob('*.allow')), [])
+                self.assertTrue((q_bin / 'V3Performance/trust' / f'{gkey}{marker_ext}').is_file())
+                self.assertEqual([i['plugin_id'] for i in d_q['reapproval_required']], ['q_mod'])
+
+    def test_historical_pre_steam_layouts_and_minhook_license_retirement(self):
+        # v0.1.0-v0.4.2 (7 files: no Steam scripts, includes MinHook-LICENSE.txt)
+        # v0.4.3-v0.5.3 (6 files: no Steam scripts, no MinHook-LICENSE.txt)
+        for include_license in (True, False):
+            with self.subTest(include_license=include_license):
+                sub_root = self.root / f'pre_steam_{int(include_license)}'
+                sub_bin = sub_root / 'game/binaries'
+                put(sub_bin / 'victoria3.exe', b'inert')
+                rels = [
+                    'version.dll',
+                    'V3Performance/Play.exe',
+                    'V3Performance/V3TaskQueue.dll',
+                    'V3Performance/V3Performance.dll',
+                    'V3Performance/V3Memory.dll',
+                    'V3Performance/V3Scheduler.dll',
+                ]
+                if include_license:
+                    rels.append('V3Performance/MinHook-LICENSE.txt')
+                lines = ['0' * 64 + '  release.zip']
+                for rel in rels:
+                    digest = put(sub_bin / rel, rel.encode('utf-8'))
+                    lines.append(f'{digest}  {rel}')
+                prev = sub_root / 'prev.txt'
+                put(prev, '\n'.join(lines).encode('utf-8'))
+
+                r_apply = _run_migrate_cli([
+                    'apply', '--binaries', str(sub_bin),
+                    '--package', str(self.package), '--previous-sums', str(prev),
+                    '--backup-root', str(sub_root / 'backups'), '--json',
+                ])
+                self.assertEqual(r_apply.returncode, v3_migrate.EXIT_OK, r_apply.stdout + r_apply.stderr)
+                for retired in (*RETIRED, 'MinHook-LICENSE.txt'):
+                    self.assertFalse((sub_bin / 'V3Performance' / retired).exists())
+                self.assertTrue((sub_bin / 'V3Performance/V3ModFramework.dll').is_file())
+
+    def test_v055_data_only_v3mf_dir_recognition_and_rejections(self):
+        next_pkg = self.root / 'release_v3mf_data'
+        make_release(next_pkg, 'V3ModFramework', next_pkg / 'SHA256SUMS.txt')
+
+        # Positive cases: recognized pure-data dirs created by v0.5.5-v0.5.7.
+        cases = {
+            'v3mf_log': lambda d: put(d / 'v3mf.log', b'[12:00:00] V3ModFramework 2.0.0 initializing\n'),
+            'v3mf_prev_log': lambda d: put(d / 'v3mf.prev.log', b'[11:59:59] V3ModFramework 2.0.0 initializing\n'),
+            'plugins_last': lambda d: put(d / 'plugins.last.tsv', b'id\tstate\n'),
+            'crash_guard': lambda d: put(d / '.crash_guard', b'v3_memory\n'),
+            'ini_section': lambda d: put(d / 'framework.ini', b'[general]\nenabled=1\n'),
+            'empty_dir': lambda d: d.mkdir(parents=True, exist_ok=True),
+            'valid_trust': lambda d: (
+                put(d / 'plugins/t_mod/t_mod.dll', b'T_MOD_BYTES'),
+                put(
+                    d / 'trust' / f'{v3_migrate._v3mf_path_key(d / "plugins/t_mod/t_mod.dll")}.allow',
+                    f'V3MF1\t{v3_migrate._v3mf_path_key(d / "plugins/t_mod/t_mod.dll")}\tprimary\tt_mod\t'
+                    f'{hashlib.sha256(b"T_MOD_BYTES").hexdigest()}\t1.15.3\t01\t01\n'.encode('ascii'),
+                ),
+            ),
+        }
+        for label, seed in cases.items():
+            with self.subTest(case=label):
+                sub_root = self.root / f'data_only_{label}'
+                sub_bin = sub_root / 'game/binaries'
+                put(sub_bin / 'victoria3.exe', b'inert')
+                prev = sub_root / 'prev.txt'
+                make_release(sub_bin, 'V3Performance', prev)
+                seed(sub_bin / 'V3ModFramework')
+
+                if label == 'v3mf_log':
+                    # Also exercise interrupted resume across S3 for a data_only dir.
+                    def stop_mid(point, _state):
+                        if point == 'before_S3_VERSION_DLL':
+                            raise v3_migrate._SimulatedInterrupt('stop')
+                    with self.assertRaises(v3_migrate._SimulatedInterrupt):
+                        v3_migrate.run_apply(
+                            sub_bin, package_dir=next_pkg, previous_sums=prev,
+                            backup_root=sub_root / 'backups',
+                            process_checker=lambda _: False, fault_hook=stop_mid,
+                        )
+                    r = _run_migrate_cli([
+                        'resume', '--binaries', str(sub_bin),
+                        '--target-root', 'V3ModFramework', '--json',
+                    ])
+                else:
+                    r = _run_migrate_cli([
+                        'apply', '--binaries', str(sub_bin),
+                        '--package', str(next_pkg), '--previous-sums', str(prev),
+                        '--backup-root', str(sub_root / 'backups'), '--json',
+                    ])
+                self.assertEqual(r.returncode, v3_migrate.EXIT_OK, f'{label}: {r.stdout} {r.stderr}')
+                data = json.loads(r.stdout)
+                self.assertEqual(data['phase'], 'COMPLETED')
+                self.assertEqual(data['legacy_v3mf']['mode'], 'data_only')
+                self.assertFalse((sub_bin / 'V3Performance').exists())
+                self.assertTrue((sub_bin / 'V3ModFramework/Play.exe').is_file())
+                if label == 'valid_trust':
+                    t_key = v3_migrate._v3mf_path_key(sub_bin / 'V3ModFramework/plugins/t_mod/t_mod.dll')
+                    self.assertEqual(data['trust_grants_renewed'], 1)
+                    self.assertTrue((sub_bin / 'V3ModFramework/trust' / f'{t_key}.allow').is_file())
+
+        # Negative cases: unknown/forged dirs MUST still be rejected with unverified_legacy_v3mf.
+        bad_cases = {
+            'unknown_dir': lambda b, d: (d / 'UNKNOWN_DIR').mkdir(parents=True, exist_ok=True),
+            'ini_no_section': lambda b, d: put(d / 'framework.ini', b'not an ini'),
+            'ini_with_nul': lambda b, d: put(d / 'framework.ini', b'[general]\x00\nenabled=1\n'),
+            'log_no_marker': lambda b, d: put(d / 'v3mf.log', b'random text\n'),
+            'plugins_is_file': lambda b, d: put(d / 'plugins', b'not a dir'),
+            'log_is_dir': lambda b, d: (d / 'v3mf.log').mkdir(parents=True, exist_ok=True),
+            'contains_host_dll': lambda b, d: put(d / 'V3ModFramework.dll', b'MZ'),
+            'legacy_chain_present': lambda b, d: (
+                put(b / 'v3mod_framework.dll', b'MZ_CHAIN'),
+                put(d / 'framework.ini', b'[general]\nenabled=1\n'),
+            ),
+        }
+        for label, seed in bad_cases.items():
+            with self.subTest(bad_case=label):
+                sub_root = self.root / f'data_bad_{label}'
+                sub_bin = sub_root / 'game/binaries'
+                put(sub_bin / 'victoria3.exe', b'inert')
+                prev = sub_root / 'prev.txt'
+                make_release(sub_bin, 'V3Performance', prev)
+                seed(sub_bin, sub_bin / 'V3ModFramework')
+
+                r = _run_migrate_cli([
+                    'apply', '--binaries', str(sub_bin),
+                    '--package', str(next_pkg), '--previous-sums', str(prev),
+                    '--backup-root', str(sub_root / 'backups'), '--json',
+                ])
+                self.assertEqual(r.returncode, v3_migrate.EXIT_PREFLIGHT_BLOCKED, f'{label}: {r.stdout}')
+                self.assertEqual(json.loads(r.stdout)['errors'][0]['code'], 'unverified_legacy_v3mf')
+
+    def test_cross_root_quarantine_markers_preserved_and_block_renewal(self):
+        next_pkg = self.root / 'release_v3mf_quarantine'
+        make_release(next_pkg, 'V3ModFramework', next_pkg / 'SHA256SUMS.txt')
+        sub_root = self.root / 'xroot_q_preserve'
+        sub_bin = sub_root / 'game/binaries'
+        put(sub_bin / 'victoria3.exe', b'inert')
+        prev = sub_root / 'prev.txt'
+        make_release(sub_bin, 'V3Performance', prev)
+
+        src = sub_bin / 'V3Performance'
+        tgt = sub_bin / 'V3ModFramework'
+        put(tgt / 'v3mf.log', b'[12:00:00] V3ModFramework 2.0.0 initializing\n')
+
+        # 1. External mod plugin quarantined in source_root/trust/ (.fault)
+        ext_dll = self.root / 'workshop/q_ext/native/q_ext.dll'
+        ext_sha = hashlib.sha256(b'EXT_QUARANTINED').hexdigest()
+        ext_key = v3_migrate._v3mf_path_key(ext_dll)
+        ext_gkey = v3_migrate._trust_guard_key(ext_key, ext_sha)
+        put(src / 'trust' / f'{ext_key}.allow',
+            f'V3MF1\t{ext_key}\tmod\tq_ext\t{ext_sha}\t1.15.3\t01\t01\n'.encode('ascii'))
+        put(src / 'trust' / f'{ext_gkey}.fault', b'load\tdead0001\n')
+
+        # 2. Migrated plugin quarantined in source_root/trust/ (.fault)
+        m1_src = src / 'plugins/m1_mod/m1_mod.dll'
+        m1_sha = put(m1_src, b'M1_QUARANTINED')
+        put(src / 'plugins/m1_mod/plugin.json',
+            json.dumps({'id': 'm1_mod', 'dll': 'm1_mod.dll', 'dll_sha256': m1_sha}).encode())
+        m1_key = v3_migrate._v3mf_path_key(m1_src)
+        m1_gkey = v3_migrate._trust_guard_key(m1_key, m1_sha)
+        put(src / 'trust' / f'{m1_key}.allow',
+            f'V3MF1\t{m1_key}\tprimary\tm1_mod\t{m1_sha}\t1.15.3\t01\t01\n'.encode('ascii'))
+        put(src / 'trust' / f'{m1_gkey}.fault', b'load\tdead0002\n')
+
+        # 3. Migrated plugin clean in source_root/trust/ but quarantined at target key in target_root/trust/ (.pending)
+        m2_src = src / 'plugins/m2_mod/m2_mod.dll'
+        m2_sha = put(m2_src, b'M2_TARGET_QUARANTINED')
+        put(src / 'plugins/m2_mod/plugin.json',
+            json.dumps({'id': 'm2_mod', 'dll': 'm2_mod.dll', 'dll_sha256': m2_sha}).encode())
+        m2_old_key = v3_migrate._v3mf_path_key(m2_src)
+        m2_new_key = v3_migrate._v3mf_path_key(tgt / 'plugins/m2_mod/m2_mod.dll')
+        m2_new_gkey = v3_migrate._trust_guard_key(m2_new_key, m2_sha)
+        put(src / 'trust' / f'{m2_old_key}.allow',
+            f'V3MF1\t{m2_old_key}\tprimary\tm2_mod\t{m2_sha}\t1.15.3\t01\t01\n'.encode('ascii'))
+        put(tgt / 'trust' / f'{m2_new_gkey}.pending', b'')
+
+        r = _run_migrate_cli([
+            'apply', '--binaries', str(sub_bin),
+            '--package', str(next_pkg), '--previous-sums', str(prev),
+            '--backup-root', str(sub_root / 'backups'), '--json',
+        ])
+        self.assertEqual(r.returncode, v3_migrate.EXIT_OK, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data['trust_grants_renewed'], 0)
+        self.assertFalse(src.exists())
+        live_trust = tgt / 'trust'
+        self.assertEqual(list(live_trust.glob('*.allow')), [])
+        self.assertEqual((live_trust / f'{ext_gkey}.fault').read_bytes(), b'load\tdead0001\n')
+        self.assertEqual((live_trust / f'{m1_gkey}.fault').read_bytes(), b'load\tdead0002\n')
+        self.assertTrue((live_trust / f'{m2_new_gkey}.pending').is_file())
+        self.assertEqual(len(data['reapproval_required']), 3)
 
     def test_v3mf_with_play_exe_or_unverified_refuses_removal(self):
         make_release(self.bin, 'V3Performance', self.previous)
@@ -736,7 +1020,7 @@ class V3MigrateStateMachineTest(unittest.TestCase):
         # Ensure incoming package has different content than previous install.
         put(self.package / 'V3Performance' / gui_rel, b'NEW_RELEASE_GUI_CONTENT')
         # Rebuild package SHA256SUMS.txt so hashes match modified package.
-        pkg_lines = ['0' * 64 + '  release-runtime.zip']
+        pkg_lines = ['0' * 64 + '  release.zip']
         for item in MEMBERS:
             raw = (self.package / item).read_bytes()
             pkg_lines.append(f'{hashlib.sha256(raw).hexdigest()}  {item}')

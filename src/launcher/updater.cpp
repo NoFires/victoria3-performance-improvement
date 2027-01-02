@@ -47,6 +47,7 @@ constexpr const char* kRetiredV3PerformanceDlls[] = {
     "V3Performance/V3Performance.dll",
     "V3Performance/V3Memory.dll",
     "V3Performance/V3Scheduler.dll",
+    "V3Performance/MinHook-LICENSE.txt",
 };
 
 constexpr const char* kSettingsPackRelative[] = {
@@ -782,12 +783,19 @@ bool probe_local_proxy_port(std::uint16_t port, std::uint32_t timeout_ms) noexce
 
 bool http_get_https(WinHttpApi& api, const ProxySpec& proxy, const std::string& url,
                     bool is_api, std::uint32_t max_bytes, std::uint32_t timeout_ms,
-                    std::vector<unsigned char>& out_body) {
+                    std::vector<unsigned char>& out_body,
+                    std::atomic<bool>* cancelled = nullptr,
+                    CRITICAL_SECTION* http_cs = nullptr,
+                    HINTERNET* active_sess = nullptr,
+                    HINTERNET* active_conn = nullptr,
+                    HINTERNET* active_req = nullptr) {
     out_body.clear();
+    if (cancelled && cancelled->load(std::memory_order_acquire)) return false;
     if (is_api ? !is_allowed_api_url(url) : !is_allowed_download_url(url)) return false;
 
     std::string current_url = url;
     for (int redir = 0; redir < 4; ++redir) {
+        if (cancelled && cancelled->load(std::memory_order_acquire)) return false;
         if (redir > 0) {
             if (is_api ? !is_allowed_api_url(current_url) : !is_allowed_download_url(current_url)) {
                 return false;
@@ -825,6 +833,47 @@ bool http_get_https(WinHttpApi& api, const ProxySpec& proxy, const std::string& 
             api.close(sess);
             return false;
         }
+
+        const bool tracked = (http_cs && active_sess && active_conn && active_req);
+        if (tracked) {
+            EnterCriticalSection(http_cs);
+            const bool abort_now = (cancelled && cancelled->load(std::memory_order_acquire));
+            if (!abort_now) {
+                *active_sess = sess;
+                *active_conn = conn;
+                *active_req = req;
+            }
+            LeaveCriticalSection(http_cs);
+            if (abort_now) {
+                api.close(req);
+                api.close(conn);
+                api.close(sess);
+                return false;
+            }
+        } else if (cancelled && cancelled->load(std::memory_order_acquire)) {
+            api.close(req);
+            api.close(conn);
+            api.close(sess);
+            return false;
+        }
+
+        auto release_handles = [&]() {
+            HINTERNET r = req, c = conn, s = sess;
+            if (tracked) {
+                EnterCriticalSection(http_cs);
+                r = *active_req;
+                c = *active_conn;
+                s = *active_sess;
+                *active_req = nullptr;
+                *active_conn = nullptr;
+                *active_sess = nullptr;
+                LeaveCriticalSection(http_cs);
+            }
+            if (r) api.close(r);
+            if (c) api.close(c);
+            if (s) api.close(s);
+        };
+
         const wchar_t* hdrs = is_api
             ? L"Accept: application/vnd.github+json\r\n"
             : L"Accept: application/octet-stream\r\n";
@@ -843,20 +892,17 @@ bool http_get_https(WinHttpApi& api, const ProxySpec& proxy, const std::string& 
             const BOOL got_loc = api.query_headers(req, WINHTTP_QUERY_LOCATION,
                                                    WINHTTP_HEADER_NAME_BY_INDEX, loc, &loc_sz,
                                                    WINHTTP_NO_HEADER_INDEX);
-            api.close(req);
-            api.close(conn);
-            api.close(sess);
+            release_handles();
             if (!got_loc) return false;
             current_url = wide_to_utf8(loc);
             continue;
         }
         if (!ok || status != 200u) {
-            api.close(req);
-            api.close(conn);
-            api.close(sess);
+            release_handles();
             return false;
         }
         for (;;) {
+            if (cancelled && cancelled->load(std::memory_order_acquire)) { ok = FALSE; break; }
             DWORD avail = 0;
             if (!api.query_avail(req, &avail)) { ok = FALSE; break; }
             if (avail == 0) break;
@@ -867,9 +913,7 @@ bool http_get_https(WinHttpApi& api, const ProxySpec& proxy, const std::string& 
             if (!api.read_data(req, out_body.data() + old_sz, avail, &read_now)) { ok = FALSE; break; }
             out_body.resize(old_sz + read_now);
         }
-        api.close(req);
-        api.close(conn);
-        api.close(sess);
+        release_handles();
         return ok != FALSE;
     }
     return false;
@@ -1341,6 +1385,47 @@ bool scan_regular_tree_files(const std::filesystem::path& base,
     return ok;
 }
 
+std::size_t normalize_win_path_buf(wchar_t* s) noexcept {
+    for (wchar_t* p = s; *p; ++p) {
+        if (*p == L'/') *p = L'\\';
+    }
+    std::size_t len = std::wcslen(s);
+    while (len > 3u && s[len - 1u] == L'\\') {
+        s[--len] = L'\0';
+    }
+    return len;
+}
+
+bool same_canonical_path_ci(const std::filesystem::path& a,
+                            const std::filesystem::path& b) noexcept {
+    if (a.empty() || b.empty()) return false;
+    wchar_t a_buf[32768]{};
+    wchar_t b_buf[32768]{};
+    const DWORD an = GetFullPathNameW(a.c_str(), 32768u, a_buf, nullptr);
+    const DWORD bn = GetFullPathNameW(b.c_str(), 32768u, b_buf, nullptr);
+    if (an == 0u || an >= 32768u || bn == 0u || bn >= 32768u) return false;
+    const std::size_t al = normalize_win_path_buf(a_buf);
+    const std::size_t bl = normalize_win_path_buf(b_buf);
+    return al == bl && _wcsicmp(a_buf, b_buf) == 0;
+}
+
+void leave_dir_if_inside(const std::filesystem::path& dir,
+                         const std::filesystem::path& fallback_dir) noexcept {
+    wchar_t cwd_buf[32768]{};
+    const DWORD cwd_n = GetCurrentDirectoryW(32768u, cwd_buf);
+    if (cwd_n == 0u || cwd_n >= 32768u) return;
+    wchar_t dir_buf[32768]{};
+    const DWORD dir_n = GetFullPathNameW(dir.c_str(), 32768u, dir_buf, nullptr);
+    if (dir_n == 0u || dir_n >= 32768u) return;
+    const std::size_t cwd_len = normalize_win_path_buf(cwd_buf);
+    const std::size_t dir_len = normalize_win_path_buf(dir_buf);
+    if (dir_len == 0u || cwd_len < dir_len) return;
+    if (_wcsnicmp(cwd_buf, dir_buf, dir_len) == 0 &&
+        (cwd_len == dir_len || cwd_buf[dir_len] == L'\\')) {
+        SetCurrentDirectoryW(fallback_dir.c_str());
+    }
+}
+
 bool remove_tree_strict_no_reparse(const std::filesystem::path& dir,
                                    const std::filesystem::path& self_exe_path,
                                    const std::filesystem::path& self_exe_move_dst,
@@ -1371,7 +1456,7 @@ bool remove_tree_strict_no_reparse(const std::filesystem::path& dir,
                     break;
                 }
             } else {
-                if (!self_exe_path.empty() && _wcsicmp(child.c_str(), self_exe_path.c_str()) == 0) {
+                if (!self_exe_path.empty() && same_canonical_path_ci(child, self_exe_path)) {
                     DeleteFileW(self_exe_move_dst.c_str());
                     if (!MoveFileExW(child.c_str(), self_exe_move_dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
                         out_win32_err = GetLastError();
@@ -1566,6 +1651,763 @@ std::wstring updater_mutex_name(const std::filesystem::path& bin_dir) {
     wchar_t buf[64]{};
     std::swprintf(buf, 64, L"Local\\V3PerfUpdater_%016llx", static_cast<unsigned long long>(h));
     return buf;
+}
+
+constexpr std::uint32_t kV3mfCapValid = 0x1ffu;  // 0xffu | V3MF_CAP_GFX (1u << 8)
+constexpr int kRepairCooldownThreshold = 2;
+
+bool compute_bytes_sha256_impl(const void* data, std::size_t len, char out_hex[65]) noexcept;
+
+bool has_env_var_set(const wchar_t* name) noexcept {
+    return GetEnvironmentVariableW(name, nullptr, 0) > 0u;
+}
+
+bool is_file_nonzero_no_reparse(const std::filesystem::path& path) noexcept {
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) return false;
+    if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+        return false;
+    }
+    ULARGE_INTEGER sz{};
+    sz.LowPart = info.nFileSizeLow;
+    sz.HighPart = info.nFileSizeHigh;
+    return sz.QuadPart > 0u;
+}
+
+bool path_exists_or_inaccessible(const std::filesystem::path& path) noexcept {
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+    const DWORD err = GetLastError();
+    return err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND;
+}
+
+bool is_valid_game_version_str(std::string_view ver, std::vector<std::uint32_t>& out_parts) {
+    out_parts.clear();
+    if (ver.empty() || ver.size() > 32u) return false;
+    std::size_t pos = 0;
+    while (pos < ver.size()) {
+        if (out_parts.size() >= 4u) return false;
+        if (ver[pos] < '0' || ver[pos] > '9') return false;
+        std::uint64_t val = 0;
+        while (pos < ver.size() && ver[pos] >= '0' && ver[pos] <= '9') {
+            val = val * 10u + static_cast<std::uint64_t>(ver[pos++] - '0');
+            if (val > UINT32_MAX) return false;
+        }
+        out_parts.push_back(static_cast<std::uint32_t>(val));
+        if (pos < ver.size()) {
+            if (ver[pos] != '.' || pos + 1u >= ver.size()) return false;
+            ++pos;
+        }
+    }
+    return !out_parts.empty();
+}
+
+int compare_ver_parts(const std::vector<std::uint32_t>& a,
+                      const std::vector<std::uint32_t>& b) noexcept {
+    const std::size_t n = std::max(a.size(), b.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint32_t va = (i < a.size()) ? a[i] : 0u;
+        const std::uint32_t vb = (i < b.size()) ? b[i] : 0u;
+        if (va != vb) return (va > vb) ? 1 : -1;
+    }
+    return 0;
+}
+
+struct ParsedAssetCandidate {
+    std::string root;
+    std::string name;
+    std::string url;
+    std::string game_ver_str;
+    std::vector<std::uint32_t> game_ver_parts;
+    bool has_game_ver = false;
+    bool is_runtime = false;
+};
+
+bool try_parse_release_asset_name(std::string_view asset_name,
+                                  std::string_view tag_name,
+                                  ParsedAssetCandidate& out) {
+    out = {};
+    if (tag_name.empty()) return false;
+    if (!asset_name.ends_with(".zip")) return false;
+    std::string_view stem = asset_name.substr(0, asset_name.size() - 4u);
+    if (stem.ends_with("-runtime")) {
+        out.is_runtime = true;
+        stem.remove_suffix(8u);
+    }
+    const std::string p_v3mf = "V3ModFramework-" + std::string(tag_name) + "-win64";
+    const std::string p_v3p = "V3Performance-" + std::string(tag_name) + "-win64";
+    std::string_view tail;
+    if (stem.starts_with(p_v3mf)) {
+        out.root = kFrameworkInstallRoot;
+        tail = stem.substr(p_v3mf.size());
+    } else if (stem.starts_with(p_v3p)) {
+        out.root = kCurrentInstallRoot;
+        tail = stem.substr(p_v3p.size());
+    } else {
+        return false;
+    }
+    if (tail.empty()) {
+        out.has_game_ver = false;
+        out.name = std::string(asset_name);
+        return true;
+    }
+    if (!tail.starts_with("-v3-")) return false;
+    const std::string_view gv = tail.substr(4u);
+    if (!is_valid_game_version_str(gv, out.game_ver_parts)) return false;
+    out.has_game_ver = true;
+    out.game_ver_str = std::string(gv);
+    out.name = std::string(asset_name);
+    return true;
+}
+
+bool remove_tree_keeping_files(const std::filesystem::path& dir,
+                               const std::filesystem::path& keep_a,
+                               const std::filesystem::path& keep_b,
+                               DWORD& out_win32_err) {
+    if (!is_regular_dir_no_reparse(dir)) {
+        out_win32_err = ERROR_ACCESS_DENIED;
+        return false;
+    }
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir / L"*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        bool ok = true;
+        do {
+            if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) {
+                continue;
+            }
+            const std::filesystem::path child = dir / fd.cFileName;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+                out_win32_err = ERROR_ACCESS_DENIED;
+                ok = false;
+                break;
+            }
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+                if (!remove_tree_keeping_files(child, keep_a, keep_b, out_win32_err)) {
+                    ok = false;
+                    break;
+                }
+                RemoveDirectoryW(child.c_str());
+            } else {
+                if ((!keep_a.empty() && _wcsicmp(child.c_str(), keep_a.c_str()) == 0) ||
+                    (!keep_b.empty() && _wcsicmp(child.c_str(), keep_b.c_str()) == 0)) {
+                    continue;
+                }
+                if (!DeleteFileW(child.c_str())) {
+                    out_win32_err = GetLastError();
+                    ok = false;
+                    break;
+                }
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool is_known_bundled_v3mf_top_file(std::string_view name_lower) noexcept {
+    static constexpr const char* kExactFiles[] = {
+        "v3mf.log", "v3mf.prev.log", "framework.ini", "plugins.last.tsv",
+        ".crash_guard", "updater.log",
+    };
+    for (const char* k : kExactFiles) {
+        if (name_lower == k) return true;
+    }
+    return name_lower.ends_with(".bak") || name_lower.ends_with(".conflict");
+}
+
+bool is_known_bundled_v3mf_top_dir(std::string_view name_lower) noexcept {
+    static constexpr const char* kExactDirs[] = {
+        "trust", "plugins", "logs", "generated",
+    };
+    for (const char* k : kExactDirs) {
+        if (name_lower == k) return true;
+    }
+    return false;
+}
+
+bool ini_has_valid_section_header(std::string_view text) noexcept {
+    if (text.find('\0') != std::string_view::npos) return false;
+    if (text.size() >= 3u &&
+        static_cast<unsigned char>(text[0]) == 0xefu &&
+        static_cast<unsigned char>(text[1]) == 0xbbu &&
+        static_cast<unsigned char>(text[2]) == 0xbfu) {
+        text.remove_prefix(3u);
+    }
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t nl = text.find('\n', pos);
+        std::string_view line = (nl == std::string_view::npos)
+                                    ? text.substr(pos)
+                                    : text.substr(pos, nl - pos);
+        pos = (nl == std::string_view::npos) ? text.size() : nl + 1u;
+        line = trim_ascii(line);
+        if (line.size() >= 3u && line.front() == '[' && line.back() == ']') {
+            const std::string_view sec = trim_ascii(line.substr(1u, line.size() - 2u));
+            if (sec.empty()) continue;
+            bool ok = true;
+            for (unsigned char c : sec) {
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return true;
+        }
+    }
+    return false;
+}
+
+bool trust_dir_has_v3mf1_grant(const std::filesystem::path& trust_dir) {
+    if (!is_regular_dir_no_reparse(trust_dir)) return false;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((trust_dir / L"*.allow").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool found = false;
+    do {
+        if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+            continue;
+        }
+        std::vector<unsigned char> data;
+        if (read_file_bytes(trust_dir / fd.cFileName, 512u, data) && data.size() >= 6u &&
+            std::memcmp(data.data(), "V3MF1\t", 6u) == 0) {
+            found = true;
+            break;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return found;
+}
+
+bool is_pure_data_bundled_v3mf_dir(const std::filesystem::path& bin_dir,
+                                   const std::filesystem::path& target_dir,
+                                   const std::filesystem::path& staging_dir,
+                                   const std::filesystem::path& backup_dir) {
+    if (!is_regular_dir_no_reparse(target_dir)) return false;
+    if (path_exists_or_inaccessible(target_dir / L"install_receipt.json")) return false;
+    if (path_exists_or_inaccessible(bin_dir / L"v3mod_framework.dll")) return false;
+
+    std::size_t top_count = 0;
+    bool has_positive_marker = false;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((target_dir / L"*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        bool ok = true;
+        do {
+            if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) {
+                continue;
+            }
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+                ok = false;
+                break;
+            }
+            ++top_count;
+            const std::string low = to_lower_ascii(wide_to_utf8(fd.cFileName));
+            if (low == "play.exe" || low == "v3taskqueue.dll" || low == "v3modframework.dll") {
+                ok = false;
+                break;
+            }
+            const bool is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u;
+            if (is_dir ? !is_known_bundled_v3mf_top_dir(low)
+                       : !is_known_bundled_v3mf_top_file(low)) {
+                ok = false;
+                break;
+            }
+            const std::filesystem::path child = target_dir / fd.cFileName;
+            if (!is_dir) {
+                if (low == "plugins.last.tsv" || low == ".crash_guard") {
+                    has_positive_marker = true;
+                } else if (low == "v3mf.log" || low == "v3mf.prev.log") {
+                    HANDLE lf = CreateFileW(child.c_str(), GENERIC_READ,
+                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    if (lf != INVALID_HANDLE_VALUE) {
+                        char head[512]{};
+                        DWORD got = 0;
+                        if (ReadFile(lf, head, sizeof(head), &got, nullptr) && got > 0u) {
+                            if (std::string_view(head, got).find("V3ModFramework ") != std::string_view::npos) {
+                                has_positive_marker = true;
+                            }
+                        }
+                        CloseHandle(lf);
+                    }
+                } else if (low == "framework.ini") {
+                    std::vector<unsigned char> ini_raw;
+                    if (read_file_bytes(child, 65536u, ini_raw) &&
+                        ini_has_valid_section_header(
+                            std::string_view(reinterpret_cast<const char*>(ini_raw.data()), ini_raw.size()))) {
+                        has_positive_marker = true;
+                    }
+                }
+            } else if (low == "trust") {
+                if (trust_dir_has_v3mf1_grant(child)) {
+                    has_positive_marker = true;
+                }
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        if (!ok) return false;
+    }
+
+    std::vector<std::filesystem::path> all_files;
+    if (!scan_regular_tree_files(target_dir, {}, staging_dir, backup_dir, all_files)) {
+        return false;
+    }
+    return top_count == 0u || has_positive_marker;
+}
+
+bool verify_legacy_receipt_at(const std::filesystem::path& bin_dir,
+                              const std::filesystem::path& target_dir,
+                              ChainConfigStatus src_chain_st,
+                              std::string_view source_chain_target,
+                              LegacyReceipt& out_receipt,
+                              std::string& out_partner,
+                              std::string& out_error,
+                              bool allow_modified_source_chain = false) {
+    out_receipt = {};
+    out_partner.clear();
+    const std::filesystem::path receipt_path = target_dir / L"install_receipt.json";
+    if (!is_regular_file_no_reparse(receipt_path)) {
+        out_error = "unidentified_target_root";
+        return false;
+    }
+    std::vector<unsigned char> receipt_bytes;
+    if (!read_file_bytes(receipt_path, 65536u, receipt_bytes) ||
+        !parse_legacy_receipt_json(
+            std::string_view(reinterpret_cast<const char*>(receipt_bytes.data()), receipt_bytes.size()),
+            out_receipt)) {
+        out_error = "unidentified_target_root";
+        return false;
+    }
+    if (out_receipt.schema_version != 1 ||
+        (out_receipt.mode != "chain" && out_receipt.mode != "standalone") ||
+        !is_hex64(out_receipt.installed_dll_sha256)) {
+        out_error = "unidentified_target_root";
+        return false;
+    }
+    const std::string expected_entry =
+        (out_receipt.mode == "chain") ? "v3mod_framework.dll" : "version.dll";
+    if (out_receipt.installed_dll_name != expected_entry) {
+        out_error = "unidentified_target_root";
+        return false;
+    }
+    const std::filesystem::path entry_path = bin_dir / utf8_to_wide(expected_entry);
+    char actual_entry_sha[65]{};
+    if (!is_regular_file_no_reparse(entry_path) ||
+        !compute_file_sha256(entry_path, actual_entry_sha) ||
+        to_lower_ascii(out_receipt.installed_dll_sha256) != actual_entry_sha) {
+        out_error = "legacy_entry_sha256_mismatch";
+        return false;
+    }
+    if (!allow_modified_source_chain && out_receipt.mode == "chain" &&
+        src_chain_st == ChainConfigStatus::Valid &&
+        !ascii_ieq(source_chain_target, "v3mod_framework.dll")) {
+        out_error = "legacy_chain_modified";
+        return false;
+    }
+    out_partner = !out_receipt.chained_next_dll.empty()
+                      ? out_receipt.chained_next_dll
+                      : out_receipt.previous_chain_dll_txt;
+    if (out_receipt.backed_up_version_orig &&
+        (out_partner.empty() || out_partner != out_receipt.backup_version_orig_name)) {
+        out_error = "unverified_legacy_backup";
+        return false;
+    }
+    if (!out_partner.empty()) {
+        if (!is_safe_chain_partner_name(out_partner) ||
+            !is_regular_file_no_reparse(bin_dir / utf8_to_wide(out_partner))) {
+            out_error = "invalid_legacy_partner";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_official_plugin_rel_lower(const std::string& rel_lower) noexcept {
+    if (!rel_lower.starts_with("plugins/")) return false;
+    const std::size_t slash = rel_lower.find('/', 8u);
+    const std::string_view pid =
+        (slash == std::string_view::npos) ? std::string_view(rel_lower).substr(8u)
+                                          : std::string_view(rel_lower).substr(8u, slash - 8u);
+    for (const char* id : kOfficialPluginIds) {
+        if (pid == id) return true;
+    }
+    return false;
+}
+
+bool choose_conflict_copy_path_impl(const std::filesystem::path& target_file,
+                                    const char src_sha[65],
+                                    std::filesystem::path& out_path) {
+    const std::string base_name = wide_to_utf8(target_file.filename().wstring());
+    const std::filesystem::path parent = target_file.parent_path();
+    const std::size_t lengths[] = {8u, 16u, 32u, 64u};
+    for (std::size_t len : lengths) {
+        const std::filesystem::path cand =
+            parent / utf8_to_wide(base_name + ".legacy_v3mf." + std::string(src_sha, len) + ".conflict");
+        const DWORD attr = GetFileAttributesW(cand.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES) {
+            out_path = cand;
+            return true;
+        }
+        if ((attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0u) {
+            char existing_sha[65]{};
+            if (compute_file_sha256(cand, existing_sha) && std::strcmp(existing_sha, src_sha) == 0) {
+                out_path = cand;
+                return true;
+            }
+        }
+    }
+    for (unsigned idx = 1u; idx <= 1000u; ++idx) {
+        const std::filesystem::path cand =
+            parent / utf8_to_wide(base_name + ".legacy_v3mf." + std::string(src_sha, 8u) +
+                                  "." + std::to_string(idx) + ".conflict");
+        if (GetFileAttributesW(cand.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            out_path = cand;
+            return true;
+        }
+    }
+    return false;
+}
+
+struct ParsedTrustGrant {
+    std::string path_key;
+    std::string source;
+    std::string id;
+    std::string sha;
+    std::string build;
+    std::uint32_t requested = 0;
+    std::uint32_t granted = 0;
+};
+
+bool parse_hex_caps(std::string_view s, std::uint32_t& out) noexcept {
+    if (s.size() < 2u || s.size() > 3u) return false;
+    if (s.size() == 3u && s[0] != '1') return false;
+    std::uint32_t v = 0;
+    for (char c : s) {
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= static_cast<std::uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= static_cast<std::uint32_t>(c - 'a' + 10);
+        else return false;
+    }
+    out = v;
+    return true;
+}
+
+bool parse_canonical_trust_grant(std::string_view text, ParsedTrustGrant& out) {
+    out = {};
+    if (text.size() < 16u || text.size() >= 512u) return false;
+    if (text.find('\0') != std::string_view::npos || text.back() != '\n') return false;
+    const std::string_view body = text.substr(0, text.size() - 1u);
+    std::vector<std::string_view> fields;
+    std::size_t pos = 0;
+    for (;;) {
+        const std::size_t tab = body.find('\t', pos);
+        if (tab == std::string_view::npos) {
+            fields.push_back(body.substr(pos));
+            break;
+        }
+        fields.push_back(body.substr(pos, tab - pos));
+        pos = tab + 1u;
+    }
+    if (fields.size() != 8u || fields[0] != "V3MF1") return false;
+    if (!is_hex64(fields[1]) || to_lower_ascii(fields[1]) != fields[1]) return false;
+    if (fields[2] != "primary" && fields[2] != "legacy" &&
+        fields[2] != "mod" && fields[2] != "override") return false;
+    if (fields[3].empty() || fields[3].find('\r') != std::string_view::npos) return false;
+    if (!is_hex64(fields[4]) || to_lower_ascii(fields[4]) != fields[4]) return false;
+    if (fields[5].empty() || fields[5] == "00000000-00000000" || fields[5] == "00000000-0") {
+        return false;
+    }
+    std::uint32_t req = 0, granted = 0;
+    if (!parse_hex_caps(fields[6], req) || !parse_hex_caps(fields[7], granted)) return false;
+    if ((req & ~kV3mfCapValid) != 0u || (granted & ~req) != 0u) return false;
+
+    char canonical[512]{};
+    const int n = std::snprintf(
+        canonical, sizeof(canonical), "V3MF1\t%.*s\t%.*s\t%.*s\t%.*s\t%.*s\t%02x\t%02x\n",
+        static_cast<int>(fields[1].size()), fields[1].data(),
+        static_cast<int>(fields[2].size()), fields[2].data(),
+        static_cast<int>(fields[3].size()), fields[3].data(),
+        static_cast<int>(fields[4].size()), fields[4].data(),
+        static_cast<int>(fields[5].size()), fields[5].data(),
+        static_cast<unsigned>(req), static_cast<unsigned>(granted));
+    if (n <= 0 || static_cast<std::size_t>(n) != text.size() ||
+        std::memcmp(canonical, text.data(), text.size()) != 0) {
+        return false;
+    }
+    out.path_key = std::string(fields[1]);
+    out.source = std::string(fields[2]);
+    out.id = std::string(fields[3]);
+    out.sha = std::string(fields[4]);
+    out.build = std::string(fields[5]);
+    out.requested = req;
+    out.granted = granted;
+    return true;
+}
+
+bool compute_trust_guard_hash(std::string_view path_key, std::string_view sha, char out_hex[65]) noexcept {
+    if (path_key.size() != 64u || sha.size() != 64u) return false;
+    char pair[130]{};
+    std::memcpy(pair, path_key.data(), 64u);
+    pair[64] = '-';
+    std::memcpy(pair + 65u, sha.data(), 64u);
+    return compute_bytes_sha256_impl(pair, 129u, out_hex);
+}
+
+bool is_guard_quarantined(const std::filesystem::path& trust_dir,
+                          std::string_view path_key,
+                          std::string_view sha) noexcept {
+    char guard_hex[65]{};
+    if (!compute_trust_guard_hash(path_key, sha, guard_hex)) return true;
+    const std::wstring wguard = utf8_to_wide(guard_hex);
+    return path_exists_or_inaccessible(trust_dir / (wguard + L".fault")) ||
+           path_exists_or_inaccessible(trust_dir / (wguard + L".pending"));
+}
+
+bool is_quarantine_marker_name(std::string_view name_lower) noexcept {
+    if (name_lower.ends_with(".fault") && name_lower.size() == 70u) {
+        return is_hex64(name_lower.substr(0u, 64u));
+    }
+    if (name_lower.ends_with(".pending") && name_lower.size() == 72u) {
+        return is_hex64(name_lower.substr(0u, 64u));
+    }
+    return false;
+}
+
+std::filesystem::path choose_unique_backup_dir(const std::filesystem::path& parent,
+                                               const wchar_t* base_name) {
+    const std::filesystem::path exact = parent / base_name;
+    if (!path_exists_or_inaccessible(exact)) return exact;
+    for (unsigned idx = 1u; idx <= 1000u; ++idx) {
+        const std::filesystem::path cand =
+            parent / (std::wstring(base_name) + L"." + std::to_wstring(idx));
+        if (!path_exists_or_inaccessible(cand)) return cand;
+    }
+    return {};
+}
+
+bool copy_quarantine_markers(const std::filesystem::path& src_trust,
+                             const std::filesystem::path& dst_trust,
+                             std::vector<std::filesystem::path>& created_files,
+                             DWORD& out_win32_err) {
+    if (!is_regular_dir_no_reparse(src_trust)) return true;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((src_trust / L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return true;
+    bool ok = true;
+    do {
+        if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) {
+            continue;
+        }
+        if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+            continue;
+        }
+        const std::string low = to_lower_ascii(wide_to_utf8(fd.cFileName));
+        if (!is_quarantine_marker_name(low)) continue;
+        const std::filesystem::path src = src_trust / fd.cFileName;
+        const std::filesystem::path dst = dst_trust / fd.cFileName;
+        if (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+        std::error_code ec;
+        std::filesystem::create_directories(dst_trust, ec);
+        if (!CopyFileW(src.c_str(), dst.c_str(), TRUE)) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_FILE_EXISTS) {
+                out_win32_err = err;
+                ok = false;
+                break;
+            }
+        } else {
+            created_files.push_back(dst);
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return ok;
+}
+
+bool plugin_id_matches_migrated_dll(const std::filesystem::path& dll_path,
+                                    const std::string& grant_id) {
+    const std::filesystem::path manifest = dll_path.parent_path() / L"plugin.json";
+    if (is_regular_file_no_reparse(manifest)) {
+        std::vector<unsigned char> raw;
+        if (read_file_bytes(manifest, 65536u, raw)) {
+            const std::string_view json(reinterpret_cast<const char*>(raw.data()), raw.size());
+            std::size_t p = 0;
+            skip_ws(json, p);
+            if (p < json.size() && json[p] == '{') {
+                ++p;
+                skip_ws(json, p);
+                while (p < json.size() && json[p] != '}') {
+                    std::string key;
+                    if (!parse_json_string(json, p, key)) break;
+                    skip_ws(json, p);
+                    if (p >= json.size() || json[p] != ':') break;
+                    ++p;
+                    if (key == "id") {
+                        std::string manifest_id;
+                        if (parse_json_string(json, p, manifest_id)) {
+                            return manifest_id == grant_id;
+                        }
+                        return false;
+                    }
+                    if (!skip_json_value(json, p, 1u)) break;
+                    skip_ws(json, p);
+                    if (p < json.size() && json[p] == ',') { ++p; continue; }
+                    break;
+                }
+            }
+        }
+        return false;
+    }
+    return wide_to_utf8(dll_path.stem().wstring()) == grant_id;
+}
+
+struct MigratedPluginInfo {
+    std::filesystem::path new_dll_path;
+    std::string new_rel_utf8;
+    std::string actual_sha256;
+};
+
+void renew_trust_grants_for_migrated_plugins(
+    const std::filesystem::path& old_trust_dir,
+    const std::filesystem::path& new_trust_dir,
+    const std::vector<std::filesystem::path>& quarantine_dirs,
+    const std::filesystem::path& grant_backup_dir,
+    std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& backed_up_grants,
+    const std::map<std::string, MigratedPluginInfo>& migrated_by_old_key,
+    std::vector<std::filesystem::path>& created_files,
+    std::vector<std::string>& reapproval_required,
+    std::size_t& out_renewed) {
+    if (!is_regular_dir_no_reparse(old_trust_dir)) return;
+    auto is_quarantined_anywhere = [&](std::string_view key, std::string_view sha) -> bool {
+        if (is_guard_quarantined(old_trust_dir, key, sha) ||
+            is_guard_quarantined(new_trust_dir, key, sha)) {
+            return true;
+        }
+        for (const auto& qdir : quarantine_dirs) {
+            if (is_guard_quarantined(qdir, key, sha)) return true;
+        }
+        return false;
+    };
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((old_trust_dir / L"*.allow").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+            continue;
+        }
+        const std::filesystem::path grant_path = old_trust_dir / fd.cFileName;
+        std::vector<unsigned char> raw;
+        if (!read_file_bytes(grant_path, 511u, raw)) continue;
+        const std::string_view text(reinterpret_cast<const char*>(raw.data()), raw.size());
+        ParsedTrustGrant g{};
+        if (!parse_canonical_trust_grant(text, g)) continue;
+        const std::string expected_fname = g.path_key + ".allow";
+        if (!ascii_ieq(wide_to_utf8(fd.cFileName), expected_fname)) continue;
+        if (is_quarantined_anywhere(g.path_key, g.sha)) continue;
+
+        if (g.source == "mod" || g.source == "override") {
+            const std::filesystem::path dst = new_trust_dir / utf8_to_wide(expected_fname);
+            const bool existed = (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES);
+            if (!existed) {
+                DWORD werr = 0;
+                if (write_file_bytes(dst, raw.data(), raw.size(), werr)) {
+                    created_files.push_back(dst);
+                    ++out_renewed;
+                }
+            }
+            continue;
+        }
+
+        auto it = migrated_by_old_key.find(g.path_key);
+        if (it == migrated_by_old_key.end()) continue;
+        const MigratedPluginInfo& mp = it->second;
+        if (mp.actual_sha256 != g.sha) continue;
+        if (!plugin_id_matches_migrated_dll(mp.new_dll_path, g.id)) continue;
+
+        char new_key[65]{};
+        if (!compute_v3mf_path_key(mp.new_dll_path, new_key)) continue;
+        if (is_quarantined_anywhere(new_key, g.sha)) continue;
+
+        char renewed_buf[512]{};
+        const int n = std::snprintf(
+            renewed_buf, sizeof(renewed_buf),
+            "V3MF1\t%s\tprimary\t%s\t%s\t%s\t%02x\t%02x\n",
+            new_key, g.id.c_str(), g.sha.c_str(), g.build.c_str(),
+            static_cast<unsigned>(g.requested), static_cast<unsigned>(g.granted));
+        if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(renewed_buf)) continue;
+
+        const std::string dst_name = std::string(new_key) + ".allow";
+        const std::filesystem::path dst = new_trust_dir / utf8_to_wide(dst_name);
+        const bool existed = (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES);
+        const bool created_this_run =
+            std::find(created_files.begin(), created_files.end(), dst) != created_files.end();
+        if (existed && !created_this_run && !grant_backup_dir.empty()) {
+            const std::filesystem::path b = grant_backup_dir / utf8_to_wide(dst_name);
+            std::error_code bec;
+            std::filesystem::create_directories(grant_backup_dir, bec);
+            if (!CopyFileW(dst.c_str(), b.c_str(), FALSE)) continue;
+            backed_up_grants.emplace_back(b, dst);
+        }
+        DWORD werr = 0;
+        if (write_file_bytes(dst, reinterpret_cast<const unsigned char*>(renewed_buf),
+                             static_cast<std::size_t>(n), werr)) {
+            if (!existed) created_files.push_back(dst);
+            reapproval_required.erase(
+                std::remove(reapproval_required.begin(), reapproval_required.end(), mp.new_rel_utf8),
+                reapproval_required.end());
+            ++out_renewed;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+void show_deferred_steam_switch_dialog() noexcept {
+    if (has_env_var_set(L"V3PERF_NO_DIALOG") || has_env_var_set(L"V3PERF_TEST_TRACE")) return;
+    const bool is_zh = (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE);
+    const wchar_t* msg = is_zh
+        ? L"升级已完成！\n\n由于 Steam 正在运行，暂时保留了旧目录 V3Performance\\Play.exe 作为启动转发入口。\n"
+          L"游戏可正常启动；下次完全退出 Steam 后再运行 Play.exe，将自动完成 Steam 启动项切换并清理旧入口。"
+        : L"Update completed!\n\nBecause Steam is currently running, a thin forwarder was kept at "
+          L"V3Performance\\Play.exe.\nYou can continue playing normally; on your next launch after "
+          L"exiting Steam completely, Steam launch options will finish switching automatically.";
+    MessageBoxW(nullptr, msg, L"V3 Performance", MB_OK | MB_ICONINFORMATION);
+}
+
+bool read_repair_cooldown(const std::filesystem::path& play_dir,
+                          std::string& out_tag,
+                          int& out_fails) noexcept {
+    out_tag.clear();
+    out_fails = 0;
+    std::vector<unsigned char> raw;
+    if (!read_file_bytes(play_dir / L".repair_cooldown.txt", 256u, raw)) return false;
+    const std::string_view text(reinterpret_cast<const char*>(raw.data()), raw.size());
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t nl = text.find('\n', pos);
+        const std::string_view line = trim_ascii(
+            (nl == std::string_view::npos) ? text.substr(pos) : text.substr(pos, nl - pos));
+        pos = (nl == std::string_view::npos) ? text.size() : nl + 1u;
+        if (line.starts_with("tag=")) {
+            out_tag.assign(line.substr(4u));
+        } else if (line.starts_with("fails=")) {
+            std::int64_t f = 0;
+            std::size_t p = 6u;
+            if (parse_json_int(line, p, f) && f > 0 && f < 1000) out_fails = static_cast<int>(f);
+        }
+    }
+    return !out_tag.empty();
+}
+
+void write_repair_cooldown(const std::filesystem::path& play_dir,
+                           std::string_view tag,
+                           int fails) noexcept {
+    try {
+        const std::string body = "tag=" + std::string(tag) + "\nfails=" + std::to_string(fails) + "\n";
+        DWORD werr = 0;
+        write_file_bytes(play_dir / L".repair_cooldown.txt",
+                         reinterpret_cast<const unsigned char*>(body.data()), body.size(), werr);
+    } catch (...) {}
 }
 
 }  // namespace
@@ -1797,29 +2639,62 @@ bool parse_release_metadata(std::string_view json,
         ++p;
     }
     if (out.tag_name.empty()) return false;
-    const std::string v3p_zip =
-        "V3Performance-" + out.tag_name + "-win64-v3-" + std::string(game_version) + "-runtime.zip";
-    const std::string v3mf_zip =
-        "V3ModFramework-" + out.tag_name + "-win64-v3-" + std::string(game_version) + "-runtime.zip";
-    bool found_v3p = false;
-    bool found_v3mf = false;
+
+    std::vector<ParsedAssetCandidate> v3p_cands;
+    std::vector<ParsedAssetCandidate> v3mf_cands;
     for (const auto& a : assets) {
-        if (a.name == v3p_zip) {
-            if (found_v3p || found_v3mf) return false;
-            found_v3p = true;
-            out.zip_name = a.name;
-            out.zip_url = a.download_url;
-            out.install_root = kCurrentInstallRoot;
-        } else if (a.name == v3mf_zip) {
-            if (found_v3p || found_v3mf) return false;
-            found_v3mf = true;
-            out.zip_name = a.name;
-            out.zip_url = a.download_url;
-            out.install_root = kFrameworkInstallRoot;
-        } else if (a.name == "SHA256SUMS.txt") {
+        if (a.name == "SHA256SUMS.txt") {
             out.sums_url = a.download_url;
+            continue;
+        }
+        ParsedAssetCandidate cand{};
+        if (!try_parse_release_asset_name(a.name, out.tag_name, cand)) continue;
+        cand.url = a.download_url;
+        auto& list = (cand.root == kFrameworkInstallRoot) ? v3mf_cands : v3p_cands;
+        for (const auto& prev : list) {
+            const bool same_ver =
+                (prev.has_game_ver == cand.has_game_ver) &&
+                (!cand.has_game_ver || compare_ver_parts(prev.game_ver_parts, cand.game_ver_parts) == 0);
+            if (prev.is_runtime == cand.is_runtime && same_ver) {
+                return false;
+            }
+        }
+        list.push_back(std::move(cand));
+    }
+
+    // Cross-root coexistence strictly prefers V3ModFramework-*.
+    const auto& chosen_list = !v3mf_cands.empty() ? v3mf_cands : v3p_cands;
+    if (chosen_list.empty()) return false;
+
+    auto rank_candidate = [&](const ParsedAssetCandidate& c) -> int {
+        if (c.has_game_ver && c.game_ver_str == game_version) return 0;
+        if (!c.has_game_ver) return 1;
+        return 2;
+    };
+    const ParsedAssetCandidate* best = &chosen_list[0];
+    for (std::size_t i = 1; i < chosen_list.size(); ++i) {
+        const ParsedAssetCandidate& cur = chosen_list[i];
+        const int rc = rank_candidate(cur);
+        const int rb = rank_candidate(*best);
+        if (rc != rb) {
+            if (rc < rb) best = &cur;
+            continue;
+        }
+        if (rc == 2) {
+            const int vc = compare_ver_parts(cur.game_ver_parts, best->game_ver_parts);
+            if (vc != 0) {
+                if (vc > 0) best = &cur;
+                continue;
+            }
+        }
+        if (cur.is_runtime != best->is_runtime && !cur.is_runtime) {
+            best = &cur;
         }
     }
+
+    out.zip_name = best->name;
+    out.zip_url = best->url;
+    out.install_root = best->root;
     out.cross_root_upgrade = (!out.install_root.empty() && out.install_root != current_root);
     return !out.zip_url.empty() && !out.sums_url.empty() && !out.install_root.empty() &&
            is_allowed_download_url(out.zip_url) && is_allowed_download_url(out.sums_url);
@@ -1829,6 +2704,162 @@ bool parse_sha256sums(std::string_view text,
                       std::string_view target_name,
                       std::string& out_hex64) {
     return parse_sha256sums_impl(text, target_name, out_hex64) == SumsMatch::Matched;
+}
+
+namespace {
+
+bool compute_bytes_sha256_impl(const void* data, std::size_t len, char out_hex[65]) noexcept {
+    out_hex[0] = '\0';
+    BCryptApi bc{};
+    if (!bc.load()) return false;
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    bool ok = false;
+    if (bc.open(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0 &&
+        bc.create(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0) {
+        unsigned char digest[32]{};
+        if (bc.hash_data(hash, static_cast<PUCHAR>(const_cast<void*>(data)),
+                         static_cast<ULONG>(len), 0) == 0 &&
+            bc.finish(hash, digest, sizeof(digest), 0) == 0) {
+            bytes_to_hex_lower(digest, sizeof(digest), out_hex);
+            ok = true;
+        }
+    }
+    if (hash) bc.destroy(hash);
+    if (alg) bc.close(alg, 0);
+    return ok;
+}
+
+}  // namespace
+
+bool compute_v3mf_path_key(const std::filesystem::path& dll_path, char out_hex[65]) noexcept {
+    out_hex[0] = '\0';
+    wchar_t full[1024]{};
+    const DWORD n = GetFullPathNameW(dll_path.c_str(), 1024u, full, nullptr);
+    if (!n || n >= 1024u) return false;
+    for (DWORD i = 0; i < n; ++i) {
+        if (full[i] == L'/') full[i] = L'\\';
+        if (full[i] >= L'A' && full[i] <= L'Z') full[i] = static_cast<wchar_t>(full[i] + (L'a' - L'A'));
+    }
+    return compute_bytes_sha256_impl(full, static_cast<std::size_t>(n) * sizeof(wchar_t), out_hex);
+}
+
+bool has_missing_required_files(const std::filesystem::path& bin_dir,
+                                const std::filesystem::path& play_dir) noexcept {
+    try {
+        if (!is_file_nonzero_no_reparse(bin_dir / L"version.dll")) return true;
+        if (!is_file_nonzero_no_reparse(play_dir / L"V3TaskQueue.dll")) return true;
+        if (!is_file_nonzero_no_reparse(play_dir / L"V3ModFramework.dll")) return true;
+        for (const char* id : kOfficialPluginIds) {
+            const std::wstring wid = utf8_to_wide(id);
+            const std::filesystem::path pdir = play_dir / L"plugins" / wid;
+            if (!is_file_nonzero_no_reparse(pdir / (wid + L".dll"))) return true;
+            if (!is_file_nonzero_no_reparse(pdir / L"plugin.json")) return true;
+        }
+        for (const char* rel : kSettingsPackRelative) {
+            if (!is_file_nonzero_no_reparse(play_dir / utf8_to_wide(rel))) return true;
+        }
+        return false;
+    } catch (...) {
+        return true;
+    }
+}
+
+bool has_retired_legacy_files(const std::filesystem::path& bin_dir,
+                              const std::filesystem::path& play_dir) noexcept {
+    try {
+        const std::wstring leaf = play_dir.filename().wstring();
+        if (_wcsicmp(leaf.c_str(), L"V3Performance") != 0) return false;
+        (void)bin_dir;
+        for (const char* rrel : kRetiredV3PerformanceDlls) {
+            const std::string_view sv(rrel);
+            const std::size_t slash = sv.find('/');
+            const std::string_view base = (slash == std::string_view::npos) ? sv : sv.substr(slash + 1u);
+            if (is_regular_file_no_reparse(play_dir / utf8_to_wide(base))) return true;
+        }
+        return false;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool cleanup_retired_legacy_files(const std::filesystem::path& bin_dir,
+                                  const std::filesystem::path& play_dir) noexcept {
+    try {
+        if (has_missing_required_files(bin_dir, play_dir)) return false;
+        const std::wstring leaf = play_dir.filename().wstring();
+        if (_wcsicmp(leaf.c_str(), L"V3Performance") != 0) return true;
+        std::size_t removed = 0;
+        bool ok = true;
+        for (const char* rrel : kRetiredV3PerformanceDlls) {
+            const std::string_view sv(rrel);
+            const std::size_t slash = sv.find('/');
+            const std::string_view base = (slash == std::string_view::npos) ? sv : sv.substr(slash + 1u);
+            const std::filesystem::path target = play_dir / utf8_to_wide(base);
+            const DWORD attr = GetFileAttributesW(target.c_str());
+            if (attr == INVALID_FILE_ATTRIBUTES) continue;
+            if ((attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+                ok = false;
+                continue;
+            }
+            if (DeleteFileW(target.c_str())) {
+                ++removed;
+            } else {
+                ok = false;
+            }
+        }
+        if (removed > 0u) {
+            append_updater_log(play_dir, "retired_cleanup",
+                               "removed=" + std::to_string(removed));
+        }
+        return ok;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool should_apply_remote_release(std::string_view remote_tag,
+                                 std::string_view current_version,
+                                 bool incomplete_layout,
+                                 bool cross_root_upgrade) noexcept {
+    SemVer r{}, c{};
+    if (!parse_semver(remote_tag, r) || !parse_semver(current_version, c)) return false;
+    if (r.major != c.major) return r.major > c.major;
+    if (r.minor != c.minor) return r.minor > c.minor;
+    if (r.patch != c.patch) return r.patch > c.patch;
+    return incomplete_layout || cross_root_upgrade;
+}
+
+bool is_repair_in_cooldown(const std::filesystem::path& play_dir,
+                           std::string_view tag) noexcept {
+    try {
+        std::string rec_tag;
+        int fails = 0;
+        if (!read_repair_cooldown(play_dir, rec_tag, fails)) return false;
+        return rec_tag == tag && fails >= kRepairCooldownThreshold;
+    } catch (...) {
+        return false;
+    }
+}
+
+void record_repair_failure(const std::filesystem::path& play_dir,
+                           std::string_view tag) noexcept {
+    try {
+        std::string rec_tag;
+        int fails = 0;
+        if (read_repair_cooldown(play_dir, rec_tag, fails) && rec_tag == tag) {
+            ++fails;
+        } else {
+            fails = 1;
+        }
+        write_repair_cooldown(play_dir, tag, fails);
+    } catch (...) {}
+}
+
+void clear_repair_cooldown(const std::filesystem::path& play_dir) noexcept {
+    try {
+        DeleteFileW((play_dir / L".repair_cooldown.txt").c_str());
+    } catch (...) {}
 }
 
 bool compute_file_sha256(const std::filesystem::path& path, char out_hex[65]) noexcept {
@@ -2159,23 +3190,44 @@ bool apply_staged_update(const std::filesystem::path& bin_dir,
         return false;
     }
 
-    // Preflight guard 1: block in-place silent updates when legacy V3ModFramework receipt exists.
-    if (GetFileAttributesW((bin_dir / L"V3ModFramework" / L"install_receipt.json").c_str()) !=
-        INVALID_FILE_ATTRIBUTES) {
-        out_error = "legacy_framework_receipt_present";
-        return false;
-    }
-
-    // Preflight guard 2: block in-place updates if chain_dll.txt hijacks to legacy v3mod_framework.dll.
+    // Preflight guard 1: auto-takeover verified legacy V3ModFramework chain receipt,
+    // otherwise keep rejecting corrupt/unverified/standalone receipts.
     const std::filesystem::path root_dir = bin_dir / utf8_to_wide(install_root);
-    {
-        std::string chain_target;
-        const ChainConfigStatus cs = read_chain_dll_target(root_dir / L"chain_dll.txt", chain_target);
-        if (cs == ChainConfigStatus::Invalid ||
-            (cs == ChainConfigStatus::Valid && ascii_ieq(chain_target, "v3mod_framework.dll"))) {
-            out_error = "legacy_chain_hijack_detected";
+    const std::filesystem::path legacy_v3mf_dir = bin_dir / L"V3ModFramework";
+    const std::filesystem::path legacy_receipt_path = legacy_v3mf_dir / L"install_receipt.json";
+    std::string source_chain_target;
+    const ChainConfigStatus src_chain_st =
+        read_chain_dll_target(root_dir / L"chain_dll.txt", source_chain_target);
+    bool chain_takeover = false;
+    LegacyReceipt takeover_receipt{};
+    std::string takeover_partner;
+    if (GetFileAttributesW(legacy_receipt_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (install_root != kCurrentInstallRoot) {
+            out_error = "legacy_framework_receipt_present";
             return false;
         }
+        std::string verify_err;
+        if (!verify_legacy_receipt_at(bin_dir, legacy_v3mf_dir, src_chain_st, source_chain_target,
+                                      takeover_receipt, takeover_partner, verify_err)) {
+            out_error = (verify_err == "legacy_entry_sha256_mismatch")
+                            ? verify_err
+                            : "legacy_framework_receipt_present";
+            return false;
+        }
+        if (takeover_receipt.mode != "chain") {
+            out_error = "legacy_framework_receipt_present";
+            return false;
+        }
+        chain_takeover = true;
+    }
+
+    // Preflight guard 2: block in-place updates if chain_dll.txt hijacks to legacy v3mod_framework.dll
+    // without a verified chain takeover receipt.
+    if (src_chain_st == ChainConfigStatus::Invalid ||
+        (src_chain_st == ChainConfigStatus::Valid &&
+         ascii_ieq(source_chain_target, "v3mod_framework.dll") && !chain_takeover)) {
+        out_error = "legacy_chain_hijack_detected";
+        return false;
     }
 
     for (const auto& rel : members) {
@@ -2358,7 +3410,7 @@ bool apply_staged_update(const std::filesystem::path& bin_dir,
         }
     }
 
-    // Remove retired V3Performance/{V3Performance,V3Memory,V3Scheduler}.dll; rollback all on failure.
+    // Remove retired V3Performance/{V3Performance,V3Memory,V3Scheduler}.dll and MinHook-LICENSE.txt; rollback all on failure.
     for (const auto& re : retired_entries) {
         if (!DeleteFileW(re.target.c_str())) {
             out_win32_err = GetLastError();
@@ -2367,6 +3419,179 @@ bool apply_staged_update(const std::filesystem::path& bin_dir,
             return false;
         }
         ++retired_removed;
+    }
+
+    // Verified legacy chain takeover: migrate user data, renew SHA-256 trust grants,
+    // restore/clean chain_dll.txt, and remove v3mod_framework.dll + install_receipt.json.
+    if (chain_takeover) {
+        std::vector<std::filesystem::path> leg_files;
+        if (!scan_regular_tree_files(legacy_v3mf_dir, {}, staging_dir, backup_dir, leg_files)) {
+            out_error = "legacy_tree_reparse_or_read_failed";
+            rollback();
+            return false;
+        }
+        const std::filesystem::path chain_bak_root = backup_dir / L"chain_takeover";
+        std::filesystem::create_directories(chain_bak_root, ec);
+        std::vector<std::pair<std::filesystem::path, std::filesystem::path>> chain_backed_up;
+        std::vector<std::filesystem::path> chain_created;
+        auto backup_chain_file = [&](const std::filesystem::path& abs,
+                                     const std::filesystem::path& rel_tag) -> bool {
+            if (!is_regular_file_no_reparse(abs)) return true;
+            const std::filesystem::path b = chain_bak_root / rel_tag;
+            std::error_code bec;
+            std::filesystem::create_directories(b.parent_path(), bec);
+            if (!CopyFileW(abs.c_str(), b.c_str(), FALSE)) {
+                out_win32_err = GetLastError();
+                return false;
+            }
+            chain_backed_up.emplace_back(b, abs);
+            return true;
+        };
+        auto rollback_chain = [&]() {
+            for (auto it = chain_created.rbegin(); it != chain_created.rend(); ++it) {
+                DeleteFileW(it->c_str());
+            }
+            for (const auto& [b, dst] : chain_backed_up) {
+                std::error_code rec;
+                std::filesystem::create_directories(dst.parent_path(), rec);
+                CopyFileW(b.c_str(), dst.c_str(), FALSE);
+            }
+            rollback();
+        };
+
+        if (!backup_chain_file(bin_dir / L"v3mod_framework.dll", L"v3mod_framework.dll") ||
+            !backup_chain_file(legacy_receipt_path, L"install_receipt.json") ||
+            !backup_chain_file(root_dir / L"chain_dll.txt", L"chain_dll.txt")) {
+            out_error = "backup_copy_failed";
+            rollback_chain();
+            return false;
+        }
+
+        std::map<std::string, bool> pkg_rel_lower;
+        const std::string rp = std::string(install_root) + "/";
+        for (const auto& m : members) {
+            if (m.starts_with(rp)) pkg_rel_lower[to_lower_ascii(m.substr(rp.size()))] = true;
+        }
+        std::map<std::string, MigratedPluginInfo> migrated_by_old_key;
+        for (const auto& rel : leg_files) {
+            const std::string rel_utf8 = wide_to_utf8(rel.generic_wstring());
+            const std::string rlow = to_lower_ascii(rel_utf8);
+            if (rlow == "install_receipt.json" || rlow == "trust" || rlow.starts_with("trust/") ||
+                rlow.starts_with(".update_staging/") || rlow.starts_with(".update_backup/")) {
+                continue;
+            }
+            const std::filesystem::path src = legacy_v3mf_dir / rel;
+            const std::filesystem::path dst = root_dir / rel;
+            char src_sha[65]{};
+            if (!compute_file_sha256(src, src_sha)) {
+                out_error = "hash_user_file_failed";
+                rollback_chain();
+                return false;
+            }
+            std::filesystem::path final_dst = dst;
+            const DWORD dst_attr = GetFileAttributesW(dst.c_str());
+            if (pkg_rel_lower.count(rlow) || dst_attr != INVALID_FILE_ATTRIBUTES) {
+                if (dst_attr != INVALID_FILE_ATTRIBUTES &&
+                    (dst_attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+                    out_error = "target_path_type_conflict";
+                    rollback_chain();
+                    return false;
+                }
+                if (dst_attr != INVALID_FILE_ATTRIBUTES) {
+                    char dst_sha[65]{};
+                    if (compute_file_sha256(dst, dst_sha) && std::strcmp(src_sha, dst_sha) == 0) {
+                        if (rlow.starts_with("plugins/") && rlow.ends_with(".dll") &&
+                            !is_official_plugin_rel_lower(rlow)) {
+                            char old_key[65]{};
+                            if (compute_v3mf_path_key(src, old_key)) {
+                                migrated_by_old_key[old_key] = MigratedPluginInfo{dst, rel_utf8, src_sha};
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if (!choose_conflict_copy_path_impl(dst, src_sha, final_dst)) {
+                    out_error = "conflict_path_unavailable";
+                    rollback_chain();
+                    return false;
+                }
+            }
+            const bool is_conflict = (final_dst != dst);
+            std::error_code cec;
+            std::filesystem::create_directories(final_dst.parent_path(), cec);
+            const bool existed = (GetFileAttributesW(final_dst.c_str()) != INVALID_FILE_ATTRIBUTES);
+            if (!CopyFileW(src.c_str(), final_dst.c_str(), FALSE)) {
+                out_win32_err = GetLastError();
+                out_error = "copy_staged_failed";
+                rollback_chain();
+                return false;
+            }
+            if (!existed) chain_created.push_back(final_dst);
+            if (!is_conflict && rlow.starts_with("plugins/") && rlow.ends_with(".dll") &&
+                !is_official_plugin_rel_lower(rlow)) {
+                char old_key[65]{};
+                if (compute_v3mf_path_key(src, old_key)) {
+                    migrated_by_old_key[old_key] = MigratedPluginInfo{final_dst, rel_utf8, src_sha};
+                }
+            }
+        }
+
+        const std::filesystem::path old_trust = legacy_v3mf_dir / L"trust";
+        const std::filesystem::path dst_trust = root_dir / L"trust";
+        if (is_regular_dir_no_reparse(old_trust)) {
+            DWORD qerr = 0u;
+            if (!copy_quarantine_markers(old_trust, dst_trust, chain_created, qerr)) {
+                out_win32_err = qerr;
+                out_error = "copy_quarantine_marker_failed";
+                rollback_chain();
+                return false;
+            }
+            std::vector<std::string> dummy_reapproval;
+            std::size_t dummy_renewed = 0;
+            const std::vector<std::filesystem::path> qdirs = {old_trust, dst_trust};
+            renew_trust_grants_for_migrated_plugins(
+                old_trust, dst_trust, qdirs, chain_bak_root / L"trust_overwritten",
+                chain_backed_up, migrated_by_old_key, chain_created,
+                dummy_reapproval, dummy_renewed);
+        }
+
+        const std::filesystem::path chain_cfg = root_dir / L"chain_dll.txt";
+        if (!takeover_partner.empty()) {
+            const std::string desired = takeover_partner + "\n";
+            const bool existed = (GetFileAttributesW(chain_cfg.c_str()) != INVALID_FILE_ATTRIBUTES);
+            DWORD werr = 0;
+            if (!write_file_bytes(chain_cfg,
+                                  reinterpret_cast<const unsigned char*>(desired.data()),
+                                  desired.size(), werr)) {
+                out_win32_err = werr;
+                out_error = "write_restored_chain_failed";
+                rollback_chain();
+                return false;
+            }
+            if (!existed) chain_created.push_back(chain_cfg);
+        } else if (src_chain_st == ChainConfigStatus::Valid &&
+                   ascii_ieq(source_chain_target, "v3mod_framework.dll")) {
+            if (!DeleteFileW(chain_cfg.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+                out_win32_err = GetLastError();
+                out_error = "remove_legacy_chain_cfg_failed";
+                rollback_chain();
+                return false;
+            }
+        }
+
+        if (!DeleteFileW(legacy_receipt_path.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+            out_win32_err = GetLastError();
+            out_error = "remove_legacy_receipt_failed";
+            rollback_chain();
+            return false;
+        }
+        if (!DeleteFileW((bin_dir / L"v3mod_framework.dll").c_str()) &&
+            GetLastError() != ERROR_FILE_NOT_FOUND) {
+            out_win32_err = GetLastError();
+            out_error = "remove_legacy_host_dll_failed";
+            rollback_chain();
+            return false;
+        }
     }
 
     std::filesystem::remove_all(backup_dir, ec);
@@ -2442,6 +3667,7 @@ bool apply_staged_update_cross_root(const std::filesystem::path& bin_dir,
     // Classify any pre-existing target directory (NEVER overwrite/delete by directory name alone!).
     bool target_existed = false;
     bool target_is_verified_legacy_v3mf = false;
+    bool target_is_pure_data_v3mf = false;
     LegacyReceipt legacy_receipt{};
     std::string legacy_partner;
 
@@ -2457,7 +3683,6 @@ bool apply_staged_update_cross_root(const std::filesystem::path& bin_dir,
             out_error = "unidentified_target_root";
             return false;
         }
-        // Reject if target V3ModFramework/ already holds Play.exe or V3TaskQueue.dll.
         WIN32_FIND_DATAW tfd{};
         HANDLE th = FindFirstFileW((target_dir / L"*").c_str(), &tfd);
         if (th != INVALID_HANDLE_VALUE) {
@@ -2475,61 +3700,18 @@ bool apply_staged_update_cross_root(const std::filesystem::path& bin_dir,
                 return false;
             }
         }
-        // Require verified legacy install_receipt.json + entry DLL SHA-256 match.
-        const std::filesystem::path receipt_path = target_dir / L"install_receipt.json";
-        if (!is_regular_file_no_reparse(receipt_path)) {
-            out_error = "unidentified_target_root";
-            return false;
-        }
-        std::vector<unsigned char> receipt_bytes;
-        if (!read_file_bytes(receipt_path, 65536u, receipt_bytes) ||
-            !parse_legacy_receipt_json(
-                std::string_view(reinterpret_cast<const char*>(receipt_bytes.data()), receipt_bytes.size()),
-                legacy_receipt)) {
-            out_error = "unidentified_target_root";
-            return false;
-        }
-        if (legacy_receipt.schema_version != 1 ||
-            (legacy_receipt.mode != "chain" && legacy_receipt.mode != "standalone") ||
-            !is_hex64(legacy_receipt.installed_dll_sha256)) {
-            out_error = "unidentified_target_root";
-            return false;
-        }
-        const std::string expected_entry =
-            (legacy_receipt.mode == "chain") ? "v3mod_framework.dll" : "version.dll";
-        if (legacy_receipt.installed_dll_name != expected_entry) {
-            out_error = "unidentified_target_root";
-            return false;
-        }
-        const std::filesystem::path entry_path = bin_dir / utf8_to_wide(expected_entry);
-        char actual_entry_sha[65]{};
-        if (!is_regular_file_no_reparse(entry_path) ||
-            !compute_file_sha256(entry_path, actual_entry_sha) ||
-            to_lower_ascii(legacy_receipt.installed_dll_sha256) != actual_entry_sha) {
-            out_error = "legacy_entry_sha256_mismatch";
-            return false;
-        }
-        if (legacy_receipt.mode == "chain" && src_chain_st == ChainConfigStatus::Valid &&
-            !ascii_ieq(source_chain_target, "v3mod_framework.dll")) {
-            out_error = "legacy_chain_modified";
-            return false;
-        }
-        legacy_partner = !legacy_receipt.chained_next_dll.empty()
-                             ? legacy_receipt.chained_next_dll
-                             : legacy_receipt.previous_chain_dll_txt;
-        if (legacy_receipt.backed_up_version_orig &&
-            (legacy_partner.empty() || legacy_partner != legacy_receipt.backup_version_orig_name)) {
-            out_error = "unverified_legacy_backup";
-            return false;
-        }
-        if (!legacy_partner.empty()) {
-            if (!is_safe_chain_partner_name(legacy_partner) ||
-                !is_regular_file_no_reparse(bin_dir / utf8_to_wide(legacy_partner))) {
-                out_error = "invalid_legacy_partner";
+        if (is_regular_file_no_reparse(target_dir / L"install_receipt.json")) {
+            if (!verify_legacy_receipt_at(bin_dir, target_dir, src_chain_st, source_chain_target,
+                                          legacy_receipt, legacy_partner, out_error)) {
                 return false;
             }
+            target_is_verified_legacy_v3mf = true;
+        } else if (is_pure_data_bundled_v3mf_dir(bin_dir, target_dir, staging_dir, backup_dir)) {
+            target_is_pure_data_v3mf = true;
+        } else {
+            out_error = "unidentified_target_root";
+            return false;
         }
-        target_is_verified_legacy_v3mf = true;
     }
 
     // Reject hijacked source chain_dll.txt pointing to v3mod_framework.dll without verified legacy receipt.
@@ -2639,6 +3821,11 @@ bool apply_staged_update_cross_root(const std::filesystem::path& bin_dir,
         return true;
     };
 
+    std::filesystem::path moved_trust_bak_dst;
+    bool remove_empty_target_trust_on_rollback = false;
+    std::vector<std::filesystem::path> created_trust_backup_dirs;
+    std::vector<std::pair<std::filesystem::path, std::filesystem::path>> trust_overwritten_backups;
+
     auto rollback_all = [&]() {
         // 1. Roll back Steam localconfig.vdf atomically if it was switched.
         if (steam_snapshot_written && !used_steam_script.empty() &&
@@ -2675,14 +3862,25 @@ bool apply_staged_update_cross_root(const std::filesystem::path& bin_dir,
                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
         }
 
-        // 3. Remove newly created files in reverse order.
+        // 3. Remove newly created files in reverse order & restore overwritten trust grants/dir.
         for (auto it = created_files.rbegin(); it != created_files.rend(); ++it) {
             DeleteFileW(it->c_str());
         }
-        const std::filesystem::path legacy_trust_bak = target_dir / L"trust.legacy_backup";
-        if (is_regular_dir_no_reparse(legacy_trust_bak)) {
+        for (const auto& [b, dst] : trust_overwritten_backups) {
+            std::error_code rec;
+            std::filesystem::create_directories(dst.parent_path(), rec);
+            CopyFileW(b.c_str(), dst.c_str(), FALSE);
+        }
+        for (auto it = created_trust_backup_dirs.rbegin(); it != created_trust_backup_dirs.rend(); ++it) {
             std::error_code tec;
-            std::filesystem::remove_all(legacy_trust_bak, tec);
+            std::filesystem::remove_all(*it, tec);
+        }
+        if (remove_empty_target_trust_on_rollback) {
+            RemoveDirectoryW((target_dir / L"trust").c_str());
+        }
+        if (!moved_trust_bak_dst.empty() && is_regular_dir_no_reparse(moved_trust_bak_dst)) {
+            RemoveDirectoryW((target_dir / L"trust").c_str());
+            MoveFileExW(moved_trust_bak_dst.c_str(), (target_dir / L"trust").c_str(), 0);
         }
 
         // 4. Restore all backed-up files (non-entries first, entry DLLs last).
@@ -2752,6 +3950,7 @@ bool apply_staged_update_cross_root(const std::filesystem::path& bin_dir,
         source_managed["v3performance.dll"] = true;
         source_managed["v3memory.dll"] = true;
         source_managed["v3scheduler.dll"] = true;
+        source_managed["minhook-license.txt"] = true;
     }
     source_managed[".launch_armed"] = true;
     source_managed[".migration_state.json"] = true;
@@ -2826,26 +4025,34 @@ bool apply_staged_update_cross_root(const std::filesystem::path& bin_dir,
         return false;
     }
 
-    // If target was a verified legacy V3ModFramework/, move legacy trust/ aside (never forge grants!).
-    if (target_is_verified_legacy_v3mf) {
+    std::map<std::string, MigratedPluginInfo> migrated_by_old_key;
+    std::filesystem::path trust_bak;
+    bool moved_target_trust = false;
+    if (target_is_verified_legacy_v3mf || target_is_pure_data_v3mf) {
         const std::filesystem::path old_trust = target_dir / L"trust";
         if (is_regular_dir_no_reparse(old_trust)) {
-            const std::filesystem::path trust_bak = target_dir / L"trust.legacy_backup";
-            if (!MoveFileExW(old_trust.c_str(), trust_bak.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            trust_bak = choose_unique_backup_dir(target_dir, L"trust.legacy_backup");
+            if (trust_bak.empty() || !MoveFileExW(old_trust.c_str(), trust_bak.c_str(), 0)) {
                 out_win32_err = GetLastError();
                 out_error = "move_legacy_trust_failed";
                 rollback_all();
                 return false;
             }
+            moved_target_trust = true;
+            moved_trust_bak_dst = trust_bak;
         }
-        // Record any existing third-party plugins in legacy V3ModFramework/plugins/ for re-approval.
         for (const auto& rel : target_existing_files) {
-            const std::string rlow = to_lower_ascii(wide_to_utf8(rel.generic_wstring()));
+            const std::string rel_utf8 = wide_to_utf8(rel.generic_wstring());
+            const std::string rlow = to_lower_ascii(rel_utf8);
             if (rlow.starts_with("plugins/") && rlow.ends_with(".dll") && !is_official_plugin_path(rlow)) {
-                out_result.reapproval_required.push_back(wide_to_utf8(rel.generic_wstring()));
+                out_result.reapproval_required.push_back(rel_utf8);
+                const std::filesystem::path live_dll = target_dir / rel;
+                char old_key[65]{}, live_sha[65]{};
+                if (compute_v3mf_path_key(live_dll, old_key) && compute_file_sha256(live_dll, live_sha)) {
+                    migrated_by_old_key[old_key] = MigratedPluginInfo{live_dll, rel_utf8, live_sha};
+                }
             }
         }
-        // Also check incoming release collisions with existing legacy target files.
         for (const auto& rel : target_existing_files) {
             const std::string rel_utf8 = wide_to_utf8(rel.generic_wstring());
             const std::string rlow = to_lower_ascii(rel_utf8);
@@ -2978,6 +4185,13 @@ bool apply_staged_update_cross_root(const std::filesystem::path& bin_dir,
                 return false;
             }
             if (std::strcmp(src_sha, dst_sha) == 0) {
+                if (rlow.starts_with("plugins/") && rlow.ends_with(".dll") &&
+                    !is_official_plugin_path(rlow)) {
+                    char old_key[65]{};
+                    if (compute_v3mf_path_key(src, old_key)) {
+                        migrated_by_old_key[old_key] = MigratedPluginInfo{dst, rel_utf8, src_sha};
+                    }
+                }
                 continue;  // Identical content: deduplicate cleanly.
             }
             // Different content: keep target untouched and preserve source copy as .conflict.
@@ -2999,6 +4213,80 @@ bool apply_staged_update_cross_root(const std::filesystem::path& bin_dir,
         if (!copy_verified(src, dst, true)) {
             rollback_all();
             return false;
+        }
+        if (rlow.starts_with("plugins/") && rlow.ends_with(".dll") && !is_official_plugin_path(rlow)) {
+            char old_key[65]{};
+            if (compute_v3mf_path_key(src, old_key)) {
+                migrated_by_old_key[old_key] = MigratedPluginInfo{dst, rel_utf8, src_sha};
+            }
+        }
+    }
+
+    const std::filesystem::path new_trust_dir = target_dir / L"trust";
+    remove_empty_target_trust_on_rollback =
+        (GetFileAttributesW(new_trust_dir.c_str()) == INVALID_FILE_ATTRIBUTES);
+    const std::filesystem::path src_trust_dir = source_dir / L"trust";
+    const bool has_src_trust = is_regular_dir_no_reparse(src_trust_dir);
+    std::vector<std::filesystem::path> quarantine_dirs = {new_trust_dir};
+    if (moved_target_trust) quarantine_dirs.push_back(trust_bak);
+    if (has_src_trust) quarantine_dirs.push_back(src_trust_dir);
+
+    // Preserve .fault/.pending quarantine markers from ALL source/legacy trust dirs
+    // into live target_dir/trust/ BEFORE renewing any grants (prevents silent un-quarantine).
+    if (moved_target_trust) {
+        DWORD qerr = 0u;
+        if (!copy_quarantine_markers(trust_bak, new_trust_dir, created_files, qerr)) {
+            out_win32_err = qerr;
+            out_error = "copy_quarantine_marker_failed";
+            rollback_all();
+            return false;
+        }
+    }
+    if (has_src_trust) {
+        DWORD qerr = 0u;
+        if (!copy_quarantine_markers(src_trust_dir, new_trust_dir, created_files, qerr)) {
+            out_win32_err = qerr;
+            out_error = "copy_quarantine_marker_failed";
+            rollback_all();
+            return false;
+        }
+    }
+
+    const std::filesystem::path grant_bak_dir = backup_dir / L"trust_overwritten";
+    if (moved_target_trust) {
+        renew_trust_grants_for_migrated_plugins(
+            trust_bak, new_trust_dir, quarantine_dirs, grant_bak_dir,
+            trust_overwritten_backups, migrated_by_old_key,
+            created_files, out_result.reapproval_required,
+            out_result.trust_grants_renewed);
+    }
+    if (has_src_trust) {
+        renew_trust_grants_for_migrated_plugins(
+            src_trust_dir, new_trust_dir, quarantine_dirs, grant_bak_dir,
+            trust_overwritten_backups, migrated_by_old_key,
+            created_files, out_result.reapproval_required,
+            out_result.trust_grants_renewed);
+        const std::filesystem::path src_trust_bak = choose_unique_backup_dir(
+            target_dir, moved_target_trust ? L"trust.source_backup" : L"trust.legacy_backup");
+        if (src_trust_bak.empty()) {
+            out_error = "backup_source_trust_failed";
+            rollback_all();
+            return false;
+        }
+        std::vector<std::filesystem::path> src_trust_files;
+        if (!scan_regular_tree_files(src_trust_dir, {}, staging_dir, backup_dir, src_trust_files)) {
+            out_error = "backup_source_trust_failed";
+            rollback_all();
+            return false;
+        }
+        if (!src_trust_files.empty()) {
+            created_trust_backup_dirs.push_back(src_trust_bak);
+            for (const auto& trel : src_trust_files) {
+                if (!copy_verified(src_trust_dir / trel, src_trust_bak / trel, true)) {
+                    rollback_all();
+                    return false;
+                }
+            }
         }
     }
 
@@ -3081,6 +4369,51 @@ bool apply_staged_update_cross_root(const std::filesystem::path& bin_dir,
             steam_snapshot_written = true;
         }
         if (!ran || ps_exit != 0u) {
+            if (ran && ps_exit == 2u && options.allow_deferred_steam_switch) {
+                out_result.steam_switch_deferred = true;
+                const std::filesystem::path pending_marker = target_dir / L".pending_steam_switch";
+                const std::string marker_body = "from=" + options.source_root + "\nto=" + options.target_root + "\n";
+                DWORD mwerr = 0;
+                if (!write_file_bytes(pending_marker,
+                                      reinterpret_cast<const unsigned char*>(marker_body.data()),
+                                      marker_body.size(), mwerr)) {
+                    out_win32_err = mwerr;
+                    out_error = "write_pending_steam_switch_failed";
+                    rollback_all();
+                    return false;
+                }
+                created_files.push_back(pending_marker);
+
+                const std::filesystem::path src_play = source_dir / L"Play.exe";
+                const std::filesystem::path new_play_staged = staging_dir / wtgt_root / L"Play.exe";
+                if (!self_exe_path.empty() && same_canonical_path_ci(src_play, self_exe_path)) {
+                    DeleteFileW(self_move_dst.c_str());
+                    if (!MoveFileExW(src_play.c_str(), self_move_dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                        out_win32_err = GetLastError();
+                        out_error = "rename_running_exe_failed";
+                        rollback_all();
+                        return false;
+                    }
+                    self_moved_play = true;
+                }
+                if (!copy_verified(new_play_staged, src_play, false)) {
+                    rollback_all();
+                    return false;
+                }
+                if (!out_result.has_unresolved_conflicts) {
+                    leave_dir_if_inside(source_dir, bin_dir);
+                    DWORD clean_err = 0u;
+                    remove_tree_keeping_files(source_dir, src_play, src_play.wstring() + L".old", clean_err);
+                }
+                append_updater_log(target_dir, "updated_cross_root_steam_deferred",
+                                   "source=" + options.source_root + " target=" + options.target_root);
+                if (!options.suppress_dialog) {
+                    show_deferred_steam_switch_dialog();
+                }
+                std::filesystem::remove_all(backup_dir, ec);
+                std::filesystem::remove_all(staging_dir, ec);
+                return true;
+            }
             out_error = (ps_exit == 2u) ? "steam_running_cannot_switch" : "steam_launch_switch_failed";
             rollback_all();
             return false;
@@ -3091,6 +4424,7 @@ bool apply_staged_update_cross_root(const std::filesystem::path& bin_dir,
 
     // Phase 5: Conditionally clean up old source_root ONLY when zero unresolved conflicts.
     if (!out_result.has_unresolved_conflicts) {
+        leave_dir_if_inside(source_dir, bin_dir);
         DWORD clean_err = 0u;
         if (!remove_tree_strict_no_reparse(source_dir, self_exe_path, self_move_dst,
                                            self_moved_play, clean_err)) {
@@ -3105,6 +4439,83 @@ bool apply_staged_update_cross_root(const std::filesystem::path& bin_dir,
     std::filesystem::remove_all(backup_dir, ec);
     std::filesystem::remove_all(staging_dir, ec);
     return true;
+}
+
+bool try_complete_pending_steam_switch(const std::filesystem::path& bin_dir,
+                                       const std::filesystem::path& source_dir,
+                                       const std::filesystem::path& target_dir,
+                                       const CrossRootOptions& options) noexcept {
+    try {
+        const std::filesystem::path marker = target_dir / L".pending_steam_switch";
+        if (!is_regular_file_no_reparse(marker)) return false;
+        const std::filesystem::path script = !options.steam_script_override.empty()
+                                                 ? options.steam_script_override
+                                                 : (target_dir / L"setup_steam_launch.ps1");
+        const std::filesystem::path old_play = source_dir / L"Play.exe";
+        const std::filesystem::path new_play = target_dir / L"Play.exe";
+        const std::filesystem::path vdf_snap = target_dir / L".steam_vdf_pending.bak";
+        std::vector<std::wstring> ps_args = {
+            L"-Action", L"install",
+            L"-OnlyIfCurrentMatches", old_play.wstring(),
+            L"-PlayExe", new_play.wstring(),
+            L"-SnapshotPath", vdf_snap.wstring(),
+        };
+        if (!options.steam_root.empty()) {
+            ps_args.push_back(L"-SteamRoot");
+            ps_args.push_back(options.steam_root.wstring());
+        }
+        if (!options.steam_id3.empty()) {
+            ps_args.push_back(L"-SteamId3");
+            ps_args.push_back(options.steam_id3);
+        }
+        if (options.skip_steam_check) {
+            ps_args.push_back(L"-SkipSteamCheck");
+        }
+        DWORD ps_exit = 1u;
+        DWORD werr = 0u;
+        std::string ps_out;
+        if (!run_steam_launch_script(script, ps_args, ps_exit, ps_out, werr) || ps_exit != 0u) {
+            DeleteFileW(vdf_snap.c_str());
+            return false;
+        }
+        DeleteFileW(vdf_snap.c_str());
+        DeleteFileW(marker.c_str());
+        append_updater_log(target_dir, "pending_steam_switch_completed", "ok=1");
+
+        leave_dir_if_inside(source_dir, bin_dir);
+        wchar_t self_buf[32768]{};
+        const DWORD self_n = GetModuleFileNameW(nullptr, self_buf, 32768);
+        const std::filesystem::path self_exe =
+            (self_n > 0u && self_n < 32768u) ? std::filesystem::path(self_buf) : std::filesystem::path{};
+        bool only_shell = true;
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((source_dir / L"*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) {
+                    continue;
+                }
+                if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+                    only_shell = false;
+                    break;
+                }
+                if (_wcsicmp(fd.cFileName, L"Play.exe") != 0 &&
+                    _wcsicmp(fd.cFileName, L"Play.exe.old") != 0) {
+                    only_shell = false;
+                    break;
+                }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        if (only_shell) {
+            bool moved = false;
+            DWORD cerr = 0u;
+            remove_tree_strict_no_reparse(source_dir, self_exe, target_dir / L"Play.exe.old", moved, cerr);
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 void cleanup_old_launcher(const std::filesystem::path& play_exe) noexcept {
@@ -3145,13 +4556,24 @@ struct UpdateJob {
     std::string current_root;
     std::string current_version;
     std::string expected_game_version;
+    bool allow_same_version_repair = false;
+    bool suppress_dialog = false;
     HANDLE thread = nullptr;
     HANDLE mutex = nullptr;
     std::atomic<bool> ready{false};
+    std::atomic<bool> cancelled{false};
+    CRITICAL_SECTION http_cs{};
+    bool http_cs_init = false;
+    HMODULE winhttp_mod = nullptr;
+    BOOL (WINAPI* winhttp_close)(HINTERNET) = nullptr;
+    HINTERNET active_sess = nullptr;
+    HINTERNET active_conn = nullptr;
+    HINTERNET active_req = nullptr;
     std::string remote_tag;
     std::string proxy_label;
     std::string install_root;
     bool cross_root_upgrade = false;
+    bool is_same_version_repair = false;
     std::filesystem::path staging_dir;
     std::vector<std::string> members;
 };
@@ -3160,8 +4582,19 @@ namespace {
 
 DWORD WINAPI updater_thread_proc(LPVOID param) {
     auto* job = static_cast<UpdateJob*>(param);
+    if (job->cancelled.load(std::memory_order_acquire)) return 0;
     WinHttpApi api{};
     if (!api.load()) return 0;
+    if (job->http_cs_init) {
+        HMODULE pinned = LoadLibraryExW(L"winhttp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (pinned) {
+            EnterCriticalSection(&job->http_cs);
+            job->winhttp_mod = pinned;
+            job->winhttp_close = reinterpret_cast<decltype(job->winhttp_close)>(
+                reinterpret_cast<void*>(GetProcAddress(pinned, "WinHttpCloseHandle")));
+            LeaveCriticalSection(&job->http_cs);
+        }
+    }
 
     const std::uint64_t deadline = GetTickCount64() + kMaxProbeBudgetMs;
     auto remaining_ms = [&]() -> std::uint32_t {
@@ -3175,10 +4608,13 @@ DWORD WINAPI updater_thread_proc(LPVOID param) {
     bool got_api = false;
 
     for (const auto& proxy : candidates) {
+        if (job->cancelled.load(std::memory_order_acquire)) return 0;
         const std::uint32_t rem = remaining_ms();
         if (rem < 200u) break;
         const std::uint32_t per_try = std::min<std::uint32_t>(rem, 1500u);
-        if (http_get_https(api, proxy, kLatestReleaseApiUrl, true, kMaxApiBytes, per_try, api_body)) {
+        if (http_get_https(api, proxy, kLatestReleaseApiUrl, true, kMaxApiBytes, per_try, api_body,
+                           &job->cancelled, job->http_cs_init ? &job->http_cs : nullptr,
+                           &job->active_sess, &job->active_conn, &job->active_req)) {
             chosen = proxy;
             got_api = true;
             break;
@@ -3186,9 +4622,11 @@ DWORD WINAPI updater_thread_proc(LPVOID param) {
     }
     if (!got_api) {
         for (std::uint16_t port : kCommonProxyPorts) {
+            if (job->cancelled.load(std::memory_order_acquire)) return 0;
             const std::uint32_t rem = remaining_ms();
             if (rem < kLocalProxyProbeMs) break;
             if (!probe_local_proxy_port(port, kLocalProxyProbeMs)) continue;
+            if (job->cancelled.load(std::memory_order_acquire)) return 0;
             const std::uint32_t rem2 = remaining_ms();
             if (rem2 < 200u) break;
             ProxySpec local{};
@@ -3196,14 +4634,16 @@ DWORD WINAPI updater_thread_proc(LPVOID param) {
             local.server = L"127.0.0.1:" + std::to_wstring(port);
             local.safe_label = "local_port:" + std::to_string(port);
             if (http_get_https(api, local, kLatestReleaseApiUrl, true, kMaxApiBytes,
-                               std::min<std::uint32_t>(rem2, 1200u), api_body)) {
+                               std::min<std::uint32_t>(rem2, 1200u), api_body,
+                               &job->cancelled, job->http_cs_init ? &job->http_cs : nullptr,
+                               &job->active_sess, &job->active_conn, &job->active_req)) {
                 chosen = local;
                 got_api = true;
                 break;
             }
         }
     }
-    if (!got_api) return 0;  // Silent offline exit within <= 4 s budget.
+    if (!got_api || job->cancelled.load(std::memory_order_acquire)) return 0;
 
     ReleaseMetadata meta{};
     if (!parse_release_metadata(
@@ -3211,20 +4651,40 @@ DWORD WINAPI updater_thread_proc(LPVOID param) {
             job->expected_game_version, meta, job->current_root)) {
         return 0;
     }
-    if (!is_newer_version(meta.tag_name, job->current_version)) return 0;
+    const bool incomplete = job->allow_same_version_repair &&
+                            has_missing_required_files(job->bin_dir, job->play_dir);
+    if (!should_apply_remote_release(meta.tag_name, job->current_version,
+                                     incomplete, meta.cross_root_upgrade)) {
+        return 0;
+    }
+    const bool same_ver = !is_newer_version(meta.tag_name, job->current_version);
+    if (same_ver && is_repair_in_cooldown(job->play_dir, meta.tag_name)) {
+        append_updater_log(job->play_dir, "repair_cooldown_active", "tag=" + meta.tag_name);
+        return 0;
+    }
+    if (job->cancelled.load(std::memory_order_acquire)) return 0;
 
     // Download SHA256SUMS.txt + ZIP using the working proxy (longer download timeout).
     std::vector<unsigned char> sums_body;
     std::vector<unsigned char> zip_body;
-    if (!http_get_https(api, chosen, meta.sums_url, false, kMaxSumsBytes, 15000u, sums_body) ||
-        !http_get_https(api, chosen, meta.zip_url, false, kMaxZipBytes, 45000u, zip_body)) {
+    if (!http_get_https(api, chosen, meta.sums_url, false, kMaxSumsBytes, 15000u, sums_body,
+                        &job->cancelled, job->http_cs_init ? &job->http_cs : nullptr,
+                        &job->active_sess, &job->active_conn, &job->active_req) ||
+        job->cancelled.load(std::memory_order_acquire) ||
+        !http_get_https(api, chosen, meta.zip_url, false, kMaxZipBytes, 45000u, zip_body,
+                        &job->cancelled, job->http_cs_init ? &job->http_cs : nullptr,
+                        &job->active_sess, &job->active_conn, &job->active_req)) {
+        if (job->cancelled.load(std::memory_order_acquire)) return 0;
+        if (same_ver) record_repair_failure(job->play_dir, meta.tag_name);
         append_updater_log(job->play_dir, "download_failed",
                            "tag=" + meta.tag_name + " via=" + chosen.safe_label);
         return 0;
     }
+    if (job->cancelled.load(std::memory_order_acquire)) return 0;
     const std::string_view sums_text(reinterpret_cast<const char*>(sums_body.data()), sums_body.size());
     std::string expected_zip_sha;
     if (!parse_sha256sums(sums_text, meta.zip_name, expected_zip_sha)) {
+        if (same_ver) record_repair_failure(job->play_dir, meta.tag_name);
         append_updater_log(job->play_dir, "sums_missing_zip", "tag=" + meta.tag_name);
         return 0;
     }
@@ -3239,13 +4699,19 @@ DWORD WINAPI updater_thread_proc(LPVOID param) {
     const std::filesystem::path zip_path = staging / L"package.zip";
     DWORD werr = 0;
     if (!write_file_bytes(zip_path, zip_body.data(), zip_body.size(), werr)) {
+        if (same_ver) record_repair_failure(job->play_dir, meta.tag_name);
         append_updater_log(job->play_dir, "stage_write_failed", "tag=" + meta.tag_name);
         return 0;
     }
     char actual_zip_sha[65]{};
     if (!compute_file_sha256(zip_path, actual_zip_sha) || expected_zip_sha != actual_zip_sha) {
         std::filesystem::remove_all(staging, ec);
+        if (same_ver) record_repair_failure(job->play_dir, meta.tag_name);
         append_updater_log(job->play_dir, "zip_sha256_mismatch", "tag=" + meta.tag_name);
+        return 0;
+    }
+    if (job->cancelled.load(std::memory_order_acquire)) {
+        std::filesystem::remove_all(staging, ec);
         return 0;
     }
 
@@ -3253,20 +4719,85 @@ DWORD WINAPI updater_thread_proc(LPVOID param) {
     std::string extract_err;
     if (!extract_allowlisted_zip(zip_path, staging, sums_text, members, extract_err, meta.install_root)) {
         std::filesystem::remove_all(staging, ec);
+        if (same_ver) record_repair_failure(job->play_dir, meta.tag_name);
         append_updater_log(job->play_dir, "extract_failed",
                            "tag=" + meta.tag_name + " err=" + extract_err);
         return 0;
     }
     DeleteFileW(zip_path.c_str());
+    if (job->cancelled.load(std::memory_order_acquire)) {
+        std::filesystem::remove_all(staging, ec);
+        return 0;
+    }
 
     job->remote_tag = meta.tag_name;
     job->proxy_label = chosen.safe_label;
     job->install_root = meta.install_root;
     job->cross_root_upgrade = meta.cross_root_upgrade;
+    job->is_same_version_repair = same_ver;
     job->staging_dir = staging;
     job->members = std::move(members);
     job->ready.store(true, std::memory_order_release);
     return 0;
+}
+
+bool apply_staged_job_now(UpdateJob* job, bool& out_cross_root) noexcept {
+    out_cross_root = job->cross_root_upgrade;
+    std::string err;
+    DWORD win32_err = 0;
+    const std::filesystem::path staging =
+        job->staging_dir.empty() ? (job->play_dir / L".update_staging") : job->staging_dir;
+    if (job->cross_root_upgrade) {
+        const std::filesystem::path backup = job->bin_dir / L".v3_update_backup";
+        CrossRootOptions opts{};
+        opts.source_root = job->current_root;
+        opts.target_root = job->install_root;
+        opts.suppress_dialog = job->suppress_dialog;
+        CrossRootResult cr{};
+        if (apply_staged_update_cross_root(job->bin_dir, staging, backup, job->members,
+                                           opts, cr, err, win32_err)) {
+            const std::filesystem::path log_dir = job->bin_dir / utf8_to_wide(job->install_root);
+            clear_repair_cooldown(job->play_dir);
+            clear_repair_cooldown(log_dir);
+            if (!cr.steam_switch_deferred) {
+                append_updater_log(
+                    log_dir,
+                    cr.has_unresolved_conflicts ? "updated_cross_root_with_conflicts" : "updated_cross_root",
+                    "from=" + job->current_version + " to=" + job->remote_tag +
+                        " root=" + job->install_root +
+                        " conflicts=" + std::to_string(cr.conflicts.size()) +
+                        " renewed=" + std::to_string(cr.trust_grants_renewed) +
+                        " reapproval=" + std::to_string(cr.reapproval_required.size()) +
+                        " via=" + job->proxy_label);
+            }
+            return true;
+        }
+        if (job->is_same_version_repair) record_repair_failure(job->play_dir, job->remote_tag);
+        append_updater_log(
+            job->play_dir, "cross_root_rollback_after_error",
+            "from=" + job->current_version + " to=" + job->remote_tag +
+                " err=" + err + " win32=" + std::to_string(win32_err) +
+                " steam_rb=" + std::string(cr.steam_rolled_back ? "1" : "0"));
+        return false;
+    }
+    const std::filesystem::path backup = job->play_dir / L".update_backup";
+    if (apply_staged_update(job->bin_dir, staging, backup, job->members, err, win32_err,
+                            job->install_root)) {
+        clear_repair_cooldown(job->play_dir);
+        append_updater_log(
+            job->play_dir, "updated",
+            "from=" + job->current_version + " to=" + job->remote_tag +
+                " files=" + std::to_string(job->members.size()) +
+                " via=" + job->proxy_label +
+                " note=multiplayer_sync_required");
+        return true;
+    }
+    if (job->is_same_version_repair) record_repair_failure(job->play_dir, job->remote_tag);
+    append_updater_log(
+        job->play_dir, "rollback_after_error",
+        "from=" + job->current_version + " to=" + job->remote_tag +
+            " err=" + err + " win32=" + std::to_string(win32_err));
+    return false;
 }
 
 }  // namespace
@@ -3275,7 +4806,9 @@ UpdateJob* start_background_check(const std::filesystem::path& bin_dir,
                                   const std::filesystem::path& play_dir,
                                   bool cli_no_update,
                                   const char* current_version,
-                                  const char* expected_game_version) {
+                                  const char* expected_game_version,
+                                  bool allow_same_version_repair,
+                                  bool suppress_dialog) {
     if (!is_auto_update_enabled(play_dir, cli_no_update)) return nullptr;
     if (!current_version || !expected_game_version) return nullptr;
 
@@ -3284,7 +4817,7 @@ UpdateJob* start_background_check(const std::filesystem::path& bin_dir,
     if (!mtx) return nullptr;
     if (WaitForSingleObject(mtx, 0u) != WAIT_OBJECT_0) {
         CloseHandle(mtx);
-        return nullptr;  // Another updater instance is already active for this install.
+        return nullptr;
     }
 
     auto* job = new (std::nothrow) UpdateJob{};
@@ -3293,6 +4826,8 @@ UpdateJob* start_background_check(const std::filesystem::path& bin_dir,
         CloseHandle(mtx);
         return nullptr;
     }
+    InitializeCriticalSection(&job->http_cs);
+    job->http_cs_init = true;
     job->bin_dir = bin_dir;
     job->play_dir = play_dir;
     const std::wstring dir_leaf = play_dir.filename().wstring();
@@ -3301,15 +4836,74 @@ UpdateJob* start_background_check(const std::filesystem::path& bin_dir,
                             : kCurrentInstallRoot;
     job->current_version = current_version;
     job->expected_game_version = expected_game_version;
+    job->allow_same_version_repair = allow_same_version_repair;
+    job->suppress_dialog = suppress_dialog;
     job->mutex = mtx;
     job->thread = CreateThread(nullptr, 0, &updater_thread_proc, job, 0, nullptr);
     if (!job->thread) {
+        DeleteCriticalSection(&job->http_cs);
         ReleaseMutex(mtx);
         CloseHandle(mtx);
         delete job;
         return nullptr;
     }
     return job;
+}
+
+void cancel_job(UpdateJob* job) noexcept {
+    if (!job) return;
+    job->cancelled.store(true, std::memory_order_release);
+    if (!job->http_cs_init) return;
+    HINTERNET r = nullptr, c = nullptr, s = nullptr;
+    BOOL (WINAPI* close_fn)(HINTERNET) = nullptr;
+    EnterCriticalSection(&job->http_cs);
+    r = job->active_req;
+    c = job->active_conn;
+    s = job->active_sess;
+    job->active_req = nullptr;
+    job->active_conn = nullptr;
+    job->active_sess = nullptr;
+    close_fn = job->winhttp_close;
+    LeaveCriticalSection(&job->http_cs);
+    if (close_fn) {
+        if (r) close_fn(r);
+        if (c) close_fn(c);
+        if (s) close_fn(s);
+    }
+}
+
+PrelaunchApplyResult wait_and_try_apply_prelaunch(UpdateJob*& job,
+                                                  DWORD budget_ms) noexcept {
+    if (!job) return PrelaunchApplyResult::NoJob;
+    if (job->thread) {
+        const DWORD w = WaitForSingleObject(job->thread, budget_ms);
+        if (w == WAIT_TIMEOUT) {
+            return PrelaunchApplyResult::NotReady;
+        }
+        CloseHandle(job->thread);
+        job->thread = nullptr;
+    }
+    if (!job->ready.load(std::memory_order_acquire)) {
+        destroy_job(job);
+        job = nullptr;
+        return PrelaunchApplyResult::NoUpdate;
+    }
+    const std::filesystem::path game_exe = job->bin_dir / L"victoria3.exe";
+    if (is_same_dir_game_running(game_exe)) {
+        return PrelaunchApplyResult::NotReady;
+    }
+    bool cross_root = false;
+    bool ok = false;
+    try {
+        ok = apply_staged_job_now(job, cross_root);
+    } catch (...) {
+        ok = false;
+    }
+    destroy_job(job);
+    job = nullptr;
+    if (!ok) return PrelaunchApplyResult::Failed;
+    return cross_root ? PrelaunchApplyResult::RepairedCrossRoot
+                      : PrelaunchApplyResult::RepairedInPlace;
 }
 
 void finish_and_apply(UpdateJob* job,
@@ -3387,51 +4981,8 @@ void finish_and_apply(UpdateJob* job,
                                "from=" + job->current_version + " to=" + job->remote_tag);
             return;
         }
-        std::string err;
-        DWORD win32_err = 0;
-        const std::filesystem::path staging =
-            job->staging_dir.empty() ? (job->play_dir / L".update_staging") : job->staging_dir;
-        if (job->cross_root_upgrade) {
-            const std::filesystem::path backup = job->bin_dir / L".v3_update_backup";
-            CrossRootOptions opts{};
-            opts.source_root = job->current_root;
-            opts.target_root = job->install_root;
-            CrossRootResult cr{};
-            if (apply_staged_update_cross_root(job->bin_dir, staging, backup, job->members,
-                                               opts, cr, err, win32_err)) {
-                const std::filesystem::path log_dir = job->bin_dir / utf8_to_wide(job->install_root);
-                append_updater_log(
-                    log_dir,
-                    cr.has_unresolved_conflicts ? "updated_cross_root_with_conflicts" : "updated_cross_root",
-                    "from=" + job->current_version + " to=" + job->remote_tag +
-                        " root=" + job->install_root +
-                        " conflicts=" + std::to_string(cr.conflicts.size()) +
-                        " reapproval=" + std::to_string(cr.reapproval_required.size()) +
-                        " via=" + job->proxy_label);
-            } else {
-                append_updater_log(
-                    job->play_dir, "cross_root_rollback_after_error",
-                    "from=" + job->current_version + " to=" + job->remote_tag +
-                        " err=" + err + " win32=" + std::to_string(win32_err) +
-                        " steam_rb=" + std::string(cr.steam_rolled_back ? "1" : "0"));
-            }
-            return;
-        }
-        const std::filesystem::path backup = job->play_dir / L".update_backup";
-        if (apply_staged_update(job->bin_dir, staging, backup, job->members, err, win32_err,
-                                job->install_root)) {
-            append_updater_log(
-                job->play_dir, "updated",
-                "from=" + job->current_version + " to=" + job->remote_tag +
-                    " files=" + std::to_string(job->members.size()) +
-                    " via=" + job->proxy_label +
-                    " note=multiplayer_sync_required");
-        } else {
-            append_updater_log(
-                job->play_dir, "rollback_after_error",
-                "from=" + job->current_version + " to=" + job->remote_tag +
-                    " err=" + err + " win32=" + std::to_string(win32_err));
-        }
+        bool cross_root = false;
+        apply_staged_job_now(job, cross_root);
     } catch (...) {
         append_updater_log(job->play_dir, "apply_exception", "to=" + job->remote_tag);
     }
@@ -3442,6 +4993,14 @@ void destroy_job(UpdateJob* job) noexcept {
     if (job->thread) {
         WaitForSingleObject(job->thread, INFINITE);
         CloseHandle(job->thread);
+    }
+    if (job->winhttp_mod) {
+        FreeLibrary(job->winhttp_mod);
+        job->winhttp_mod = nullptr;
+    }
+    if (job->http_cs_init) {
+        DeleteCriticalSection(&job->http_cs);
+        job->http_cs_init = false;
     }
     if (job->mutex) {
         ReleaseMutex(job->mutex);

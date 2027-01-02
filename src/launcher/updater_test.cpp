@@ -3,6 +3,8 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -202,41 +204,125 @@ void test_urls_proxies_and_json() {
     assert(meta.zip_name == "V3Performance-v0.5.4-win64-v3-1.15.3-runtime.zip");
     assert(meta.install_root == "V3Performance");
     assert(!meta.cross_root_upgrade);
-    // Old Play.exe selects only the exact legacy name and cannot install SDK packages.
-    const std::string legacy = "V3Performance-" + meta.tag_name + "-win64-v3-1.15.3.zip";
-    assert(json.find(legacy) == std::string::npos);
-    std::string old_json = json;
-    old_json.replace(old_json.find(meta.zip_name), meta.zip_name.size(), legacy);
-    assert(!up::parse_release_metadata(old_json, "1.15.3", meta));
-    assert(!up::parse_release_metadata(json, "1.16.0", meta));  // Wrong game version rejected.
 
-    // Next-phase V3ModFramework runtime package recognized with cross_root_upgrade flag.
+    // Non-runtime package V3Performance-<tag>-win64-v3-1.15.3.zip accepted and preferred over -runtime.
+    const std::string non_rt = "V3Performance-v0.5.4-win64-v3-1.15.3.zip";
+    std::string non_rt_json = json;
+    non_rt_json.replace(non_rt_json.find(meta.zip_name), meta.zip_name.size(), non_rt);
+    assert(up::parse_release_metadata(non_rt_json, "1.15.3", meta));
+    assert(meta.zip_name == non_rt);
+
+    // Not locked to game_version: remote-only v3-1.16.0.zip matches even when current game is 1.15.3!
+    const std::string v16_only = R"({
+      "tag_name": "v0.7.0",
+      "assets": [
+        {"name": "V3Performance-v0.7.0-win64-v3-1.16.0.zip", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.7.0/V3Performance-v0.7.0-win64-v3-1.16.0.zip"},
+        {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.7.0/SHA256SUMS.txt"}
+      ]
+    })";
+    assert(up::parse_release_metadata(v16_only, "1.15.3", meta));
+    assert(meta.zip_name == "V3Performance-v0.7.0-win64-v3-1.16.0.zip");
+    assert(!meta.cross_root_upgrade);
+
+    const std::string v3mf_v16_only = R"({
+      "tag_name": "v1.0.0",
+      "assets": [
+        {"name": "V3ModFramework-v1.0.0-win64-v3-1.16.0.zip", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v1.0.0/V3ModFramework-v1.0.0-win64-v3-1.16.0.zip"},
+        {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v1.0.0/SHA256SUMS.txt"}
+      ]
+    })";
+    assert(up::parse_release_metadata(v3mf_v16_only, "1.15.3", meta, "V3Performance"));
+    assert(meta.zip_name == "V3ModFramework-v1.0.0-win64-v3-1.16.0.zip");
+    assert(meta.cross_root_upgrade);
+
+    // Same root containing both 1.15.3 and 1.16.0 prefers matching game_version (1.15.3);
+    // when neither matches 1.15.3, picks highest version (1.17.0 > 1.16.0).
+    const std::string multi_ver_match = R"({
+      "tag_name": "v0.7.0",
+      "assets": [
+        {"name": "V3Performance-v0.7.0-win64-v3-1.16.0.zip", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.7.0/V3Performance-v0.7.0-win64-v3-1.16.0.zip"},
+        {"name": "V3Performance-v0.7.0-win64-v3-1.15.3.zip", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.7.0/V3Performance-v0.7.0-win64-v3-1.15.3.zip"},
+        {"name": "V3Performance-v0.7.0-win64-v3-1.15.3-runtime.zip", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.7.0/V3Performance-v0.7.0-win64-v3-1.15.3-runtime.zip"},
+        {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.7.0/SHA256SUMS.txt"}
+      ]
+    })";
+    assert(up::parse_release_metadata(multi_ver_match, "1.15.3", meta));
+    assert(meta.zip_name == "V3Performance-v0.7.0-win64-v3-1.15.3.zip");
+
+    const std::string multi_ver_high = R"({
+      "tag_name": "v0.7.0",
+      "assets": [
+        {"name": "V3Performance-v0.7.0-win64-v3-1.16.0.zip", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.7.0/V3Performance-v0.7.0-win64-v3-1.16.0.zip"},
+        {"name": "V3Performance-v0.7.0-win64-v3-1.17.0.zip", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.7.0/V3Performance-v0.7.0-win64-v3-1.17.0.zip"},
+        {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.7.0/SHA256SUMS.txt"}
+      ]
+    })";
+    assert(up::parse_release_metadata(multi_ver_high, "1.15.3", meta));
+    assert(meta.zip_name == "V3Performance-v0.7.0-win64-v3-1.17.0.zip");
+
+    // Versionless *-win64.zip accepted too.
+    const std::string verless = R"({
+      "tag_name": "v0.7.1",
+      "assets": [
+        {"name": "V3Performance-v0.7.1-win64.zip", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.7.1/V3Performance-v0.7.1-win64.zip"},
+        {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.7.1/SHA256SUMS.txt"}
+      ]
+    })";
+    assert(up::parse_release_metadata(verless, "1.15.3", meta));
+    assert(meta.zip_name == "V3Performance-v0.7.1-win64.zip");
+
+    // Next-phase V3ModFramework package recognized with cross_root_upgrade flag.
     const std::string next_json = R"({
       "tag_name": "v0.6.0",
       "assets": [
-        {"name": "V3ModFramework-v0.6.0-win64-v3-1.15.3-runtime.zip", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.6.0/V3ModFramework-v0.6.0-win64-v3-1.15.3-runtime.zip"},
+        {"name": "V3ModFramework-v0.6.0-win64-v3-1.15.3.zip", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.6.0/V3ModFramework-v0.6.0-win64-v3-1.15.3.zip"},
         {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.6.0/SHA256SUMS.txt"}
       ]
     })";
     up::ReleaseMetadata next_meta{};
     assert(up::parse_release_metadata(next_json, "1.15.3", next_meta, "V3Performance"));
     assert(next_meta.tag_name == "v0.6.0");
-    assert(next_meta.zip_name == "V3ModFramework-v0.6.0-win64-v3-1.15.3-runtime.zip");
+    assert(next_meta.zip_name == "V3ModFramework-v0.6.0-win64-v3-1.15.3.zip");
     assert(next_meta.install_root == "V3ModFramework");
     assert(next_meta.cross_root_upgrade);
     assert(up::parse_release_metadata(next_json, "1.15.3", next_meta, "V3ModFramework"));
     assert(!next_meta.cross_root_upgrade);
 
-    // Ambiguous release containing both V3Performance and V3ModFramework packages must be rejected.
+    // Cross-root coexistence strictly prefers V3ModFramework-* over V3Performance-*.
     const std::string both_json = R"({
       "tag_name": "v0.6.0",
       "assets": [
-        {"name": "V3Performance-v0.6.0-win64-v3-1.15.3-runtime.zip", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.6.0/V3Performance-v0.6.0-win64-v3-1.15.3-runtime.zip"},
-        {"name": "V3ModFramework-v0.6.0-win64-v3-1.15.3-runtime.zip", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.6.0/V3ModFramework-v0.6.0-win64-v3-1.15.3-runtime.zip"},
+        {"name": "V3Performance-v0.6.0-win64-v3-1.15.3.zip", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.6.0/V3Performance-v0.6.0-win64-v3-1.15.3.zip"},
+        {"name": "V3ModFramework-v0.6.0-win64-v3-1.15.3.zip", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.6.0/V3ModFramework-v0.6.0-win64-v3-1.15.3.zip"},
         {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.6.0/SHA256SUMS.txt"}
       ]
     })";
-    assert(!up::parse_release_metadata(both_json, "1.15.3", next_meta));
+    assert(up::parse_release_metadata(both_json, "1.15.3", next_meta, "V3Performance"));
+    assert(next_meta.zip_name == "V3ModFramework-v0.6.0-win64-v3-1.15.3.zip");
+    assert(next_meta.install_root == "V3ModFramework");
+    assert(next_meta.cross_root_upgrade);
+
+    // Duplicate asset in exact same root/version/tier slot must still be rejected,
+    // including normalized numeric equality (1.16 vs 1.16.0).
+    const std::string dup_json = R"({
+      "tag_name": "v0.6.0",
+      "assets": [
+        {"name": "V3Performance-v0.6.0-win64-v3-1.15.3.zip", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.6.0/a.zip"},
+        {"name": "V3Performance-v0.6.0-win64-v3-1.15.3.zip", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.6.0/b.zip"},
+        {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.6.0/SHA256SUMS.txt"}
+      ]
+    })";
+    assert(!up::parse_release_metadata(dup_json, "1.15.3", next_meta));
+
+    const std::string dup_norm_json = R"({
+      "tag_name": "v0.6.0",
+      "assets": [
+        {"name": "V3Performance-v0.6.0-win64-v3-1.16.zip", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.6.0/a.zip"},
+        {"name": "V3Performance-v0.6.0-win64-v3-1.16.0.zip", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.6.0/b.zip"},
+        {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/NoFires/victoria3-performance-improvement/releases/download/v0.6.0/SHA256SUMS.txt"}
+      ]
+    })";
+    assert(!up::parse_release_metadata(dup_norm_json, "1.15.3", next_meta));
 }
 
 void test_sha256_and_zip_and_rollback() {
@@ -616,7 +702,7 @@ void test_parameterized_allowlist_mixed_root_retired_and_guards() {
     assert(up::extract_allowlisted_zip(v3p_zip, staging, "", members, err, "V3Performance"));
     assert(members.size() == 20u);
 
-    // Seed existing install + retired 3 DLLs.
+    // Seed existing install + retired 4 legacy files (incl. MinHook-LICENSE.txt).
     for (const auto& m : members) {
         const std::filesystem::path rel = std::u8string(m.begin(), m.end());
         write_text(bin / rel, "OLD_" + m);
@@ -624,9 +710,10 @@ void test_parameterized_allowlist_mixed_root_retired_and_guards() {
     write_text(v3p / L"V3Performance.dll", "OLD_V3P");
     write_text(v3p / L"V3Memory.dll", "OLD_V3MEM");
     write_text(v3p / L"V3Scheduler.dll", "OLD_V3SCH");
+    write_text(v3p / L"MinHook-LICENSE.txt", "OLD_MH_LIC");
 
     DWORD werr = 0;
-    // Guard 1: Legacy V3ModFramework/install_receipt.json blocks in-place apply.
+    // Guard 1: Corrupt/unverified V3ModFramework/install_receipt.json blocks in-place apply.
     write_text(bin / L"V3ModFramework" / L"install_receipt.json", "{}");
     assert(!up::apply_staged_update(bin, staging, backup, members, err, werr, "V3Performance"));
     assert(err == "legacy_framework_receipt_present");
@@ -638,7 +725,7 @@ void test_parameterized_allowlist_mixed_root_retired_and_guards() {
     assert(err == "legacy_chain_hijack_detected");
     std::filesystem::remove(v3p / L"chain_dll.txt", ec);
 
-    // Retired 3 DLL lock failure rolls back BOTH the 20 files AND already-deleted retired DLLs.
+    // Retired legacy file lock failure rolls back BOTH the 20 files AND already-deleted retired files.
     HANDLE lock_ret = CreateFileW((v3p / L"V3Scheduler.dll").c_str(), GENERIC_READ,
                                   FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     assert(lock_ret != INVALID_HANDLE_VALUE);
@@ -648,32 +735,44 @@ void test_parameterized_allowlist_mixed_root_retired_and_guards() {
     assert(read_text(v3p / L"V3Performance.dll") == "OLD_V3P");
     assert(read_text(v3p / L"V3Memory.dll") == "OLD_V3MEM");
     assert(read_text(v3p / L"V3Scheduler.dll") == "OLD_V3SCH");
+    assert(read_text(v3p / L"MinHook-LICENSE.txt") == "OLD_MH_LIC");
     assert(read_text(bin / L"version.dll") == "OLD_version.dll");
     assert(!std::filesystem::exists(v3p / L"Play.exe.old"));
 
-    // Once unlocked, apply succeeds and retires all 3 obsolete DLLs cleanly.
+    // Once unlocked, apply succeeds and retires all 4 obsolete files cleanly.
     assert(up::apply_staged_update(bin, staging, backup, members, err, werr, "V3Performance"));
     assert(read_text(bin / L"version.dll") == "NEW_version");
     assert(!std::filesystem::exists(v3p / L"V3Performance.dll"));
     assert(!std::filesystem::exists(v3p / L"V3Memory.dll"));
     assert(!std::filesystem::exists(v3p / L"V3Scheduler.dll"));
+    assert(!std::filesystem::exists(v3p / L"MinHook-LICENSE.txt"));
 
     std::filesystem::remove_all(root, ec);
 }
 
+std::filesystem::path long_canonical_temp_dir() {
+    std::error_code ec;
+    const std::filesystem::path base = std::filesystem::canonical(std::filesystem::temp_directory_path(), ec);
+    const std::filesystem::path p = ec ? std::filesystem::temp_directory_path() : base;
+    wchar_t buf[32768]{};
+    const DWORD n = GetLongPathNameW(p.c_str(), buf, 32768u);
+    if (n > 0u && n < 32768u) {
+        return std::filesystem::path(buf);
+    }
+    return p;
+}
+
 void test_cross_root_upgrade_conflicts_and_full_vdf_rollback() {
     std::error_code ec;
-    const std::filesystem::path temp_base =
-        std::filesystem::canonical(std::filesystem::temp_directory_path(), ec);
     const std::filesystem::path root =
-        (ec ? std::filesystem::temp_directory_path() : temp_base) /
+        long_canonical_temp_dir() /
         ("v3perf_cross_root_" + std::to_string(GetCurrentProcessId()));
     ec.clear();
     std::filesystem::remove_all(root, ec);
 
     // Locate real setup_steam_launch.ps1 relative to repository root (when run from repo or via __FILE__).
     const std::filesystem::path this_src = std::filesystem::path(__FILE__).parent_path();
-    const std::filesystem::path real_ps1 = this_src / L"steam" / L"setup_steam_launch.ps1";
+    const std::filesystem::path real_ps1 = std::filesystem::absolute(this_src / L"steam" / L"setup_steam_launch.ps1");
     assert(std::filesystem::is_regular_file(real_ps1));
 
     const auto stage_v3mf = [&](const std::filesystem::path& zip_path,
@@ -983,6 +1082,662 @@ void test_cross_root_upgrade_conflicts_and_full_vdf_rollback() {
     std::filesystem::remove_all(root, ec);
 }
 
+void test_repair_helpers_takeover_pure_data_trust_and_deferred_steam() {
+    std::error_code ec;
+    const std::filesystem::path root =
+        long_canonical_temp_dir() /
+        ("v3perf_new_flows_" + std::to_string(GetCurrentProcessId()));
+    ec.clear();
+    std::filesystem::remove_all(root, ec);
+
+    const std::filesystem::path real_ps1 =
+        std::filesystem::absolute(std::filesystem::path(__FILE__).parent_path() / L"steam" / L"setup_steam_launch.ps1");
+    assert(std::filesystem::is_regular_file(real_ps1));
+
+    // 1. should_apply_remote_release + cooldown + path_key normalization.
+    assert(up::should_apply_remote_release("v0.6.0", "v0.5.7", false, false));
+    assert(up::should_apply_remote_release("v0.5.7", "v0.5.7", true, false));
+    assert(up::should_apply_remote_release("v0.5.7", "v0.5.7", false, true));
+    assert(!up::should_apply_remote_release("v0.5.7", "v0.5.7", false, false));
+    assert(!up::should_apply_remote_release("v0.5.6", "v0.5.7", true, true));
+
+    char pk_a[65]{}, pk_b[65]{};
+    assert(up::compute_v3mf_path_key(L"C:\\Games/V3\\V3Performance\\Plugins\\MyMod\\my.dll", pk_a));
+    assert(up::compute_v3mf_path_key(L"c:\\games\\v3\\v3performance\\plugins\\mymod\\MY.DLL", pk_b));
+    assert(std::strcmp(pk_a, pk_b) == 0 && std::strlen(pk_a) == 64u);
+
+    const std::filesystem::path cd_dir = root / L"cd";
+    std::filesystem::create_directories(cd_dir);
+    assert(!up::is_repair_in_cooldown(cd_dir, "v0.5.7"));
+    up::record_repair_failure(cd_dir, "v0.5.7");
+    assert(!up::is_repair_in_cooldown(cd_dir, "v0.5.7"));
+    up::record_repair_failure(cd_dir, "v0.5.7");
+    assert(up::is_repair_in_cooldown(cd_dir, "v0.5.7"));
+    assert(!up::is_repair_in_cooldown(cd_dir, "v0.5.8"));
+    up::record_repair_failure(cd_dir, "v0.5.8");
+    assert(!up::is_repair_in_cooldown(cd_dir, "v0.5.7"));
+    up::clear_repair_cooldown(cd_dir);
+    assert(!up::is_repair_in_cooldown(cd_dir, "v0.5.8"));
+
+    // 2. has_missing_required_files & safe offline cleanup_retired_legacy_files.
+    {
+        const std::filesystem::path bin = root / L"layout" / L"binaries";
+        const std::filesystem::path v3p = bin / L"V3Performance";
+        const auto items = build_20_member_items("V3Performance", "CUR");
+        for (const auto& it : items) {
+            const std::filesystem::path rel = std::u8string(it.name.begin(), it.name.end());
+            write_bytes(bin / rel, it.raw);
+        }
+        write_text(v3p / L"V3Performance.dll", "RET1");
+        write_text(v3p / L"V3Memory.dll", "RET2");
+        write_text(v3p / L"V3Scheduler.dll", "RET3");
+        write_text(v3p / L"MinHook-LICENSE.txt", "RET4");
+        write_text(v3p / L"framework.ini", "[plugins]\ndisabled=v3_rendering\n");
+        assert(!up::has_missing_required_files(bin, v3p));
+        assert(up::has_retired_legacy_files(bin, v3p));
+
+        // Missing plugin DLL keeps retired files untouched (offline trampoline safety!).
+        const std::filesystem::path ren_dll = v3p / L"plugins" / L"v3_rendering" / L"v3_rendering.dll";
+        const std::string ren_saved = read_text(ren_dll);
+        std::filesystem::remove(ren_dll);
+        assert(up::has_missing_required_files(bin, v3p));
+        assert(!up::cleanup_retired_legacy_files(bin, v3p));
+        assert(std::filesystem::exists(v3p / L"V3Performance.dll"));
+        assert(std::filesystem::exists(v3p / L"MinHook-LICENSE.txt"));
+
+        // Restore -> cleanup_retired_legacy_files deletes all 4 obsolete files cleanly.
+        write_text(ren_dll, ren_saved);
+        assert(!up::has_missing_required_files(bin, v3p));
+        assert(up::cleanup_retired_legacy_files(bin, v3p));
+        assert(!up::has_retired_legacy_files(bin, v3p));
+        assert(!std::filesystem::exists(v3p / L"MinHook-LICENSE.txt"));
+    }
+
+    auto make_guard_hex = [&](const std::string& key, const std::string& sha) {
+        const std::string pair = key + "-" + sha;
+        const std::filesystem::path tmpf = root / L"guard_tmp.bin";
+        write_text(tmpf, pair);
+        char ghex[65]{};
+        assert(up::compute_file_sha256(tmpf, ghex));
+        std::filesystem::remove(tmpf);
+        return std::string(ghex);
+    };
+
+    // 3. In-place apply_staged_update auto-takeover of verified legacy mode=="chain" receipt.
+    {
+        const std::filesystem::path bin = root / L"takeover" / L"binaries";
+        const std::filesystem::path v3p = bin / L"V3Performance";
+        const std::filesystem::path v3mf = bin / L"V3ModFramework";
+        const std::filesystem::path staging = root / L"takeover" / L"staging";
+        const std::filesystem::path backup = root / L"takeover" / L"backup";
+        const std::filesystem::path zip_p = root / L"takeover" / L"pkg.zip";
+        write_bytes(zip_p, build_zip(build_20_member_items("V3Performance", "CUR")));
+        std::vector<std::string> members;
+        std::string err;
+        assert(up::extract_allowlisted_zip(zip_p, staging, "", members, err, "V3Performance"));
+        for (const auto& m : members) {
+            const std::filesystem::path rel = std::u8string(m.begin(), m.end());
+            write_text(bin / rel, "OLD_" + m);
+        }
+        write_text(bin / L"v3mod_framework.dll", "LEGACY_CHAIN_HOST");
+        write_text(bin / L"partner.dll", "PARTNER_OK");
+        char host_sha[65]{};
+        assert(up::compute_file_sha256(bin / L"v3mod_framework.dll", host_sha));
+        write_text(v3mf / L"install_receipt.json",
+                   std::string("{\"schema_version\":1,\"mode\":\"chain\",\"installed_dll_name\":\"v3mod_framework.dll\",") +
+                       "\"installed_dll_sha256\":\"" + host_sha + "\",\"chained_next_dll\":\"partner.dll\"}");
+        write_text(v3p / L"chain_dll.txt", "v3mod_framework.dll\n");
+        const std::filesystem::path old_mod = v3mf / L"plugins" / L"good_mod" / L"good_mod.dll";
+        write_text(old_mod, "GOOD_MOD_BIN");
+        char old_key[65]{}, mod_sha[65]{};
+        assert(up::compute_v3mf_path_key(old_mod, old_key));
+        assert(up::compute_file_sha256(old_mod, mod_sha));
+        write_text(v3mf / L"trust" / (std::string(old_key) + ".allow"),
+                   std::string("V3MF1\t") + old_key + "\tprimary\tgood_mod\t" + mod_sha +
+                       "\t11223344-55667788\t03\t03\n");
+
+        DWORD werr = 0;
+        assert(up::apply_staged_update(bin, staging, backup, members, err, werr, "V3Performance"));
+        assert(!std::filesystem::exists(bin / L"v3mod_framework.dll"));
+        assert(!std::filesystem::exists(v3mf / L"install_receipt.json"));
+        assert(read_text(v3p / L"chain_dll.txt") == "partner.dll\n");
+        const std::filesystem::path new_mod = v3p / L"plugins" / L"good_mod" / L"good_mod.dll";
+        assert(read_text(new_mod) == "GOOD_MOD_BIN");
+        char new_key[65]{};
+        assert(up::compute_v3mf_path_key(new_mod, new_key));
+        assert(read_text(v3p / L"trust" / (std::string(new_key) + ".allow")) ==
+               std::string("V3MF1\t") + new_key + "\tprimary\tgood_mod\t" + mod_sha +
+                   "\t11223344-55667788\t03\t03\n");
+    }
+
+    // 4. Cross-root pure-data v0.5.5-v0.5.7 V3ModFramework/ dir + SHA-256 trust renewal
+    //    (matching ok, mismatched denied, quarantined denied, external "mod" preserved).
+    {
+        const std::filesystem::path bin = root / L"puredata" / L"binaries";
+        const std::filesystem::path v3p = bin / L"V3Performance";
+        const std::filesystem::path v3mf = bin / L"V3ModFramework";
+        const std::filesystem::path staging = root / L"puredata" / L"staging";
+        const std::filesystem::path backup = root / L"puredata" / L"backup";
+        const std::filesystem::path zip_p = root / L"puredata" / L"next.zip";
+        write_bytes(zip_p, build_zip(build_20_member_items("V3ModFramework", "NEXT")));
+        std::vector<std::string> members;
+        std::string err;
+        assert(up::extract_allowlisted_zip(zip_p, staging, "", members, err, "V3ModFramework"));
+
+        write_text(bin / L"version.dll", "OLD_VER");
+        write_text(v3p / L"Play.exe", "OLD_PLAY");
+        write_text(v3mf / L"v3mf.log", "2027-01-01 V3ModFramework 1.0.0 started\n");
+        write_text(v3mf / L"plugins.last.tsv", "id\tstate\n");
+
+        const std::filesystem::path m_ok = v3p / L"plugins" / L"ok_mod" / L"ok_mod.dll";
+        const std::filesystem::path m_badsha = v3p / L"plugins" / L"badsha_mod" / L"badsha_mod.dll";
+        const std::filesystem::path m_fault = v3p / L"plugins" / L"fault_mod" / L"fault_mod.dll";
+        write_text(m_ok, "OK_MOD");
+        write_text(m_badsha, "BAD_SHA_MOD");
+        write_text(m_fault, "FAULT_MOD");
+
+        char k_ok[65]{}, s_ok[65]{}, k_bs[65]{}, k_fl[65]{}, s_fl[65]{};
+        assert(up::compute_v3mf_path_key(m_ok, k_ok) && up::compute_file_sha256(m_ok, s_ok));
+        assert(up::compute_v3mf_path_key(m_badsha, k_bs));
+        assert(up::compute_v3mf_path_key(m_fault, k_fl) && up::compute_file_sha256(m_fault, s_fl));
+        const std::string ext_key(64u, 'a');
+        const std::string ext_sha(64u, 'b');
+
+        write_text(v3p / L"trust" / (std::string(k_ok) + ".allow"),
+                   std::string("V3MF1\t") + k_ok + "\tprimary\tok_mod\t" + s_ok +
+                       "\t11223344-55667788\t03\t03\n");
+        write_text(v3p / L"trust" / (std::string(k_bs) + ".allow"),
+                   std::string("V3MF1\t") + k_bs + "\tprimary\tbadsha_mod\t" +
+                       std::string(64u, 'c') + "\t11223344-55667788\t03\t03\n");
+        write_text(v3p / L"trust" / (std::string(k_fl) + ".allow"),
+                   std::string("V3MF1\t") + k_fl + "\tprimary\tfault_mod\t" + s_fl +
+                       "\t11223344-55667788\t03\t03\n");
+        write_text(v3p / L"trust" / (make_guard_hex(k_fl, s_fl) + ".fault"), "load\tdeadbeef\n");
+        write_text(v3p / L"trust" / (ext_key + ".allow"),
+                   "V3MF1\t" + ext_key + "\tmod\text_mod\t" + ext_sha +
+                       "\t11223344-55667788\t01\t01\n");
+
+        up::CrossRootOptions opts{};
+        opts.skip_steam_switch = true;
+        up::CrossRootResult res{};
+        DWORD werr = 0;
+        assert(up::apply_staged_update_cross_root(bin, staging, backup, members, opts, res, err, werr));
+        assert(res.source_root_removed);
+        assert(res.trust_grants_renewed == 2u);  // ok_mod + external mod grant
+        assert(std::find(res.reapproval_required.begin(), res.reapproval_required.end(),
+                         "plugins/ok_mod/ok_mod.dll") == res.reapproval_required.end());
+        assert(std::find(res.reapproval_required.begin(), res.reapproval_required.end(),
+                         "plugins/badsha_mod/badsha_mod.dll") != res.reapproval_required.end());
+        assert(std::find(res.reapproval_required.begin(), res.reapproval_required.end(),
+                         "plugins/fault_mod/fault_mod.dll") != res.reapproval_required.end());
+        char nk_ok[65]{};
+        assert(up::compute_v3mf_path_key(v3mf / L"plugins" / L"ok_mod" / L"ok_mod.dll", nk_ok));
+        assert(std::filesystem::is_regular_file(v3mf / L"trust" / (std::string(nk_ok) + ".allow")));
+        assert(std::filesystem::is_regular_file(v3mf / L"trust" / (ext_key + ".allow")));
+        assert(std::filesystem::is_directory(v3mf / L"trust.legacy_backup"));
+    }
+
+    // 5. Deferred Steam switch when ps_exit == 2 keeps upgrade, writes .pending_steam_switch,
+    //    leaves thin forwarder at source_dir/Play.exe, and completes cleanly once Steam exits.
+    {
+        const std::filesystem::path bin = root / L"deferred" / L"binaries";
+        const std::filesystem::path v3p = bin / L"V3Performance";
+        const std::filesystem::path v3mf = bin / L"V3ModFramework";
+        const std::filesystem::path staging = root / L"deferred" / L"staging";
+        const std::filesystem::path backup = root / L"deferred" / L"backup";
+        const std::filesystem::path steam = root / L"deferred" / L"Steam";
+        const std::filesystem::path zip_p = root / L"deferred" / L"next.zip";
+        const std::filesystem::path mock_ps1 = root / L"deferred" / L"steam_running_mock.ps1";
+        write_bytes(zip_p, build_zip(build_20_member_items("V3ModFramework", "NEXT")));
+        std::vector<std::string> members;
+        std::string err;
+        assert(up::extract_allowlisted_zip(zip_p, staging, "", members, err, "V3ModFramework"));
+
+        write_text(bin / L"version.dll", "OLD_VER");
+        write_text(v3p / L"Play.exe", "OLD_PLAY");
+        write_text(v3p / L"V3TaskQueue.dll", "OLD_TQ");
+        write_text(mock_ps1, "exit 2\n");
+        const std::string old_launch =
+            "\"" + (v3p / L"Play.exe").string() + "\" --steam-wrap -- %command% -defer";
+        write_mock_steam(steam, old_launch);
+
+        up::CrossRootOptions opts{};
+        opts.steam_root = steam;
+        opts.steam_script_override = mock_ps1;
+        opts.allow_deferred_steam_switch = true;
+        opts.suppress_dialog = true;
+        up::CrossRootResult res{};
+        DWORD werr = 0;
+        assert(up::apply_staged_update_cross_root(bin, staging, backup, members, opts, res, err, werr));
+        assert(res.steam_switch_deferred);
+        assert(std::filesystem::is_regular_file(v3mf / L".pending_steam_switch"));
+        assert(read_text(v3mf / L"Play.exe") == "NEXT_play");
+        assert(read_text(v3p / L"Play.exe") == "NEXT_play");
+        assert(!std::filesystem::exists(v3p / L"V3TaskQueue.dll"));
+
+        // Finish pending switch using real setup_steam_launch.ps1 (simulating Steam closed).
+        up::CrossRootOptions finish_opts{};
+        finish_opts.steam_root = steam;
+        finish_opts.steam_script_override = real_ps1;
+        finish_opts.skip_steam_check = true;
+        assert(up::try_complete_pending_steam_switch(bin, v3p, v3mf, finish_opts));
+        assert(!std::filesystem::exists(v3mf / L".pending_steam_switch"));
+        assert(!std::filesystem::exists(v3p));
+        const std::string vdf = read_text(steam / L"userdata" / L"800" / L"config" / L"localconfig.vdf");
+        assert(vdf.find(escape_vdf_str((v3mf / L"Play.exe").string())) != std::string::npos);
+    }
+
+    // 6. Audit regression checks:
+    //    (a) pure-data v3mf.prev.log accepted; file-as-dir / dir-as-file / NUL-byte INI rejected.
+    //    (b) target_dir/trust .fault blocks renewal from source_dir/trust AND stays live in target_dir/trust;
+    //        external "mod" .fault stays live; "override" grant preserved; plugin.json id mismatch blocked;
+    //        dual trust dirs both backed up (and existing trust.legacy_backup preserved as .1);
+    //        same-SHA dedup plugin still renews its grant.
+    {
+        auto stage_next = [&](const std::filesystem::path& case_dir,
+                              std::vector<std::string>& out_members) {
+            const std::filesystem::path zp = case_dir / L"next.zip";
+            write_bytes(zp, build_zip(build_20_member_items("V3ModFramework", "NEXT")));
+            std::string e;
+            assert(up::extract_allowlisted_zip(zp, case_dir / L"staging", "", out_members, e, "V3ModFramework"));
+        };
+
+        // Negative pure-data checks: file named "plugins", dir named "v3mf.log", NUL in framework.ini.
+        for (int kind = 0; kind < 3; ++kind) {
+            const std::filesystem::path cdir = root / (L"pd_neg_" + std::to_wstring(kind));
+            const std::filesystem::path bin = cdir / L"binaries";
+            const std::filesystem::path v3p = bin / L"V3Performance";
+            const std::filesystem::path v3mf = bin / L"V3ModFramework";
+            std::vector<std::string> members;
+            stage_next(cdir, members);
+            write_text(bin / L"version.dll", "OLD_VER");
+            write_text(v3p / L"Play.exe", "OLD_PLAY");
+            if (kind == 0) {
+                write_text(v3mf / L"v3mf.log", "2027-01-01 V3ModFramework 1.0.0 started\n");
+                write_text(v3mf / L"plugins", "NOT_A_DIR");
+            } else if (kind == 1) {
+                std::filesystem::create_directories(v3mf / L"v3mf.log");
+                write_text(v3mf / L"plugins.last.tsv", "id\tstate\n");
+            } else {
+                const std::string nul_ini = std::string("[plugins]\0disabled=x\n", 21u);
+                write_text(v3mf / L"framework.ini", nul_ini);
+            }
+            up::CrossRootOptions opts{};
+            opts.skip_steam_switch = true;
+            up::CrossRootResult res{};
+            std::string e;
+            DWORD w = 0;
+            assert(!up::apply_staged_update_cross_root(bin, cdir / L"staging", cdir / L"backup",
+                                                       members, opts, res, e, w));
+            assert(e == "unidentified_target_root");
+        }
+
+        // Positive v3mf.prev.log + dual trust + quarantine preservation + same-SHA + override + id mismatch.
+        const std::filesystem::path cdir = root / L"pd_quar_dual";
+        const std::filesystem::path bin = cdir / L"binaries";
+        const std::filesystem::path v3p = bin / L"V3Performance";
+        const std::filesystem::path v3mf = bin / L"V3ModFramework";
+        std::vector<std::string> members;
+        stage_next(cdir, members);
+        write_text(bin / L"version.dll", "OLD_VER");
+        write_text(v3p / L"Play.exe", "OLD_PLAY");
+        write_text(v3mf / L"v3mf.prev.log", "2027-01-01 V3ModFramework 1.0.0 rotated\n");
+
+        // Same-SHA plugin already in target_dir AND in source_dir.
+        const std::filesystem::path p_same_src = v3p / L"plugins" / L"same_mod" / L"same_mod.dll";
+        const std::filesystem::path p_same_dst = v3mf / L"plugins" / L"same_mod" / L"same_mod.dll";
+        write_text(p_same_src, "SAME_BIN");
+        write_text(p_same_dst, "SAME_BIN");
+        char k_same_src[65]{}, k_same_dst[65]{}, s_same[65]{};
+        assert(up::compute_v3mf_path_key(p_same_src, k_same_src));
+        assert(up::compute_v3mf_path_key(p_same_dst, k_same_dst));
+        assert(up::compute_file_sha256(p_same_src, s_same));
+        write_text(v3p / L"trust" / (std::string(k_same_src) + ".allow"),
+                   std::string("V3MF1\t") + k_same_src + "\tprimary\tsame_mod\t" + s_same +
+                       "\t11223344-55667788\t03\t03\n");
+
+        // Plugin granted in source_dir/trust, BUT quarantined in target_dir/trust!
+        const std::filesystem::path p_q_src = v3p / L"plugins" / L"qtgt_mod" / L"qtgt_mod.dll";
+        const std::filesystem::path p_q_dst = v3mf / L"plugins" / L"qtgt_mod" / L"qtgt_mod.dll";
+        write_text(p_q_src, "QTGT_BIN");
+        char k_q_src[65]{}, k_q_dst[65]{}, s_q[65]{};
+        assert(up::compute_v3mf_path_key(p_q_src, k_q_src));
+        assert(up::compute_v3mf_path_key(p_q_dst, k_q_dst));
+        assert(up::compute_file_sha256(p_q_src, s_q));
+        write_text(v3p / L"trust" / (std::string(k_q_src) + ".allow"),
+                   std::string("V3MF1\t") + k_q_src + "\tprimary\tqtgt_mod\t" + s_q +
+                       "\t11223344-55667788\t03\t03\n");
+        const std::string tgt_fault_name = make_guard_hex(k_q_dst, s_q) + ".fault";
+        write_text(v3mf / L"trust" / tgt_fault_name, "load\ttarget_fault\n");
+
+        // External "mod" plugin with .fault marker in source_dir/trust (must stay quarantined live!).
+        const std::string ext_q_key(64u, 'd');
+        const std::string ext_q_sha(64u, 'e');
+        const std::string ext_fault_name = make_guard_hex(ext_q_key, ext_q_sha) + ".fault";
+        write_text(v3p / L"trust" / (ext_q_key + ".allow"),
+                   "V3MF1\t" + ext_q_key + "\tmod\text_q\t" + ext_q_sha +
+                       "\t11223344-55667788\t01\t01\n");
+        write_text(v3p / L"trust" / ext_fault_name, "load\tsrc_ext_fault\n");
+
+        // Valid "override" grant preserved verbatim.
+        const std::string ovr_key(64u, 'f');
+        const std::string ovr_sha(64u, '0');
+        write_text(v3p / L"trust" / (ovr_key + ".allow"),
+                   "V3MF1\t" + ovr_key + "\toverride\tovr_mod\t" + ovr_sha +
+                       "\t11223344-55667788\t01\t01\n");
+
+        // plugin.json ID mismatch must NOT be renewed.
+        const std::filesystem::path p_id_src = v3p / L"plugins" / L"idbad_mod" / L"idbad_mod.dll";
+        write_text(p_id_src, "IDBAD_BIN");
+        write_text(v3p / L"plugins" / L"idbad_mod" / L"plugin.json", "{\"id\":\"other_id\"}");
+        char k_id_src[65]{}, s_id[65]{};
+        assert(up::compute_v3mf_path_key(p_id_src, k_id_src));
+        assert(up::compute_file_sha256(p_id_src, s_id));
+        write_text(v3p / L"trust" / (std::string(k_id_src) + ".allow"),
+                   std::string("V3MF1\t") + k_id_src + "\tprimary\tidbad_mod\t" + s_id +
+                       "\t11223344-55667788\t03\t03\n");
+
+        up::CrossRootOptions opts{};
+        opts.skip_steam_switch = true;
+        up::CrossRootResult res{};
+        std::string e;
+        DWORD w = 0;
+        assert(up::apply_staged_update_cross_root(bin, cdir / L"staging", cdir / L"backup",
+                                                  members, opts, res, e, w));
+        // Same-SHA plugin renewed + override preserved (qtgt_mod, ext_q, idbad_mod all blocked!).
+        assert(res.trust_grants_renewed == 2u);
+        assert(std::filesystem::is_regular_file(v3mf / L"trust" / (std::string(k_same_dst) + ".allow")));
+        assert(std::filesystem::is_regular_file(v3mf / L"trust" / (ovr_key + ".allow")));
+        assert(!std::filesystem::exists(v3mf / L"trust" / (std::string(k_q_dst) + ".allow")));
+        assert(!std::filesystem::exists(v3mf / L"trust" / (ext_q_key + ".allow")));
+        char k_id_dst[65]{};
+        assert(up::compute_v3mf_path_key(v3mf / L"plugins" / L"idbad_mod" / L"idbad_mod.dll", k_id_dst));
+        assert(!std::filesystem::exists(v3mf / L"trust" / (std::string(k_id_dst) + ".allow")));
+        // Both quarantine markers MUST remain live in target_dir/trust/.
+        assert(std::filesystem::is_regular_file(v3mf / L"trust" / tgt_fault_name));
+        assert(std::filesystem::is_regular_file(v3mf / L"trust" / ext_fault_name));
+        // Dual trust backups created: target -> trust.legacy_backup, source -> trust.source_backup.
+        assert(std::filesystem::is_regular_file(v3mf / L"trust.legacy_backup" / tgt_fault_name));
+        assert(std::filesystem::is_regular_file(v3mf / L"trust.source_backup" / ext_fault_name));
+    }
+
+    // 6b. Pre-existing trust.legacy_backup on verified legacy receipt target is never clobbered
+    //     on either rollback or success (target_dir/trust moves to trust.legacy_backup.1).
+    {
+        const std::filesystem::path cdir = root / L"bak_preserve";
+        const std::filesystem::path bin = cdir / L"binaries";
+        const std::filesystem::path v3p = bin / L"V3Performance";
+        const std::filesystem::path v3mf = bin / L"V3ModFramework";
+        const std::filesystem::path zp = cdir / L"next.zip";
+        write_bytes(zp, build_zip(build_20_member_items("V3ModFramework", "NEXT")));
+        std::vector<std::string> members;
+        std::string e;
+        assert(up::extract_allowlisted_zip(zp, cdir / L"staging", "", members, e, "V3ModFramework"));
+        write_text(bin / L"version.dll", "OLD_VER");
+        char ver_sha[65]{};
+        assert(up::compute_file_sha256(bin / L"version.dll", ver_sha));
+        write_text(v3p / L"Play.exe", "OLD_PLAY");
+        write_text(v3p / L"locked.bin", "LOCK");
+        write_text(v3mf / L"install_receipt.json",
+                   std::string("{\"schema_version\":1,\"mode\":\"standalone\",\"installed_dll_name\":\"version.dll\",") +
+                       "\"installed_dll_sha256\":\"" + ver_sha + "\"}");
+        write_text(v3mf / L"trust.legacy_backup" / L"preexisting.keep", "KEEP_ME");
+        write_text(v3mf / L"trust" / L"old.allow", "OLD_ALLOW");
+
+        // Trigger Phase 5 failure via locked file -> rollback must preserve BOTH preexisting.keep AND trust/old.allow.
+        HANDLE lock_h = CreateFileW((v3p / L"locked.bin").c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        assert(lock_h != INVALID_HANDLE_VALUE);
+        up::CrossRootOptions opts{};
+        opts.skip_steam_switch = true;
+        up::CrossRootResult res{};
+        DWORD w = 0;
+        assert(!up::apply_staged_update_cross_root(bin, cdir / L"staging", cdir / L"backup",
+                                                   members, opts, res, e, w));
+        CloseHandle(lock_h);
+        assert(e == "cleanup_source_root_failed");
+        assert(read_text(v3mf / L"trust.legacy_backup" / L"preexisting.keep") == "KEEP_ME");
+        assert(read_text(v3mf / L"trust" / L"old.allow") == "OLD_ALLOW");
+        assert(!std::filesystem::exists(v3mf / L"trust.legacy_backup.1"));
+
+        // Re-stage & succeed -> preexisting.keep intact and target trust backed up to trust.legacy_backup.1.
+        assert(up::extract_allowlisted_zip(zp, cdir / L"staging", "", members, e, "V3ModFramework"));
+        assert(up::apply_staged_update_cross_root(bin, cdir / L"staging", cdir / L"backup",
+                                                  members, opts, res, e, w));
+        assert(read_text(v3mf / L"trust.legacy_backup" / L"preexisting.keep") == "KEEP_ME");
+        assert(read_text(v3mf / L"trust.legacy_backup.1" / L"old.allow") == "OLD_ALLOW");
+    }
+
+    // 6c. Fresh cross-root upgrade with source trust/ failing in Phase 4 must remove empty
+    //     target_dir/trust/ and target_dir/ completely on rollback so retry succeeds.
+    {
+        const std::filesystem::path cdir = root / L"fresh_trust_rb";
+        const std::filesystem::path bin = cdir / L"binaries";
+        const std::filesystem::path v3p = bin / L"V3Performance";
+        const std::filesystem::path v3mf = bin / L"V3ModFramework";
+        const std::filesystem::path mock_ps1 = cdir / L"steam_busy.ps1";
+        const std::filesystem::path zp = cdir / L"next.zip";
+        write_bytes(zp, build_zip(build_20_member_items("V3ModFramework", "NEXT")));
+        std::vector<std::string> members;
+        std::string e;
+        assert(up::extract_allowlisted_zip(zp, cdir / L"staging", "", members, e, "V3ModFramework"));
+        write_text(bin / L"version.dll", "OLD_VER");
+        write_text(v3p / L"Play.exe", "OLD_PLAY");
+        write_text(mock_ps1, "exit 2\n");
+
+        const std::filesystem::path p_ok = v3p / L"plugins" / L"retry_mod" / L"retry_mod.dll";
+        write_text(p_ok, "RETRY_MOD");
+        char k_ok[65]{}, s_ok[65]{};
+        assert(up::compute_v3mf_path_key(p_ok, k_ok) && up::compute_file_sha256(p_ok, s_ok));
+        write_text(v3p / L"trust" / (std::string(k_ok) + ".allow"),
+                   std::string("V3MF1\t") + k_ok + "\tprimary\tretry_mod\t" + s_ok +
+                       "\t11223344-55667788\t03\t03\n");
+        const std::string ext_q_key(64u, '9');
+        const std::string ext_q_sha(64u, '8');
+        const std::string fault_name = make_guard_hex(ext_q_key, ext_q_sha) + ".fault";
+        write_text(v3p / L"trust" / fault_name, "load\tfresh_fault\n");
+
+        up::CrossRootOptions fail_opts{};
+        fail_opts.steam_script_override = mock_ps1;
+        fail_opts.allow_deferred_steam_switch = false;
+        fail_opts.suppress_dialog = true;
+        up::CrossRootResult res{};
+        DWORD w = 0;
+        assert(!up::apply_staged_update_cross_root(bin, cdir / L"staging", cdir / L"backup",
+                                                   members, fail_opts, res, e, w));
+        assert(e == "steam_running_cannot_switch");
+        assert(!std::filesystem::exists(v3mf));
+        assert(std::filesystem::is_regular_file(v3p / L"trust" / fault_name));
+        assert(std::filesystem::is_regular_file(v3p / L"trust" / (std::string(k_ok) + ".allow")));
+
+        // Retry with Steam switch skipped must succeed (not fail with unidentified_target_root).
+        assert(up::extract_allowlisted_zip(zp, cdir / L"staging", "", members, e, "V3ModFramework"));
+        up::CrossRootOptions ok_opts{};
+        ok_opts.skip_steam_switch = true;
+        up::CrossRootResult ok_res{};
+        assert(up::apply_staged_update_cross_root(bin, cdir / L"staging", cdir / L"backup",
+                                                  members, ok_opts, ok_res, e, w));
+        assert(ok_res.trust_grants_renewed == 1u);
+        assert(std::filesystem::is_regular_file(v3mf / L"trust" / fault_name));
+        char nk_ok[65]{};
+        assert(up::compute_v3mf_path_key(v3mf / L"plugins" / L"retry_mod" / L"retry_mod.dll", nk_ok));
+        assert(std::filesystem::is_regular_file(v3mf / L"trust" / (std::string(nk_ok) + ".allow")));
+    }
+
+    // 7. In-place chain_takeover: .conflict plugin DLL gets NO .allow grant, same-SHA plugin DOES,
+    //    and locked install_receipt.json delete failure rolls back cleanly.
+    {
+        const std::filesystem::path cdir = root / L"chain_fixes";
+        const std::filesystem::path bin = cdir / L"binaries";
+        const std::filesystem::path v3p = bin / L"V3Performance";
+        const std::filesystem::path v3mf = bin / L"V3ModFramework";
+        const std::filesystem::path staging = cdir / L"staging";
+        const std::filesystem::path backup = cdir / L"backup";
+        const std::filesystem::path zp = cdir / L"pkg.zip";
+        write_bytes(zp, build_zip(build_20_member_items("V3Performance", "CUR")));
+        std::vector<std::string> members;
+        std::string e;
+        assert(up::extract_allowlisted_zip(zp, staging, "", members, e, "V3Performance"));
+        for (const auto& m : members) {
+            const std::filesystem::path rel = std::u8string(m.begin(), m.end());
+            write_text(bin / rel, "OLD_" + m);
+        }
+        write_text(bin / L"v3mod_framework.dll", "CHAIN_HOST_2");
+        char host_sha[65]{};
+        assert(up::compute_file_sha256(bin / L"v3mod_framework.dll", host_sha));
+        const std::filesystem::path receipt = v3mf / L"install_receipt.json";
+        write_text(receipt,
+                   std::string("{\"schema_version\":1,\"mode\":\"chain\",\"installed_dll_name\":\"v3mod_framework.dll\",") +
+                       "\"installed_dll_sha256\":\"" + host_sha + "\"}");
+        write_text(v3p / L"chain_dll.txt", "v3mod_framework.dll\n");
+
+        // Conflicting plugin DLL (different content at destination).
+        const std::filesystem::path conf_src = v3mf / L"plugins" / L"conf_mod" / L"conf_mod.dll";
+        const std::filesystem::path conf_dst = v3p / L"plugins" / L"conf_mod" / L"conf_mod.dll";
+        write_text(conf_src, "SRC_CONF_BIN");
+        write_text(conf_dst, "DST_CONF_BIN");
+        char k_conf_src[65]{}, s_conf_src[65]{}, k_conf_dst[65]{};
+        assert(up::compute_v3mf_path_key(conf_src, k_conf_src));
+        assert(up::compute_file_sha256(conf_src, s_conf_src));
+        const std::filesystem::path conf_copy =
+            v3p / L"plugins" / L"conf_mod" /
+            (std::string("conf_mod.dll.legacy_v3mf.") + std::string(s_conf_src, 8u) + ".conflict");
+        write_text(v3mf / L"trust" / (std::string(k_conf_src) + ".allow"),
+                   std::string("V3MF1\t") + k_conf_src + "\tprimary\tconf_mod\t" + s_conf_src +
+                       "\t11223344-55667788\t03\t03\n");
+
+        // Identical-SHA plugin DLL (deduped) still receives renewed grant.
+        const std::filesystem::path dedup_src = v3mf / L"plugins" / L"dedup_mod" / L"dedup_mod.dll";
+        const std::filesystem::path dedup_dst = v3p / L"plugins" / L"dedup_mod" / L"dedup_mod.dll";
+        write_text(dedup_src, "DEDUP_BIN");
+        write_text(dedup_dst, "DEDUP_BIN");
+        char k_dedup_src[65]{}, k_dedup_dst[65]{}, s_dedup[65]{};
+        assert(up::compute_v3mf_path_key(dedup_src, k_dedup_src));
+        assert(up::compute_v3mf_path_key(dedup_dst, k_dedup_dst));
+        assert(up::compute_file_sha256(dedup_src, s_dedup));
+        write_text(v3mf / L"trust" / (std::string(k_dedup_src) + ".allow"),
+                   std::string("V3MF1\t") + k_dedup_src + "\tprimary\tdedup_mod\t" + s_dedup +
+                       "\t11223344-55667788\t03\t03\n");
+
+        // Lock install_receipt.json without FILE_SHARE_DELETE -> must fail & roll back cleanly!
+        HANDLE lock_rec = CreateFileW(receipt.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        assert(lock_rec != INVALID_HANDLE_VALUE);
+        DWORD w = 0;
+        assert(!up::apply_staged_update(bin, staging, backup, members, e, w, "V3Performance"));
+        CloseHandle(lock_rec);
+        assert(e == "remove_legacy_receipt_failed");
+        assert(std::filesystem::is_regular_file(bin / L"v3mod_framework.dll"));
+        assert(std::filesystem::is_regular_file(receipt));
+        assert(read_text(v3p / L"chain_dll.txt") == "v3mod_framework.dll\n");
+        assert(!std::filesystem::exists(conf_copy));
+        assert(!std::filesystem::exists(v3p / L"trust" / (std::string(k_dedup_dst) + ".allow")));
+
+        // Re-stage & succeed once unlocked: dedup_mod renewed, .conflict gets NO grant.
+        assert(up::extract_allowlisted_zip(zp, staging, "", members, e, "V3Performance"));
+        assert(up::apply_staged_update(bin, staging, backup, members, e, w, "V3Performance"));
+        assert(std::filesystem::is_regular_file(conf_copy));
+        assert(up::compute_v3mf_path_key(conf_copy, k_conf_dst));
+        assert(!std::filesystem::exists(v3p / L"trust" / (std::string(k_conf_dst) + ".allow")));
+        assert(std::filesystem::is_regular_file(v3p / L"trust" / (std::string(k_dedup_dst) + ".allow")));
+    }
+
+    // 8. cancel_job(nullptr) safety + live cancel_job interrupts blocking loopback proxy quickly.
+    {
+        up::cancel_job(nullptr);
+        HMODULE ws = LoadLibraryExW(L"ws2_32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (ws) {
+            struct TestSockAddrIn {
+                std::uint16_t sin_family;
+                std::uint16_t sin_port;
+                std::uint32_t sin_addr;
+                char sin_zero[8];
+            };
+            using sock_t = std::uintptr_t;
+            constexpr sock_t kInvSock = ~sock_t{0};
+            auto wsa_startup = reinterpret_cast<int (WINAPI*)(std::uint16_t, unsigned char*)>(
+                reinterpret_cast<void*>(GetProcAddress(ws, "WSAStartup")));
+            auto wsa_cleanup = reinterpret_cast<int (WINAPI*)()>(
+                reinterpret_cast<void*>(GetProcAddress(ws, "WSACleanup")));
+            auto fn_socket = reinterpret_cast<sock_t (WINAPI*)(int, int, int)>(
+                reinterpret_cast<void*>(GetProcAddress(ws, "socket")));
+            auto fn_bind = reinterpret_cast<int (WINAPI*)(sock_t, const void*, int)>(
+                reinterpret_cast<void*>(GetProcAddress(ws, "bind")));
+            auto fn_listen = reinterpret_cast<int (WINAPI*)(sock_t, int)>(
+                reinterpret_cast<void*>(GetProcAddress(ws, "listen")));
+            auto fn_getsockname = reinterpret_cast<int (WINAPI*)(sock_t, void*, int*)>(
+                reinterpret_cast<void*>(GetProcAddress(ws, "getsockname")));
+            auto fn_accept = reinterpret_cast<sock_t (WINAPI*)(sock_t, void*, int*)>(
+                reinterpret_cast<void*>(GetProcAddress(ws, "accept")));
+            auto fn_close = reinterpret_cast<int (WINAPI*)(sock_t)>(
+                reinterpret_cast<void*>(GetProcAddress(ws, "closesocket")));
+            auto fn_ntohs = reinterpret_cast<std::uint16_t (WINAPI*)(std::uint16_t)>(
+                reinterpret_cast<void*>(GetProcAddress(ws, "ntohs")));
+            auto fn_htonl = reinterpret_cast<std::uint32_t (WINAPI*)(std::uint32_t)>(
+                reinterpret_cast<void*>(GetProcAddress(ws, "htonl")));
+            unsigned char wsa_buf[512]{};
+            if (wsa_startup && wsa_startup(0x0202u, wsa_buf) == 0) {
+                sock_t ls = fn_socket(2 /*AF_INET*/, 1 /*SOCK_STREAM*/, 6 /*IPPROTO_TCP*/);
+                if (ls != kInvSock) {
+                    TestSockAddrIn addr{};
+                    addr.sin_family = 2;
+                    addr.sin_addr = fn_htonl(0x7f000001u);
+                    if (fn_bind(ls, &addr, sizeof(addr)) == 0 && fn_listen(ls, 2) == 0) {
+                        int alen = sizeof(addr);
+                        if (fn_getsockname(ls, &addr, &alen) == 0) {
+                            const std::uint16_t port = fn_ntohs(addr.sin_port);
+                            struct ServerCtx {
+                                sock_t ls;
+                                decltype(fn_accept) accept_fn;
+                                decltype(fn_close) close_fn;
+                                std::atomic<bool> stop{false};
+                            } sctx{ls, fn_accept, fn_close, false};
+                            HANDLE st = CreateThread(
+                                nullptr, 0,
+                                [](LPVOID p) -> DWORD {
+                                    auto* ctx = static_cast<ServerCtx*>(p);
+                                    sock_t c = ctx->accept_fn(ctx->ls, nullptr, nullptr);
+                                    if (c != kInvSock) {
+                                        for (int i = 0; i < 60 && !ctx->stop.load(); ++i) Sleep(50u);
+                                        ctx->close_fn(c);
+                                    }
+                                    return 0;
+                                },
+                                &sctx, 0, nullptr);
+                            const std::wstring proxy_env = L"http://127.0.0.1:" + std::to_wstring(port);
+                            SetEnvironmentVariableW(L"HTTPS_PROXY", proxy_env.c_str());
+                            const std::filesystem::path cbin = root / L"cancel" / L"binaries";
+                            const std::filesystem::path cplay = cbin / L"V3Performance";
+                            std::filesystem::create_directories(cplay);
+                            up::UpdateJob* job = up::start_background_check(
+                                cbin, cplay, false, "v0.5.7", "1.15.3", false, true);
+                            assert(job != nullptr);
+                            Sleep(100u);
+                            const std::uint64_t t0 = GetTickCount64();
+                            up::cancel_job(job);
+                            up::destroy_job(job);
+                            const std::uint64_t elapsed = GetTickCount64() - t0;
+                            SetEnvironmentVariableW(L"HTTPS_PROXY", nullptr);
+                            sctx.stop.store(true);
+                            fn_close(ls);
+                            if (st) { WaitForSingleObject(st, 3000u); CloseHandle(st); }
+                            assert(elapsed < 1200u);
+                        } else {
+                            fn_close(ls);
+                        }
+                    } else {
+                        fn_close(ls);
+                    }
+                }
+                wsa_cleanup();
+            }
+            FreeLibrary(ws);
+        }
+    }
+
+    std::filesystem::remove_all(root, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -991,6 +1746,7 @@ int main() {
     test_sha256_and_zip_and_rollback();
     test_parameterized_allowlist_mixed_root_retired_and_guards();
     test_cross_root_upgrade_conflicts_and_full_vdf_rollback();
-    std::puts("PASS updater_test: semver, config, URL/proxy/JSON, BCrypt SHA-256, zip-slip/CRC, atomic rollback, retired DLLs, mixed-root, cross-root & VDF rollback");
+    test_repair_helpers_takeover_pure_data_trust_and_deferred_steam();
+    std::puts("PASS updater_test: semver, config, URL/proxy/JSON, BCrypt SHA-256, zip-slip/CRC, atomic rollback, retired 4 files, mixed-root, cross-root, chain takeover, pure-data V3MF, trust renewal, deferred Steam switch & VDF rollback");
     return 0;
 }

@@ -488,7 +488,14 @@ class TestSettingsVisibilityRealHost(unittest.TestCase):
                     )
                 exe = root / "bootstrap_test.exe"
                 shutil.copyfile(REPO_ROOT / ".local" / "bootstrap_test.exe", exe)
-                env = dict(os.environ, V3MF_ALLOW_HOST="1", V3MF_USER_DIR=str(root))
+                env = dict(
+                    os.environ,
+                    V3MF_ALLOW_HOST="1",
+                    V3MF_USER_DIR=str(root),
+                    V3PERF_PACE_MS="63",
+                    V3PERF_PACE_MAX_MS="100",
+                    V3PERF_MP_PACE_MS="invalid",
+                )
                 for key in ("V3MF_FRAMEWORK_DIR", "V3PERF_MOD_FRAMEWORK", "V3PERF_TEST_TRACE"):
                     env.pop(key, None)
                 subprocess.run([str(exe), "services", "v3_diagnostics"], cwd=root, env=env, timeout=20, check=True)

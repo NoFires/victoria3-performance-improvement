@@ -50,13 +50,13 @@ Ninja 在 `.local/native/` 下按源码路径和编译选项复用对象文件�
 
 **插件开发工具**　修改 [公共插件接口](../src/framework/sdk/v3mf_sdk.h)、测试夹具、工程模板或打包脚本时，先在 `src/framework/` 完成框架全量测试。Windows 下启动管理器测试子进程时也要传 `-X utf8`，父进程的命令行选项不会自动继承，重定向中文编译日志时可能触发 `UnicodeEncodeError`。再按[接入步骤](../src/framework/README.md#从仓库使用公共插件接口)克隆仓库，在独立目录运行[建项目、编译、静态检查、离线测试](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#工程模板与调试)。使用带空格和中文的目录，覆盖 C11、C++20、同名冲突、缺失服务和清单不匹配。分别用 `--profile lite` 和 `--profile heavy` 生成工程，检查仓库中的 `V3MF::SDK` 只暴露公开头文件。`new-mod --profile heavy` 支持 `--template gfx`（含 `v3mf_gfx.h`、可选 ImGui/D3D11 接入点与 `native/plugin.rc` 资源脚本）、`--min-api-version 2`、`--early-init` 以及内建 CTest 集成。两种构建均用 `--check-plugin` 核对成品，另在管理器 D004 确认单方声明 `gfx` 和动态运行库导入会被报告；校验通过的五个官方内置插件仅放行空权限或单一 `"config"`（无第三方插件时模组设置菜单仍保持隐藏）。调试符号可携带本机路径，不能进入发布包。测试真实插件时通过 `debug-plugin --dll` 确认选中副本的 SHA-256 和上次加载记录，避免误测旧文件。
 
-**升级前**先关闭游戏，将与当前安装匹配的 `dist` 或 `dist-plugin` 保存到构建目录外的 `$oldDist`。`$gameDir` 指向实际的 `binaries` 目录。开发版标准包名为 `V3Performance-<版本>-win64-v3-1.15.3-runtime.zip`。旧更新器仅识别 `-1.15.3.zip`，首次切换需手动升级。构建并验证新版后，保持原入口类型，使用 `./deploy.ps1 -GameDir $gameDir -UpgradeFrom $oldDist`。插件入口另加 `-Plugin`，链式入口沿用原配置，无需再传 `-ChainName`。
+**升级前**先关闭游戏，将与当前安装匹配的 `dist` 或 `dist-plugin` 保存到构建目录外的 `$oldDist`。`$gameDir` 指向实际的 `binaries` 目录。开发版主发布包名为 `V3Performance-<版本>-win64-v3-1.15.3.zip`（去掉 `-runtime` 后缀，保留 `-v3-1.15.3` 提示适用游戏版本，无需额外跳板包）。线上 `v0.5.4–v0.5.7` 可直接自动升级并补齐全部 20 个文件；自动更新器不锁死单一游戏版本，后续跨根切至 `V3ModFramework-*` 时优先匹配新包。构建并验证新版后，保持原入口类型，使用 `./deploy.ps1 -GameDir $gameDir -UpgradeFrom $oldDist`。插件入口另加 `-Plugin`，链式入口沿用原配置，无需再传 `-ChainName`。
 
 部署脚本识别 9、10、13 和 20 项布局，按旧包逐项核对已安装文件的 SHA-256。混合布局、被修改的旧 DLL 或未登记的同名插件文件会阻止升级。旧文件移到仓库的 `.local/removed-*`，新文件逐一校验后才启用入口。安装报错时尝试恢复旧文件。进程被强制终止时应先核对备份与安装目录，避免直接覆盖。卸载时保留匹配的构建产物，运行 `./deploy.ps1 -GameDir $gameDir -Uninstall`。用户配置、第三方插件和改过的菜单资源会留在原处。
 
 **跨目录升级演练与事务迁移**　只读沙箱演练使用[演练脚本](../scripts/rehearse_upgrade.py)。把可信的新版 `SHA256SUMS.txt` 放到解压包根目录，与 `version.dll` 并列。旧标准包提供对应版本的原始校验清单，执行 `python -B scripts/rehearse_upgrade.py "$gameDir" "<新版解压目录>" --previous-sums "<旧版清单路径>"`。全新安装或只装了旧独立框架时省略 `--previous-sums`。旧独立及链式框架另需匹配的 `install_receipt.json` 和入口 DLL。旧插件入口、归属不明或同路径内容冲突时停止。
 
-正式旧安装迁移使用五阶段事务引擎 [scripts/v3_migrate.py](../scripts/v3_migrate.py)（也可通过完整仓库中的 `python -B -X utf8 src/framework/tools/v3mf_manager.py migrate <plan|apply|resume|rollback|status>` 按需延迟调用；仅稀疏检出 `src/framework/` 时省略 `migrate` 不影响管理器其他命令）。引擎支持断点恢复、幂等重跑与失败自动回滚，绝不仅凭目录名删除 `binaries\V3ModFramework\`（须核验 `install_receipt.json` 与入口 SHA-256，发现 `Play.exe` 或 `V3TaskQueue.dll` 即拒删）；同名异内容文件保留双方并中止清理旧目录；旧 `plugins\V3PerformanceLoader.dll` 仅在核验旧发行哈希与替代标准入口后移入备份，且仅删空 `plugins\`、绝对保留其他插件与 `binaries\freight\`。迁移第三方插件后，路径键与 `host_source` 变更会使原有 `trust\*.allow` 失效，引擎绝不静默伪造授权，仅保留备份并列出待重新审核清单。核心运行日志（`v3perf_error.log`、`v3mf.log`、`updater.log`）本期继续留在数据根目录以保持现有工具与测试兼容，`logs\` 与 `cache\` 作为扩展和插件保留子目录在迁移时一并无损搬迁。
+正式旧安装迁移使用五阶段事务引擎 [scripts/v3_migrate.py](../scripts/v3_migrate.py)（也可通过完整仓库中的 `python -B -X utf8 src/framework/tools/v3mf_manager.py migrate <plan|apply|resume|rollback|status>` 按需延迟调用；仅稀疏检出 `src/framework/` 时省略 `migrate` 不影响管理器其他命令）。引擎支持断点恢复、幂等重跑与失败自动回滚，除已验真 `install_receipt.json` 外亦兼容 `v0.5.5–v0.5.7` 内置创建的纯数据 `binaries\V3ModFramework\` 目录（须无收据/入口/冲突文件且符合已知数据项与正特征，发现 `Play.exe` 或 `V3TaskQueue.dll` 即拒删）；退役文件清单含 `V3Performance.dll`、`V3Memory.dll`、`V3Scheduler.dll` 与 `MinHook-LICENSE.txt`；同名异内容文件保留双方并中止清理旧目录；旧 `plugins\V3PerformanceLoader.dll` 仅在核验旧发行哈希与替代标准入口后移入备份，且仅删空 `plugins\`、绝对保留其他插件与 `binaries\freight\`。迁移第三方插件后，仅对实际迁移 DLL 的 SHA-256 一致且无 `.fault`/`.pending` 隔离标记的原有效 `trust\*.allow` 自动按新路径键与 `host_source="primary"` 续期（不提权，外置 `"mod"` 授权无隔离保活）；未续期或变更的插件记入 `reapproval_required`，原 `trust\` 完整保留备份。核心运行日志（`v3perf_error.log`、`v3mf.log`、`updater.log`）本期继续留在数据根目录以保持现有工具与测试兼容，`logs\` 与 `cache\` 作为扩展和插件保留子目录在迁移时一并无损搬迁。
 
 演练只在临时目录生成并校验副本，退出后清理副本。`python -B -m unittest tests.test_framework_upgrade tests.test_steam_launch tests.test_release_archive` 分别核对迁移状态机、模拟 Steam 启动路径切换回滚以及跨文件 20 项发行清单与 14 项链式保留名（含 `v3mod_framework.dll` 与五个内置插件 DLL）一致性。离线测试不能替代真实 Steam 启动、实机多插件加载或双端联机验证。
 
@@ -111,7 +111,7 @@ python -B -m tests.regressions 26 27 mp save
 
 两种入口都先加载共享运行时 `V3TaskQueue.dll` 完成校验，再通过 `V3ModFramework.dll` 按配置加载已启用的插件。按[开发版插件设置](TROUBLESHOOTING.md#开发版插件设置)逐项核对启停，常规启动默认关闭诊断。`V3PERF_MOD_FRAMEWORK=0` 和 `[general] enabled=0` 只停用第三方原生插件。运行 `python -B -m unittest tests.test_release_archive tests.test_framework_upgrade` 和 `./tests/test_deploy.ps1` 检查打包、旧版迁移与回滚。离线结果不覆盖游戏内验证。
 
-用 `V3Performance\Play.exe --licenses` 查看内嵌的项目、MinHook 和 V3ModFramework 许可。增量构建会清理两个输出目录中的旧版 `MinHook-LICENSE.txt`。卸载旧版时，若旧构建与安装目录中都有该文件，脚本会在移动任何文件前一并校验它。若只有安装目录中有该文件，脚本会保留它。
+用 `V3Performance\Play.exe --licenses` 查看内嵌的项目、MinHook 和 V3ModFramework 许可。增量构建会清理两个输出目录中的旧版 `MinHook-LICENSE.txt`（`Play.exe` 在必需文件齐备后也会自动离线清理安装目录中的该退役文件）。卸载旧版时，若旧构建与安装目录中都有该文件，脚本会在移动任何文件前一并校验它。若只有安装目录中有该文件，脚本会保留它。
 
 按上方步骤完成离线检查，跳过默认部署命令。保留同一次构建的两个输出目录，在游戏关闭时执行插件部署。
 

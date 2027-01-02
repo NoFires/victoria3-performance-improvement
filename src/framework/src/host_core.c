@@ -2106,9 +2106,10 @@ static void register_candidate(V3mfCandidate *cands, int *cand_count, int *order
         char stem[128];
         derive_id_from_dll_w(dll_path_w, stem);
         int reserved = v3mf_bundle_id(c.id);
-        if (!reserved && !strcmp(source, "primary") && v3mf_bundle_id(stem)) {
+        const wchar_t *bundle_root = v3mf_bundle_root(g_game_dir_w);
+        if (!reserved && !strcmp(source, "primary") && bundle_root && v3mf_bundle_id(stem)) {
             wchar_t expected[1024];
-            int n = swprintf(expected, 1024, L"%lsV3Performance\\plugins\\%hs\\%hs.dll", g_game_dir_w, stem, stem);
+            int n = swprintf(expected, 1024, L"%ls%ls\\plugins\\%hs\\%hs.dll", g_game_dir_w, bundle_root, stem, stem);
             reserved = n > 0 && n < 1024 && !_wcsicmp(expected, dll_path_w);
         }
         if (reserved) {
@@ -2493,15 +2494,24 @@ static void discover_plugins(int early) {
     int order_seq = 0;
 
     /* Channel 1 (global, higher priority than mod native/):
-     * Scan legacy binaries\V3ModFramework\plugins\ first, then primary unified
-     * binaries\V3Performance\plugins\ last so primary entries win deduplication. */
+     * Scan legacy plugins first, then primary active-root plugins last so
+     * primary entries win deduplication. A bundled host residing under
+     * binaries\V3ModFramework\ promotes V3ModFramework\plugins\ to primary
+     * and treats V3Performance\plugins\ as legacy; Gen 2 and SDK/proxy modes
+     * keep V3Performance\plugins\ as primary. */
+    const wchar_t *bundle_root = (v3mf_has_bundle() && g_load_mode == V3MF_MODE_BUNDLED_HOST)
+        ? v3mf_bundle_root(g_game_dir_w) : NULL;
+    int bundle_in_v3mf = bundle_root && _wcsicmp(bundle_root, L"V3ModFramework") == 0;
+    const wchar_t *legacy_dir_name = bundle_in_v3mf ? L"V3Performance" : L"V3ModFramework";
+    const wchar_t *primary_dir_name = bundle_in_v3mf ? L"V3ModFramework" : L"V3Performance";
+
     wchar_t legacy_plugins_w[1024];
-    _snwprintf(legacy_plugins_w, 1024, L"%sV3ModFramework\\plugins\\", g_game_dir_w);
+    _snwprintf(legacy_plugins_w, 1024, L"%s%s\\plugins\\", g_game_dir_w, legacy_dir_name);
     legacy_plugins_w[1023] = 0;
     scan_dir_for_plugins(cands, &cand_count, &order_seq, legacy_plugins_w, "legacy", NULL);
 
     wchar_t primary_plugins_w[1024];
-    _snwprintf(primary_plugins_w, 1024, L"%sV3Performance\\plugins\\", g_game_dir_w);
+    _snwprintf(primary_plugins_w, 1024, L"%s%s\\plugins\\", g_game_dir_w, primary_dir_name);
     primary_plugins_w[1023] = 0;
 
     wchar_t fw_plugins_w[1024];

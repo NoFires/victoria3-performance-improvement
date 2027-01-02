@@ -177,8 +177,24 @@ static struct {
     /* Shared WndProc subclass state (orig_wndproc is atomic and never cleared on detach). */
     void *volatile  subclassed_hwnd;
     void *volatile  orig_wndproc;
-    void           *last_device;
+    void *volatile  last_device;
 } g_gfx;
+
+/* Per-thread reentrancy guard for Present / Present1 nesting (e.g. DXGI or Steam/RTSS
+ * calling Present1 from inside Present). Uses OS TLS directly (zero emutls/atexit). */
+static INIT_ONCE g_gfx_tls_once = INIT_ONCE_STATIC_INIT;
+static DWORD     g_gfx_present_tls = TLS_OUT_OF_INDEXES;
+
+static BOOL CALLBACK gfx_init_tls_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    g_gfx_present_tls = TlsAlloc();
+    return TRUE;
+}
+
+static DWORD gfx_get_present_tls(void) {
+    InitOnceExecuteOnce(&g_gfx_tls_once, gfx_init_tls_once, NULL, NULL);
+    return g_gfx_present_tls;
+}
 
 static void *gfx_atomic_load_ptr(void *volatile *slot) {
     return InterlockedCompareExchangePointer((PVOID volatile *)slot, NULL, NULL);
@@ -889,17 +905,32 @@ int32_t v3mf_gfx_pump_present_pair(V3MF_GfxFrame *frame,
                                    V3mfGfxOriginalPresentFn original_present,
                                    uint32_t sync_interval, void *ctx) {
     if (!frame || !original_present) return (int32_t)0x80070057L;
+
+    DWORD tls = gfx_get_present_tls();
+    uintptr_t depth = 0;
+    if (tls != TLS_OUT_OF_INDEXES) {
+        depth = (uintptr_t)TlsGetValue(tls);
+        if (depth > 0u) {
+            return original_present(frame->swap_chain, sync_interval, frame->present_flags, ctx);
+        }
+        TlsSetValue(tls, (LPVOID)(depth + 1u));
+    }
+
     frame->struct_size = (uint32_t)sizeof(V3MF_GfxFrame);
     if (frame->frame_index == 0) {
         frame->frame_index = (uint64_t)InterlockedIncrement64(&g_gfx.frame_counter);
     }
 
-    if (frame->device && InterlockedCompareExchange(&g_gfx.device_lost_state, 0, 0) != 0 &&
-        frame->device != g_gfx.last_device) {
-        g_gfx.last_device = frame->device;
-        v3mf_gfx_pump_device_reset(0);
-    } else if (frame->device && !g_gfx.last_device) {
-        g_gfx.last_device = frame->device;
+    if (frame->device) {
+        void *prev_dev = gfx_atomic_load_ptr(&g_gfx.last_device);
+        if (!prev_dev) {
+            gfx_atomic_store_ptr(&g_gfx.last_device, frame->device);
+        } else if (frame->device != prev_dev) {
+            gfx_atomic_store_ptr(&g_gfx.last_device, frame->device);
+            if (InterlockedCompareExchange(&g_gfx.device_lost_state, 0, 1) == 1) {
+                v3mf_gfx_pump_device_reset(0);
+            }
+        }
     }
 
     frame->phase = V3MF_GFX_PHASE_PRE;
@@ -918,6 +949,10 @@ int32_t v3mf_gfx_pump_present_pair(V3MF_GfxFrame *frame,
         }
     } else if (hr >= 0 && InterlockedCompareExchange(&g_gfx.device_lost_state, 0, 1) == 1) {
         v3mf_gfx_pump_device_reset(0);
+    }
+
+    if (tls != TLS_OUT_OF_INDEXES) {
+        TlsSetValue(tls, (LPVOID)depth);
     }
     return hr;
 }

@@ -26,13 +26,13 @@ Starting with `v0.5.5`, one installation of **V3 Performance** enables both engi
 
 > [!IMPORTANT]
 > **Installing and upgrading to v0.5.7**
-> - **Upgrades.** Standard `v0.5.5` and `v0.5.6` installations can update automatically. If you still use `v0.5.4`, [install the complete ZIP manually](#upgrading-and-uninstalling) because the old updater skips `V3ModFramework.dll`.
+> - **Upgrades.** Standard `v0.5.4–v0.5.7` installations can update automatically: after swapping in the new `Play.exe`, the next launch downloads and fills in all 20 files automatically (and safely continues offline if unreachable). Manual overwrites of `v0.1.0–v0.5.3` automatically clean up retired files once the package is complete.
 > - **Third-party native plugins.** Review approvals in the [plugin manager](src/framework/tools/v3mf_manager.py) before the first launch and after upgrades. By default the host looks in `binaries\V3Performance\plugins\` and the legacy `binaries\V3ModFramework\plugins\` folder. To scan enabled mods’ `native\` folders too, set `scan_enabled_mods=1` under `[discovery]` in `framework.ini`. Only load plugins you trust.
 > - **Automatic updates.** The standard `Play.exe` checks in the background by default and installs updates after the game exits. Source-built plugin installations skip standard ZIP updates. **All multiplayer participants should use matching patch and plugin versions.**
 > - **Anti-tearing reminder:** Enable **VSync** in Victoria 3 graphics settings to avoid screen tearing when frame rates ramp back up during Speed-5 interactions.
 > - **Bilingual Steam one-click setup:** Includes `Setup_Steam_Launch.cmd` and `设置Steam一键启动.cmd` to configure or restore Steam launch options with automatic backup.
 
-**Development branch (unreleased).** The five built-in performance plugins ship with the player package and use the same public plugin interfaces as third-party plugins. Older installations require a [manual upgrade](#upgrading-and-uninstalling). The benchmarks below refer to the versions shown.
+**Development branch (unreleased).** The five built-in performance plugins ship with the player package and use the same public plugin interfaces as third-party plugins. Standard `v0.5.4–v0.5.7` installations update automatically; see [upgrading and uninstalling](#upgrading-and-uninstalling). The benchmarks below refer to the versions shown.
 
 In development builds, `V3PERF_MOD_FRAMEWORK=0` or `enabled=0` under `[general]` in `framework.ini` disables third-party native plugins only. [Toggle individual built-in plugins](docs/en/TROUBLESHOOTING.md#development-plugin-settings) under `[plugins]`. Diagnostics are opt-in. Official plugins and ordinary Workshop mods alone leave the mod settings menu hidden.
 
@@ -172,11 +172,15 @@ Find this launch by `timestamp_utc` in `V3Performance\v3perf_error.log`. Every m
 
 Exit the game and launcher. Back up the old package, logs, settings and user data outside the game folder. Before switching entry types, remove the previous entry as described below. For a source upgrade using the same entry, save the matching old build and pass its folder to `-UpgradeFrom`.
 
-After an automatic update from `v0.5.4`, check for `binaries\V3Performance\V3ModFramework.dll`. The old updater handles only the original nine files. If the framework is missing, follow the [standard installation steps](#standard-package) for the complete ZIP and keep third-party components intact.
+**Upgrading to the development layout.** The standard player ZIP is named `V3Performance-<tag>-win64-v3-1.15.3.zip` (without the `-runtime` suffix; `-v3-1.15.3` marks the target game version, and no separate trampoline archive is needed). The auto-updater is not locked to one game version, so future releases can still update automatically after the game itself updates.
 
-**Moving to the development layout.** The standard player ZIP uses `V3Performance-<tag>-win64-v3-1.15.3-runtime.zip`. Older updaters expect `-1.15.3.zip` and cannot install the new layout completely. Upgrade manually the first time.
+- **Automatic upgrade from `v0.5.4–v0.5.7`.** Existing updaters swap in the new `Play.exe` directly. On the next launch, `Play.exe` waits up to 5 seconds to download and fill in any missing built-in plugins and menu files (falling back to background download on timeout or offline without blocking launch, then applying on exit).
+- **Manual overwrite of `v0.1.0–v0.5.3`.** Once all required files are present, `Play.exe` automatically removes the retired `V3Performance.dll`, `V3Memory.dll`, `V3Scheduler.dll` and `MinHook-LICENSE.txt` offline (leaving legacy files untouched while the layout is incomplete).
+- **Directory transition and plugin approvals.** When a future release moves to `V3ModFramework\`, the updater handles compatibility forwarding automatically with prompts in your system language. Valid third-party `trust\` approvals renew automatically when the migrated DLL SHA-256 matches with no quarantine markers (changed or quarantined plugins still need re-approval in the manager, and the original `trust\` folder is backed up).
 
-1. Compare the old installation with its archive and checksums. Move only verified package files out of the game folder, including the retired `V3Performance.dll`, `V3Memory.dll` and `V3Scheduler.dll`. Preserve settings, approvals, third-party plugins, root logs (`v3perf_error.log`, `v3mf.log`, `updater.log`), reserved `logs\`/`cache\` extension subdirectories and backups in both `V3Performance\` and `V3ModFramework\`. If a legacy standalone/chained framework receipt or `v3mod_framework.dll` chain entry is still present, stop manual copying and run `scripts/v3_migrate.py` (or `v3mf_manager.py migrate`) from a full checkout so two hosts are never loaded; re-approve migrated third-party plugins in `trust\` afterward.
+If you need to inspect or migrate a legacy standalone framework receipt manually:
+
+1. Compare the old installation with its archive and checksums and move only verified package files out of the game folder. Preserve settings, approvals, third-party plugins, root logs (`v3perf_error.log`, `v3mf.log`, `updater.log`), reserved `logs\`/`cache\` extension subdirectories and backups in both `V3Performance\` and `V3ModFramework\`. If a legacy standalone/chained framework receipt or `v3mod_framework.dll` chain entry is still present, stop manual copying and run `scripts/v3_migrate.py` (or `v3mf_manager.py migrate`) from a full checkout so two hosts are never loaded.
 2. Copy all 20 files from a single build into the [development layout](#standard-package). Stop if an existing file has unknown ownership. Keep the originals until startup and settings are verified. If the upgrade fails, remove only the files added in this step and restore the backup.
 
 | Installed version | Removal |

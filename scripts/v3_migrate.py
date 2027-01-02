@@ -61,10 +61,14 @@ OFFICIAL_PLUGINS = (
     "v3_diagnostics",
 )
 
-RETIRED_RELATIVE = frozenset({
+RETIRED_DLL_RELATIVE = frozenset({
     "V3Performance.dll",
     "V3Memory.dll",
     "V3Scheduler.dll",
+})
+
+RETIRED_RELATIVE = RETIRED_DLL_RELATIVE | frozenset({
+    "MinHook-LICENSE.txt",
 })
 
 STEAM_SCRIPT_NAMES = (
@@ -79,7 +83,16 @@ SETTINGS_PACK_RELATIVE = frozenset({
     "content_packs/v3mf.settings/localization/simp_chinese/v3mf_settings_l_simp_chinese.yml",
 })
 
-BASE_RELATIVE = RETIRED_RELATIVE | frozenset({
+LEGACY_PRE_STEAM_RELATIVE = RETIRED_DLL_RELATIVE | frozenset({
+    "Play.exe",
+    "V3TaskQueue.dll",
+})
+
+LEGACY_PRE_STEAM_WITH_LICENSE_RELATIVE = LEGACY_PRE_STEAM_RELATIVE | frozenset({
+    "MinHook-LICENSE.txt",
+})
+
+BASE_RELATIVE = RETIRED_DLL_RELATIVE | frozenset({
     "Play.exe",
     "V3TaskQueue.dll",
     *STEAM_SCRIPT_NAMES,
@@ -87,6 +100,26 @@ BASE_RELATIVE = RETIRED_RELATIVE | frozenset({
 
 WITH_HOST_RELATIVE = BASE_RELATIVE | frozenset({"V3ModFramework.dll"})
 WITH_MENU_RELATIVE = WITH_HOST_RELATIVE | SETTINGS_PACK_RELATIVE
+
+# Known top-level entries for v0.5.5-v0.5.7 built-in pure-data V3ModFramework/ dirs.
+DATA_ONLY_TOP_FILES = frozenset({
+    "v3mf.log",
+    "v3mf.prev.log",
+    "framework.ini",
+    "plugins.last.tsv",
+    ".crash_guard",
+    "updater.log",
+})
+DATA_ONLY_TOP_DIRS = frozenset({
+    "trust",
+    "plugins",
+    "logs",
+    "generated",
+})
+DATA_ONLY_TOP_SUFFIXES = (".bak", ".conflict")
+DATA_ONLY_FORBIDDEN_FILES = frozenset({"play.exe", "v3taskqueue.dll", "v3modframework.dll"})
+TRUST_CAP_VALID_MASK = 0x1ff
+TRUST_VALID_SOURCES = frozenset({"primary", "legacy", "override", "mod"})
 
 OFFICIAL_PLUGIN_RELATIVE = frozenset({
     f"plugins/{plugin}/{fname}"
@@ -449,7 +482,14 @@ def parse_release_sums(sums_path: Path, *, historical: bool = False) -> tuple[st
     if root is None or ENTRY_FILE not in files:
         raise PreflightError("incomplete_release", f"Incomplete release manifest: {sums_path}")
     valid_layouts = (
-        (BASE_RELATIVE, WITH_HOST_RELATIVE, WITH_MENU_RELATIVE, FULL_ROOT_RELATIVE)
+        (
+            LEGACY_PRE_STEAM_WITH_LICENSE_RELATIVE,
+            LEGACY_PRE_STEAM_RELATIVE,
+            BASE_RELATIVE,
+            WITH_HOST_RELATIVE,
+            WITH_MENU_RELATIVE,
+            FULL_ROOT_RELATIVE,
+        )
         if (historical and root == CURRENT_ROOT)
         else (FULL_ROOT_RELATIVE,)
     )
@@ -500,6 +540,151 @@ def _verify_package_files(package_dir: Path, expected_root: str | None) -> tuple
     return root, manifest
 
 
+def _trust_guard_key(path_key: str, sha256: str) -> str:
+    return hashlib.sha256(f"{path_key.lower()}-{sha256.lower()}".encode("ascii")).hexdigest()
+
+
+def _parse_trust_allow_file(path: Path) -> dict[str, Any] | None:
+    """Strictly parse a single canonical 8-field V3MF1 trust/*.allow record."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if _is_reparse_point(path) or not stat.S_ISREG(info.st_mode):
+        return None
+    if info.st_size < 10 or info.st_size >= 512:
+        return None
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in raw or not raw.endswith(b"\n"):
+        return None
+    body = raw[:-1]
+    if b"\n" in body or b"\r" in body:
+        return None
+    try:
+        text = body.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    parts = text.split("\t")
+    if len(parts) != 8:
+        return None
+    magic, path_key, source, plugin_id, sha, build, req_hex, granted_hex = parts
+    if magic != "V3MF1":
+        return None
+    if not re.fullmatch(r"[0-9a-f]{64}", path_key):
+        return None
+    if path.stem.lower() != path_key or path.name.lower() != f"{path_key}.allow":
+        return None
+    if source not in TRUST_VALID_SOURCES:
+        return None
+    if not plugin_id or any(ch in plugin_id for ch in "\t\r\n"):
+        return None
+    if not re.fullmatch(r"[0-9a-f]{64}", sha):
+        return None
+    if not build or build in ("00000000-00000000", "00000000-0"):
+        return None
+    if not re.fullmatch(r"[0-9a-f]{2,3}", req_hex) or not re.fullmatch(r"[0-9a-f]{2,3}", granted_hex):
+        return None
+    requested = int(req_hex, 16)
+    granted = int(granted_hex, 16)
+    if f"{requested:02x}" != req_hex or f"{granted:02x}" != granted_hex:
+        return None
+    if (requested & ~TRUST_CAP_VALID_MASK) != 0:
+        return None
+    if (granted & ~requested) != 0:
+        return None
+    return {
+        "raw": raw,
+        "path_key": path_key,
+        "source": source,
+        "plugin_id": plugin_id,
+        "sha": sha,
+        "build": build,
+        "requested": requested,
+        "granted": granted,
+        "req_hex": req_hex,
+        "granted_hex": granted_hex,
+    }
+
+
+def _is_quarantined(trust_dir: Path | None, path_key: str, sha256: str) -> bool:
+    if trust_dir is None or not trust_dir.exists() or _is_reparse_point(trust_dir) or not trust_dir.is_dir():
+        return False
+    gkey = _trust_guard_key(path_key, sha256)
+    for suffix in (".fault", ".pending"):
+        marker = trust_dir / f"{gkey}{suffix}"
+        if marker.exists():
+            return True
+    return False
+
+
+def _is_verified_data_only_v3mf(binaries: Path, legacy_dir: Path) -> bool:
+    """Recognize a pure-data binaries/V3ModFramework/ directory created by v0.5.5-v0.5.7.
+
+    Requires:
+      - No install_receipt.json and no binaries/v3mod_framework.dll
+      - No Play.exe / V3TaskQueue.dll / V3ModFramework.dll conflict
+      - No reparse points (already checked by caller)
+      - Every top-level entry is a known framework data item
+      - At least one positive framework signature (or an empty directory)
+    """
+    if (binaries / LEGACY_CHAIN_ENTRY).exists() or (legacy_dir / RECEIPT_NAME).exists():
+        return False
+    entries = list(legacy_dir.iterdir())
+    for item in entries:
+        low = item.name.lower()
+        if low in DATA_ONLY_FORBIDDEN_FILES:
+            return False
+        if item.is_dir():
+            if low not in DATA_ONLY_TOP_DIRS:
+                return False
+        elif item.is_file():
+            if low not in DATA_ONLY_TOP_FILES and not low.endswith(DATA_ONLY_TOP_SUFFIXES):
+                return False
+        else:
+            return False
+
+    if not entries:
+        return True
+
+    for log_name in ("v3mf.log", "v3mf.prev.log"):
+        log_path = legacy_dir / log_name
+        if log_path.is_file():
+            try:
+                with log_path.open("rb") as stream:
+                    if b"V3ModFramework " in stream.read(512):
+                        return True
+            except OSError:
+                return False
+
+    if (legacy_dir / "plugins.last.tsv").is_file():
+        return True
+    if (legacy_dir / ".crash_guard").is_file():
+        return True
+
+    trust_dir = legacy_dir / "trust"
+    if trust_dir.is_dir():
+        for tf in trust_dir.iterdir():
+            if tf.is_file() and tf.suffix.lower() == ".allow":
+                if _parse_trust_allow_file(tf) is not None:
+                    return True
+
+    ini_path = legacy_dir / "framework.ini"
+    if ini_path.is_file():
+        try:
+            data = ini_path.read_bytes()[:4096]
+        except OSError:
+            return False
+        if data.startswith(b"\xef\xbb\xbf"):
+            data = data[3:]
+        if b"\x00" not in data and re.search(rb"(?m)^[ \t]*\[[A-Za-z0-9_.-]+\][ \t]*\r?$", data):
+            return True
+
+    return False
+
+
 def _verify_legacy_v3mf(
     binaries: Path,
     legacy_dir: Path,
@@ -508,13 +693,14 @@ def _verify_legacy_v3mf(
     has_current_install: bool,
     existing_backup_hashes: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Strictly verify whether binaries/V3ModFramework is a known legacy standalone/chain host.
+    """Strictly verify whether binaries/V3ModFramework is a known legacy host or v0.5.5-v0.5.7 data dir.
 
     Never relies on directory name alone:
       1. Rejects if Play.exe or V3TaskQueue.dll is present (could be next-phase unified root).
-      2. Requires valid install_receipt.json (schema_version==1, mode in chain/standalone).
-      3. Verifies installed entry DLL SHA-256 against disk (or verified S1 backup during resume).
-      4. Validates chain partner safety against RESERVED_CHAIN_NAMES.
+      2. If install_receipt.json is absent, accepts only a strictly verified pure-data dir.
+      3. Otherwise requires valid install_receipt.json (schema_version==1, mode in chain/standalone).
+      4. Verifies installed entry DLL SHA-256 against disk (or verified S1 backup during resume).
+      5. Validates chain partner safety against RESERVED_CHAIN_NAMES.
     """
     _assert_no_reparse_in_tree(legacy_dir)
 
@@ -528,6 +714,14 @@ def _verify_legacy_v3mf(
 
     receipt_path = legacy_dir / RECEIPT_NAME
     if not receipt_path.exists():
+        if _is_verified_data_only_v3mf(binaries, legacy_dir):
+            return {
+                "mode": "data_only",
+                "entry_name": None,
+                "entry_sha256": None,
+                "partner_dll": None,
+                "receipt": None,
+            }
         raise PreflightError(
             "unverified_legacy_v3mf",
             f"Unidentified V3ModFramework directory (missing {RECEIPT_NAME}); refusing removal.",
@@ -671,7 +865,7 @@ def _discover_third_party_plugins_and_trust(
 ) -> list[dict[str, Any]]:
     """Identify third-party plugins migrated out of source_root_dir and legacy trust files.
 
-    Never modifies or forges trust/*.allow; reports every item needing explicit re-approval.
+    Never forges or elevates trust/*.allow; caller uses SHA-256 verification before renewing.
     """
     records: list[dict[str, Any]] = []
     trust_dir = source_root_dir / "trust"
@@ -796,6 +990,175 @@ def _discover_third_party_plugins_and_trust(
         })
 
     return records
+
+
+def _preserve_quarantine_markers(
+    src_trust: Path,
+    dst_trust: Path,
+    *,
+    binaries: Path,
+    state: dict[str, Any],
+    existing_copied_dsts: set[str],
+) -> None:
+    """Copy .fault/.pending quarantine markers from src_trust into live dst_trust without overwriting."""
+    if _norm_abs(src_trust) == _norm_abs(dst_trust):
+        return
+    if not src_trust.exists() or _is_reparse_point(src_trust) or not src_trust.is_dir():
+        return
+    for entry in sorted(src_trust.iterdir(), key=lambda p: p.name.lower()):
+        if _is_reparse_point(entry) or not entry.is_file():
+            continue
+        if entry.suffix.lower() not in (".fault", ".pending"):
+            continue
+        dst = dst_trust / entry.name
+        if dst.exists():
+            continue
+        _record_mkdirs(dst.parent, binaries, state["created_dirs"])
+        sha = _sha256_file(entry)
+        _atomic_copy_verified(entry, dst, sha)
+        dst_norm = _norm_abs(dst)
+        if dst_norm not in existing_copied_dsts:
+            state["copied"].append({
+                "src": str(entry),
+                "dst": str(dst),
+                "sha256": sha,
+                "kind": "quarantine_marker",
+            })
+            existing_copied_dsts.add(dst_norm)
+
+
+def _renew_trust_grants(
+    records: list[dict[str, Any]],
+    *,
+    source_root_dir: Path,
+    target_root_dir: Path,
+    extra_quarantine_dirs: list[Path] | None = None,
+    binaries: Path,
+    state: dict[str, Any],
+    existing_copied_dsts: set[str],
+    existing_conflict_rels: set[str],
+) -> list[dict[str, Any]]:
+    """Renew SHA-256-verified trust/*.allow grants and return items still needing re-approval.
+
+    Rules (matching updater.cpp):
+      - Migrated third-party plugin grant: must be canonical 8-field V3MF1, match old path_key,
+        plugin_id, and actual on-disk target DLL SHA-256, have zero .fault/.pending quarantine
+        markers on old or new identity across source, target, and backup trust dirs, no
+        privilege escalation, and no unresolved conflict on the plugin DLL. Rewritten with new
+        path_key and host_source='primary'.
+      - Remaining external 'mod' grant: must be canonical 8-field V3MF1, match filename stem,
+        source=='mod', no .fault/.pending quarantine, and no privilege escalation. Preserved.
+      - Original trust/ stays intact inside the S1 backup directory.
+    """
+    src_trust = source_root_dir / "trust"
+    dst_trust = target_root_dir / "trust"
+    quarantine_dirs: list[Path] = [src_trust, dst_trust, *(extra_quarantine_dirs or [])]
+    renewed_paths: list[str] = state.setdefault("renewed_trust_paths", [])
+    renewed_norm = {_norm_abs(Path(p)) for p in renewed_paths}
+    remaining: list[dict[str, Any]] = []
+
+    def _is_any_quarantined(pkey: str, sha: str) -> bool:
+        return any(_is_quarantined(qdir, pkey, sha) for qdir in quarantine_dirs)
+
+    def _pick_source_allow(rec: dict[str, Any]) -> Path | None:
+        # Prefer the immutable S1 backup copy so interrupted resume is idempotent.
+        for candidate_list in (rec.get("backup_trust_files") or [], rec.get("old_trust_files") or []):
+            for raw in candidate_list:
+                p = Path(raw)
+                if p.exists():
+                    return p
+        return None
+
+    for rec in records:
+        if not rec.get("had_legacy_grant"):
+            remaining.append(rec)
+            continue
+        allow_src = _pick_source_allow(rec)
+        parsed = _parse_trust_allow_file(allow_src) if allow_src is not None else None
+        if parsed is None:
+            remaining.append(rec)
+            continue
+
+        if rec["kind"] == "migrated_plugin":
+            rel_low = rec["relative_path"].lower()
+            if rel_low in existing_conflict_rels:
+                remaining.append(rec)
+                continue
+            old_key = (rec.get("old_path_key") or "").lower()
+            new_key = (rec.get("new_path_key") or "").lower()
+            new_dll_raw = rec.get("new_dll_path")
+            if not old_key or not new_key or not new_dll_raw:
+                remaining.append(rec)
+                continue
+            if parsed["path_key"] != old_key:
+                remaining.append(rec)
+                continue
+            if parsed["plugin_id"].lower() != (rec.get("plugin_id") or "").lower():
+                remaining.append(rec)
+                continue
+            new_dll = Path(new_dll_raw)
+            if not new_dll.exists() or _is_reparse_point(new_dll) or not new_dll.is_file():
+                remaining.append(rec)
+                continue
+            actual_sha = _sha256_file(new_dll)
+            if actual_sha != parsed["sha"]:
+                remaining.append(rec)
+                continue
+            if _is_any_quarantined(old_key, actual_sha) or _is_any_quarantined(new_key, actual_sha):
+                remaining.append(rec)
+                continue
+            renewed_bytes = (
+                f"V3MF1\t{new_key}\tprimary\t{parsed['plugin_id']}\t{actual_sha}\t"
+                f"{parsed['build']}\t{parsed['req_hex']}\t{parsed['granted_hex']}\n"
+            ).encode("ascii")
+            dst_allow = dst_trust / f"{new_key}.allow"
+        elif rec["kind"] == "legacy_trust_grant":
+            if parsed["source"] != "mod":
+                remaining.append(rec)
+                continue
+            pkey = parsed["path_key"]
+            sha = parsed["sha"]
+            if _is_any_quarantined(pkey, sha):
+                remaining.append(rec)
+                continue
+            renewed_bytes = parsed["raw"]
+            dst_allow = dst_trust / f"{pkey}.allow"
+        else:
+            remaining.append(rec)
+            continue
+
+        dst_norm = _norm_abs(dst_allow)
+        same_root = _norm_abs(source_root_dir) == _norm_abs(target_root_dir)
+        if dst_allow.exists() and dst_norm not in renewed_norm:
+            if _is_reparse_point(dst_allow) or not dst_allow.is_file():
+                remaining.append(rec)
+                continue
+            # Do not clobber an unrelated target grant with different content.
+            if dst_allow.read_bytes() != renewed_bytes and not (
+                same_root and allow_src is not None and _norm_abs(dst_allow) == _norm_abs(Path(rec["old_trust_files"][0]))
+            ):
+                remaining.append(rec)
+                continue
+
+        _record_mkdirs(dst_allow.parent, binaries, state["created_dirs"])
+        expected_sha = hashlib.sha256(renewed_bytes).hexdigest()
+        _atomic_write_bytes(dst_allow, renewed_bytes)
+        if _sha256_file(dst_allow) != expected_sha:
+            raise MigrationRuntimeError("trust_renew_verify_failed", f"Renewed trust grant failed verification: {dst_allow}")
+        if dst_norm not in existing_copied_dsts and not (same_root and dst_allow.exists() and dst_norm in {_norm_abs(Path(p)) for p in rec.get("old_trust_files") or []}):
+            state["copied"].append({
+                "src": str(allow_src),
+                "dst": str(dst_allow),
+                "sha256": expected_sha,
+                "kind": "renewed_trust",
+            })
+            existing_copied_dsts.add(dst_norm)
+        if dst_norm not in renewed_norm:
+            renewed_paths.append(str(dst_allow))
+            renewed_norm.add(dst_norm)
+            state["trust_grants_renewed"] = int(state.get("trust_grants_renewed", 0)) + 1
+
+    return remaining
 
 
 def _conflict_destination(target_file: Path, source_sha256: str) -> Path:
@@ -947,6 +1310,7 @@ def _format_response(
         "has_unresolved_conflicts": bool(st.get("has_unresolved_conflicts", False)),
         "conflicts": list(st.get("conflicts", [])),
         "reapproval_required": list(st.get("reapproval_required", [])),
+        "trust_grants_renewed": int(st.get("trust_grants_renewed", 0)),
         "protected_paths": list(st.get("protected_paths", [])),
         "legacy_v3mf": {
             "detected": bool(st.get("legacy_v3mf_detected", False)),
@@ -1044,15 +1408,28 @@ def _analyze_preflight(
 
     # Detect and verify legacy V3ModFramework directory when present and not the current previous_root.
     # During cross-root resume (V3Performance -> V3ModFramework), a newly created V3ModFramework/
-    # that did not exist before the migration MUST NOT be misclassified as an unverified legacy host.
+    # that did not exist before the migration MUST NOT be misclassified as an unverified legacy host;
+    # similarly, a pre-existing v0.5.5-v0.5.7 data_only dir now holds S3 binaries on resume.
     legacy_dir = binaries / FRAMEWORK_ROOT
     if existing_state is not None and resolved_target == FRAMEWORK_ROOT and not existing_state.get("legacy_v3mf_detected", False):
         legacy_detected = False
+        legacy_info: dict[str, Any] | None = None
+    elif (existing_state is not None and existing_backup_hashes is not None
+          and resolved_target == FRAMEWORK_ROOT
+          and existing_state.get("legacy_v3mf_mode") == "data_only"):
+        legacy_detected = True
+        legacy_info = {
+            "mode": "data_only",
+            "entry_name": None,
+            "entry_sha256": None,
+            "partner_dll": None,
+            "receipt": None,
+        }
     else:
         legacy_detected = legacy_dir.exists() and previous_root != FRAMEWORK_ROOT
-    legacy_info: dict[str, Any] | None = None
+        legacy_info = None
     has_current_install = previous_root == CURRENT_ROOT or (binaries / CURRENT_ROOT / "V3ModFramework.dll").exists()
-    if legacy_detected:
+    if legacy_detected and legacy_info is None:
         legacy_info = _verify_legacy_v3mf(
             binaries,
             legacy_dir,
@@ -1612,6 +1989,11 @@ def _execute_phases(
             existing_copied_dsts = {_norm_abs(Path(c["dst"])) for c in state.get("copied", [])}
             reapproval_items: list[dict[str, Any]] = []
 
+            extra_q_dirs: list[Path] = []
+            for rname in (FRAMEWORK_ROOT, plan["cross_source_root"]):
+                if rname:
+                    extra_q_dirs.append(backup_dir / "files" / rname / "trust")
+
             def _migrate_source_tree(
                 src_root_name: str,
                 managed_skip: set[str],
@@ -1621,8 +2003,15 @@ def _execute_phases(
                 src_dir = binaries / src_root_name
                 if not src_dir.exists():
                     return
-                reapproval_items.extend(
-                    _discover_third_party_plugins_and_trust(src_dir, target_dir, backup_dir / "files", src_root_name)
+                _preserve_quarantine_markers(
+                    backup_dir / "files" / src_root_name / "trust",
+                    target_dir / "trust",
+                    binaries=binaries,
+                    state=state,
+                    existing_copied_dsts=existing_copied_dsts,
+                )
+                discovered_reapp = _discover_third_party_plugins_and_trust(
+                    src_dir, target_dir, backup_dir / "files", src_root_name
                 )
                 if src_root_name == target_root:
                     # Target is same directory as legacy V3ModFramework: check collisions with incoming package.
@@ -1659,6 +2048,19 @@ def _execute_phases(
                                     })
                                     existing_conflict_keys.add(key)
                                 state["has_unresolved_conflicts"] = True
+                    conflict_rels = {c["relative_path"].lower() for c in state.get("conflicts", [])}
+                    reapproval_items.extend(
+                        _renew_trust_grants(
+                            discovered_reapp,
+                            source_root_dir=src_dir,
+                            target_root_dir=target_dir,
+                            extra_quarantine_dirs=extra_q_dirs,
+                            binaries=binaries,
+                            state=state,
+                            existing_copied_dsts=existing_copied_dsts,
+                            existing_conflict_rels=conflict_rels,
+                        )
+                    )
                     return
 
                 for rel, src_path in _enumerate_user_files(
@@ -1745,6 +2147,20 @@ def _execute_phases(
                         })
                         existing_copied_dsts.add(_norm_abs(dst_path))
                     _save_state()
+
+                conflict_rels = {c["relative_path"].lower() for c in state.get("conflicts", [])}
+                reapproval_items.extend(
+                    _renew_trust_grants(
+                        discovered_reapp,
+                        source_root_dir=src_dir,
+                        target_root_dir=target_dir,
+                        extra_quarantine_dirs=extra_q_dirs,
+                        binaries=binaries,
+                        state=state,
+                        existing_copied_dsts=existing_copied_dsts,
+                        existing_conflict_rels=conflict_rels,
+                    )
+                )
 
             if plan["legacy_info"] is not None:
                 _migrate_source_tree(FRAMEWORK_ROOT, set(), skip_receipt=True, skip_chain=True)
@@ -2078,14 +2494,29 @@ def _execute_phases(
                     state["removed_legacy_paths"].extend(removed)
                     state["legacy_v3mf_removed"] = True
             elif plan["legacy_info"] is not None and target_root == FRAMEWORK_ROOT:
-                # Target itself became V3ModFramework: remove legacy receipt & legacy trust/ (backed up in S1).
+                # Target itself became V3ModFramework: remove legacy receipt & stale
+                # unrenewed trust/*.allow files while keeping verified renewed grants
+                # (and quarantine markers) live; full original trust/ stays in S1 backup.
                 receipt_live = binaries / FRAMEWORK_ROOT / RECEIPT_NAME
                 if receipt_live.exists():
                     receipt_live.unlink()
                     state["removed_legacy_paths"].append(str(receipt_live))
                 trust_live = binaries / FRAMEWORK_ROOT / "trust"
-                if trust_live.exists():
-                    state["removed_legacy_paths"].extend(_remove_regular_tree_safely(trust_live))
+                if trust_live.exists() and not _is_reparse_point(trust_live) and trust_live.is_dir():
+                    renewed_norm = {_norm_abs(Path(p)) for p in state.get("renewed_trust_paths", [])}
+                    for entry in sorted(trust_live.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+                        if _is_reparse_point(entry):
+                            raise MigrationRuntimeError("reparse_point_detected", f"Refusing to remove reparse point: {entry}")
+                        if entry.is_file():
+                            if _norm_abs(entry) in renewed_norm or entry.suffix.lower() in (".fault", ".pending"):
+                                continue
+                            entry.unlink()
+                            state["removed_legacy_paths"].append(str(entry))
+                        elif entry.is_dir() and not any(entry.iterdir()):
+                            entry.rmdir()
+                    if trust_live.exists() and not any(trust_live.iterdir()):
+                        trust_live.rmdir()
+                        state["removed_legacy_paths"].append(str(trust_live))
             if plan["cross_source_root"] is not None:
                 cdir = binaries / plan["cross_source_root"]
                 if cdir.exists():
@@ -2358,6 +2789,8 @@ def run_apply(
             "moved": [],
             "conflicts": [],
             "reapproval_required": [],
+            "renewed_trust_paths": [],
+            "trust_grants_renewed": 0,
             "removed_legacy_paths": [],
             "errors": [],
             "warnings": [],
@@ -2634,6 +3067,12 @@ def _print_human(result: dict[str, Any]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:

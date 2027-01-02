@@ -728,6 +728,67 @@ static void test_concurrent_zero_one_attach_toctou(void) {
     v3mf_gfx_stop();
 }
 
+typedef struct NestedPresentCtx {
+    int inner_orig_calls;
+} NestedPresentCtx;
+
+static int32_t nested_inner_orig_present(void *swap_chain, uint32_t sync_interval, uint32_t flags, void *ctx) {
+    (void)swap_chain; (void)sync_interval; (void)flags;
+    NestedPresentCtx *nc = (NestedPresentCtx *)ctx;
+    ++nc->inner_orig_calls;
+    return 0;
+}
+
+static int32_t nested_outer_orig_present(void *swap_chain, uint32_t sync_interval, uint32_t flags, void *ctx) {
+    V3MF_GfxFrame inner;
+    memset(&inner, 0, sizeof(inner));
+    inner.struct_size = (uint32_t)sizeof(inner);
+    inner.swap_chain = swap_chain;
+    inner.present_flags = flags;
+    return v3mf_gfx_pump_present_pair(&inner, nested_inner_orig_present, sync_interval, ctx);
+}
+
+static void test_nested_present_reentrancy_guard(void) {
+    FakeBackendState bst;
+    memset(&bst, 0, sizeof(bst));
+    V3mfGfxBackend backend = {
+        (uint32_t)sizeof(V3mfGfxBackend),
+        fake_attach, fake_detach, fake_is_live, &bst
+    };
+    v3mf_gfx_start(NULL, test_caller, test_swap, test_fault);
+    v3mf_gfx_set_backend(&backend);
+    const V3MF_Gfx *gfx = v3mf_gfx_service();
+
+    OrderTrace trace;
+    memset(&trace, 0, sizeof(trace));
+    PresentCtx pre = {1, kOwnerA, &trace, 0};
+    PresentCtx post = {2, kOwnerA, &trace, 0};
+    g_test_grant = 1;
+    g_test_caller = kOwnerA;
+    assert(gfx->subscribe_present(on_present, &pre, 0, V3MF_GFX_PHASE_PRE) == V3MF_OK);
+    assert(gfx->subscribe_present(on_present, &post, 0, V3MF_GFX_PHASE_POST) == V3MF_OK);
+
+    NestedPresentCtx nc = {0};
+    V3MF_GfxFrame outer;
+    memset(&outer, 0, sizeof(outer));
+    outer.struct_size = (uint32_t)sizeof(outer);
+    outer.swap_chain = (void *)(uintptr_t)0x5555u;
+    outer.device = (void *)(uintptr_t)0x6666u;
+    assert(v3mf_gfx_pump_present_pair(&outer, nested_outer_orig_present, 1u, &nc) == 0);
+    assert(nc.inner_orig_calls == 1);
+    assert(trace.count == 2);
+    assert(trace.ids[0] == 1 && trace.phases[0] == V3MF_GFX_PHASE_PRE && trace.frames[0] == 1u);
+    assert(trace.ids[1] == 2 && trace.phases[1] == V3MF_GFX_PHASE_POST && trace.frames[1] == 1u);
+
+    /* Next frame still pumps normally after guard unwinds. */
+    outer.frame_index = 0;
+    assert(v3mf_gfx_pump_present_pair(&outer, nested_outer_orig_present, 1u, &nc) == 0);
+    assert(nc.inner_orig_calls == 2);
+    assert(trace.count == 4 && trace.frames[2] == 2u && trace.frames[3] == 2u);
+
+    v3mf_gfx_stop();
+}
+
 int main(void) {
     test_abi_and_getter();
     test_lazy_attach_and_permissions();
@@ -736,6 +797,7 @@ int main(void) {
     test_multi_plugin_fault_isolation();
     test_host_hook_ops_and_wndproc_persistence();
     test_concurrent_zero_one_attach_toctou();
+    test_nested_present_reentrancy_guard();
     printf("test_gfx: ALL PASSED\n");
     return 0;
 }

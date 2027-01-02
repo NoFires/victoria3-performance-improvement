@@ -39,6 +39,9 @@ function Msg {
 
 function Unescape-VdfString {
     param([string]$Text)
+    if ($Text.IndexOf('\') -lt 0) {
+        return $Text
+    }
     $sb = New-Object System.Text.StringBuilder($Text.Length)
     for ($i = 0; $i -lt $Text.Length; $i++) {
         $ch = $Text[$i]
@@ -80,97 +83,56 @@ function Escape-VdfString {
     return $sb.ToString()
 }
 
+$script:VdfTokenRegex = New-Object System.Text.RegularExpressions.Regex(
+    '//[^\r\n]*|\s+|(\{|\})|"((?:\\[\s\S]|[^"\\])*)"|(")|(\[[^\]]*\])|(\[)|([^\s\{\}"]+)',
+    [System.Text.RegularExpressions.RegexOptions]::Compiled
+)
+
 function Read-VdfTokens {
     param([string]$Text)
     $tokens = New-Object System.Collections.Generic.List[object]
     $len = $Text.Length
-    $i = 0
+    $startOffset = 0
     if ($len -gt 0 -and $Text[0] -eq [char]0xFEFF) {
-        $i = 1
+        $startOffset = 1
     }
-    while ($i -lt $len) {
-        $ch = $Text[$i]
-        if ([char]::IsWhiteSpace($ch)) {
-            $i++
-            continue
-        }
-        if ($ch -eq '/' -and ($i + 1) -lt $len -and $Text[$i + 1] -eq '/') {
-            $i += 2
-            while ($i -lt $len -and $Text[$i] -ne "`n") {
-                $i++
-            }
-            continue
-        }
-        if ($ch -eq '{' -or $ch -eq '}') {
+    $matches = $script:VdfTokenRegex.Matches($Text, $startOffset)
+    foreach ($m in $matches) {
+        if ($m.Groups[1].Success) {
+            $v = $m.Groups[1].Value
             $tokens.Add([pscustomobject]@{
-                Kind  = $ch.ToString()
-                Value = $ch.ToString()
-                Start = $i
-                End   = $i + 1
+                Kind  = $v
+                Value = $v
+                Start = $m.Index
+                End   = $m.Index + 1
             })
-            $i++
-            continue
-        }
-        if ($ch -eq '"') {
-            $start = $i
-            $i++
-            $rawStart = $i
-            $closed = $false
-            while ($i -lt $len) {
-                $c = $Text[$i]
-                if ($c -eq '\' -and ($i + 1) -lt $len) {
-                    $i += 2
-                    continue
-                }
-                if ($c -eq '"') {
-                    $rawEnd = $i
-                    $i++
-                    $closed = $true
-                    $raw = $Text.Substring($rawStart, $rawEnd - $rawStart)
-                    $tokens.Add([pscustomobject]@{
-                        Kind  = 'str'
-                        Value = (Unescape-VdfString -Text $raw)
-                        Start = $start
-                        End   = $i
-                    })
-                    break
-                }
-                $i++
-            }
-            if (-not $closed) {
-                throw (Msg "VDF 解析失败：offset $start 处引号未闭合。" "VDF parse failed: unclosed quote at offset $start.")
-            }
-            continue
-        }
-        if ($ch -eq '[') {
-            $start = $i
-            $i++
-            while ($i -lt $len -and $Text[$i] -ne ']') {
-                $i++
-            }
-            if ($i -ge $len) {
-                throw (Msg "VDF 解析失败：offset $start 处条件标签未闭合。" "VDF parse failed: unclosed condition tag at offset $start.")
-            }
-            $i++
+        } elseif ($m.Groups[2].Success) {
+            $raw = $m.Groups[2].Value
+            $tokens.Add([pscustomobject]@{
+                Kind  = 'str'
+                Value = $(if ($raw.IndexOf('\') -ge 0) { Unescape-VdfString -Text $raw } else { $raw })
+                Start = $m.Index
+                End   = $m.Index + $m.Length
+            })
+        } elseif ($m.Groups[3].Success) {
+            throw (Msg "VDF 解析失败：offset $($m.Index) 处引号未闭合。" "VDF parse failed: unclosed quote at offset $($m.Index).")
+        } elseif ($m.Groups[4].Success) {
             $tokens.Add([pscustomobject]@{
                 Kind  = 'cond'
-                Value = $Text.Substring($start, $i - $start)
-                Start = $start
-                End   = $i
+                Value = $m.Groups[4].Value
+                Start = $m.Index
+                End   = $m.Index + $m.Length
             })
-            continue
+        } elseif ($m.Groups[5].Success) {
+            throw (Msg "VDF 解析失败：offset $($m.Index) 处条件标签未闭合。" "VDF parse failed: unclosed condition tag at offset $($m.Index).")
+        } elseif ($m.Groups[6].Success) {
+            $tokens.Add([pscustomobject]@{
+                Kind  = 'str'
+                Value = $m.Groups[6].Value
+                Start = $m.Index
+                End   = $m.Index + $m.Length
+            })
         }
-        $start = $i
-        while ($i -lt $len -and -not [char]::IsWhiteSpace($Text[$i]) -and
-               $Text[$i] -ne '{' -and $Text[$i] -ne '}' -and $Text[$i] -ne '"') {
-            $i++
-        }
-        $tokens.Add([pscustomobject]@{
-            Kind  = 'str'
-            Value = $Text.Substring($start, $i - $start)
-            Start = $start
-            End   = $i
-        })
     }
     return $tokens
 }
@@ -683,11 +645,16 @@ function Build-UninstalledLaunchOptions {
 }
 
 function Get-CurrentLaunchOptions {
-    param([string]$Text)
-    $ast = Parse-Vdf -Text $Text
+    param(
+        [string]$Text,
+        [System.Collections.Generic.List[object]]$Ast = $null
+    )
+    if ($null -eq $Ast) {
+        $Ast = Parse-Vdf -Text $Text
+    }
     $node = $null
     $path = @('UserLocalConfigStore', 'Software', 'Valve', 'Steam', 'apps', $script:AppId)
-    $children = $ast
+    $children = $Ast
     foreach ($segment in $path) {
         $node = Find-VdfChild -Children $children -Key $segment -Kind 'section'
         if (-not $node) {
@@ -705,15 +672,18 @@ function Get-CurrentLaunchOptions {
 function Set-LaunchOptionsInVdfText {
     param(
         [string]$Text,
-        [string]$NewValue
+        [string]$NewValue,
+        [System.Collections.Generic.List[object]]$Ast = $null
     )
-    $ast = Parse-Vdf -Text $Text
+    if ($null -eq $Ast) {
+        $Ast = Parse-Vdf -Text $Text
+    }
     $path = @('UserLocalConfigStore', 'Software', 'Valve', 'Steam', 'apps', $script:AppId)
     $nl = Get-VdfNewline -Text $Text
     $escaped = Escape-VdfString -Text $NewValue
     $quotedNew = '"' + $escaped + '"'
 
-    $rootSec = Find-VdfChild -Children $ast -Key $path[0] -Kind 'section'
+    $rootSec = Find-VdfChild -Children $Ast -Key $path[0] -Kind 'section'
     if (-not $rootSec) {
         throw (Msg "localconfig.vdf 缺少根区块 'UserLocalConfigStore'，已拒绝修改。" "localconfig.vdf is missing root section 'UserLocalConfigStore'; refusing to modify.")
     }
@@ -877,7 +847,8 @@ function Invoke-Action {
     }
 
     $text = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
-    $cur = Get-CurrentLaunchOptions -Text $text
+    $ast = Parse-Vdf -Text $text
+    $cur = Get-CurrentLaunchOptions -Text $text -Ast $ast
 
     if ($SelectedAction -eq 'install') {
         if (-not [string]::IsNullOrWhiteSpace($OnlyIfCurrentMatches)) {
@@ -910,7 +881,7 @@ function Invoke-Action {
             Write-Host "LaunchOptions=$newVal"
             return
         }
-        $updated = Set-LaunchOptionsInVdfText -Text $text -NewValue $newVal
+        $updated = Set-LaunchOptionsInVdfText -Text $text -NewValue $newVal -Ast $ast
         $snapFile = if (-not [string]::IsNullOrWhiteSpace($SnapshotPath)) {
             [System.IO.Path]::GetFullPath($SnapshotPath.Trim())
         } else {
@@ -920,9 +891,11 @@ function Invoke-Action {
         try {
             Write-LocalConfigAtomic -Path $cfgPath -Content $updated -CreateBackup $true
             $readBackText = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
-            $readBack = Get-CurrentLaunchOptions -Text $readBackText
-            if (-not $readBack.HasValue -or $readBack.Value -ne $newVal) {
-                throw (Msg '写入后回读 localconfig.vdf 校验失败。' 'Post-write localconfig.vdf read-back verification failed.')
+            if ($readBackText -cne $updated) {
+                $readBack = Get-CurrentLaunchOptions -Text $readBackText
+                if (-not $readBack.HasValue -or $readBack.Value -ne $newVal) {
+                    throw (Msg '写入后回读 localconfig.vdf 校验失败。' 'Post-write localconfig.vdf read-back verification failed.')
+                }
             }
         } catch {
             try {
@@ -947,7 +920,7 @@ function Invoke-Action {
             Write-Host (Msg '未检测到 Steam 一键启动包装，无需卸载。' 'No Steam launch wrapper detected; nothing to uninstall.') -ForegroundColor Yellow
             return
         }
-        $updated = Set-LaunchOptionsInVdfText -Text $text -NewValue $res.Value
+        $updated = Set-LaunchOptionsInVdfText -Text $text -NewValue $res.Value -Ast $ast
         Write-LocalConfigAtomic -Path $cfgPath -Content $updated -CreateBackup $false
         $emptyText = Msg '<空>' '<empty>'
         Write-Host (Msg '已成功卸载 Steam 一键启动包装并还原原参数！' 'Successfully removed the Steam launch wrapper and restored original options!') -ForegroundColor Green

@@ -185,8 +185,8 @@ jobs:
             $tag = 'dev-' + '${{ github.sha }}'.Substring(0, 7)
           }
           if ($tag -notmatch '^[A-Za-z0-9._-]+$') { throw "Invalid archive tag" }
-          # Legacy updaters ignore nested plugins and would install a partial package.
-          $zipName = "V3Performance-$tag-win64-v3-1.15.3-runtime.zip"
+          # Keep -v3-<game_ver> to signal the target game version; omit -runtime.
+          $zipName = "V3Performance-$tag-win64-v3-1.15.3.zip"
           $py = @'
           import hashlib, json, pathlib, sys, zipfile
 
@@ -301,7 +301,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $zipName = "V3Performance-$tag-win64-v3-1.15.3-runtime.zip"
+          $zipName = "V3Performance-$tag-win64-v3-1.15.3.zip"
           $zipPath = "release_out/$zipName"
           $sumsPath = "release_out/SHA256SUMS.txt"
           $notesFile = "release_out/NOTES.md"

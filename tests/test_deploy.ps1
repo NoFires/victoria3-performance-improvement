@@ -1,4 +1,4 @@
-# Offline deployment tests. All game files and release artifacts are inert fixtures.
+﻿# Offline deployment tests. All game files and release artifacts are inert fixtures.
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $localRoot = [IO.Directory]::CreateDirectory((Join-Path $repoRoot '.local')).FullName
@@ -470,7 +470,12 @@ try {
     }
     Write-Fixture (Join-Path $core 'framework.ini') "[general]`nlog_level = warn`n"
 
-    Assert-Rejected { & $deploy -GameDir $game -Migrate -UpgradeFrom (Join-Path $root 'missing-upgrade-dir') -BackupRoot $migBackup } 'Cannot find path'
+    try {
+        & $deploy -GameDir $game -Migrate -UpgradeFrom (Join-Path $root 'missing-upgrade-dir') -BackupRoot $migBackup | Out-Null
+        throw 'Deployment should have failed: missing -UpgradeFrom'
+    } catch {
+        if ($_.Exception.Message -notmatch 'Cannot find path|找不到路径') { throw }
+    }
     Assert-Fixture ([IO.File]::ReadAllText($version) -eq 'old10/version.dll') 'Missing -UpgradeFrom altered entry'
     Assert-Fixture ([IO.File]::ReadAllText((Join-Path $core 'V3Performance.dll')) -eq 'old10/V3Performance\V3Performance.dll') 'Missing -UpgradeFrom altered core'
 
