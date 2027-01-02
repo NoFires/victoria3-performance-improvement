@@ -43,11 +43,13 @@ typedef struct V3mfGfxHookOps {
 
 typedef int32_t (*V3mfGfxOriginalPresentFn)(void *swap_chain, uint32_t sync_interval,
                                             uint32_t flags, void *ctx);
+typedef void (*V3mfGfxDeviceLostHookFn)(void);
 
 void v3mf_gfx_start(const V3MF_API *api, V3mfGfxCaller caller,
                     V3mfGfxSwap swap, V3mfGfxFault fault);
 void v3mf_gfx_set_backend(const V3mfGfxBackend *backend);
 void v3mf_gfx_set_hook_ops(const V3mfGfxHookOps *ops);
+void v3mf_gfx_set_device_lost_hook(V3mfGfxDeviceLostHookFn fn);
 void v3mf_gfx_disable(HMODULE owner);
 void v3mf_gfx_stop(void);
 const V3MF_Gfx *v3mf_gfx_service(void);

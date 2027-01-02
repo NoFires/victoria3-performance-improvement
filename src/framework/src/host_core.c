@@ -3058,6 +3058,7 @@ static void prepare_host(int early) {
     v3mf_gui_vars_init(&g_api, gui_caller);
     v3mf_gfx_start(&g_api, gfx_caller, owner_swap_tls, host_rollback_and_fault);
     v3mf_map_overlay_start(&g_api, gfx_caller);
+    v3mf_gfx_set_device_lost_hook(v3mf_map_overlay_on_device_lost);
     v3mf_task_start(&g_api, task_caller, owner_swap_tls, host_rollback_and_fault, owner_running);
     v3mf_memory_start(&g_api);
     v3mf_session_host_start(&g_api, register_session_host_service, v3mf_post_host_event_main);

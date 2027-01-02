@@ -178,6 +178,9 @@ static struct {
     void *volatile  subclassed_hwnd;
     void *volatile  orig_wndproc;
     void *volatile  last_device;
+    void *volatile  primary_swap_chain;
+    void *volatile  primary_hwnd;
+    void *volatile  device_lost_hook;
 } g_gfx;
 
 /* Per-thread reentrancy guard for Present / Present1 nesting (e.g. DXGI or Steam/RTSS
@@ -924,10 +927,12 @@ int32_t v3mf_gfx_pump_present_pair(V3MF_GfxFrame *frame,
     if (frame->device) {
         void *prev_dev = gfx_atomic_load_ptr(&g_gfx.last_device);
         if (!prev_dev) {
-            gfx_atomic_store_ptr(&g_gfx.last_device, frame->device);
+            (void)InterlockedCompareExchangePointer((PVOID volatile *)&g_gfx.last_device, frame->device, NULL);
         } else if (frame->device != prev_dev) {
-            gfx_atomic_store_ptr(&g_gfx.last_device, frame->device);
-            if (InterlockedCompareExchange(&g_gfx.device_lost_state, 0, 1) == 1) {
+            if (InterlockedCompareExchangePointer((PVOID volatile *)&g_gfx.last_device, frame->device, prev_dev) == prev_dev) {
+                if (InterlockedCompareExchange(&g_gfx.device_lost_state, 1, 0) == 0) {
+                    v3mf_gfx_pump_device_reset(1);
+                }
                 v3mf_gfx_pump_device_reset(0);
             }
         }
@@ -999,6 +1004,14 @@ void v3mf_gfx_pump_resize(uint32_t width, uint32_t height, int is_before) {
 void v3mf_gfx_pump_device_reset(int is_lost) {
     if (InterlockedCompareExchange(&g_gfx.stopped, 0, 0)) return;
     InterlockedExchange(&g_gfx.device_lost_state, is_lost ? 1 : 0);
+
+    if (is_lost) {
+        V3mfGfxDeviceLostHookFn hook =
+            (V3mfGfxDeviceLostHookFn)(uintptr_t)gfx_atomic_load_ptr(&g_gfx.device_lost_hook);
+        if (hook) {
+            hook();
+        }
+    }
 
     GfxDeviceSub snap[V3MF_GFX_MAX_SUBS];
     uint32_t count = 0;
@@ -1197,10 +1210,12 @@ static void gfx_ensure_wndproc_attached(HWND hwnd) {
         return;
     }
     if (cur_hwnd) {
-        WNDPROC old_orig = (WNDPROC)(uintptr_t)gfx_atomic_load_ptr(&g_gfx.orig_wndproc);
-        LONG_PTR cur_proc = GetWindowLongPtrW(cur_hwnd, GWLP_WNDPROC);
-        if (old_orig && cur_proc == (LONG_PTR)(uintptr_t)gfx_shared_wndproc) {
-            SetWindowLongPtrW(cur_hwnd, GWLP_WNDPROC, (LONG_PTR)(uintptr_t)old_orig);
+        if (IsWindow(cur_hwnd)) {
+            WNDPROC old_orig = (WNDPROC)(uintptr_t)gfx_atomic_load_ptr(&g_gfx.orig_wndproc);
+            LONG_PTR cur_proc = GetWindowLongPtrW(cur_hwnd, GWLP_WNDPROC);
+            if (old_orig && cur_proc == (LONG_PTR)(uintptr_t)gfx_shared_wndproc) {
+                SetWindowLongPtrW(cur_hwnd, GWLP_WNDPROC, (LONG_PTR)(uintptr_t)old_orig);
+            }
         }
         gfx_atomic_store_ptr(&g_gfx.subclassed_hwnd, NULL);
     }
@@ -1226,7 +1241,7 @@ static void gfx_detach_wndproc(void) {
     AcquireSRWLockExclusive(&g_gfx.wndproc_lock);
     HWND cur_hwnd = (HWND)gfx_atomic_load_ptr(&g_gfx.subclassed_hwnd);
     WNDPROC orig = (WNDPROC)(uintptr_t)gfx_atomic_load_ptr(&g_gfx.orig_wndproc);
-    if (cur_hwnd && orig) {
+    if (cur_hwnd && orig && IsWindow(cur_hwnd)) {
         LONG_PTR cur_proc = GetWindowLongPtrW(cur_hwnd, GWLP_WNDPROC);
         if (cur_proc == (LONG_PTR)(uintptr_t)gfx_shared_wndproc) {
             SetWindowLongPtrW(cur_hwnd, GWLP_WNDPROC, (LONG_PTR)(uintptr_t)orig);
@@ -1238,28 +1253,79 @@ static void gfx_detach_wndproc(void) {
     ReleaseSRWLockExclusive(&g_gfx.wndproc_lock);
 }
 
-static void gfx_query_swapchain_info(void *swap_chain, V3MF_GfxFrame *frame,
+static int gfx_get_swapchain_desc(void *swap_chain, GfxDxgiSwapChainDesc *out_desc) {
+    if (!swap_chain || !out_desc) return 0;
+    void **vtbl = *(void ***)swap_chain;
+    if (!vtbl) return 0;
+    GfxGetDescFn get_desc = (GfxGetDescFn)(uintptr_t)vtbl[12];
+    if (!get_desc) return 0;
+    memset(out_desc, 0, sizeof(*out_desc));
+    return get_desc(swap_chain, out_desc) >= 0 ? 1 : 0;
+}
+
+static int gfx_is_primary_candidate_hwnd(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return 0;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) return 0;
+    return IsWindowVisible(hwnd) ? 1 : 0;
+}
+
+static int gfx_match_or_latch_primary(void *swap_chain, const GfxDxgiSwapChainDesc *desc) {
+    if (!swap_chain) return 0;
+    if (gfx_atomic_load_ptr(&g_gfx.primary_swap_chain) == swap_chain &&
+        (!desc || (HWND)gfx_atomic_load_ptr(&g_gfx.primary_hwnd) == desc->OutputWindow)) {
+        return 1;
+    }
+
+    AcquireSRWLockExclusive(&g_gfx.wndproc_lock);
+    void *cur_sc = gfx_atomic_load_ptr(&g_gfx.primary_swap_chain);
+    HWND cur_hwnd = (HWND)gfx_atomic_load_ptr(&g_gfx.primary_hwnd);
+    if (cur_sc == swap_chain && (!desc || desc->OutputWindow == cur_hwnd)) {
+        ReleaseSRWLockExclusive(&g_gfx.wndproc_lock);
+        return 1;
+    }
+    if (cur_sc && cur_hwnd && !IsWindow(cur_hwnd)) {
+        gfx_atomic_store_ptr(&g_gfx.primary_swap_chain, NULL);
+        gfx_atomic_store_ptr(&g_gfx.primary_hwnd, NULL);
+        cur_sc = NULL;
+        cur_hwnd = NULL;
+    }
+    if (cur_sc && desc && desc->OutputWindow && desc->OutputWindow == cur_hwnd) {
+        gfx_atomic_store_ptr(&g_gfx.primary_swap_chain, swap_chain);
+        ReleaseSRWLockExclusive(&g_gfx.wndproc_lock);
+        return 1;
+    }
+    if (!cur_sc && desc && desc->OutputWindow &&
+        desc->BufferDesc.Width > 0u && desc->BufferDesc.Height > 0u &&
+        gfx_is_primary_candidate_hwnd(desc->OutputWindow)) {
+        gfx_atomic_store_ptr(&g_gfx.primary_swap_chain, swap_chain);
+        gfx_atomic_store_ptr(&g_gfx.primary_hwnd, (void *)desc->OutputWindow);
+        ReleaseSRWLockExclusive(&g_gfx.wndproc_lock);
+        return 1;
+    }
+    ReleaseSRWLockExclusive(&g_gfx.wndproc_lock);
+    return 0;
+}
+
+static void gfx_query_swapchain_info(void *swap_chain, const GfxDxgiSwapChainDesc *desc,
+                                     V3MF_GfxFrame *frame,
                                      void **out_owned_dev, void **out_owned_ctx) {
     *out_owned_dev = NULL;
     *out_owned_ctx = NULL;
     if (!swap_chain) return;
 
-    void **vtbl = *(void ***)swap_chain;
-    if (!vtbl) return;
-
-    GfxGetDescFn get_desc = (GfxGetDescFn)(uintptr_t)vtbl[12];
-    if (get_desc) {
-        GfxDxgiSwapChainDesc desc;
-        memset(&desc, 0, sizeof(desc));
-        if (get_desc(swap_chain, &desc) >= 0) {
-            frame->width = desc.BufferDesc.Width;
-            frame->height = desc.BufferDesc.Height;
-            frame->hwnd = (void *)desc.OutputWindow;
-            if (desc.OutputWindow) {
-                gfx_ensure_wndproc_attached(desc.OutputWindow);
-            }
+    if (desc) {
+        frame->width = desc->BufferDesc.Width;
+        frame->height = desc->BufferDesc.Height;
+        frame->hwnd = (void *)desc->OutputWindow;
+        if (desc->OutputWindow) {
+            gfx_ensure_wndproc_attached(desc->OutputWindow);
         }
     }
+
+    void **vtbl = *(void ***)swap_chain;
+    if (!vtbl) return;
 
     GfxGetDeviceFn get_dev = (GfxGetDeviceFn)(uintptr_t)vtbl[7];
     if (get_dev) {
@@ -1309,6 +1375,10 @@ static int32_t WINAPI gfx_hook_present(void *swap_chain, uint32_t sync_interval,
     if (v3mf_gfx_subscriber_count() == 0) {
         return gfx_call_orig_present(swap_chain, sync_interval, flags, NULL);
     }
+    GfxDxgiSwapChainDesc desc;
+    if (!gfx_get_swapchain_desc(swap_chain, &desc) || !gfx_match_or_latch_primary(swap_chain, &desc)) {
+        return gfx_call_orig_present(swap_chain, sync_interval, flags, NULL);
+    }
     V3MF_GfxFrame frame;
     memset(&frame, 0, sizeof(frame));
     frame.struct_size = (uint32_t)sizeof(frame);
@@ -1317,7 +1387,7 @@ static int32_t WINAPI gfx_hook_present(void *swap_chain, uint32_t sync_interval,
 
     void *owned_dev = NULL;
     void *owned_ctx = NULL;
-    gfx_query_swapchain_info(swap_chain, &frame, &owned_dev, &owned_ctx);
+    gfx_query_swapchain_info(swap_chain, &desc, &frame, &owned_dev, &owned_ctx);
     int32_t hr = v3mf_gfx_pump_present_pair(&frame, gfx_call_orig_present, sync_interval, NULL);
     gfx_release_com(owned_ctx);
     gfx_release_com(owned_dev);
@@ -1330,6 +1400,11 @@ static int32_t WINAPI gfx_hook_present1(void *swap_chain, uint32_t sync_interval
         GfxOrigPresent1Ctx pctx = {present_params};
         return gfx_call_orig_present1(swap_chain, sync_interval, flags, &pctx);
     }
+    GfxDxgiSwapChainDesc desc;
+    if (!gfx_get_swapchain_desc(swap_chain, &desc) || !gfx_match_or_latch_primary(swap_chain, &desc)) {
+        GfxOrigPresent1Ctx pctx = {present_params};
+        return gfx_call_orig_present1(swap_chain, sync_interval, flags, &pctx);
+    }
     V3MF_GfxFrame frame;
     memset(&frame, 0, sizeof(frame));
     frame.struct_size = (uint32_t)sizeof(frame);
@@ -1338,7 +1413,7 @@ static int32_t WINAPI gfx_hook_present1(void *swap_chain, uint32_t sync_interval
 
     void *owned_dev = NULL;
     void *owned_ctx = NULL;
-    gfx_query_swapchain_info(swap_chain, &frame, &owned_dev, &owned_ctx);
+    gfx_query_swapchain_info(swap_chain, &desc, &frame, &owned_dev, &owned_ctx);
     GfxOrigPresent1Ctx pctx = {present_params};
     int32_t hr = v3mf_gfx_pump_present_pair(&frame, gfx_call_orig_present1, sync_interval, &pctx);
     gfx_release_com(owned_ctx);
@@ -1348,12 +1423,27 @@ static int32_t WINAPI gfx_hook_present1(void *swap_chain, uint32_t sync_interval
 
 static int32_t WINAPI gfx_hook_resize(void *swap_chain, uint32_t buf_count, uint32_t width,
                                       uint32_t height, uint32_t format, uint32_t flags) {
+    int should_pump = 0;
     if (v3mf_gfx_subscriber_count() > 0) {
+        void *primary_sc = gfx_atomic_load_ptr(&g_gfx.primary_swap_chain);
+        if (primary_sc && swap_chain == primary_sc) {
+            should_pump = 1;
+        } else {
+            HWND primary_hwnd = (HWND)gfx_atomic_load_ptr(&g_gfx.primary_hwnd);
+            GfxDxgiSwapChainDesc desc;
+            if (primary_hwnd && gfx_get_swapchain_desc(swap_chain, &desc) &&
+                desc.OutputWindow == primary_hwnd &&
+                gfx_match_or_latch_primary(swap_chain, &desc)) {
+                should_pump = 1;
+            }
+        }
+    }
+    if (should_pump) {
         v3mf_gfx_pump_resize(width, height, 1);
     }
     GfxResizeBuffersFn orig = (GfxResizeBuffersFn)(uintptr_t)gfx_atomic_load_static_ptr(&g_gfx_orig_resize);
     int32_t hr = orig ? orig(swap_chain, buf_count, width, height, format, flags) : 0;
-    if (v3mf_gfx_subscriber_count() > 0) {
+    if (should_pump) {
         v3mf_gfx_pump_resize(width, height, 0);
     }
     return hr;
@@ -1498,6 +1588,10 @@ static int gfx_default_attach(void *ctx) {
 static void gfx_default_detach(void *ctx) {
     (void)ctx;
     gfx_detach_wndproc();
+    AcquireSRWLockExclusive(&g_gfx.wndproc_lock);
+    gfx_atomic_store_ptr(&g_gfx.primary_swap_chain, NULL);
+    gfx_atomic_store_ptr(&g_gfx.primary_hwnd, NULL);
+    ReleaseSRWLockExclusive(&g_gfx.wndproc_lock);
     if (g_gfx_hook_target_present1) {
         (void)gfx_host_unhook(g_gfx_hook_target_present1);
         g_gfx_hook_target_present1 = NULL;
@@ -1553,6 +1647,10 @@ void v3mf_gfx_set_hook_ops(const V3mfGfxHookOps *ops) {
         g_gfx.has_hook_ops = 0;
     }
     ReleaseSRWLockExclusive(&g_gfx.lifecycle_lock);
+}
+
+void v3mf_gfx_set_device_lost_hook(V3mfGfxDeviceLostHookFn fn) {
+    gfx_atomic_store_ptr(&g_gfx.device_lost_hook, (void *)(uintptr_t)fn);
 }
 
 void v3mf_gfx_disable(HMODULE owner) {

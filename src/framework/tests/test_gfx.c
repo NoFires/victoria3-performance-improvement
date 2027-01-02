@@ -789,6 +789,335 @@ static void test_nested_present_reentrancy_guard(void) {
     v3mf_gfx_stop();
 }
 
+/* ---- Primary swap-chain filter & silent device replacement / lost hook ---- */
+
+typedef struct FakeComDevice {
+    void **vtbl;
+    void *ctx;
+    int release_calls;
+} FakeComDevice;
+
+typedef struct FakeComSwapChain {
+    void **vtbl;
+    GfxDxgiSwapChainDesc desc;
+    FakeComDevice *device;
+    int get_desc_calls;
+    int get_device_calls;
+    int release_calls;
+} FakeComSwapChain;
+
+static uint32_t WINAPI fake_com_release_sc(void *self) {
+    FakeComSwapChain *sc = (FakeComSwapChain *)self;
+    ++sc->release_calls;
+    return 1u;
+}
+
+static uint32_t WINAPI fake_com_release_dev(void *self) {
+    FakeComDevice *dev = (FakeComDevice *)self;
+    ++dev->release_calls;
+    return 1u;
+}
+
+static int32_t WINAPI fake_sc_get_device(void *self, const GfxGuid *riid, void **ppv) {
+    (void)riid;
+    FakeComSwapChain *sc = (FakeComSwapChain *)self;
+    ++sc->get_device_calls;
+    *ppv = sc->device;
+    return sc->device ? 0 : (int32_t)0x80004005L;
+}
+
+static int32_t WINAPI fake_sc_get_desc(void *self, GfxDxgiSwapChainDesc *desc) {
+    FakeComSwapChain *sc = (FakeComSwapChain *)self;
+    ++sc->get_desc_calls;
+    *desc = sc->desc;
+    return 0;
+}
+
+static void WINAPI fake_dev_get_imm_ctx(void *self, void **ppctx) {
+    FakeComDevice *dev = (FakeComDevice *)self;
+    *ppctx = dev->ctx;
+}
+
+static int g_fake_orig_present_calls = 0;
+static int g_fake_orig_present1_calls = 0;
+static int g_fake_orig_resize_calls = 0;
+static int32_t g_fake_orig_hook_hr = 0;
+
+static int32_t WINAPI fake_hook_orig_present(void *sc, uint32_t sync, uint32_t flags) {
+    (void)sc; (void)sync; (void)flags;
+    ++g_fake_orig_present_calls;
+    return g_fake_orig_hook_hr;
+}
+
+static int32_t WINAPI fake_hook_orig_present1(void *sc, uint32_t sync, uint32_t flags, const void *params) {
+    (void)sc; (void)sync; (void)flags; (void)params;
+    ++g_fake_orig_present1_calls;
+    return g_fake_orig_hook_hr;
+}
+
+static int32_t WINAPI fake_hook_orig_resize(void *sc, uint32_t count, uint32_t w, uint32_t h,
+                                            uint32_t fmt, uint32_t flags) {
+    (void)sc; (void)count; (void)w; (void)h; (void)fmt; (void)flags;
+    ++g_fake_orig_resize_calls;
+    return 0;
+}
+
+static int g_test_lost_hook_calls = 0;
+
+static void test_lost_hook(void) {
+    ++g_test_lost_hook_calls;
+}
+
+typedef struct OrderedDeviceLog {
+    DeviceLog base;
+    int hook_calls_on_lost[16];
+} OrderedDeviceLog;
+
+static void on_device_ordered(int is_lost, void *user) {
+    OrderedDeviceLog *log = (OrderedDeviceLog *)user;
+    if (log->base.count < 16) {
+        log->hook_calls_on_lost[log->base.count] = g_test_lost_hook_calls;
+    }
+    on_device(is_lost, &log->base);
+}
+
+static void init_fake_swapchain(FakeComSwapChain *sc, void **vtbl, FakeComDevice *dev,
+                                HWND hwnd, uint32_t w, uint32_t h) {
+    memset(sc, 0, sizeof(*sc));
+    memset(vtbl, 0, sizeof(void *) * 24u);
+    vtbl[2] = (void *)(uintptr_t)fake_com_release_sc;
+    vtbl[7] = (void *)(uintptr_t)fake_sc_get_device;
+    vtbl[12] = (void *)(uintptr_t)fake_sc_get_desc;
+    sc->vtbl = vtbl;
+    sc->device = dev;
+    sc->desc.BufferDesc.Width = w;
+    sc->desc.BufferDesc.Height = h;
+    sc->desc.OutputWindow = hwnd;
+    sc->desc.Windowed = TRUE;
+}
+
+static void init_fake_device(FakeComDevice *dev, void **vtbl, void *ctx) {
+    memset(dev, 0, sizeof(*dev));
+    memset(vtbl, 0, sizeof(void *) * 44u);
+    vtbl[2] = (void *)(uintptr_t)fake_com_release_dev;
+    vtbl[40] = (void *)(uintptr_t)fake_dev_get_imm_ctx;
+    dev->vtbl = vtbl;
+    dev->ctx = ctx;
+}
+
+static void test_primary_swapchain_filter(void) {
+    FakeBackendState bst;
+    memset(&bst, 0, sizeof(bst));
+    V3mfGfxBackend backend = {
+        (uint32_t)sizeof(V3mfGfxBackend),
+        fake_attach, fake_detach, fake_is_live, &bst
+    };
+    v3mf_gfx_start(NULL, test_caller, test_swap, test_fault);
+    v3mf_gfx_set_backend(&backend);
+    g_test_lost_hook_calls = 0;
+    v3mf_gfx_set_device_lost_hook(test_lost_hook);
+
+    g_gfx_orig_present = (void *)(uintptr_t)fake_hook_orig_present;
+    g_gfx_orig_present1 = (void *)(uintptr_t)fake_hook_orig_present1;
+    g_gfx_orig_resize = (void *)(uintptr_t)fake_hook_orig_resize;
+    g_fake_orig_present_calls = 0;
+    g_fake_orig_present1_calls = 0;
+    g_fake_orig_resize_calls = 0;
+    g_fake_orig_hook_hr = 0;
+
+    const V3MF_Gfx *gfx = v3mf_gfx_service();
+    OrderTrace trace;
+    memset(&trace, 0, sizeof(trace));
+    PresentCtx ppre = {1, kOwnerA, &trace, 0};
+    PresentCtx ppost = {2, kOwnerA, &trace, 0};
+    ResizeLog rlog;
+    memset(&rlog, 0, sizeof(rlog));
+    DeviceLog dlog;
+    memset(&dlog, 0, sizeof(dlog));
+
+    g_test_grant = 1;
+    g_test_caller = kOwnerA;
+    assert(gfx->subscribe_present(on_present, &ppre, 0, V3MF_GFX_PHASE_PRE) == V3MF_OK);
+    assert(gfx->subscribe_present(on_present, &ppost, 0, V3MF_GFX_PHASE_POST) == V3MF_OK);
+    assert(gfx->subscribe_resize(on_resize, &rlog) == V3MF_OK);
+    assert(gfx->subscribe_device_reset(on_device, &dlog) == V3MF_OK);
+
+    HWND hidden_hwnd = CreateWindowExW(0, L"STATIC", L"V3MFHiddenProbe", WS_OVERLAPPEDWINDOW,
+                                       0, 0, 8, 8, NULL, NULL, NULL, NULL);
+    HWND main_hwnd = CreateWindowExW(0, L"STATIC", L"V3MFMainWnd", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                     0, 0, 64, 64, NULL, NULL, NULL, NULL);
+    HWND aux_hwnd = CreateWindowExW(0, L"STATIC", L"V3MFAuxWnd", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                    0, 0, 32, 32, NULL, NULL, NULL, NULL);
+    assert(hidden_hwnd && main_hwnd && aux_hwnd);
+    assert(!IsWindowVisible(hidden_hwnd));
+    assert(IsWindowVisible(main_hwnd) && IsWindowVisible(aux_hwnd));
+
+    LONG_PTR hidden_proc = GetWindowLongPtrW(hidden_hwnd, GWLP_WNDPROC);
+    LONG_PTR aux_proc = GetWindowLongPtrW(aux_hwnd, GWLP_WNDPROC);
+
+    void *dev_vtbl_1[44], *dev_vtbl_2[44], *dev_vtbl_3[44];
+    void *sc_vtbl_1[24], *sc_vtbl_2[24], *sc_vtbl_3[24], *sc_vtbl_4[24];
+    FakeComDevice ctx_hidden, ctx_main, ctx_aux, ctx_recreated;
+    init_fake_device(&ctx_hidden, dev_vtbl_1, NULL);
+    init_fake_device(&ctx_main, dev_vtbl_2, NULL);
+    init_fake_device(&ctx_aux, dev_vtbl_3, NULL);
+    init_fake_device(&ctx_recreated, dev_vtbl_3, NULL);
+    FakeComDevice dev_hidden, dev_main, dev_aux, dev_recreated;
+    init_fake_device(&dev_hidden, dev_vtbl_1, &ctx_hidden);
+    init_fake_device(&dev_main, dev_vtbl_2, &ctx_main);
+    init_fake_device(&dev_aux, dev_vtbl_3, &ctx_aux);
+    init_fake_device(&dev_recreated, dev_vtbl_3, &ctx_recreated);
+
+    FakeComSwapChain sc_hidden, sc_main, sc_aux, sc_recreated;
+    init_fake_swapchain(&sc_hidden, sc_vtbl_1, &dev_hidden, hidden_hwnd, 8u, 8u);
+    init_fake_swapchain(&sc_main, sc_vtbl_2, &dev_main, main_hwnd, 1280u, 720u);
+    init_fake_swapchain(&sc_aux, sc_vtbl_3, &dev_aux, aux_hwnd, 640u, 480u);
+    init_fake_swapchain(&sc_recreated, sc_vtbl_4, &dev_recreated, main_hwnd, 1920u, 1080u);
+
+    /* 1. Hidden 8x8 probe swap chain is bypassed completely. */
+    assert(gfx_hook_present(&sc_hidden, 1u, 0u) == 0);
+    assert(g_fake_orig_present_calls == 1);
+    assert(trace.count == 0 && dlog.count == 0 && g_test_lost_hook_calls == 0);
+    assert(sc_hidden.get_desc_calls == 1 && sc_hidden.get_device_calls == 0);
+    assert(gfx_atomic_load_ptr(&g_gfx.primary_swap_chain) == NULL);
+    assert(gfx_atomic_load_ptr(&g_gfx.last_device) == NULL);
+    assert(GetWindowLongPtrW(hidden_hwnd, GWLP_WNDPROC) == hidden_proc);
+    assert(gfx_hook_resize(&sc_hidden, 1u, 8u, 8u, 28u, 0u) == 0);
+    assert(rlog.count == 0 && g_fake_orig_resize_calls == 1);
+
+    /* 2. Visible main swap chain latches with a single GetDesc call. */
+    assert(gfx_hook_present(&sc_main, 1u, 0u) == 0);
+    assert(g_fake_orig_present_calls == 2);
+    assert(sc_main.get_desc_calls == 1 && sc_main.get_device_calls == 1);
+    assert(trace.count == 2 && trace.phases[0] == V3MF_GFX_PHASE_PRE && trace.phases[1] == V3MF_GFX_PHASE_POST);
+    assert(gfx_atomic_load_ptr(&g_gfx.primary_swap_chain) == &sc_main);
+    assert(gfx_atomic_load_ptr(&g_gfx.primary_hwnd) == (void *)main_hwnd);
+    assert(gfx_atomic_load_ptr(&g_gfx.last_device) == &dev_main);
+    assert(dev_main.release_calls == 1 && ctx_main.release_calls == 1);
+    assert(GetWindowLongPtrW(main_hwnd, GWLP_WNDPROC) == (LONG_PTR)(uintptr_t)gfx_shared_wndproc);
+
+    /* 3. Visible aux swap chain (different HWND & device) is bypassed on Present1 & ResizeBuffers. */
+    assert(gfx_hook_present1(&sc_aux, 1u, 0u, NULL) == 0);
+    assert(g_fake_orig_present1_calls == 1);
+    assert(sc_aux.get_desc_calls == 1 && sc_aux.get_device_calls == 0);
+    assert(trace.count == 2 && dlog.count == 0 && g_test_lost_hook_calls == 0);
+    assert(gfx_atomic_load_ptr(&g_gfx.primary_swap_chain) == &sc_main);
+    assert(gfx_atomic_load_ptr(&g_gfx.last_device) == &dev_main);
+    assert(GetWindowLongPtrW(aux_hwnd, GWLP_WNDPROC) == aux_proc);
+    assert(gfx_hook_resize(&sc_aux, 1u, 640u, 480u, 28u, 0u) == 0);
+    assert(rlog.count == 0 && g_fake_orig_resize_calls == 2);
+
+    /* 4. Resize on primary swap chain pumps before & after. */
+    assert(gfx_hook_resize(&sc_main, 1u, 1280u, 720u, 28u, 0u) == 0);
+    assert(rlog.count == 2 && rlog.before[0] == 1 && rlog.before[1] == 0);
+
+    /* 5. Recreated swap chain on the same primary HWND auto-takes over on ResizeBuffers before Present. */
+    assert(gfx_hook_resize(&sc_recreated, 1u, 1920u, 1080u, 28u, 0u) == 0);
+    assert(sc_recreated.get_desc_calls == 1 && sc_recreated.get_device_calls == 0);
+    assert(gfx_atomic_load_ptr(&g_gfx.primary_swap_chain) == &sc_recreated);
+    assert(rlog.count == 4 && rlog.w[2] == 1920u && rlog.h[2] == 1080u);
+    assert(gfx_hook_present(&sc_recreated, 1u, 0u) == 0);
+    assert(sc_recreated.get_desc_calls == 2 && sc_recreated.get_device_calls == 1);
+    assert(gfx_atomic_load_ptr(&g_gfx.primary_swap_chain) == &sc_recreated);
+    assert(gfx_atomic_load_ptr(&g_gfx.last_device) == &dev_recreated);
+    assert(dev_recreated.release_calls == 1 && ctx_recreated.release_calls == 1);
+    assert(dlog.count == 2 && dlog.lost_events[0] == 1 && dlog.lost_events[1] == 0);
+    assert(g_test_lost_hook_calls == 1);
+
+    /* 6. Destroyed primary HWND is handled safely and allows re-latching onto a live visible window. */
+    DestroyWindow(main_hwnd);
+    assert(gfx_hook_present(&sc_aux, 1u, 0u) == 0);
+    assert(gfx_atomic_load_ptr(&g_gfx.primary_swap_chain) == &sc_aux);
+    assert(gfx_atomic_load_ptr(&g_gfx.primary_hwnd) == (void *)aux_hwnd);
+    assert(GetWindowLongPtrW(aux_hwnd, GWLP_WNDPROC) == (LONG_PTR)(uintptr_t)gfx_shared_wndproc);
+
+    /* 7. gfx_default_detach clears primary swap chain & HWND and detaches live WndProc. */
+    gfx_default_detach(NULL);
+    assert(gfx_atomic_load_ptr(&g_gfx.primary_swap_chain) == NULL);
+    assert(gfx_atomic_load_ptr(&g_gfx.primary_hwnd) == NULL);
+    assert(GetWindowLongPtrW(aux_hwnd, GWLP_WNDPROC) == aux_proc);
+
+    /* Detach on an already-destroyed HWND must remain a safe no-op. */
+    DestroyWindow(aux_hwnd);
+    DestroyWindow(hidden_hwnd);
+    gfx_atomic_store_ptr(&g_gfx.subclassed_hwnd, (void *)aux_hwnd);
+    gfx_detach_wndproc();
+    assert(gfx_atomic_load_ptr(&g_gfx.subclassed_hwnd) == NULL);
+
+    g_gfx_orig_present = NULL;
+    g_gfx_orig_present1 = NULL;
+    g_gfx_orig_resize = NULL;
+    v3mf_gfx_stop();
+}
+
+static void test_silent_device_replace_and_lost_hook(void) {
+    FakeBackendState bst;
+    memset(&bst, 0, sizeof(bst));
+    V3mfGfxBackend backend = {
+        (uint32_t)sizeof(V3mfGfxBackend),
+        fake_attach, fake_detach, fake_is_live, &bst
+    };
+    v3mf_gfx_start(NULL, test_caller, test_swap, test_fault);
+    v3mf_gfx_set_backend(&backend);
+    g_test_lost_hook_calls = 0;
+    v3mf_gfx_set_device_lost_hook(test_lost_hook);
+
+    const V3MF_Gfx *gfx = v3mf_gfx_service();
+    OrderedDeviceLog dlog;
+    memset(&dlog, 0, sizeof(dlog));
+    g_test_grant = 1;
+    g_test_caller = kOwnerA;
+    assert(gfx->subscribe_device_reset(on_device_ordered, &dlog) == V3MF_OK);
+
+    V3MF_GfxFrame frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.struct_size = (uint32_t)sizeof(frame);
+    frame.swap_chain = (void *)(uintptr_t)0x7001u;
+    frame.device = (void *)(uintptr_t)0xD001u;
+
+    /* 1. Initial frame records device without reset events. */
+    g_fake_present_hr = 0;
+    assert(v3mf_gfx_pump_present_pair(&frame, fake_orig_present, 1u, NULL) == 0);
+    assert(dlog.base.count == 0 && g_test_lost_hook_calls == 0);
+
+    /* 2. Silent device swap (no prior DEVICE_REMOVED) emits [1, 0] and runs hook before device_subs. */
+    frame.device = (void *)(uintptr_t)0xD002u;
+    frame.frame_index = 0;
+    assert(v3mf_gfx_pump_present_pair(&frame, fake_orig_present, 1u, NULL) == 0);
+    assert(dlog.base.count == 2);
+    assert(dlog.base.lost_events[0] == 1 && dlog.hook_calls_on_lost[0] == 1);
+    assert(dlog.base.lost_events[1] == 0 && dlog.hook_calls_on_lost[1] == 1);
+    assert(g_test_lost_hook_calls == 1);
+
+    /* 3. Explicit DEVICE_REMOVED increments hook to 2 and emits [1]. */
+    g_fake_present_hr = V3MF_DXGI_ERR_DEVICE_REMOVED;
+    frame.frame_index = 0;
+    assert(v3mf_gfx_pump_present_pair(&frame, fake_orig_present, 0u, NULL) == V3MF_DXGI_ERR_DEVICE_REMOVED);
+    assert(dlog.base.count == 3 && dlog.base.lost_events[2] == 1);
+    assert(dlog.hook_calls_on_lost[2] == 2 && g_test_lost_hook_calls == 2);
+
+    /* 4. Duplicate DEVICE_REMOVED is suppressed. */
+    frame.frame_index = 0;
+    assert(v3mf_gfx_pump_present_pair(&frame, fake_orig_present, 0u, NULL) == V3MF_DXGI_ERR_DEVICE_REMOVED);
+    assert(dlog.base.count == 3 && g_test_lost_hook_calls == 2);
+
+    /* 5. Recovery with a new device emits [0] only and leaves hook at 2. */
+    g_fake_present_hr = 0;
+    frame.device = (void *)(uintptr_t)0xD003u;
+    frame.frame_index = 0;
+    assert(v3mf_gfx_pump_present_pair(&frame, fake_orig_present, 1u, NULL) == 0);
+    assert(dlog.base.count == 4 && dlog.base.lost_events[3] == 0);
+    assert(dlog.hook_calls_on_lost[3] == 2 && g_test_lost_hook_calls == 2);
+
+    /* 6. Clearing the hook is safe. */
+    v3mf_gfx_set_device_lost_hook(NULL);
+    v3mf_gfx_pump_device_reset(1);
+    assert(dlog.base.count == 5 && dlog.base.lost_events[4] == 1);
+    assert(g_test_lost_hook_calls == 2);
+
+    v3mf_gfx_stop();
+}
+
 int main(void) {
     test_abi_and_getter();
     test_lazy_attach_and_permissions();
@@ -798,6 +1127,8 @@ int main(void) {
     test_host_hook_ops_and_wndproc_persistence();
     test_concurrent_zero_one_attach_toctou();
     test_nested_present_reentrancy_guard();
+    test_primary_swapchain_filter();
+    test_silent_device_replace_and_lost_hook();
     printf("test_gfx: ALL PASSED\n");
     return 0;
 }
