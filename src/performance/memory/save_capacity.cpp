@@ -10,6 +10,7 @@
 #include "low_mem_gfx.hpp"
 #include "stream_save.hpp"
 #include "../scheduling/features.hpp"
+#include "../scheduling/mp_state.hpp"
 #include "../scheduling/session_reset.hpp"
 
 namespace {
@@ -254,11 +255,11 @@ int plan(void* array, int request, uintptr_t r) {
 
 __attribute__((noinline)) void WINAPI reserve(void* array, int n) {
     if (n >= 1024 * 1024 && reinterpret_cast<uintptr_t>(__builtin_return_address(0)) ==
-        image + 0x3de2ef4 && !*reinterpret_cast<const unsigned char*>(image + 0x5c9d578)) {
+        image + 0x3de2ef4 && v3::mp_state::role_relaxed(reinterpret_cast<const unsigned char*>(image)) == 0u) {
         ++stats[large];
         n = plan(array, n, reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) + 8);
     } else if (n == worker_default && reinterpret_cast<uintptr_t>(__builtin_return_address(0)) ==
-               image + 0x9c5e00 && !*reinterpret_cast<const unsigned char*>(image + 0x5c9d578)) {
+               image + 0x9c5e00 && v3::mp_state::role_relaxed(reinterpret_cast<const unsigned char*>(image)) == 0u) {
         n = initial_capacity(array, n, reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) + 8);
     }
     original(array, n);

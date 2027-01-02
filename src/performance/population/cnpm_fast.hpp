@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <vector>
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::cnpm_fast {
 
@@ -32,7 +33,7 @@ constexpr std::uintptr_t rva_ctx_default_site = 0x3e22545;
 constexpr std::uintptr_t rva_support_cap_site = 0xe5f6db;
 constexpr std::uintptr_t rva_rt_get_size = 0x4417988;
 
-constexpr std::uintptr_t rva_mp_flag = 0x5c9d578;
+constexpr std::uintptr_t rva_mp_flag = v3::mp_state::kRvaMpRole;
 constexpr std::uintptr_t rva_db_init_flag = 0x54658c8;
 constexpr std::uintptr_t rva_ctx_global = 0x5c70d70;
 constexpr std::uintptr_t rva_mem_mgr = 0x5462450;

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::pop_rewrite_fast {
 
@@ -41,7 +42,7 @@ constexpr std::uintptr_t kRvaSetInsertU32 = 0x0ec8e40u; // colliding prologue: a
 
 constexpr std::uintptr_t kRvaAssertReadyFlag = 0x54658c8u;
 constexpr std::uintptr_t kRvaAppPtr = 0x5c70d70u;
-constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
+constexpr std::uintptr_t kRvaMpFlag = v3::mp_state::kRvaMpRole;
 
 // Verified E8 rel32 call sites on Steam Victoria 3 1.15.3.
 constexpr std::uintptr_t kSiteCallState0 = 0x0e86a42u;

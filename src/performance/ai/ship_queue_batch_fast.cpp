@@ -9,6 +9,7 @@
 #include "../../framework/src/hook_registry.h"
 #endif
 #include "ship_queue_pass.hpp"
+#include "../scheduling/mp_state.hpp"
 #include "../scheduling/session_reset.hpp"
 #ifdef V3_PROFILE
 #include "mp_unlock.hpp"
@@ -51,7 +52,7 @@ T load(const unsigned char* p) noexcept {
 }
 
 Session session() noexcept {
-    const std::uint8_t role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
+    const std::uint8_t role = v3::mp_state::role_relaxed(image);
 #ifdef V3_PROFILE
     const bool allowed = role == 0 || mp_unlock::enabled_for_role(mp_unlock::kUnlockShipQueueBatch, role);
 #else

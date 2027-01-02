@@ -1,6 +1,6 @@
 # 五个内置性能插件迁移清单
 
-按 [融合 RFC §4.1](V3MF_V2_FUSION_RFC.md) 划分迁移责任。五个插件都使用 `v3mf_plugin_manifest` 和 `v3mf_plugin_load`，通过[公开性能服务](../src/framework/sdk/v3mf_performance.h)提交策略。每个目录包含同名 DLL 和 `plugin.json`，启动时核对两者的 SHA-256、安装位置和导出身份。只对随包核验通过且不申请额外权限的文件使用内置授权。故障隔离、启停与回滚沿用宿主规则。
+按 [融合 RFC §4.1](V3MF_V2_FUSION_RFC.md) 划分迁移责任。五个插件都使用 `v3mf_plugin_manifest` 和 `v3mf_plugin_load`，通过[公开性能服务](../src/framework/sdk/v3mf_performance.h)提交策略。每个目录包含同名 DLL 和 `plugin.json`，启动时核对两者的 SHA-256、安装位置和导出身份。只对随包核验通过且最多仅申请单一 `config` 能力的文件使用内置授权。故障隔离、启停与回滚沿用宿主规则。
 
 ## 执行边界
 
@@ -63,7 +63,7 @@
 | 目标 | 目录 | 源码单元 | 环境键 |
 |---|---|---|---|
 | `host` | . | engine | ACTIVATE_VIA MOD_FRAMEWORK NO_UPDATE TASK_TEST TEST_TRACE |
-| `host` | scheduling | features session_reset task_hooks task_selection | — |
+| `host` | scheduling | features mp_state session_reset task_hooks task_selection | — |
 | `v3_scheduler` | plugins | v3_scheduler | — |
 | `v3_memory` | plugins | v3_memory | — |
 | `v3_simulation` | plugins | v3_simulation | — |
@@ -85,4 +85,4 @@
 | `v3_simulation` | ai | action_batch action_runtime_fast ai_a39_fast astar_fast fast_paths formation_astar_fast mp_unlock navy_ai_prep_fast region_batch ship_queue_batch_fast ship_queue_pass ship_queue_seen supply_astar_fast updateai_phases | AI_A39_DOT_FAST AI_A39_DOT_SHADOW AI_A39_FAST AI_A39_SHADOW AI_ACTION_BATCH FORMATION_ASTAR_FAST FORMATION_ASTAR_SHADOW MP_UNLOCK NAVY_AI_PREP_FAST NAVY_AI_PREP_SHADOW |
 | `v3_diagnostics` | ai | updateai_commit_probe | AI_PROBE |
 | `v3_diagnostics` | diag | formation_trace frame_telemetry pop_runtime pop_witness seed_trace | FORMATION_TRACE FRAME_TRACE POP_OBJECT_TRACE POP_RUNTIME POP_WITNESS SEED_TRACE SEED_TRACE_ONLY_NONZERO SEED_TRACE_OUT SEED_TRACE_WIN |
-| `v3_diagnostics` | profiling | ai calls dispatch formations handoffs opt_probe predictions schedule_trace search stages task_trace tasks timing_hooks valuation wall_profile wave3 weekly weekly_cost weekly_trace | INNER_HOOKS WALL_WIN WEEK_WINDOW |
+| `v3_diagnostics` | profiling | ai calls dispatch formations handoffs opt_probe predictions schedule_trace search stages task_trace tasks timing_hooks valuation wall_profile wave3 weekly weekly_cost weekly_trace | INNER_HOOKS SKIP_ACCESS_HOOKS WALL_WIN WEEK_WINDOW |

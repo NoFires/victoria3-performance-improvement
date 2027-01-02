@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include "updateai_phases.hpp"
+#include "../scheduling/mp_state.hpp"
 #include "../scheduling/session_reset.hpp"
 
 namespace v3::updateai_commit_probe {
@@ -70,7 +71,7 @@ long long ticks() noexcept {
 phases::Stamp stamp() noexcept {
     const auto* base = reinterpret_cast<const unsigned char*>(g_image_base);
     const auto gen = cur_session_gen();
-    const auto role = __atomic_load_n(base + 0x5c9d578, __ATOMIC_ACQUIRE);
+    const auto role = v3::mp_state::role_acquire(base);
     if (role != 1 && role != 2) return {};
     const auto* app = load_u<const unsigned char*>(base + 0x5c70d70);
     const auto* logic = app ? load_u<const unsigned char*>(app + 0x608) : nullptr;
@@ -145,7 +146,7 @@ bool prepare_phases(unsigned char* base, std::size_t size, std::uint64_t mode) {
     phases_enabled = false;
     if (!phases::selected(mode, mp_unlock::mask(), mp_unlock::probe_enabled())) return true;
     LARGE_INTEGER freq{};
-    if (!base || size <= 0x5c9d578 || !QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0 ||
+    if (!base || size <= v3::mp_state::kRvaMpRole || !QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0 ||
         !commit_signature(base) ||
         !matches(base, 0x165c4c0, "\x48\x89\x5c\x24\x08\x48\x89\x6c\x24\x10\x48\x89\x74\x24\x18\x57\x41\x56\x41\x57\x48\x83\xec\x60") ||
         !matches(base, 0x16e1e40, "\x48\x89\x5c\x24\x10\x48\x89\x6c\x24\x18\x56\x57\x41\x56\x48\x83\xec\x60\x41\x8b\x18\x48\x8b\xf2") ||

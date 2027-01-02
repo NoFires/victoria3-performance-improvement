@@ -11,6 +11,7 @@
 #include <cstring>
 #include <string>
 #include "../scheduling/features.hpp"
+#include "../scheduling/mp_state.hpp"
 
 bool prepare_stages(unsigned char*, unsigned, long long);
 void flush_actions(const wchar_t*);
@@ -61,7 +62,7 @@ template<class T> T load(const unsigned char* p) {
     std::memcpy(&value, p, sizeof(value));
     return value;
 }
-bool local_game() { return image[0x5c9d578] == 0; }
+bool local_game() { return v3::mp_state::role_relaxed(image) == 0u; }
 unsigned char* game_logic() {
     const auto app = load<unsigned char*>(image + 0x5c70d70);
     return app ? load<unsigned char*>(app + 0x608) : nullptr;

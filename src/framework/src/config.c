@@ -6,6 +6,7 @@
 #include "config_file.h"
 #include "gui.h"
 #include "startup.h"
+#include "v3mf_services.h"
 #include <errno.h>
 #include <limits.h>
 
@@ -22,7 +23,7 @@ typedef struct {
     char id[128], version[64], author[128], description[256], dependencies[384], section[128];
     char page[64], blocked_by[128];
     const char *failure;
-    int count, editable, initial, saved, draft, notify;
+    int count, editable, default_enabled, initial, saved, draft, notify;
     volatile LONG fault;
     CfgOption *options[CFG_PER_PLUGIN];
 } CfgPlugin;
@@ -162,8 +163,9 @@ static int cfg_listed(CfgFile *file, const char *id, int remove) {
     return found;
 }
 
-static int cfg_enabled(CfgFile *f, const char *id) {
-    return !cfg_listed(f, id, 0) && v3mf_ini_get_bool(f->text, f->length, "plugins", id, 1);
+static int cfg_enabled_default(CfgFile *f, const char *id, int default_enabled) {
+    return !cfg_listed(f, id, 0) &&
+           v3mf_ini_get_bool(f->text, f->length, "plugins", id, default_enabled ? 1 : 0);
 }
 
 static void cfg_discard(void) {
@@ -183,7 +185,7 @@ static int cfg_commit(void) {
         if (p->draft != p->saved) {
             if (!p->editable || (p->draft && cfg_listed(&next, p->id, 1) < 0) ||
                 !cfg_edit(&next, "plugins", p->id, p->draft ? "1" : "0") ||
-                cfg_enabled(&next, p->id) != p->draft) goto failed;
+                cfg_enabled_default(&next, p->id, p->default_enabled) != p->draft) goto failed;
             changed = 1;
         }
         for (int j = 0; j < p->count; ++j) {
@@ -304,7 +306,11 @@ static void cfg_failure(CfgPlugin *p, const char *reason, const char *blocked_by
         {"untrusted", "V3MF_CFG_UNTRUSTED"},
         {"trust_changed", "V3MF_CFG_CHANGED"},
         {"trust_invalid", "V3MF_CFG_INVALID"},
-        {"gfx_not_granted", "V3MF_CFG_GFX"}
+        {"gfx_not_granted", "V3MF_CFG_GFX"},
+        {"bundle_mismatch", "V3MF_CFG_BUNDLE"},
+        {"framework_disabled", "V3MF_CFG_FW_OFF"},
+        {"invalid_capabilities", "V3MF_CFG_BAD_CAPS"},
+        {"unknown_build", "V3MF_CFG_NO_BUILD"}
     };
     if (!reason || !*reason) return;
     p->failure = "V3MF_CFG_SKIPPED";
@@ -343,8 +349,21 @@ void v3mf_config_track(HMODULE owner, const char *id, const char *version, const
     p->editable = cfg_token(id, 127, 1) && !v3mf_ascii_ieq(id, "disabled");
     if (p->editable && strlen(id) < sizeof(p->section)-4)
         snprintf(p->section, sizeof(p->section), "cfg.%s", id);
-    p->initial = p->saved = p->draft = cfg_enabled(&cfg.file, id);
+    p->default_enabled = 1;
+    p->initial = p->saved = p->draft = cfg_enabled_default(&cfg.file, id, p->default_enabled);
     InterlockedIncrement(&cfg.count);
+}
+
+void v3mf_config_set_default(const char *id, int default_enabled) {
+    if (!cfg.accepting || !id || !*id) return;
+    for (int i = 0; i < cfg.count; ++i) {
+        if (v3mf_ascii_ieq(id, cfg.plugins[i].id)) {
+            CfgPlugin *p = &cfg.plugins[i];
+            p->default_enabled = default_enabled ? 1 : 0;
+            p->initial = p->saved = p->draft = cfg_enabled_default(&cfg.file, p->id, p->default_enabled);
+            return;
+        }
+    }
 }
 
 void v3mf_config_disable(HMODULE owner) {
@@ -367,6 +386,7 @@ void v3mf_config_publish(void) {
 void v3mf_config_frame(void) {
     if (!cfg.api || (!cfg.ui.pending && !cfg.notifications && cfg.queued == cfg.ready) || cfg.notifying ||
         GetCurrentThreadId() != cfg.thread || cfg.busy()) return;
+    int dirty = 0;
     while (cfg.ready < cfg.queued) {
         unsigned i = cfg.ready++;
         char *label = cfg.labels[i].label;
@@ -376,6 +396,7 @@ void v3mf_config_frame(void) {
             strcpy(label, key);
             cfg.api->log(V3MF_LOG_WARN, "config", "localization fallback %s rc=%d", key, rc);
         }
+        dirty = 1;
     }
     if (cfg.ui.pending) {
         int rc = cfg_commit();
@@ -383,6 +404,11 @@ void v3mf_config_frame(void) {
         cfg.ui.status = rc == V3MF_CONFIG_ECONFLICT ? "V3MF_CFG_CONFLICT" :
                          rc ? "V3MF_CFG_ERROR" : cfg_changes() ? "V3MF_CFG_RESTARTING" : "V3MF_CFG_SAVED";
         cfg.api->log(rc ? V3MF_LOG_WARN : V3MF_LOG_INFO, "config", "apply rc=%d", rc);
+        dirty = 1;
+    }
+    if (dirty) {
+        const V3PerfGuiV1 *gui = v3perf_gui_get(cfg.api);
+        if (gui) gui->mark_gui_dirty();
     }
     if (!cfg.notifications) return;
     cfg.notifying = 1;

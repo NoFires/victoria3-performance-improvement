@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include "astar_fast.hpp"
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::formation_astar_fast {
 
@@ -24,7 +25,7 @@ constexpr std::uintptr_t kRvaStateGet = 0x0735760u;
 constexpr std::uintptr_t kRvaSegPush = 0x0ceac20u;
 constexpr std::uintptr_t kRvaSegReverse = 0x0ce41b0u;
 
-constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
+constexpr std::uintptr_t kRvaMpFlag = v3::mp_state::kRvaMpRole;
 constexpr std::uintptr_t kRvaDbInitFlag = 0x54658c8u;
 constexpr std::uintptr_t kRvaAppGlobal = 0x5c70d70u;
 constexpr std::uintptr_t kRvaNullProv = 0x5c3f180u;

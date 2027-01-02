@@ -6,6 +6,7 @@
 #include <iterator>
 #include <memory>
 #include "join_deflate.hpp"
+#include "../scheduling/mp_state.hpp"
 #include "../population/migration_commit.hpp"
 #ifdef V3_PROFILE
 #include <wincrypt.h>
@@ -69,7 +70,7 @@ struct Rebuild {
 };
 
 uint8_t role() noexcept {
-    return __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
+    return v3::mp_state::role_relaxed(image);
 }
 
 // A resync also issues a hotjoin command. Keep its rebuild on the original combat path.

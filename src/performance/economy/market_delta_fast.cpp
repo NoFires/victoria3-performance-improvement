@@ -7,6 +7,7 @@
 #include <cstring>
 #include "market_delta_fast.hpp"
 #include "../scheduling/features.hpp"
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::market_delta_fast {
 namespace {
@@ -37,7 +38,6 @@ constexpr std::uintptr_t kRvaFn148b030 = 0x148b030u;
 constexpr std::uintptr_t kRvaDummyVt0 = 0x67bfd0u;
 constexpr std::uintptr_t kRvaGlobalDiv = 0x5c40408u;
 constexpr std::uintptr_t kRvaDummyMapPtr = 0x5ca8288u;
-constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
 constexpr std::uint64_t kHitFlushMask = 63u;
 
 Fn10434d0 orig_10434d0 = nullptr;
@@ -87,7 +87,7 @@ NeedDeltaOut* WINAPI on_10434d0(NeedDeltaOut* out,
     const auto ret_rva = static_cast<std::uintptr_t>(
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
         reinterpret_cast<std::uintptr_t>(image));
-    const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+    const std::uint8_t mp_flag = v3::mp_state::role_relaxed(image);
     auto eval = &eval_10434d0_fast<false>;
 #ifdef V3_PROFILE
     const bool sparse = !mp_flag && feature::combined_schedule();
@@ -129,7 +129,7 @@ std::int64_t* WINAPI on_c89450(std::int64_t* out,
     const auto ret_rva = static_cast<std::uintptr_t>(
         reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
         reinterpret_cast<std::uintptr_t>(image));
-    const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+    const std::uint8_t mp_flag = v3::mp_state::role_relaxed(image);
     bool* direct = nullptr;
 #ifdef V3_PROFILE
     bool skipped = false;

@@ -11,6 +11,9 @@
 #include <cstdint>
 #include <cstring>
 #include "gfx_driver_opt.hpp"
+#ifdef V3_TASK_QUEUE
+#include "../../framework/src/hook_registry.h"
+#endif
 
 namespace v3::gfx_driver_opt {
 namespace {
@@ -23,9 +26,21 @@ using CreateDeviceFn = HRESULT (WINAPI*)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE
                                          ID3D11DeviceContext**);
 
 unsigned char* g_image = nullptr;
+void** g_iat_slot = nullptr;
 std::atomic<CreateDeviceFn> g_orig_create_device{nullptr};
 std::atomic<Mode> g_mode{Mode::Off};
-bool g_hooked = false;
+std::atomic<bool> g_hooked{false};
+
+#ifdef V3_TASK_QUEUE
+// Preserve global lock order: g_hook_lock -> r->writer -> r->lock (leaf).
+struct WriterLockGuard {
+    SRWLOCK* lock = v3_hook_writer_lock();
+    WriterLockGuard() noexcept { AcquireSRWLockExclusive(lock); }
+    ~WriterLockGuard() noexcept { ReleaseSRWLockExclusive(lock); }
+    WriterLockGuard(const WriterLockGuard&) = delete;
+    WriterLockGuard& operator=(const WriterLockGuard&) = delete;
+};
+#endif
 
 std::atomic<std::uint64_t> g_calls{0};
 std::atomic<std::uint64_t> g_applied{0};
@@ -121,53 +136,114 @@ bool patch_iat_slot_cas(void** slot, void* expected, void* replacement) noexcept
 } // namespace
 
 bool prepare(unsigned char* base, bool enable) {
+    if (!enable) {
+        g_image = base;
+        g_mode.store(Mode::Off, std::memory_order_release);
+        return true;
+    }
+    if (!base) return false;
     g_image = base;
-    g_mode.store(Mode::Off, std::memory_order_release);
-    g_hooked = false;
+
+    char env_buf[32]{};
+    if (!read_env("V3PERF_DX11_NO_DRIVER_MT", env_buf, sizeof(env_buf))) {
+        g_mode.store(Mode::Off, std::memory_order_release);
+        return true; // Strict opt-in: leave .rdata IAT completely untouched when unset.
+    }
+    const Mode mode = parse_mode(env_buf);
+    if (mode == Mode::Off) {
+        g_mode.store(Mode::Off, std::memory_order_release);
+        return true;
+    }
+
+    if (!matches(base, kRvaCallSite1, kSigCallSite1) ||
+        !matches(base, kRvaCallSite2, kSigCallSite2)) {
+        return false;
+    }
+
+    void** const iat_slot = reinterpret_cast<void**>(base + kRvaIatD3D11CreateDevice);
+    void* const detour = reinterpret_cast<void*>(&on_d3d11_create_device);
+
+    // If d3d11.dll is already mapped, resolve expected D3D11CreateDevice before locking.
+    FARPROC expected_d3d11 = nullptr;
+    if (HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll")) {
+        expected_d3d11 = GetProcAddress(d3d11, "D3D11CreateDevice");
+    }
+
+#ifdef V3_TASK_QUEUE
+    WriterLockGuard writer_guard;
+#endif
+    void* const current = *iat_slot;
+    if (!current) return false;
+    if (current == detour) {
+        if (g_hooked.load(std::memory_order_acquire) && g_iat_slot == iat_slot &&
+            g_orig_create_device.load(std::memory_order_acquire) != nullptr) {
+            g_mode.store(mode, std::memory_order_release);
+            return true;
+        }
+        return false;
+    }
+    if (expected_d3d11 != nullptr && current != reinterpret_cast<void*>(expected_d3d11)) {
+        return false;
+    }
+
+#ifdef V3_TASK_QUEUE
+    if (v3_hook_claim(iat_slot, V3MF_HOOK_PATCH, sizeof(void*)) != V3MF_OK) {
+        return false;
+    }
+#endif
+
     g_calls.store(0u, std::memory_order_relaxed);
     g_applied.store(0u, std::memory_order_relaxed);
     g_retries.store(0u, std::memory_order_relaxed);
     g_skipped.store(0u, std::memory_order_relaxed);
-    if (!enable || !base) return true;
-
-    char env_buf[32]{};
-    if (!read_env("V3PERF_DX11_NO_DRIVER_MT", env_buf, sizeof(env_buf))) {
-        return true; // Strict opt-in: leave .rdata IAT completely untouched when unset.
-    }
-    const Mode mode = parse_mode(env_buf);
-    if (mode == Mode::Off) return true;
-
-    if (!matches(base, kRvaCallSite1, kSigCallSite1) ||
-        !matches(base, kRvaCallSite2, kSigCallSite2)) {
-        return true;
-    }
-
-    void** const iat_slot = reinterpret_cast<void**>(base + kRvaIatD3D11CreateDevice);
-    void* current = *iat_slot;
-    if (!current || current == reinterpret_cast<void*>(&on_d3d11_create_device)) {
-        return true;
-    }
-
-    // If d3d11.dll is already mapped, verify IAT target matches exported D3D11CreateDevice.
-    if (HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll")) {
-        const FARPROC proc = GetProcAddress(d3d11, "D3D11CreateDevice");
-        if (proc != nullptr && current != reinterpret_cast<void*>(proc)) {
-            return true;
-        }
-    }
 
     // Publish orig and mode with release semantics strictly before exposing detour via IAT CAS.
     g_orig_create_device.store(reinterpret_cast<CreateDeviceFn>(current),
                                std::memory_order_release);
     g_mode.store(mode, std::memory_order_release);
-    if (!patch_iat_slot_cas(iat_slot, current,
-                            reinterpret_cast<void*>(&on_d3d11_create_device))) {
+    if (!patch_iat_slot_cas(iat_slot, current, detour)) {
         g_orig_create_device.store(nullptr, std::memory_order_release);
+        g_mode.store(Mode::Off, std::memory_order_release);
+#ifdef V3_TASK_QUEUE
+        v3_hook_release(iat_slot, V3MF_HOOK_PATCH);
+#endif
+        return false;
+    }
+#ifdef V3_TASK_QUEUE
+    v3_hook_update(iat_slot, V3MF_HOOK_PATCH, V3MF_HOOK_ACTIVE, 1u);
+#endif
+    g_iat_slot = iat_slot;
+    g_hooked.store(true, std::memory_order_release);
+    return true;
+}
+
+bool rollback() noexcept {
+#ifdef V3_TASK_QUEUE
+    WriterLockGuard writer_guard;
+#endif
+    if (!g_hooked.load(std::memory_order_acquire) || !g_iat_slot) {
         g_mode.store(Mode::Off, std::memory_order_release);
         return true;
     }
-    g_hooked = true;
+    CreateDeviceFn const orig = g_orig_create_device.load(std::memory_order_acquire);
+    void* const detour = reinterpret_cast<void*>(&on_d3d11_create_device);
+    g_mode.store(Mode::Off, std::memory_order_release);
+    if (!orig || !patch_iat_slot_cas(g_iat_slot, detour, reinterpret_cast<void*>(orig))) {
+#ifdef V3_TASK_QUEUE
+        v3_hook_update(g_iat_slot, V3MF_HOOK_PATCH, V3MF_HOOK_RETAINED, 0u);
+#endif
+        return false;
+    }
+#ifdef V3_TASK_QUEUE
+    v3_hook_release(g_iat_slot, V3MF_HOOK_PATCH);
+#endif
+    g_iat_slot = nullptr;
+    g_hooked.store(false, std::memory_order_release);
     return true;
+}
+
+bool is_hooked() noexcept {
+    return g_hooked.load(std::memory_order_acquire);
 }
 
 std::size_t summary(char* buf, std::size_t cap) {
@@ -177,7 +253,7 @@ std::size_t summary(char* buf, std::size_t cap) {
     st.applied = g_applied.load(std::memory_order_relaxed);
     st.retries = g_retries.load(std::memory_order_relaxed);
     st.skipped = g_skipped.load(std::memory_order_relaxed);
-    return format_summary(buf, cap, g_hooked ? 1u : 0u,
+    return format_summary(buf, cap, g_hooked.load(std::memory_order_acquire) ? 1u : 0u,
                           g_mode.load(std::memory_order_relaxed), st);
 }
 

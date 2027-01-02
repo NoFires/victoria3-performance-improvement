@@ -9,6 +9,7 @@
 #include "military_cache.hpp"
 #include "live_logic.hpp"
 #include "../scheduling/features.hpp"
+#include "../scheduling/mp_state.hpp"
 #include "../scheduling/pace.hpp"
 #include "../scheduling/session_reset.hpp"
 #ifdef V3_PROFILE
@@ -71,7 +72,7 @@ void WINAPI on_sel_refresh(void* self) {
 }
 
 UiLogic query_owner() noexcept {
-    return __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) <= 2 &&
+    return v3::mp_state::role_relaxed(image) <= 2 &&
         __atomic_load_n(reinterpret_cast<const int32_t*>(image + 0x54658c8), __ATOMIC_ACQUIRE)
         ? live_logic(image) : UiLogic{};
 }

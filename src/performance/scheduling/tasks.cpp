@@ -68,6 +68,7 @@ unsigned long long schedule_changes() noexcept;
 #endif
 }
 namespace v3::pace {
+bool prepare(unsigned char*, uint64_t, const V3PerfRenderingV1*);
 bool prepare(unsigned char*, uint64_t, const V3PerfRenderingV1&);
 void stats(unsigned long long*);
 unsigned long long fast_skip_count() noexcept;
@@ -132,6 +133,7 @@ namespace v3::cnpm_fast {
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
 #ifdef V3_PROFILE
+void init_schedule(std::uint64_t, bool, std::uint64_t);
 void init_schedule(std::uint64_t, bool);
 bool schedule_tracing() noexcept;
 std::size_t pool_summary(char*, std::size_t);
@@ -177,6 +179,7 @@ void stats(unsigned long long*);
 #else
 #include "../ai/updateai_commit_probe.hpp"
 namespace v3::weekly {
+bool prepare(unsigned char*, uint64_t, uint64_t);
 bool prepare(unsigned char*, uint64_t);
 bool active() noexcept;
 }
@@ -196,8 +199,25 @@ extern "C" BOOL WINAPI V3OpenTaskPool();
 extern "C" void* WINAPI V3TakeTask(void*, size_t, unsigned);
 extern "C" BOOL WINAPI V3ReturnTask(void*, void*);
 extern "C" size_t WINAPI V3TaskPoolBytes();
+extern "C" void v3_task_batch_begin(const unsigned char* image) noexcept;
+extern "C" void v3_task_batch_commit() noexcept;
+extern "C" void v3_task_batch_rollback_prepared() noexcept;
+extern "C" MH_STATUS v3_task_batch_enable_all(MH_STATUS* out_rollback, MH_STATUS* out_retry) noexcept;
 
 namespace {
+struct TaskBatchGuard {
+    bool active = true;
+    explicit TaskBatchGuard(const unsigned char* image) noexcept { v3_task_batch_begin(image); }
+    TaskBatchGuard(const TaskBatchGuard&) = delete;
+    TaskBatchGuard& operator=(const TaskBatchGuard&) = delete;
+    MH_STATUS enable_all(MH_STATUS& rollback, MH_STATUS& retry) noexcept {
+        active = false;
+        return v3_task_batch_enable_all(&rollback, &retry);
+    }
+    ~TaskBatchGuard() noexcept {
+        if (active) v3_task_batch_rollback_prepared();
+    }
+};
 using NotifyBatch = void (WINAPI*)(unsigned char*, int);
 using SignalSlot = void (WINAPI*)(v3::WaitSlot*);
 NotifyBatch original;
@@ -365,10 +385,11 @@ bool V3StartTasks(uint64_t mode, bool record, v3::TaskSelection selected) {
     }
     signal_slot = reinterpret_cast<SignalSlot>(image + 0x3e1f700);
     const MH_STATUS init_st = MH_Initialize();
-    if (init_st != MH_OK) {
+    if (init_st != MH_OK && init_st != MH_ERROR_ALREADY_INITIALIZED) {
         log_task_fail("mh_init_failed", mode, static_cast<int>(init_st));
         return FALSE;
     }
+    TaskBatchGuard batch_guard(image);
     if (use_wait) {
         const auto& policy = *selected.simulation;
         wait_policy = {policy.wait_rounds, policy.wait_cap, policy.pause_ns};
@@ -376,16 +397,19 @@ bool V3StartTasks(uint64_t mode, bool record, v3::TaskSelection selected) {
     const char* failed_module = nullptr;
     MH_STATUS hook_st = MH_OK;
     const bool player = selected.simulation && selected.simulation->player_paths;
+    [[maybe_unused]] const uint64_t requested_mode = selected.requested ? selected.requested : mode;
     bool reset_sessions = player || (!record && (selected.rendering || selected.memory)) || (mode & feature::mp_resync_guard) != 0;
 #ifdef V3_PROFILE
-    if (selected.simulation && selected.diagnostics) v3::cnpm_fast::init_schedule(mode, record);
+    if (selected.simulation && selected.diagnostics)
+        v3::cnpm_fast::init_schedule(mode, record, requested_mode);
     v3::schedule_trace::enabled = v3::cnpm_fast::schedule_tracing();
     reset_sessions |= v3::schedule_trace::enabled;
 #endif
     if (!v3::session_reset::prepare(image, reset_sessions))
         failed_module = "prepare_mp_resync_guard";
 #ifdef V3_PROFILE
-    if (selected.diagnostics && !failed_module && record && !v3::weekly::prepare(image, mode))
+    if (selected.diagnostics && !failed_module && record &&
+        !v3::weekly::prepare(image, mode, requested_mode))
         failed_module = "prepare_weekly";
     if (selected.simulation) v3::mp_unlock::init(mode, record && selected.diagnostics);
     if (selected.simulation && !failed_module && !v3::employment_runtime::prepare(image, mode, record != FALSE))
@@ -408,7 +432,7 @@ bool V3StartTasks(uint64_t mode, bool record, v3::TaskSelection selected) {
     if (selected.memory && !failed_module && !prepare_save(image, low_mode)) failed_module = "prepare_save";
     if (!failed_module && (mode & feature::pool) && !prepare_pool(image)) failed_module = "prepare_pool";
     if (selected.simulation && !failed_module && !v3::growth::prepare(image, mode)) failed_module = "prepare_growth";
-    if (selected.rendering && !failed_module && !v3::pace::prepare(image, mode, *selected.rendering)) failed_module = "prepare_pace";
+    if (!failed_module && !v3::pace::prepare(image, mode, selected.rendering)) failed_module = "prepare_pace";
     if (selected.rendering && !failed_module && !v3::map_opt::prepare(image, mode)) failed_module = "prepare_map_opt";
     if (selected.rendering && !failed_module && !v3::marker_diff::prepare(image, mode)) failed_module = "prepare_marker_diff";
     if (selected.rendering && !failed_module && !v3::gui_cache::prepare(image, mode)) failed_module = "prepare_gui_cache";
@@ -524,11 +548,10 @@ bool V3StartTasks(uint64_t mode, bool record, v3::TaskSelection selected) {
         failed_module = "hook_wait_task";
     if (failed_module) {
         log_task_fail(failed_module, mode, static_cast<int>(hook_st));
-        MH_Uninitialize();
         return FALSE;
     }
     // M1 probes are optional unless an experiment depends on their observer slots.
-    [[maybe_unused]] const auto mask = selected.simulation ? v3::mp_gui_diag::prepare(image, mode) : 0u;
+    [[maybe_unused]] const auto mask = selected.simulation ? v3::mp_gui_diag::prepare(image, mode, player) : 0u;
 #ifdef V3_PROFILE
     // Weekly valuation::candidate validates native return addresses into 0x167f6b0.
     const bool stage2_allow_weekly = !v3::weekly::active();
@@ -543,7 +566,6 @@ bool V3StartTasks(uint64_t mode, bool record, v3::TaskSelection selected) {
     if (selected.simulation && !v3::invest_stage2_fast::prepare(
             image, stage2_eligible, !mp_hooked_167, mp_hooked_167)) {
         log_task_fail("prepare_invest_stage2_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     if (mp_hooked_167 && v3::invest_stage2_fast::is_hooked()) {
@@ -552,7 +574,6 @@ bool V3StartTasks(uint64_t mode, bool record, v3::TaskSelection selected) {
 #ifdef V3_PROFILE
     if (v3::weekly::active() && !v3::mp_gui_diag::is_167fca0_hooked()) {
         log_task_fail("prepare_weekly_score", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     const bool formation_hooked_token =
@@ -562,7 +583,6 @@ bool V3StartTasks(uint64_t mode, bool record, v3::TaskSelection selected) {
 #endif
     if (selected.simulation && !v3::oos_checksum_fast::prepare(image, true, formation_hooked_token)) {
         log_task_fail("prepare_oos_checksum_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
 #ifdef V3_PROFILE
@@ -571,7 +591,6 @@ bool V3StartTasks(uint64_t mode, bool record, v3::TaskSelection selected) {
         v3::schedule_trace::enabled || v3::weekly::active() || v3::mp_gui_diag::week_tasks_enabled(mode);
     if (selected.diagnostics && !v3::seed_trace::prepare(image, !exec_hooked)) {
         log_task_fail("prepare_seed_trace", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     const bool join_with_deflate = (mode & feature::mp_join_fast) != 0;
@@ -581,48 +600,39 @@ bool V3StartTasks(uint64_t mode, bool record, v3::TaskSelection selected) {
     if (selected.simulation &&
         !v3::join_transfer::prepare(image, mask, join_with_deflate)) {
         log_task_fail("prepare_join_transfer", mode);
-        MH_Uninitialize();
         return FALSE;
     }
-    if (selected.memory && !v3::low_mem_gfx::prepare(image, true, mode & feature::smart_pace)) {
+    if (selected.memory && !v3::low_mem_gfx::prepare(image, true, selected.rendering && (mode & feature::smart_pace))) {
         log_task_fail("prepare_low_mem_gfx", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     if (selected.simulation && !v3::load_crash_guard::prepare(image, true)) {
         log_task_fail("prepare_load_crash_guard", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     if (selected.simulation && !v3::building_eval_fast::prepare(image, true)) {
         log_task_fail("prepare_building_eval_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     if (selected.simulation && !v3::formation_astar_fast::prepare(image, true)) {
         log_task_fail("prepare_formation_astar_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     // Must verify 0x167e0f0 prologue before navy_ai_prep_fast installs the single hook.
     if (selected.simulation && !v3::action_runtime_fast::prepare(image, true, false)) {
         log_task_fail("prepare_action_runtime_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     if (selected.simulation && !v3::navy_ai_prep_fast::prepare(image, true)) {
         log_task_fail("prepare_navy_ai_prep_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     if (selected.rendering && !v3::shader_reflect_mini::prepare(image, true)) {
         log_task_fail("prepare_shader_reflect_mini", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     if (selected.memory && !v3::font_map_ro::prepare(image, v3::low_mem_gfx::active())) {
         log_task_fail("prepare_font_map_ro", mode);
-        MH_Uninitialize();
         return FALSE;
     }
 #ifdef V3_PROFILE
@@ -632,32 +642,26 @@ bool V3StartTasks(uint64_t mode, bool record, v3::TaskSelection selected) {
 #endif
     if (selected.memory && !v3::stream_save::prepare(image, (mode & feature::compact_save) != 0, stream_hook_zip)) {
         log_task_fail("prepare_stream_save", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     if (selected.memory && !v3::vfs_neg_cache::prepare(image, true)) {
         log_task_fail("prepare_vfs_neg_cache", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     if (selected.memory && !v3::gui_anim_pool::prepare(image, pe_image_size(image), true)) {
         log_task_fail("prepare_gui_anim_pool", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     if (selected.rendering && !v3::debug_mesh_skip::prepare(image, true)) {
         log_task_fail("prepare_debug_mesh_skip", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     if (selected.memory && !v3::token_lookup_fast::prepare(image, true)) {
         log_task_fail("prepare_token_lookup_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     if (selected.simulation && !v3::log_filter::prepare(image, !record || env_is_one("V3PERF_LOG_FILTER"))) {
         log_task_fail("prepare_log_filter", mode);
-        MH_Uninitialize();
         return FALSE;
     }
 #ifdef V3_PROFILE
@@ -670,24 +674,20 @@ bool V3StartTasks(uint64_t mode, bool record, v3::TaskSelection selected) {
     if (selected.simulation && !v3::ai_a39_fast::prepare(image, true,
                                   allow_no_wall, allow_no_wall)) {
         log_task_fail("prepare_ai_a39_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     if (selected.simulation && !v3::post_cmd_refresh_fast::prepare(image, true,
                                             allow_no_timing_wall, allow_no_wall)) {
         log_task_fail("prepare_post_cmd_refresh_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     if (selected.simulation && !v3::pop_rewrite_fast::prepare(image, (mode & feature::pop_qual_fast) != 0,
                                        allow_no_timing_wall)) {
         log_task_fail("prepare_pop_rewrite_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     if (selected.simulation && !v3::pop_aux_fast::prepare(image, (mode & feature::pop_qual_fast) != 0, allow_no_wall)) {
         log_task_fail("prepare_pop_aux_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     if (v3::low_mem_gfx::active()) {
@@ -706,12 +706,11 @@ bool V3StartTasks(uint64_t mode, bool record, v3::TaskSelection selected) {
     if (use_wait && record) v3_hook_counter(wait_entry, "task.waits", []() -> uint64_t {
         return waits.load(std::memory_order_relaxed);
     });
-    const MH_STATUS enable_st = MH_EnableHook(MH_ALL_HOOKS);
+    MH_STATUS rollback = MH_OK;
+    MH_STATUS retry = MH_OK;
+    const MH_STATUS enable_st = batch_guard.enable_all(rollback, retry);
     if (enable_st != MH_OK) {
         const DWORD error = GetLastError();
-        // Retry only entries still enabled. An in-flight wrapper can still need its trampoline.
-        const auto rollback = MH_DisableHook(MH_ALL_HOOKS);
-        const auto retry = rollback == MH_OK ? MH_OK : MH_DisableHook(MH_ALL_HOOKS);
         log_task_fail("mh_enable_failed", mode, static_cast<int>(enable_st), error, rollback, retry);
         return FALSE;
     }
@@ -724,7 +723,8 @@ bool V3StartTasks(uint64_t mode, bool record, v3::TaskSelection selected) {
         log_task_fail("infra_sync_fix_skipped", mode);
     active_extensions.store(extensions, std::memory_order_release);
 #ifndef V3_PROFILE
-    rel_non_mem_mode.store(mode != feature::memory_only, std::memory_order_release);
+    rel_non_mem_mode.store(selected.simulation != nullptr && mode != feature::memory_only,
+                           std::memory_order_release);
 #endif
     if (selected.simulation) v3::migration::activate_lookup();
     if (mode & feature::pool) pool_active.store(true, std::memory_order_release);

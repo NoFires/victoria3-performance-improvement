@@ -895,18 +895,22 @@ bool schedule_tracing() noexcept {
     return trace_pool.load(std::memory_order_acquire);
 }
 
-void init_schedule(std::uint64_t mode, bool record) {
+void init_schedule(std::uint64_t mode, bool record, std::uint64_t requested_mode) {
     trace_pool.store(false, std::memory_order_relaxed);
     schedule_mode.store(0, std::memory_order_relaxed);
-    if (!record || mode != feature::player) return;
+    if (!record || requested_mode != feature::player || (mode & feature::cnpm_fast) == 0) return;
     wchar_t mask[22]{}, option[2]{};
     std::uint64_t selected = 0;
     const auto n = GetEnvironmentVariableW(L"V3PERF_TASK_TEST", mask, 22);
     if (!n || n >= 22 || !mp_unlock::parse_unlock_env_digits(mask, selected, 21) ||
-        selected != mode || GetEnvironmentVariableW(L"V3PERF_SCHEDULE", option, 2) != 1 ||
+        selected != requested_mode || GetEnvironmentVariableW(L"V3PERF_SCHEDULE", option, 2) != 1 ||
         option[0] < L'0' || option[0] > L'3') return;
     schedule_mode.store(option[0] - L'0', std::memory_order_relaxed);
     trace_pool.store(true, std::memory_order_release);
+}
+
+void init_schedule(std::uint64_t mode, bool record) {
+    init_schedule(mode, record, mode);
 }
 
 std::size_t pool_summary(char* buf, std::size_t cap) {

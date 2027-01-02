@@ -10,6 +10,7 @@ int v3mf_config_menu_enabled(const char *ini, size_t length, int third_party);
 void v3mf_config_start(const V3MF_API *, ConfigCaller, ConfigNotify, ConfigBusy, const char *, size_t, int);
 void v3mf_config_track(HMODULE, const char *, const char *, const char *, const char *,
                        const char (*)[128], int, const char *, const char *);
+void v3mf_config_set_default(const char *id, int default_enabled);
 void v3mf_config_status(const char *id, const char *reason, const char *blocked_by);
 void v3mf_config_disable(HMODULE);
 void v3mf_config_publish(void);

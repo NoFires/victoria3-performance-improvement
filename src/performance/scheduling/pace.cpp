@@ -9,6 +9,7 @@
 #include <cwchar>
 #include "features.hpp"
 #include "join_transfer.hpp"
+#include "mp_state.hpp"
 #include "pace.hpp"
 #include "task_selection.hpp"
 #include "session_reset.hpp"
@@ -41,6 +42,7 @@ VoidFn orig_render_if_needed = nullptr;
 using SteadyNowFn = int64_t* (WINAPI*)(int64_t*);
 SteadyNowFn orig_steady_now = nullptr;
 uint64_t active_mode = 0;
+bool rendering_active = false;
 #ifdef V3_PROFILE
 bool probe_yields = false;
 std::atomic<RenderIfNeededObserver> g_render_if_needed_observer{nullptr};
@@ -139,7 +141,7 @@ void WINAPI on_poll(unsigned char* p) {
     if (session != session_reset::generation()) return;
     const int32_t after = load<int32_t>(p + 0xd8);
     const uint8_t pending = load<uint8_t>(p + 0x10a);
-    const bool advanced = after > before && __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0;
+    const bool advanced = after > before && mp_state::role_relaxed(image) == 0u;
     const long long adv = advanced ? qpc_now() : 0;
     if (session != session_reset::generation()) return;
     last_pending.store(pending != 0, std::memory_order_relaxed);
@@ -166,7 +168,7 @@ void WINAPI on_poll(unsigned char* p) {
         if (wake_session) SetEvent(wake_session);
     }
 #ifdef V3_PROFILE
-    else if (wp_on && __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0) {
+    else if (wp_on && mp_state::role_relaxed(image) == 0u) {
         v3::wall_profile::on_poll_no_advance(wp_queue_busy, wp_pending_before || pending != 0);
     }
 #endif
@@ -192,7 +194,7 @@ void WINAPI on_command(void* cmd, unsigned id, int nested) {
         wp_cmd_t0 > 0 ? wp_cmd_t0
                       : (v3::frame_telemetry::enabled() ? v3::frame_telemetry::qpc_now() : 0LL));
 #endif
-    const uint8_t mp_role = image ? __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) : 0u;
+    const uint8_t mp_role = image ? mp_state::role_relaxed(image) : 0u;
     bool has_serial_before = false;
     uint32_t serial_before = 0;
     int32_t cmd_tick_hours = 0;
@@ -220,7 +222,7 @@ void WINAPI on_command(void* cmd, unsigned id, int nested) {
 #ifdef V3_PROFILE
     if (week.slot >= 0)
         week.finish(cmd_tick_hours, session == session_reset::generation() &&
-                    __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == mp_role, mp_role);
+                    mp_state::role_relaxed(image) == mp_role, mp_role);
 #endif
     if (has_serial_before && image && session == session_reset::generation()) {
         const auto* app = load<const unsigned char*>(image + 0x5c70d70);
@@ -239,9 +241,9 @@ void WINAPI on_command(void* cmd, unsigned id, int nested) {
 #ifdef V3_PROFILE
     v3::wall_profile::on_command_exit(id, nested, wp_cmd_t0);
 #endif
-    if ((active_mode & feature::smart_pace) && !nested && (id == 0x308a || id == 0x5b22) &&
+    if (rendering_active && (active_mode & feature::smart_pace) && !nested && (id == 0x308a || id == 0x5b22) &&
         session == session_reset::generation() &&
-        __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0) {
+        mp_state::role_relaxed(image) == 0u) {
         const auto* q = load<const unsigned char*>(image + 0x5c9d6c0);
         const bool queue_empty = !q || (!load<int32_t>(q + 0x24) &&
                                         !load<int32_t>(q + 0x0c) &&
@@ -260,8 +262,9 @@ void WINAPI on_sleep(const int64_t* ms) {
         const int64_t short_sleep = 1;
         return orig_sleep(&short_sleep);
     }
-    if ((active_mode & feature::smart_pace) && __builtin_return_address(0) == image + 0x3677837 && ms &&
-        __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0 &&
+    if (rendering_active && (active_mode & feature::smart_pace) &&
+        __builtin_return_address(0) == image + 0x3677837 && ms &&
+        mp_state::role_relaxed(image) == 0u &&
         (*ms == 1 || *ms == 5)) {
         const auto dseq = dispatch_seq.load(std::memory_order_acquire);
         if (dseq > 0 && record_completion(dseq, session) && wake_main) SetEvent(wake_main);
@@ -310,7 +313,7 @@ void WINAPI on_graphics(unsigned char* p) {
         seen = session;
         discard_frame();
     }
-    const uint8_t mp_role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
+    const uint8_t mp_role = mp_state::role_relaxed(image);
     const bool single_player = mp_role == 0u;
     const auto* published_app = load<const unsigned char*>(image + 0x5c70d70);
     const auto* app = load<const unsigned char*>(p + 0x28);
@@ -381,7 +384,7 @@ void WINAPI on_graphics(unsigned char* p) {
     const auto changed = [&] {
         return session_reset::generation() != session ||
             (in_game && engine_running && (!__atomic_load_n(image + 0x5c9d6db, __ATOMIC_ACQUIRE) ||
-                __atomic_load_n(image + 0x5c9d578, __ATOMIC_ACQUIRE) != mp_role ||
+                mp_state::role_acquire(image) != mp_role ||
                 load<const unsigned char*>(image + 0x5c70d70) != published_app ||
                 load<const unsigned char*>(image + 0x5c70d28) != pause_obj));
     };
@@ -515,7 +518,7 @@ unsigned char* WINAPI short_label_begin(unsigned char* p, unsigned char enabled,
     }
     if ((active_mode & feature::smart_lock_gate) &&
         site == 0x1480316 && enabled == 1 && limited == 0 && p) {
-        const bool sp = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) == 0;
+        const bool sp = mp_state::role_relaxed(image) == 0u;
         const bool render_req = __atomic_load_n(image + 0x5c403cd, __ATOMIC_ACQUIRE) != 0;
         if (should_gate_lock(pacing_armed.load(std::memory_order_acquire),
                              recent_input_atomic.load(std::memory_order_acquire),
@@ -605,41 +608,68 @@ void set_render_if_needed_observer(RenderIfNeededObserver fn) noexcept {
 }
 #endif
 
-bool prepare(unsigned char* base, uint64_t mode, const V3PerfRenderingV1& policy) {
+bool prepare(unsigned char* base, uint64_t mode, const V3PerfRenderingV1* policy) {
     image = base;
     active_mode = mode;
+    const bool has_rendering = policy != nullptr;
+    rendering_active = has_rendering;
+    pace_ticks = 0;
+    pace_max_ticks = 0;
     mp_pace_ticks = 0;
     mp_pace_ms_atomic.store(0u, std::memory_order_release);
 #ifdef V3_PROFILE
-    probe_yields = (mode & feature::opt_probe) != 0;
+    probe_yields = has_rendering && (mode & feature::opt_probe) != 0;
 #endif
-    const bool need_command_hook =
+    // Split rendering-only hooks from shared MP/diagnostics hooks so disabling
+    // v3_rendering keeps on_command (click-drop / wall_profile / frame_telemetry)
+    // and on_sleep (mp_resync_guard / mp_join_fast) operational.
+    const bool rendering_cmd = has_rendering &&
         (mode & (feature::smart_pace | feature::map_diorama_opt | feature::military_gui_cache |
-                 feature::gui_update_skip
+                 feature::gui_update_skip)) != 0;
+    const bool sim_mp_cmd =
+        (mode & (feature::mp_resync_guard | feature::wait | feature::copy_slots |
+                 feature::queue_eval_fast)) != 0;
+    const bool diag_cmd =
 #ifdef V3_PROFILE
-                 | feature::wall_profile
+        ((mode & feature::wall_profile) != 0) || v3::frame_telemetry::trace_requested();
+#else
+        false;
 #endif
-                 )) != 0;
+    // feature::timing owns 0x1097c70 via stages.cpp.
+    const bool need_command_hook =
+        !(mode & feature::timing) && (rendering_cmd || sim_mp_cmd || diag_cmd);
+    const bool need_sleep_hook =
+        (has_rendering && (mode & feature::smart_pace) != 0) ||
+        (mode & (feature::mp_join_fast | feature::mp_resync_guard)) != 0;
+    const bool need_render_pace = has_rendering && (mode & feature::smart_pace) != 0;
+    const bool need_yield_hook = has_rendering &&
+        (mode & (feature::release_short_label | feature::yield_fast_skip | feature::smart_lock_gate)) != 0;
+
+    if (!need_command_hook && !need_sleep_hook && !need_render_pace && !need_yield_hook) {
+        return true;
+    }
+    if (!base) return false;
+
     if (need_command_hook) {
         if (!matches(base, 0x1097c70, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x55\x57\x41\x54\x41\x56\x41\x57\x48\x8d\x6c\x24\xd0\x48") ||
             MH_CreateHook(base + 0x1097c70, reinterpret_cast<void*>(on_command),
                           reinterpret_cast<void**>(&orig_command)) != MH_OK) return false;
     }
     // One shared sleep detour. Join-only mode needs no graphics, poll or wake events.
-    if (mode & (feature::smart_pace | feature::mp_join_fast | feature::mp_resync_guard)) {
+    if (need_sleep_hook) {
         if (!matches(base, 0x6c2360, "\x48\x89\x5c\x24\x10\x48\x89\x74\x24\x18\x57\x48\x83\xec\x20\x48\x8b\xf9\x48\x8d\x4c\x24\x30\xe8") ||
             !matches(base, 0x3677832, "\xe8\x29\xab\x04\xfd\xb0\x01") ||
             MH_CreateHook(base + 0x6c2360, reinterpret_cast<void*>(on_sleep),
                           reinterpret_cast<void**>(&orig_sleep)) != MH_OK) return false;
     }
-    if (mode & feature::smart_pace) {
+    if (need_render_pace) {
         LARGE_INTEGER freq;
         if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return false;
         hz = freq.QuadPart;
         self_pid = GetCurrentProcessId();
-        const unsigned pace_ms = policy.pace_ms;
-        const unsigned pace_max_ms = policy.pace_max_ms;
-        const unsigned mp_ms = policy.mp_pace_ms;
+        const unsigned pace_ms = policy->pace_ms;
+        const unsigned pace_max_ms = policy->pace_max_ms;
+        const unsigned mp_ms = policy->mp_pace_ms;
         pace_ticks = (hz * static_cast<long long>(pace_ms)) / 1000LL;
         pace_max_ticks = (hz * static_cast<long long>(pace_max_ms)) / 1000LL;
         mp_pace_ticks = (hz * static_cast<long long>(mp_ms)) / 1000LL;
@@ -661,7 +691,11 @@ bool prepare(unsigned char* base, uint64_t mode, const V3PerfRenderingV1& policy
             !matches(base, 0x1471e28, "\xc6\x87\x50\x01\x00\x00\x01")) return false;
         wake_session = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         wake_main = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (!wake_session || !wake_main) return false;
+        if (!wake_session || !wake_main) {
+            if (wake_session) { CloseHandle(wake_session); wake_session = nullptr; }
+            if (wake_main) { CloseHandle(wake_main); wake_main = nullptr; }
+            return false;
+        }
         if (MH_CreateHook(base + 0xf9ecf0, reinterpret_cast<void*>(on_poll),
                           reinterpret_cast<void**>(&orig_poll)) != MH_OK ||
             MH_CreateHook(base + 0x23dc8b0, reinterpret_cast<void*>(on_graphics),
@@ -673,8 +707,6 @@ bool prepare(unsigned char* base, uint64_t mode, const V3PerfRenderingV1& policy
                               reinterpret_cast<void**>(&orig_steady_now)) != MH_OK) return false;
         }
     }
-    const bool need_yield_hook =
-        (mode & (feature::release_short_label | feature::yield_fast_skip | feature::smart_lock_gate)) != 0;
     if (need_yield_hook) {
         const unsigned char ctor[] = {0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x74,0x24,0x18,
             0x48,0x89,0x4c,0x24,0x08,0x57,0x48,0x83,0xec,0x20,0x41,0x0f,0xb6,0xd8};
@@ -707,6 +739,10 @@ bool prepare(unsigned char* base, uint64_t mode, const V3PerfRenderingV1& policy
                           reinterpret_cast<void**>(&orig_yield_ctor)) != MH_OK) return false;
     }
     return true;
+}
+
+bool prepare(unsigned char* base, uint64_t mode, const V3PerfRenderingV1& policy) {
+    return prepare(base, mode, &policy);
 }
 
 void stats(unsigned long long* out) {

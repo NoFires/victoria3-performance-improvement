@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include "market_delta_fast.hpp"
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::invest_eval_fast {
 
@@ -51,7 +52,7 @@ constexpr std::uintptr_t kSiteCallPriceHelperB1 = 0x0c8d013u;
 constexpr std::uintptr_t kSiteCallPriceHelperMin = 0x0c8dbcau;
 constexpr std::uintptr_t kSiteCallShortageHelper = 0x0c8df29u;
 
-constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
+constexpr std::uintptr_t kRvaMpFlag = v3::mp_state::kRvaMpRole;
 constexpr std::uintptr_t kRvaSeedCount = 0x5c70d8cu;
 constexpr std::uintptr_t kRvaEmptyMapPtr = 0x5ca8288u;
 constexpr std::uintptr_t kRvaPriceCtxVtbl = 0x46fd1e0u;

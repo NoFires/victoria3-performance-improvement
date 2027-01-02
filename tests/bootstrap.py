@@ -110,7 +110,8 @@ class BootstrapTest(unittest.TestCase):
             else:
                 self.assertFalse(log.exists())
 
-    def run_services(self, absent=None, *, ini='', recording=False, third_party=False, tamper=False):
+    def run_services(self, absent=None, *, ini='', recording=False, third_party=False,
+                     tamper=False, cmd='services'):
         with tempfile.TemporaryDirectory(dir=LOCAL, prefix='services ') as tmp:
             root = Path(tmp)
             core = shutil.copytree(ROOT / 'dist' / CORE, root / CORE)
@@ -130,11 +131,12 @@ class BootstrapTest(unittest.TestCase):
                 settings.pop(key, None)
             if recording:
                 settings['V3PERF_TEST_TRACE'] = str(root / 'test.csv')
-            subprocess.run([exe, 'services', absent or 'all'], cwd=root, env=settings, timeout=15, check=True)
+            subprocess.run([exe, cmd, absent or 'all'], cwd=root, env=settings, timeout=15, check=True)
             with (core / 'plugins.last.tsv').open(encoding='utf-8') as stream:
                 rows = {row['id']: row for row in csv.DictReader(stream, delimiter='\t')}
+            disabled = set(OFFICIAL) if absent == 'none' else ({absent} if absent else set())
             for plugin in OFFICIAL:
-                if plugin == absent:
+                if plugin in disabled:
                     self.assertEqual(rows[plugin]['state'], 'SKIPPED', rows[plugin])
                     self.assertEqual(rows[plugin]['reason'], 'bundle_mismatch' if tamper else 'disabled')
                 else:
@@ -151,6 +153,16 @@ class BootstrapTest(unittest.TestCase):
         for plugin in OFFICIAL:
             with self.subTest(plugin=plugin):
                 self.run_services(plugin, ini=f'[plugins]\n{plugin}=0\n', recording=True)
+
+    def test_all_official_disabled(self):
+        ini = '[plugins]\n' + ''.join(f'{plugin}=0\n' for plugin in OFFICIAL)
+        self.run_services('none', ini=ini)
+
+    def test_memory_only_boot(self):
+        self.run_services(cmd='services_memory_only', recording=True)
+
+    def test_session_reset_host_event_e2e(self):
+        self.run_services('v3_diagnostics', cmd='session_reset_e2e')
 
     def test_third_party_disable(self):
         self.run_services(ini='[general]\nenabled=0\n[plugins]\nv3_diagnostics=1\n',

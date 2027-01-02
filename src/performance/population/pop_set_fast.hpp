@@ -6,6 +6,7 @@
 #include <limits>
 #include <type_traits>
 #include <vector>
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::pop_set_fast {
 
@@ -16,7 +17,7 @@ constexpr std::uintptr_t rva_mov_add_pop = 0x0e65b10;
 constexpr std::uintptr_t rva_mov_remove_pop = 0x0e65cd0;
 constexpr std::uintptr_t rva_get_country = 0x098aee0;
 constexpr std::uintptr_t rva_mark_dirty = 0x1465710;
-constexpr std::uintptr_t rva_mp_flag = 0x5c9d578;
+constexpr std::uintptr_t rva_mp_flag = v3::mp_state::kRvaMpRole;
 
 constexpr std::int32_t kSmallArrayLimit = 64;
 

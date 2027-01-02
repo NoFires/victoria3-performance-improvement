@@ -64,9 +64,20 @@ extern "C" __declspec(dllexport) MH_STATUS WINAPI operation(char op, void *targe
     default: return MH_UNKNOWN;
     }
 }
+extern "C" __declspec(dllexport) int WINAPI registry_op(char op, const void *target, uint32_t kind, size_t size) {
+    switch (op) {
+    case 'c': return v3_hook_claim(target, kind, size);
+    case 'a': v3_hook_update(target, kind, V3MF_HOOK_ACTIVE, 1u); return V3MF_OK;
+    case 'R': v3_hook_update(target, kind, V3MF_HOOK_RETAINED, 0u); return V3MF_OK;
+    case 'r': v3_hook_release(target, kind); return V3MF_OK;
+    default: return V3MF_EARG;
+    }
+}
 #else
 using Operation = MH_STATUS (WINAPI *)(char, void*);
+using RegistryOp = int (WINAPI *)(char, const void*, uint32_t, size_t);
 static Operation task;
+static RegistryOp task_reg;
 static const V3MF_API *api;
 static volatile int seed = 42;
 static int safe_calls, observed;
@@ -93,6 +104,7 @@ static void load_tasks() {
     auto mod = LoadLibraryW(L".\\V3TaskQueue.dll");
     assert(mod);
     task = symbol<Operation>(mod, "operation");
+    task_reg = symbol<RegistryOp>(mod, "registry_op");
     assert(task('i', nullptr) == MH_OK);
 }
 
@@ -237,6 +249,58 @@ static void race_claims() {
     }
 }
 
+static void verify_capacity_and_retained() {
+    // 1. Verify framework 512 patch-log quota (2 entries were already applied in verify_framework_claim).
+    static unsigned char patch_pool[520]{};
+    const unsigned char mark = 0x5Au;
+    unsigned applied = 0;
+    for (unsigned i = 0; i < 512; ++i) {
+        int rc = api->patch_bytes(&patch_pool[i], &mark, 1);
+        if (rc == V3MF_OK) {
+            assert(patch_pool[i] == mark);
+            ++applied;
+        } else {
+            assert(rc == V3MF_EQUOTA);
+            break;
+        }
+    }
+    assert(applied == 510); // 2 prior patches + 510 new patches == 512 V3MF_PATCH_MAX_LOGS
+    assert(api->patch_bytes(&patch_pool[515], &mark, 1) == V3MF_EQUOTA);
+
+    // 2. Verify shared hook_registry expanded capacity to 2048 (> legacy 1024) + RETAINED visibility.
+    int baseline = api->enum_hooks([](const V3MF_HookInfo*, void*) {}, nullptr);
+    assert(baseline >= 512 && baseline < 2048);
+
+    static unsigned char reg_pool[2200 * 16]{};
+    const unsigned fill = static_cast<unsigned>(2048 - baseline);
+    assert(fill > 1024); // Proves expansion past legacy 1024 limit.
+    for (unsigned i = 0; i < fill; ++i) {
+        const void *addr = &reg_pool[i * 16];
+        assert(task_reg('c', addr, V3MF_HOOK_PATCH, 4) == V3MF_OK);
+        assert(task_reg(i == 0 ? 'R' : 'a', addr, V3MF_HOOK_PATCH, 0) == V3MF_OK);
+    }
+    assert(task_reg('c', &reg_pool[fill * 16], V3MF_HOOK_PATCH, 4) == V3MF_EQUOTA);
+    assert(api->enum_hooks([](const V3MF_HookInfo*, void*) {}, nullptr) == 2048);
+
+    // RETAINED entry registered in V3TaskQueue.dll is visible and blocks framework hooks.
+    const V3MF_HookInfo retained = query(&reg_pool[0]);
+    assert(retained.kind == V3MF_HOOK_PATCH && retained.state == V3MF_HOOK_RETAINED && retained.writers == 0);
+    assert(api->hook_safe(&reg_pool[0], pre, nullptr, nullptr) == V3MF_EHOOK_CONFLICT);
+
+    // Releasing one slot frees capacity for a subsequent claim.
+    assert(task_reg('r', &reg_pool[1 * 16], V3MF_HOOK_PATCH, 0) == V3MF_OK);
+    assert(task_reg('c', &reg_pool[fill * 16], V3MF_HOOK_PATCH, 4) == V3MF_OK);
+    assert(task_reg('c', &reg_pool[(fill + 1) * 16], V3MF_HOOK_PATCH, 4) == V3MF_EQUOTA);
+
+    // Clean up all temporary registry entries created by this test.
+    assert(task_reg('r', &reg_pool[fill * 16], V3MF_HOOK_PATCH, 0) == V3MF_OK);
+    for (unsigned i = 0; i < fill; ++i) {
+        if (i == 1) continue;
+        assert(task_reg('r', &reg_pool[i * 16], V3MF_HOOK_PATCH, 0) == V3MF_OK);
+    }
+    assert(api->enum_hooks([](const V3MF_HookInfo*, void*) {}, nullptr) == baseline);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     main_tid = GetCurrentThreadId();
@@ -258,7 +322,8 @@ int main(int argc, char **argv) {
     verify_task_claim();
     verify_framework_claim();
     race_claims();
+    verify_capacity_and_retained();
     assert(task('u', nullptr) == MH_OK);
-    std::printf("PASS hook service: %s, ownership, observers, rollback, races\n", argv[1]);
+    std::printf("PASS hook service: %s, ownership, observers, rollback, races, capacity\n", argv[1]);
 }
 #endif

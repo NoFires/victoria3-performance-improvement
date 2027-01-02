@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::invest_stage2_fast {
 
@@ -21,7 +22,7 @@ constexpr std::uintptr_t kSiteCallStage2Item = 0x16bc7c8u;
 constexpr std::uintptr_t kSiteCallStage2Finish = 0x1680000u;
 
 constexpr std::uintptr_t kRvaAppPtr = 0x5c70d70u;
-constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
+constexpr std::uintptr_t kRvaMpFlag = v3::mp_state::kRvaMpRole;
 constexpr std::uintptr_t kRvaTaskMgrPtr = 0x5ca4530u;
 constexpr std::uintptr_t kRvaAssertReadyFlag = 0x54658c8u;
 constexpr std::uintptr_t kRvaMetaFile = 0x4799e00u;

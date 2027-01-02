@@ -34,6 +34,11 @@ static struct {
     Pack packs[V3MF_CONTENT_MAX_PACKS];
 } cp;
 static SRWLOCK pack_lock = SRWLOCK_INIT;
+static StartupVfsRootCheck cp_vfs_root_allowed = NULL;
+
+void v3mf_startup_set_vfs_checker(StartupVfsRootCheck check) {
+    cp_vfs_root_allowed = check;
+}
 
 /* Verify the context, cached list, mount, prepend and both call sites. */
 static const struct { uint32_t rva; unsigned char bytes[24]; } cp_sites[] = {
@@ -71,30 +76,110 @@ static int cp_root(const char *ptr, wchar_t *path, int cap) {
     return 0;
 }
 
+static int cp_norm_path_w(const wchar_t *in, wchar_t *out, DWORD cap) {
+    if (!in || !in[0] || !out || cap == 0) return 0;
+    DWORD len = GetFullPathNameW(in, cap, out, NULL);
+    if (!len || len >= cap) return 0;
+    while (len > 3 && (out[len - 1] == L'\\' || out[len - 1] == L'/')) {
+        out[--len] = L'\0';
+    }
+    return 1;
+}
+
+static int cp_path_under_plugins_dir(const char *base_utf8, const wchar_t *norm_path) {
+    if (!base_utf8 || !base_utf8[0] || !norm_path) return 0;
+    wchar_t base_w[2048], raw_plugins[2048], norm_plugins[2048];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, base_utf8, -1, base_w, 2048)) return 0;
+    for (size_t i = 0; base_w[i]; ++i) {
+        if (base_w[i] == L'/') base_w[i] = L'\\';
+    }
+    int n = swprintf(raw_plugins, 2048, L"%ls\\plugins", base_w);
+    if (n < 1 || n >= 2048 || !cp_norm_path_w(raw_plugins, norm_plugins, 2048)) return 0;
+    size_t plen = wcslen(norm_plugins);
+    size_t nlen = wcslen(norm_path);
+    return nlen > plen + 1 && _wcsnicmp(norm_path, norm_plugins, plen) == 0 && norm_path[plen] == L'\\';
+}
+
+static int cp_is_early_plugin_root(const wchar_t *norm_path) {
+    if (!cp.api || !norm_path) return 0;
+    if (cp.api->framework_dir_utf8 && cp_path_under_plugins_dir(cp.api->framework_dir_utf8(), norm_path)) {
+        return 1;
+    }
+    if (cp.api->load_mode && cp.api->load_mode() == V3MF_MODE_BUNDLED_HOST && cp.api->game_dir_utf8) {
+        DWORD override_size = GetEnvironmentVariableW(L"V3MF_FRAMEWORK_DIR", NULL, 0);
+        if (override_size <= 1 || override_size > 1024) {
+            const char *bin = cp.api->game_dir_utf8();
+            if (bin && *bin) {
+                char bundled[2048];
+                int n = snprintf(bundled, sizeof(bundled), "%sV3Performance\\", bin);
+                if (n > 0 && (size_t)n < sizeof(bundled) && cp_path_under_plugins_dir(bundled, norm_path)) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static int cp_window(void) {
     if (!cp.context) return 0;
     const unsigned char *context = cp.context();
     const char **list;
     if (!context || !cp_read(context + 0x28, &list, sizeof(list)) || !list) return 0;
     static const wchar_t *const roots[] = { L"game", L"platform_specific_game_data", L"jomini", L"clausewitz" };
-    wchar_t path[2048], expected[2048], rel[2048];
+    wchar_t path[2048], rel[2048], norm[2048], user_expected[2048];
+    wchar_t base_expected[4][2048];
     const char *ptr;
     for (unsigned i = 0; i < 4; ++i) {
-        if (!cp_read(list + i, &ptr, sizeof(ptr)) || !ptr || !cp_root(ptr, path, 2048)) return 0;
         int n = swprintf(rel, 2048, L"%ls..\\%ls", cp.api->game_dir_w(), roots[i]);
-        if (n < 1 || n >= 2048) return 0;
-        DWORD len = GetFullPathNameW(rel, 2048, expected, NULL);
-        if (!len || len >= 2048 || _wcsicmp(expected, path)) return 0;
+        if (n < 1 || n >= 2048 || !cp_norm_path_w(rel, base_expected[i], 2048)) return 0;
     }
-    /* At most one user-data directory follows the standard roots. */
-    if (!cp_read(list + 4, &ptr, sizeof(ptr))) return 0;
-    if (!ptr) return 1;
-    if (!cp_root(ptr, path, 2048) ||
-        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cp.api->user_dir_utf8(), -1, rel, 2048)) return 0;
-    DWORD len = GetFullPathNameW(rel, 2048, expected, NULL);
-    if (!len || len >= 2048) return 0;
-    if (expected[len-1] == '\\') expected[len-1] = 0;
-    return !_wcsicmp(expected, path) && cp_read(list + 5, &ptr, sizeof(ptr)) && !ptr;
+
+    int has_user_dir = 0;
+    if (cp.api->user_dir_utf8 && cp.api->user_dir_utf8()[0] &&
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cp.api->user_dir_utf8(), -1, rel, 2048) > 1 &&
+        cp_norm_path_w(rel, user_expected, 2048)) {
+        has_user_dir = 1;
+    }
+
+    /* Single pass covering prepended early mounts as well as trailing roots:
+     *   - All 4 base roots must appear exactly once in their original relative order.
+     *   - Before/between/after them, allow at most one user_dir, paths explicitly
+     *     registered via v3mf.vfs.v1, and early mounts under <framework_dir>/plugins/.
+     *   - Reject DLC, playset, duplicate/out-of-order base roots, duplicate user_dir,
+     *     or any unknown path. */
+    unsigned base_idx = 0;
+    int seen_user_dir = 0;
+    for (unsigned i = 0; i < 128; ++i) {
+        if (!cp_read(list + i, &ptr, sizeof(ptr))) return 0;
+        if (!ptr) return base_idx == 4;
+        if (!cp_root(ptr, path, 2048) || !cp_norm_path_w(path, norm, 2048)) return 0;
+
+        int matched_base = -1;
+        for (unsigned k = 0; k < 4; ++k) {
+            if (!_wcsicmp(base_expected[k], norm)) {
+                matched_base = (int)k;
+                break;
+            }
+        }
+        if (matched_base >= 0) {
+            if ((unsigned)matched_base != base_idx) return 0;
+            ++base_idx;
+            continue;
+        }
+        if (!seen_user_dir && has_user_dir && !_wcsicmp(user_expected, norm)) {
+            seen_user_dir = 1;
+            continue;
+        }
+        if (cp_vfs_root_allowed && cp_vfs_root_allowed(norm)) {
+            continue;
+        }
+        if (cp_is_early_plugin_root(norm)) {
+            continue;
+        }
+        return 0;
+    }
+    return 0;
 }
 
 static int cp_valid(const char *s) {

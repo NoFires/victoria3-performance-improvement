@@ -3,6 +3,7 @@
  */
 #include <windows.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include "v3mf_sdk.h"
 #include "v3mf_services.h"
@@ -136,6 +137,14 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
         !V3MF_HAS(api, log) || !V3MF_HAS(api, get_service) || !V3MF_HAS(api, on_event) ||
         !V3MF_HAS(api, plugin_dir_utf8) || !V3MF_HAS(api, run_on_main)) return V3MF_EARG;
     host = api;
+    pending = false;
+    labels_queued = false;
+    menu_queued = false;
+    units = 12;
+    InterlockedExchange(&revision, 0);
+    queued = {};
+    shown = {};
+    caption[0] = '\0';
     if (host->on_event(V3MF_EVENT_SESSION_RESET, invalidate, nullptr) ||
         host->on_event(V3MF_EVENT_SERVICE_REMOVED, invalidate, nullptr) ||
         host->on_event(V3MF_EVENT_CONFIG_CHANGED, invalidate, nullptr) ||

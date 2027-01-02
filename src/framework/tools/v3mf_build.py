@@ -328,11 +328,19 @@ def _prepare_bundled_plugins(root: Path, obj_dir: Path) -> dict[str, tuple[str, 
             errors.append("需要唯一的 v3mf_plugin_load 插件入口")
         if not mgr.is_bundled_manifest(pe, plugin_id):
             errors.append("官方插件导出清单不匹配")
+        raw_caps = pe.get("capabilities") or ""
+        if raw_caps == "":
+            caps: list[str] = []
+        elif raw_caps == "config":
+            caps = ["config"]
+        else:
+            errors.append(f"官方插件仅允许空权限或 config 权限: {raw_caps!r}")
+            caps = []
         if errors:
             raise ValueError(f"{dll}: {', '.join(errors)}")
         meta = dict(id=plugin_id, version=pe["version"], author=pe["author"], description=pe["description"] or "",
                     dll=dll.name, dll_sha256=info["sha256"], min_api_version=2, early_init=True,
-                    game_builds=["*"], capabilities=[], dependencies=[], optional_dependencies=[])
+                    game_builds=["*"], capabilities=caps, dependencies=[], optional_dependencies=[])
         data = (json.dumps(meta, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         manifests[path] = data
         hashes[plugin_id] = info["sha256"], hashlib.sha256(data).hexdigest()
@@ -785,7 +793,12 @@ def run_tests(repo_root: Path, tc: Toolchain, werror: bool = False) -> bool:
         print(f"[通过] {test_src.name}")
         ran_any = True
 
-    for py_test in (tests_dir / "test_manager_py.py", tests_dir / "test_bundled_plugins.py"):
+    for py_test in (
+        tests_dir / "test_manager_py.py",
+        tests_dir / "test_bundled_plugins.py",
+        tests_dir / "test_settings_visibility.py",
+        tests_dir / "test_sdk_matrix.py",
+    ):
         if not py_test.is_file():
             continue
         print(f"[运行] {py_test.name}")

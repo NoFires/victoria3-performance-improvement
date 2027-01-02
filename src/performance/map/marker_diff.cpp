@@ -9,6 +9,7 @@
 #include <utility>
 #include "marker_diff.hpp"
 #include "../scheduling/features.hpp"
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::marker_diff {
 namespace {
@@ -92,7 +93,7 @@ std::atomic<unsigned long long> hits{};
 template<size_t I>
 void WINAPI wrap_site(void* owner, const void* before, const void* fresh) {
     if (__builtin_return_address(0) == image + kSites[I].ret_rva &&
-        __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) <= 2 &&
+        v3::mp_state::role_relaxed(image) <= 2 &&
         unchanged<kSites[I].width>(before, fresh)) {
         hits.fetch_add(1, std::memory_order_relaxed);
         return;

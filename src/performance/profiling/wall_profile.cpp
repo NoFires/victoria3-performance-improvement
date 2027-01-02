@@ -19,10 +19,13 @@
 #include <string>
 #include <tuple>
 #include "../scheduling/features.hpp"
+#include "../scheduling/mp_state.hpp"
 #include "../economy/queue_eval_fast.hpp"
 #include "../diag/mp_gui_diag.hpp"
 #include "../diag/seed_trace.hpp"
 #include "../ai/updateai_commit_probe.hpp"
+#include "../../shared/diag_log.hpp"
+#include "../../framework/src/hook_registry.h"
 #include "wall_profile.hpp"
 #include "timing_hooks.hpp"
 #include "schedule_trace.hpp"
@@ -471,6 +474,7 @@ bool ui_skip_38cfe00 = false;
 bool w4_skip_0cc14c0 = false;
 bool w5_skip_0918e00 = false;
 bool w6_skip_qev2 = false;
+bool lock_hook_skipped = false;
 unsigned long long win_start = 0;
 unsigned long long win_end = 999999;
 
@@ -882,7 +886,7 @@ void WINAPI hook_task_exec(P logic, const Byte* task) {
     if (schedule_trace::enabled) {
         const auto rva = load<uintptr_t>(task + 8) - reinterpret_cast<uintptr_t>(image);
         return schedule_trace::measure(rva,
-            [] { return __atomic_load_n(image + 0x5c9d578, __ATOMIC_ACQUIRE) == 0; },
+            [] { return mp_state::role_acquire(image) == 0u; },
             [&] { orig_task_exec(logic, task); }, schedule_trace::now, schedule_trace::cpu);
     }
     auto& window = mp_gui_diag::week_task;
@@ -2124,11 +2128,53 @@ bool prepare(unsigned char* base, bool enabled, bool hook_inner_stages, uint64_t
     image = base;
     qpf = freq.QuadPart;
     prepare_qpc = qpc_now();
+    lock_hook_skipped = false;
     parse_window_env();
 
+    auto skip_access_env = []() noexcept -> bool {
+        char buf[8]{};
+        const DWORD n = GetEnvironmentVariableA("V3PERF_SKIP_ACCESS_HOOKS", buf, sizeof(buf));
+        return n == 1u && buf[0] == '1';
+    };
+    auto access_claimed = [](const void* target) noexcept -> bool {
+        V3MF_HookInfo info{};
+        info.struct_size = sizeof(info);
+        return v3_hook_query(target, &info) == V3MF_OK;
+    };
+    auto try_hook_access = [&]<size_t N, class Fn>(size_t rva, const char (&sig)[N],
+                                                   Fn detour, Fn& orig) noexcept -> bool {
+        if (skip_access_env()) {
+            lock_hook_skipped = true;
+            char detail[96]{};
+            std::snprintf(detail, sizeof(detail), "rva=0x%zx cause=env_skip", rva);
+            v3::diag::mirror_to_host_log(v3::diag::kHostLogWarn, "wall_profile",
+                                         "access_hook_skipped", 0, detail);
+            return true;
+        }
+        if (access_claimed(base + rva)) {
+            lock_hook_skipped = true;
+            char detail[96]{};
+            std::snprintf(detail, sizeof(detail), "rva=0x%zx cause=already_claimed", rva);
+            v3::diag::mirror_to_host_log(v3::diag::kHostLogWarn, "wall_profile",
+                                         "access_hook_skipped", 0, detail);
+            return true;
+        }
+        if (!matches(base, rva, sig)) return false;
+        const MH_STATUS st = MH_CreateHook(base + rva, reinterpret_cast<void*>(detour),
+                                           reinterpret_cast<void**>(&orig));
+        if (st == MH_OK) return true;
+        if (st == MH_ERROR_ALREADY_CREATED) {
+            lock_hook_skipped = true;
+            char detail[96]{};
+            std::snprintf(detail, sizeof(detail), "rva=0x%zx cause=already_created", rva);
+            v3::diag::mirror_to_host_log(v3::diag::kHostLogWarn, "wall_profile",
+                                         "access_hook_skipped", 0, detail);
+            return true;
+        }
+        return false;
+    };
+
     const bool core_sigs =
-        matches(base, 0x36af840, "\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x30\xc6\x01\x00\x48\x8d\x05\x74\x60\xdb\x01\x48\x89\x41\x08") &&
-        matches(base, 0x36af950, "\x40\x53\x48\x83\xec\x20\x48\x8b\xd9\x48\x8b\x0d\x10\x14\x5c\x02\x48\x8b\x01\x80\x7b\x20\x00\x74") &&
         matches(base, 0x239d620, "\x48\x8b\xc4\x48\x89\x48\x08\x55\x53\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\xa8\x18\xff") &&
         matches(base, 0x293f1b0, "\x48\x89\x5c\x24\x10\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\x6c\x24\xd9\x48\x81\xec") &&
         matches(base, 0x2522b70, "\x48\x89\x4c\x24\x08\x55\x53\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\xac\x24\x98\xef\xff") &&
@@ -2143,8 +2189,10 @@ bool prepare(unsigned char* base, bool enabled, bool hook_inner_stages, uint64_t
     if (!core_sigs) return false;
 
     const bool core_hooks =
-        hook_fn(0x36af840, hook_lock_acq, orig_lock_acq) &&
-        hook_fn(0x36af950, hook_lock_rel, orig_lock_rel) &&
+        try_hook_access(0x36af840, "\x48\x89\x5c\x24\x08\x57\x48\x83\xec\x30\xc6\x01\x00\x48\x8d\x05\x74\x60\xdb\x01\x48\x89\x41\x08",
+                        hook_lock_acq, orig_lock_acq) &&
+        try_hook_access(0x36af950, "\x40\x53\x48\x83\xec\x20\x48\x8b\xd9\x48\x8b\x0d\x10\x14\x5c\x02\x48\x8b\x01\x80\x7b\x20\x00\x74",
+                        hook_lock_rel, orig_lock_rel) &&
         hook_fn(0x239d620, hook_update_ui, orig_update_ui) &&
         hook_fn(0x293f1b0, hook_cities, orig_cities) &&
         hook_fn(0x2522b70, hook_markers, orig_markers) &&
@@ -2175,8 +2223,8 @@ void flush(const wchar_t* path) {
     FILE* f = _wfopen(tmp.c_str(), L"w");
     if (!f) return;
 
-    std::fprintf(f, "# wall_profile qpf=%lld inner_hooks=%d inner_skip_167fca0=%d ui_skip_38cfe00=%d w4_skip_0cc14c0=%d w5_skip_0918e00=%d w6_skip_qev2=%d win=%llu,%llu task_ovf=%llu gap_ovf=%llu cmd_ovf=%llu cnpm_country_ovf=%llu cnpm_type_ovf=%llu\n",
-                 qpf, (inner_hooked || score_profile) ? 1 : 0, inner_skip_167fca0 ? 1 : 0, ui_skip_38cfe00 ? 1 : 0, w4_skip_0cc14c0 ? 1 : 0, w5_skip_0918e00 ? 1 : 0, w6_skip_qev2 ? 1 : 0, win_start, win_end,
+    std::fprintf(f, "# wall_profile qpf=%lld inner_hooks=%d inner_skip_167fca0=%d ui_skip_38cfe00=%d w4_skip_0cc14c0=%d w5_skip_0918e00=%d w6_skip_qev2=%d lock_hook_skipped=%d win=%llu,%llu task_ovf=%llu gap_ovf=%llu cmd_ovf=%llu cnpm_country_ovf=%llu cnpm_type_ovf=%llu\n",
+                 qpf, (inner_hooked || score_profile) ? 1 : 0, inner_skip_167fca0 ? 1 : 0, ui_skip_38cfe00 ? 1 : 0, w4_skip_0cc14c0 ? 1 : 0, w5_skip_0918e00 ? 1 : 0, w6_skip_qev2 ? 1 : 0, lock_hook_skipped ? 1 : 0, win_start, win_end,
                  task_overflow.load(std::memory_order_relaxed),
                  gap_overflow.load(std::memory_order_relaxed),
                  cmd_overflow.load(std::memory_order_relaxed),

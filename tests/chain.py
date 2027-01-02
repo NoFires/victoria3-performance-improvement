@@ -127,6 +127,7 @@ class ChainTest(unittest.TestCase):
             b'V3Memory.dll\n',
             b'V3PerformanceLoader.dll\n',
             b'V3ModFramework.dll\n',
+            b'v3mod_framework.dll\n',
             b'v3_scheduler.dll\n',
             b'V3_Memory.DLL\n',
             b'v3_simulation.dll\n',

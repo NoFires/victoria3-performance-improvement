@@ -38,6 +38,13 @@
 #include "data.h"
 #include "objects.h"
 #include "config.h"
+#include "vfs.h"
+#include "gui_vars.h"
+#include "session_host.h"
+#include "gfx.h"
+#include "map_overlay.h"
+#include "task.h"
+#include "memory_diag.h"
 #include "host_identity.h"
 #include "host_bundled.h"
 #include "host_events.h"
@@ -451,6 +458,17 @@ static HMODULE config_caller(void) { return active_caller(V3MF_CAP_CONFIG); }
 static int config_busy(void) { return !g_initialized || v3mf_gui_busy() || v3mf_script_busy(); }
 static HMODULE gui_caller(void) { return active_caller(V3MF_CAP_GUI); }
 static HMODULE content_caller(void) { return active_caller(V3MF_CAP_CONTENT); }
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+static HMODULE gfx_caller(void) { return active_caller(V3MF_CAP_GFX); }
+static HMODULE task_caller(void) {
+    HMODULE owner = resolve_caller_owner(NULL);
+    return (owner && caller_has_cap(owner, 0)) ? owner : NULL;
+}
+static int is_diagnostics_default_off(const char *id) {
+    return v3mf_has_bundle() && id && v3mf_ascii_ieq(id, "v3_diagnostics") &&
+           !(GetEnvironmentVariableW(L"V3PERF_TEST_TRACE", NULL, 0) > 1);
+}
+#endif
 
 static void owner_id_str(HMODULE owner, char *out, size_t cap) {
     if (!out || cap == 0) return;
@@ -1023,6 +1041,13 @@ static void host_emit_selected(HMODULE target, const char *event_name, void *dat
     const int reset = v3mf_ascii_ieq(event_name, V3MF_EVENT_SESSION_RESET);
     const int lifecycle = v3mf_lifecycle_reserved(event_name);
     const int startup = v3mf_startup_reserved(event_name);
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+    if (reset && data) {
+        V3SessionResetEventV1 reset_ev;
+        memcpy(&reset_ev, data, sizeof(reset_ev));
+        v3mf_map_overlay_on_session_reset(reset_ev.session_gen);
+    }
+#endif
     for (int i = 0; i < count; ++i) {
         if (!snap[i].fn) continue;
         V3MF_LifecycleEvent copy;
@@ -1089,6 +1114,13 @@ static void unregister_all_host_resources_for_owner(HMODULE owner, ServiceRetire
     v3mf_script_disable(owner);
     v3mf_gui_disable(owner);
     v3mf_config_disable(owner);
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+    v3mf_vfs_disable(owner);
+    v3mf_gui_vars_disable(owner);
+    v3mf_gfx_disable(owner);
+    v3mf_map_overlay_disable(owner);
+    v3mf_task_disable_owner(owner);
+#endif
 
     AcquireSRWLockExclusive(&g_queue_lock);
     uint32_t kept = 0;
@@ -1649,7 +1681,13 @@ static int register_service(HMODULE owner, const char *service_name, const void 
         v3mf_ascii_ieq(service_name, V3MF_OBJECTS_SERVICE) ||
         v3mf_ascii_ieq(service_name, V3MF_GUI_SERVICE) ||
         v3mf_ascii_ieq(service_name, V3MF_CONTENT_SERVICE) ||
-        v3mf_ascii_ieq(service_name, V3MF_LIFECYCLE_SERVICE)) return V3MF_EPERM;
+        v3mf_ascii_ieq(service_name, V3MF_LIFECYCLE_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_VFS_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_GUI_VARS_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_GFX_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_MAP_OVERLAY_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_TASK_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_MEMORY_SERVICE)) return V3MF_EPERM;
     if (!caller_has_cap(owner, 0)) return V3MF_EPERM;
     if (owner) {
         AcquireSRWLockExclusive(&g_plugins_lock);
@@ -1707,6 +1745,19 @@ V3MF_EXPORT int v3mf_register_host_service(const char *service_name, const void 
     if (g_phase != HOST_IDLE) return V3MF_EBUSY;
     return register_service(g_self_module, service_name, service_table);
 }
+
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+static int register_session_host_service(const char *service_name, const void *service_table) {
+    return register_service(g_self_module, service_name, service_table);
+}
+
+static void startup_deliver_event(const char *event_name, void *data) {
+    host_emit_event(event_name, data);
+    if (event_name && v3mf_ascii_ieq(event_name, V3MF_EVENT_VFS_READY)) {
+        v3mf_vfs_seal_registration();
+    }
+}
+#endif
 
 static int api_unregister_service(const char *service_name) {
     if (!service_name || service_name[0] == '\0') return V3MF_EARG;
@@ -1776,6 +1827,14 @@ static const void *api_get_service(const char *service_name) {
     if (v3mf_ascii_ieq(service_name, V3MF_CONTENT_SERVICE)) return content_caller() ? v3mf_content_service() : NULL;
     if (v3mf_ascii_ieq(service_name, V3MF_SCRIPT_SERVICE)) return v3mf_script_service();
     if (v3mf_ascii_ieq(service_name, V3MF_LIFECYCLE_SERVICE)) return v3mf_lifecycle_service();
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+    if (v3mf_ascii_ieq(service_name, V3MF_VFS_SERVICE)) return v3mf_vfs_service();
+    if (v3mf_ascii_ieq(service_name, V3MF_GUI_VARS_SERVICE)) return v3mf_gui_vars_service();
+    if (v3mf_ascii_ieq(service_name, V3MF_GFX_SERVICE)) return v3mf_gfx_service();
+    if (v3mf_ascii_ieq(service_name, V3MF_MAP_OVERLAY_SERVICE)) return v3mf_map_overlay_service();
+    if (v3mf_ascii_ieq(service_name, V3MF_TASK_SERVICE)) return v3mf_task_service();
+    if (v3mf_ascii_ieq(service_name, V3MF_MEMORY_SERVICE)) return v3mf_memory_service();
+#endif
     return lookup_service(NULL, service_name);
 }
 
@@ -2280,6 +2339,9 @@ static void record_plugin_slot(const V3mfCandidate *c, HMODULE mod, int state,
             snprintf(g_plugins[i].plugin_dir_utf8, sizeof(g_plugins[i].plugin_dir_utf8), "%s", c->plugin_dir_utf8);
             v3mf_config_track(mod, c->id, c->version, c->author, c->description,
                               c->deps.ids, c->deps.count, reason, blocked_by);
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+            if (is_diagnostics_default_off(c->id)) v3mf_config_set_default(c->id, 0);
+#endif
             snprintf(g_plugins[i].sha256, sizeof(g_plugins[i].sha256), "%s", c->pe.sha256);
             break;
         }
@@ -2421,7 +2483,7 @@ static void write_plugin_report(void) {
  * phase has consumed the same immutable plan. Only the phase owner writes. */
 static struct {
     V3mfCandidate *items;
-    int count, order[V3MF_MAX_PLUGINS], length, early, content, third_party;
+    int count, order[V3MF_MAX_PLUGINS], length, early, content, gui, third_party;
 } plan;
 
 static void discover_plugins(int early) {
@@ -2627,6 +2689,7 @@ static void discover_plugins(int early) {
         }
         if (early) ++plan.early;
         if (cands[picked].policy.granted & V3MF_CAP_CONTENT) plan.content = 1;
+        if (cands[picked].policy.granted & V3MF_CAP_GUI) plan.gui = 1;
         processed[picked] = 1;
         load_order[load_len++] = picked;
 
@@ -2753,6 +2816,12 @@ static void NTAPI hooked_rtl_exit_user_process(LONG status) {
         v3mf_lifecycle_stop();
         int32_t exit_code = (int32_t)status;
         host_emit_event(V3MF_EVENT_PROCESS_EXIT, &exit_code);
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+        /* Exit path must stay non-blocking: never unhook (SuspendThread), call
+         * cross-thread SetWindowLongPtrW, or free heap owned by active threads. */
+        v3mf_task_shutdown_nonblocking();
+        v3mf_memory_stop();
+#endif
         EnterCriticalSection(&g_log_cs);
         v3mf_host_log_close();
         LeaveCriticalSection(&g_log_cs);
@@ -2984,6 +3053,18 @@ static void prepare_host(int early) {
     api_register_command("reload",   "Emit config_reload event on main thread", cmd_reload, NULL);
 
     owner_swap_tls(prior_owner);
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+    /* Pre-check data access sites before profiler or plugin hooks can patch 0x36af840/0x36af950. */
+    v3mf_data_precheck(&g_api);
+    v3mf_vfs_init(&g_api, content_caller);
+    v3mf_startup_set_vfs_checker(v3mf_vfs_is_registered_root_w);
+    v3mf_gui_vars_init(&g_api, gui_caller);
+    v3mf_gfx_start(&g_api, gfx_caller, owner_swap_tls, host_rollback_and_fault);
+    v3mf_map_overlay_start(&g_api, gfx_caller);
+    v3mf_task_start(&g_api, task_caller, owner_swap_tls, host_rollback_and_fault, owner_running);
+    v3mf_memory_start(&g_api);
+    v3mf_session_host_start(&g_api, register_session_host_service, v3mf_post_host_event_main);
+#endif
     if (v3mf_has_bundle() || v3mf_ini_get_bool(g_ini_text, g_ini_len, "general", "enabled", 1)) {
         discover_plugins(early);
         if (early) {
@@ -3003,7 +3084,7 @@ static void finish_host(void) {
         int scripting = v3mf_ini_get_bool(g_ini_text, g_ini_len, "script", "enabled", 0);
         if (scripting) v3mf_script_start(&g_api, script_caller, owner_swap_tls, host_rollback_and_fault);
         v3mf_startup_init(&g_api, content_caller, g_ini_text, g_ini_len, menu || plan.content);
-        if (v3mf_ini_get_bool(g_ini_text, g_ini_len, "gui", "enabled", menu))
+        if (v3mf_ini_get_bool(g_ini_text, g_ini_len, "gui", "enabled", menu || plan.gui))
             v3mf_gui_start(&g_api, gui_caller, owner_swap_tls, host_rollback_and_fault);
         int data_enabled = v3mf_ini_get_bool(g_ini_text, g_ini_len, "data", "enabled", 0);
         if (data_enabled || (menu && v3mf_gui_service() && v3mf_content_service()))
@@ -3016,10 +3097,14 @@ static void finish_host(void) {
         AcquireSRWLockShared(&g_plugins_lock);
         for (int i = 0; i < V3MF_MAX_PLUGINS; ++i) {
             const V3mfPluginSlot *p = &g_plugins[i];
-            if (p->in_use)
+            if (p->in_use) {
                 v3mf_config_track(p->state == V3MF_PLUGIN_LOADED ? p->module : NULL,
                                   p->id, p->version, p->author, p->description,
                                   p->deps.ids, p->deps.count, p->reason, p->blocked_by);
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+                if (is_diagnostics_default_off(p->id)) v3mf_config_set_default(p->id, 0);
+#endif
+            }
         }
         ReleaseSRWLockShared(&g_plugins_lock);
         if (plan.early) host_emit_event(V3MF_EVENT_MAIN_READY, NULL);
@@ -3088,7 +3173,11 @@ static BOOL WINAPI hooked_peek_message_w(LPMSG lpMsg, HWND hWnd, UINT wMsgFilter
             if (startup_poll) return g_orig_peek_message_w ?
                 g_orig_peek_message_w(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg) : FALSE;
             startup_poll = 1;
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+            v3mf_startup_poll(startup_deliver_event);
+#else
             v3mf_startup_poll(host_emit_event);
+#endif
             startup_poll = 2;
         }
         v3mf_host_events_drain(g_main_thread_id, host_emit_event);

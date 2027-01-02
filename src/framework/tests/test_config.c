@@ -23,8 +23,21 @@ static void notify(HMODULE owner) {
 static void logger(int level, const char *tag, const char *fmt, ...) {
     (void)level; (void)tag; (void)fmt;
 }
-static int slots, settings;
-const V3MF_Content *v3mf_content_service(void) { static V3MF_Content content; return &content; }
+static int slots, settings, page_rc = V3MF_EPERM, page_mounted, page_calls, perf_gui_on = 1;
+static uint64_t gui_dirty_epoch;
+static int mock_mounted(const char *id) { return id && page_mounted ? 1 : 0; }
+static void mock_mark_gui_dirty(void) { ++gui_dirty_epoch; }
+static uint64_t mock_gui_dirty_epoch(void) { return gui_dirty_epoch; }
+static const V3PerfGuiV1 mock_perf_gui = {
+    sizeof(V3PerfGuiV1), 1u, mock_mark_gui_dirty, mock_gui_dirty_epoch
+};
+static const void *mock_get_service(const char *name) {
+    return perf_gui_on && name && !strcmp(name, V3PERF_GUI_SERVICE) ? &mock_perf_gui : NULL;
+}
+const V3MF_Content *v3mf_content_service(void) {
+    static const V3MF_Content content = {sizeof(V3MF_Content), 1u, NULL, mock_mounted};
+    return &content;
+}
 const V3MF_Gui *v3mf_gui_service(void) { static V3MF_Gui gui; return &gui; }
 int v3mf_gui_internal(const char *name, v3mf_gui_action_fn a, v3mf_gui_bool_fn b, v3mf_gui_text_fn t, void *u) {
     (void)u;
@@ -33,7 +46,12 @@ int v3mf_gui_internal(const char *name, v3mf_gui_action_fn a, v3mf_gui_bool_fn b
     return 0;
 }
 int v3mf_gui_settings(void) { ++settings; return 0; }
-int v3mf_gui_page(const char *id, const char *widget) { (void)id; (void)widget; return V3MF_EPERM; }
+int v3mf_gui_page(const char *id, const char *widget) {
+    if (page_rc != V3MF_OK) return page_rc;
+    assert(id && *id && widget && *widget);
+    ++page_calls;
+    return V3MF_OK;
+}
 static void write_ini(const char *text) {
     FILE *f = _wfopen(path, L"wb");
     assert(f && fputs(text,f) >= 0 && !fclose(f));
@@ -76,6 +94,10 @@ static void begin(const char *ini, int third_party) {
     free(cfg.file.text);
     memset(&cfg,0,sizeof(cfg));
     slots=settings=0;
+    page_rc = V3MF_EPERM;
+    page_mounted = 0;
+    page_calls = 0;
+    perf_gui_on = 1;
     v3mf_config_start(&api, caller, notify, is_busy, ini, ini ? strlen(ini) : 0, third_party);
 }
 static void setup(const char *ini) {
@@ -124,6 +146,7 @@ static int32_t value(const char *key) {
     return v;
 }
 static void click(int id,int i) { cfg_action((void *)(uintptr_t)(8*id+i)); }
+static int check_ui(int id,int i) { return cfg_check((void *)(uintptr_t)(8*id+i)); }
 static void test_visibility(void) {
     begin(NULL, 0);
     assert(!cfg.api && !slots);
@@ -170,7 +193,7 @@ static void test_visibility(void) {
     v3mf_config_publish();
     assert(settings == 1 && !cfg.plugins[0].draft);
     click(UI_Open,0); click(UI_Toggle,0); click(UI_Apply,0); v3mf_config_frame();
-    assert(cfg_enabled(&cfg.file, "demo"));
+    assert(cfg_enabled_default(&cfg.file, "demo", 1));
     write_ini("");
     begin("", 1);
     v3mf_config_track(current, "demo", "1", "", "", NULL, 0, "", NULL);
@@ -227,7 +250,7 @@ static void test_config(void) {
     v3mf_config_frame();
     assert(events==1 && value("enabled")==0 && value("amount")==105 && value("selection")==1);
     assert(!service->get_saved("restart",&v) && v==1 && value("restart")==0);
-    assert(cfg_enabled(&cfg.file,"disabled.mod") && !cfg_enabled(&cfg.file,"abc") && !cfg_enabled(&cfg.file,"second"));
+    assert(cfg_enabled_default(&cfg.file,"disabled.mod",1) && !cfg_enabled_default(&cfg.file,"abc",1) && !cfg_enabled_default(&cfg.file,"second",1));
     char buf[2048];
     read_ini(buf,sizeof(buf));
     assert(!strcmp(buf,cfg.file.text));
@@ -249,13 +272,134 @@ static void test_config(void) {
     v3mf_config_disable(me);
     assert(!v3mf_config_service() && service->set("amount",110)==V3MF_EPERM);
     free(cfg.file.text);
+    cfg.file.text = NULL;
+}
+static void test_new_failure_reasons(void) {
+    static const struct { const char *reason, *expected; } cases[] = {
+        {"bundle_mismatch", "V3MF_CFG_BUNDLE"},
+        {"framework_disabled", "V3MF_CFG_FW_OFF"},
+        {"invalid_capabilities", "V3MF_CFG_BAD_CAPS"},
+        {"unknown_build", "V3MF_CFG_NO_BUILD"}
+    };
+    begin("", 1);
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); ++i) {
+        char name[32];
+        snprintf(name, sizeof(name), "fail.%u", (unsigned)i);
+        v3mf_config_track(NULL, name, "1", "", "", NULL, 0, cases[i].reason, NULL);
+    }
+    v3mf_config_publish();
+    click(UI_Open, 0);
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); ++i) {
+        click(UI_Pick, (int)i);
+        assert(!strcmp(cfg.plugins[i].failure, cases[i].expected));
+        char buf[256], want[256];
+        cfg_text(buf, sizeof(buf), (void *)(uintptr_t)(UI_Load*8));
+        uint64_t dirty_before = gui_dirty_epoch;
+        v3mf_config_frame();
+        assert(gui_dirty_epoch == dirty_before + 1);
+        cfg_text(buf, sizeof(buf), (void *)(uintptr_t)(UI_Load*8));
+        snprintf(want, sizeof(want), "test_%s", cases[i].expected);
+        assert(!strcmp(buf, want));
+    }
+    uint64_t dirty_idle = gui_dirty_epoch;
+    v3mf_config_frame();
+    assert(gui_dirty_epoch == dirty_idle);
+    click(UI_Cancel, 0);
+}
+static void test_default_disabled_toggle(void) {
+    char buf[2048];
+    write_ini("");
+    begin("", 1);
+    v3mf_config_track(NULL, "v3_diagnostics", "1", "V3Performance", "Diagnostics", NULL, 0, "disabled", NULL);
+    v3mf_config_set_default("V3_DIAGNOSTICS", 0);
+    v3mf_config_set_default("nonexistent.plugin", 0);
+    v3mf_config_publish();
+    v3mf_config_set_default("v3_diagnostics", 1);
+    assert(!cfg.plugins[0].default_enabled && !cfg.plugins[0].initial &&
+           !cfg.plugins[0].saved && !cfg.plugins[0].draft);
+    click(UI_Open, 0);
+    cfg_text(buf, sizeof(buf), (void *)(uintptr_t)(UI_Enabled*8));
+    v3mf_config_frame();
+    cfg_text(buf, sizeof(buf), (void *)(uintptr_t)(UI_Enabled*8));
+    assert(!strcmp(buf, "test_V3MF_CFG_OFF"));
+    click(UI_Toggle, 0);
+    assert(cfg.plugins[0].draft == 1 && cfg_changes() == 2);
+    click(UI_Apply, 0);
+    uint64_t dirty_before = gui_dirty_epoch;
+    v3mf_config_frame();
+    assert(gui_dirty_epoch == dirty_before + 1);
+    assert(!strcmp(cfg.ui.status, "V3MF_CFG_RESTARTING"));
+    assert(cfg.plugins[0].saved == 1 && cfg_enabled_default(&cfg.file, "v3_diagnostics", 0) == 1);
+    read_ini(buf, sizeof(buf));
+    assert(strstr(buf, "v3_diagnostics=1"));
+
+    begin(buf, 1);
+    v3mf_config_track(current, "v3_diagnostics", "1", "V3Performance", "Diagnostics", NULL, 0, "", NULL);
+    v3mf_config_set_default("v3_diagnostics", 0);
+    v3mf_config_publish();
+    assert(!cfg.plugins[0].default_enabled && cfg.plugins[0].initial == 1 &&
+           cfg.plugins[0].saved == 1 && cfg.plugins[0].draft == 1);
+    click(UI_Open, 0);
+    click(UI_Toggle, 0);
+    assert(cfg.plugins[0].draft == 0);
+    click(UI_Apply, 0);
+    perf_gui_on = 0;
+    v3mf_config_frame();
+    perf_gui_on = 1;
+    assert(cfg.plugins[0].saved == 0 && !cfg_enabled_default(&cfg.file, "v3_diagnostics", 0));
+    read_ini(buf, sizeof(buf));
+    assert(strstr(buf, "v3_diagnostics=0"));
+    click(UI_Cancel, 0);
+}
+static void test_custom_page_and_empty_mutex(void) {
+    write_ini("");
+    begin("", 1);
+    v3mf_config_track(current, "custom.only", "1", "", "", NULL, 0, "", NULL);
+    v3mf_config_track((HMODULE)2, "plain.other", "1", "", "", NULL, 0, "", NULL);
+    service = v3mf_config_service();
+    assert(service);
+    assert(service->request_page("custom.pack", "CustomWidget") == V3MF_EPERM);
+    page_rc = V3MF_OK;
+    assert(service->request_page("custom.pack", "CustomWidget") == V3MF_OK && page_calls == 1);
+    assert(service->request_page("custom.pack", "CustomWidget") == V3MF_EEXIST && page_calls == 1);
+    v3mf_config_publish();
+
+    assert(!service->page_active());
+    click(UI_Open, 0);
+    assert(!check_ui(UI_More, 0) && !check_ui(UI_Extra, 0) && check_ui(UI_Empty, 0));
+    click(UI_Custom, 0);
+    assert(!cfg.ui.custom && !service->page_active() && check_ui(UI_Empty, 0));
+
+    page_mounted = 1;
+    assert(check_ui(UI_More, 0) && !check_ui(UI_Extra, 0) && check_ui(UI_Empty, 0) && !service->page_active());
+    click(UI_Custom, 0);
+    assert(cfg.ui.custom && check_ui(UI_Extra, 0) && !check_ui(UI_Empty, 0) && service->page_active());
+
+    click(UI_Pick, 1);
+    assert(!cfg.ui.custom && !check_ui(UI_More, 0) && check_ui(UI_Empty, 0) && !service->page_active());
+
+    click(UI_Pick, 0);
+    click(UI_Custom, 0);
+    assert(service->page_active() && !check_ui(UI_Empty, 0));
+    click(UI_Custom, 0);
+    assert(!service->page_active() && check_ui(UI_Empty, 0));
+    click(UI_Custom, 0);
+    assert(service->page_active());
+
+    v3mf_config_disable(current);
+    assert(!check_ui(UI_Extra, 0) && check_ui(UI_Empty, 0) && !service->page_active());
+    click(UI_Cancel, 0);
+    free(cfg.file.text);
+    cfg.file.text = NULL;
 }
 int main(void) {
     main_id = GetCurrentThreadId();
     current = GetModuleHandleW(NULL);
+    api.struct_size = sizeof(api);
     api.main_thread_id = thread;
     api.framework_dir_w = root;
     api.log = logger;
+    api.get_service = mock_get_service;
     wchar_t tmp[MAX_PATH];
     DWORD n = GetTempPathW(MAX_PATH,tmp);
     assert(n && n < MAX_PATH);
@@ -265,7 +409,10 @@ int main(void) {
     test_visibility();
     test_file();
     test_config();
+    test_new_failure_reasons();
+    test_default_disabled_toggle();
+    test_custom_page_and_empty_mutex();
     assert(DeleteFileW(path) && RemoveDirectoryW(dir));
-    puts("[config] PASS: owner, validation, staged changes, atomic file, persistence, faults");
+    puts("[config] PASS: owner, validation, staged changes, atomic file, persistence, faults, defaults, custom page");
     return 0;
 }

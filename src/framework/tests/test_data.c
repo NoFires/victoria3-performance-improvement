@@ -126,6 +126,13 @@ static void test_guard(void) {
     assert(svc->read("GetPlayer.GetGDP", out, sizeof(out)) == V3MF_DATA_EMP);
     assert(svc->open_panel(V3MF_DATA_OPEN_STATE, 0) == V3MF_DATA_EMP);
     image[DB_ROLE] = 0;
+    /* Dual MP check on 0x5c9d6d0 (32-bit nonzero, including upper bytes). */
+    *(uint32_t *)(image + DB_MP_ALT) = 1u;
+    assert(svc->read("GetPlayer.GetGDP", out, sizeof(out)) == V3MF_DATA_EMP);
+    assert(svc->open_panel(V3MF_DATA_OPEN_STATE, 0) == V3MF_DATA_EMP);
+    *(uint32_t *)(image + DB_MP_ALT) = 0x01000000u;
+    assert(svc->read("GetPlayer.GetGDP", out, sizeof(out)) == V3MF_DATA_EMP);
+    *(uint32_t *)(image + DB_MP_ALT) = 0u;
     HANDLE t = CreateThread(NULL, 0, worker, NULL, 0, NULL);
     assert(t && WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
     CloseHandle(t);
@@ -138,6 +145,42 @@ static void test_guard(void) {
     assert(!v3mf_data_service() && !out[0]);
     assert(svc->read("GetPlayer.GetGDP", out, sizeof(out)) == V3MF_DATA_EFAULT);
     assert(entered == 2 && left == 2 && !db.busy && faults == 1);
+}
+
+static void test_precheck(void) {
+    /* 1. Failed precheck blocks v3mf_data_start even if called later. */
+    memset(&db, 0, sizeof(db));
+    image[DB_ENTER] ^= 1;
+    v3mf_data_precheck(&api);
+    image[DB_ENTER] ^= 1;
+    v3mf_data_start(&api, permit);
+    assert(!v3mf_data_service());
+
+    /* 2. Passing precheck allows V3_PROFILE hooks on DB_ENTER (0x36af840) & DB_LEAVE (0x36af950). */
+    v3mf_data_precheck(&api);
+    uint8_t saved_enter[5], saved_leave[5];
+    memcpy(saved_enter, image + DB_ENTER, sizeof(saved_enter));
+    memcpy(saved_leave, image + DB_LEAVE, sizeof(saved_leave));
+    image[DB_ENTER] = 0xE9u;
+    image[DB_ENTER + 1] = 0x11u;
+    image[DB_LEAVE] = 0xE9u;
+    image[DB_LEAVE + 1] = 0x22u;
+    assert(!db_layout(&api)); /* Live 24B check sees JMP patches */
+    v3mf_data_start(&api, permit);
+    assert(v3mf_data_service() != NULL);
+
+    /* 3. Tampering with a non-access site still fails even after a passing precheck. */
+    memset(&db, 0, sizeof(db));
+    image[DB_BUILD] ^= 1;
+    v3mf_data_start(&api, permit);
+    assert(!v3mf_data_service());
+    image[DB_BUILD] ^= 1;
+
+    /* Restore bytes and clear precheck state for subsequent tests. */
+    memcpy(image + DB_ENTER, saved_enter, sizeof(saved_enter));
+    memcpy(image + DB_LEAVE, saved_leave, sizeof(saved_leave));
+    v3mf_data_precheck(NULL);
+    memset(&db, 0, sizeof(db));
 }
 
 int main(void) {
@@ -164,6 +207,9 @@ int main(void) {
     image[DB_ENTER] ^= 1;
     v3mf_data_start(&api, NULL);
     assert(!v3mf_data_service());
+    test_precheck();
+    v3mf_data_start(&api, NULL);
+    assert(!v3mf_data_service());
     char label[24];
     assert(v3mf_localize_key("x')][bad", label, sizeof(label)) == V3MF_EARG);
     assert(v3mf_localize_key("TEST_LABEL", label, sizeof(label)) == V3MF_DATA_ESTATE);
@@ -172,6 +218,6 @@ int main(void) {
     assert(svc && svc->version == V3MF_DATA_VERSION && svc->struct_size == sizeof(*svc));
     test_guard();
     free(image);
-    puts("[data] PASS: expressions, context, copies, lifecycle, permissions, recursion and exception");
+    puts("[data] PASS: expressions, context, copies, lifecycle, precheck, dual-MP, permissions, recursion and exception");
     return 0;
 }

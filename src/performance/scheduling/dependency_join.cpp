@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <MinHook.h>
 #include "dependency_join.hpp"
+#include "mp_state.hpp"
 #include "multicore_boost.hpp"
 #include "session_reset.hpp"
 
@@ -21,7 +22,7 @@ Claim claim;
 std::atomic<unsigned long long> pairs{}, helped{}, ready{}, skipped{};
 
 bool single() noexcept {
-    return !__atomic_load_n(image + 0x5c9d578, __ATOMIC_ACQUIRE);
+    return v3::mp_state::role_acquire(image) == 0u;
 }
 
 struct Batch;

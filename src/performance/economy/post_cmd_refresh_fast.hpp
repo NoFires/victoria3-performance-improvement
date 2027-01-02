@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::post_cmd_refresh_fast {
 
@@ -25,7 +26,7 @@ constexpr std::uintptr_t kRvaSub94dc80ARet = 0x094de79u;
 constexpr std::uintptr_t kRvaSub94dc80B = 0x09a5150u;
 constexpr std::uintptr_t kRvaSub94dc80BCall = 0x094e091u;
 constexpr std::uintptr_t kRvaSub94dc80BRet = 0x094e09eu;
-constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
+constexpr std::uintptr_t kRvaMpFlag = v3::mp_state::kRvaMpRole;
 
 // Verified struct offsets.
 constexpr std::size_t kCtxStatesOff = 0x78u;

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include "mp_state.hpp"
 
 namespace v3::multicore_boost {
 
@@ -51,7 +52,7 @@ inline constexpr std::uintptr_t kRvaSchedulerPtr = 0x5ca4530u;
 inline constexpr std::uintptr_t kRvaParkWorker = 0x3e1f490u;
 inline constexpr std::uintptr_t kRetParkWorker = 0x3e2112au;
 
-inline constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
+inline constexpr std::uintptr_t kRvaMpFlag = v3::mp_state::kRvaMpRole;
 
 inline constexpr std::size_t kPoolNormalOffset = 0x3c0u;
 inline constexpr std::size_t kSlotStride = 0xa0u;

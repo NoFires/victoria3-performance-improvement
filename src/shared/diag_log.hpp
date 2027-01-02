@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -8,6 +9,55 @@
 #include "build_id_parse.hpp"
 
 namespace v3::diag {
+
+using HostLogFn = void (*)(int level, const char* tag, const char* fmt, ...);
+
+inline constexpr int kHostLogError = 1; // V3MF_LOG_ERROR
+inline constexpr int kHostLogWarn = 2;  // V3MF_LOG_WARN
+inline constexpr int kHostLogInfo = 3;  // V3MF_LOG_INFO
+inline constexpr uint64_t kMaxErrorLogBytes = 4ULL * 1024ULL * 1024ULL;
+
+inline std::atomic<HostLogFn> g_host_logger{nullptr};
+
+inline void set_host_logger(HostLogFn fn) noexcept {
+    g_host_logger.store(fn, std::memory_order_release);
+}
+
+inline HostLogFn get_host_logger() noexcept {
+    return g_host_logger.load(std::memory_order_acquire);
+}
+
+inline void mirror_to_host_log(int level, const char* stage, const char* reason,
+                               DWORD win32_error, const char* details) noexcept {
+    const HostLogFn fn = g_host_logger.load(std::memory_order_acquire);
+    if (!fn) return;
+    char compact[224]{};
+    size_t out = 0;
+    if (details) {
+        for (size_t i = 0; details[i] && out + 1 < sizeof(compact); ++i) {
+            const unsigned char ch = static_cast<unsigned char>(details[i]);
+            if (ch == '\r' || ch == '\n') {
+                if (out > 0 && compact[out - 1] != ';') {
+                    compact[out++] = ';';
+                    if (out + 1 < sizeof(compact)) compact[out++] = ' ';
+                }
+            } else if (ch >= 0x20u && ch != 0x7fu) {
+                compact[out++] = static_cast<char>(ch);
+            }
+        }
+        while (out > 0 && (compact[out - 1] == ' ' || compact[out - 1] == ';')) --out;
+        compact[out] = '\0';
+    }
+    if (out > 0) {
+        fn(level, "v3perf", "stage=%s reason=%s win32=%lu %s",
+           stage ? stage : "unknown", reason ? reason : "unknown",
+           static_cast<unsigned long>(win32_error), compact);
+    } else {
+        fn(level, "v3perf", "stage=%s reason=%s win32=%lu",
+           stage ? stage : "unknown", reason ? reason : "unknown",
+           static_cast<unsigned long>(win32_error));
+    }
+}
 
 inline std::string wide_to_utf8(const wchar_t* text) {
     if (!text || !*text) return {};
@@ -67,7 +117,7 @@ inline bool write_bytes_append(const std::wstring& path, const std::string& cont
     return write_bytes_append(path, content.data(), content.size());
 }
 
-inline void rotate_log_if_large(const std::wstring& path, uint64_t max_bytes = 2097152ULL) {
+inline void rotate_log_if_large(const std::wstring& path, uint64_t max_bytes = kMaxErrorLogBytes) {
     if (path.empty()) return;
     WIN32_FILE_ATTRIBUTE_DATA info{};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) return;
@@ -168,15 +218,19 @@ inline std::wstring append_error_log(const std::wstring& primary_dir,
     if (!payload.empty() && payload.back() != '\n') payload.push_back('\n');
     payload += "===============================================\n\n";
 
+    mirror_to_host_log(kHostLogError, stage, reason, win32_error, details.c_str());
+
     if (!primary_dir.empty()) {
         CreateDirectoryW(primary_dir.c_str(), nullptr);
         const std::wstring primary_path = join_path(primary_dir, L"v3perf_error.log");
+        rotate_log_if_large(primary_path, kMaxErrorLogBytes);
         if (write_bytes_append(primary_path, payload)) return primary_path;
     }
     wchar_t temp[MAX_PATH + 16]{};
     const DWORD tn = GetTempPathW(MAX_PATH, temp);
     if (tn > 0 && tn < MAX_PATH) {
         const std::wstring fallback = join_path(std::wstring(temp, tn), L"v3perf_error.log");
+        rotate_log_if_large(fallback, kMaxErrorLogBytes);
         if (write_bytes_append(fallback, payload)) return fallback;
     }
     return {};

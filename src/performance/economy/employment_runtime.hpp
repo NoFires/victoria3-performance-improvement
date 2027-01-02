@@ -6,6 +6,7 @@
 #include <cstring>
 #ifdef V3_PROFILE
 #include "../ai/mp_unlock.hpp"
+#include "../scheduling/mp_state.hpp"
 #include "../scheduling/pace.hpp"
 #include "../scheduling/session_reset.hpp"
 #include <MinHook.h>
@@ -114,7 +115,7 @@ inline Totals totals[4];
 inline long long hz{};
 
 inline unsigned role() {
-    return __atomic_load_n(image + 0x5c9d578, __ATOMIC_ACQUIRE);
+    return v3::mp_state::role_acquire(image);
 }
 
 inline bool settled_solo() {

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::segment_reuse {
 using U = std::uintptr_t;
@@ -70,7 +71,7 @@ inline bool city(const unsigned char* r) noexcept {
 __attribute__((noinline)) inline int WINAPI get(unsigned key) {
     const int delay = original(key);
     if (key == 23 && !delay && __builtin_return_address(0) == image + 0x440a895 &&
-        !__atomic_load_n(image + 0x5c9d578, __ATOMIC_ACQUIRE) &&
+        v3::mp_state::role_acquire(image) == 0u &&
         original(15) == 10 && city(static_cast<const unsigned char*>(__builtin_frame_address(0)) + 8))
         return 80;
     return delay;

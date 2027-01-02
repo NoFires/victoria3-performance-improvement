@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::pop_aux_fast {
 
@@ -14,7 +15,7 @@ constexpr std::uintptr_t rva_e8e400 = 0x0e8e400;  // MergeSmallPops pick ([0xe8e
 // Globals referenced by 0xdbd4b0.
 constexpr std::uintptr_t rva_app_ptr = 0x5c70d70;
 constexpr std::uintptr_t rva_pop_db = 0x5cacfa0;
-constexpr std::uintptr_t rva_mp_flag = 0x5c9d578;
+constexpr std::uintptr_t rva_mp_flag = v3::mp_state::kRvaMpRole;
 
 // Helpers invoked directly (never hooked by this module).
 constexpr std::uintptr_t rva_e91370 = 0x0e91370;  // State pop-group buckets (pure/idempotent; calls.cpp may hook in Profile)

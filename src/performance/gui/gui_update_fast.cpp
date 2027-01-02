@@ -9,6 +9,7 @@
 #include <cwchar>
 #include "gui_update_fast.hpp"
 #include "live_logic.hpp"
+#include "../scheduling/mp_state.hpp"
 #include "../scheduling/pace.hpp"
 #include "../scheduling/session_reset.hpp"
 #include "../diag/mp_gui_diag.hpp"
@@ -135,7 +136,7 @@ GuiUpdateInput sample_state(const unsigned char* gui_ctx, long long mp_pace_tick
     GuiUpdateInput in{};
     if (!gui_ctx || !image) return in;
     in.gui_ctx = reinterpret_cast<uintptr_t>(gui_ctx);
-    in.mp_role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
+    in.mp_role = v3::mp_state::role_relaxed(image);
     in.single_player = (in.mp_role == 0u);
     in.tt_cnt = load<uint32_t>(gui_ctx + 0x1c4);
     in.cmd_epoch = v3::pace::command_epoch();
@@ -191,7 +192,7 @@ struct UpdateFrame {
     bool same_owner() const noexcept {
         return g_ui.owner.logic && g_ui.session == session_reset::generation() &&
                g_ui.owner == live_logic(image) &&
-               pre.mp_role == __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
+               pre.mp_role == v3::mp_state::role_relaxed(image);
     }
 
     bool unchanged() const noexcept {

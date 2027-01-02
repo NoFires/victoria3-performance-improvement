@@ -474,6 +474,23 @@ inline std::string collect_v3perf_env_overrides() noexcept {
         L"V3PERF_STATE_TRADES_SOA", L"V3PERF_STATE_TRADES_SOA_SHADOW",
         L"V3PERF_EMPLOYMENT_SOA", L"V3PERF_EMPLOYMENT_SOA_SHADOW",
         L"V3PERF_AI_ACTION_BATCH",
+        L"V3PERF_DX11_NO_DRIVER_MT", L"V3PERF_VFS_NEG_CACHE", L"V3PERF_VFS_NEG_CACHE_MODE",
+        L"V3PERF_MI_WORKER_COLLECT", L"V3PERF_STREAM_SAVE", L"V3PERF_TOKEN_LOOKUP_FAST",
+        L"V3PERF_GUI_ANIM_ARENA", L"V3PERF_SKIP_DEBUG_MESH",
+        L"V3PERF_LOG_FILTER", L"V3PERF_LOG_FILTER_KEEP", L"V3PERF_LOG_FILTER_SUMMARY",
+        L"V3PERF_CHECK_RESYNC", L"V3PERF_REGION_ORDER",
+        L"V3PERF_SPIN_PARK_US", L"V3PERF_STATE_TRADES_INLINE_MAX",
+        L"V3PERF_BUILDING_EVAL_SHADOW",
+        L"V3PERF_INVEST_STAGE2_FAST", L"V3PERF_INVEST_STAGE2_INLINE_MAX",
+        L"V3PERF_POST_CMD_REFRESH_FAST", L"V3PERF_POST_CMD_REFRESH_SHADOW",
+        L"V3PERF_POP_AUX_FAST", L"V3PERF_POP_AUX_SHADOW",
+        L"V3PERF_POP_REWRITE_FAST", L"V3PERF_POP_REWRITE_SHADOW",
+        L"V3PERF_AI_A39_DOT_FAST", L"V3PERF_AI_A39_DOT_SHADOW",
+        L"V3PERF_AI_A39_FAST", L"V3PERF_AI_A39_SHADOW",
+        L"V3PERF_FORMATION_ASTAR_SHADOW", L"V3PERF_NAVY_AI_PREP_SHADOW",
+        L"V3PERF_SKIP_ACCESS_HOOKS", L"V3PERF_FRAME_TRACE", L"V3PERF_WALL_WIN",
+        L"V3PERF_WEEK_WINDOW", L"V3PERF_INNER_HOOKS", L"V3PERF_INFRA_PARALLEL",
+        L"V3PERF_SCHEDULE",
     };
     std::string out;
     wchar_t wval[64]{};
@@ -567,6 +584,7 @@ inline void log_session_active(void* image_base, unsigned ideal_cores,
 }
 
 inline void log_runtime_warning(const char* reason, const char* details) noexcept {
+    mirror_to_host_log(kHostLogWarn, "runtime", reason, 0, details);
     if (!detail::g_log_path[0]) return;
     SYSTEMTIME st{};
     GetSystemTime(&st);

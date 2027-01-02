@@ -176,7 +176,7 @@ After an automatic update from `v0.5.4`, check for `binaries\V3Performance\V3Mod
 
 **Moving to the development layout.** The standard player ZIP uses `V3Performance-<tag>-win64-v3-1.15.3-runtime.zip`. Older updaters expect `-1.15.3.zip` and cannot install the new layout completely. Upgrade manually the first time.
 
-1. Compare the old installation with its archive and checksums. Move only verified package files out of the game folder, including the retired `V3Performance.dll`, `V3Memory.dll` and `V3Scheduler.dll`. Preserve settings, approvals, third-party plugins and backups in both `V3Performance\` and `V3ModFramework\`. Stop if a standalone or chained framework host is still installed to avoid loading two hosts.
+1. Compare the old installation with its archive and checksums. Move only verified package files out of the game folder, including the retired `V3Performance.dll`, `V3Memory.dll` and `V3Scheduler.dll`. Preserve settings, approvals, third-party plugins, root logs (`v3perf_error.log`, `v3mf.log`, `updater.log`), reserved `logs\`/`cache\` extension subdirectories and backups in both `V3Performance\` and `V3ModFramework\`. If a legacy standalone/chained framework receipt or `v3mod_framework.dll` chain entry is still present, stop manual copying and run `scripts/v3_migrate.py` (or `v3mf_manager.py migrate`) from a full checkout so two hosts are never loaded; re-approve migrated third-party plugins in `trust\` afterward.
 2. Copy all 20 files from a single build into the [development layout](#standard-package). Stop if an existing file has unknown ownership. Keep the originals until startup and settings are verified. If the upgrade fails, remove only the files added in this step and restore the backup.
 
 | Installed version | Removal |
@@ -284,7 +284,7 @@ Current release builds enable investment goods preparation (`eval_goods`) by def
 | AI, pathfinding and diplomacy | Reuse A* generation markers, passability and supply-route caches (`astar_fast`, `supply_astar_fast`), remove temporary diplomacy allocations (`diplomacy_fast`), use exact SSE2 integer square roots (`fast_isqrt`), and refine modifier parallelism (`modifiers`). |
 | Map, interface and saves | Defer out-of-view and fog diorama syncs without dropping models (`map_diorama_opt`), short-circuit unchanged map markers (`marker_diff_fast`), cache read-only military panel queries (`military_gui_cache`), and pre-reserve compressed save buffers (`compact_save`). |
 
-- **Launch preflight and read-only diagnostics (`v0.4.2`):** `Play.exe` verifies all five DLLs (including Smart App Control checks) and offers direct-launch fallback on failure, while built-in `mp_gui_diag` records weekly breakdowns, stall peaks and GUI/multiplayer errors to `v3perf_error.log` without changing gameplay or counting toward the 27 feature bits.
+- **Launch preflight and read-only diagnostics (`v0.4.2`+):** `Play.exe` verifies the entry point, core runtime and enabled module DLLs before launch (the original five core DLLs in `v0.4.2`–`v0.5.4`, or `V3TaskQueue.dll`, `V3ModFramework.dll` and enabled built-in plugin manifests in development builds, including Smart App Control checks) and offers direct-launch fallback on failure, while built-in `mp_gui_diag` records weekly breakdowns, stall peaks and GUI/multiplayer errors to `v3perf_error.log` without changing gameplay or counting toward the 27 feature bits.
 
 ## Development
 

@@ -88,7 +88,7 @@ jobs:
         with:
           python-version: '3.12'
       - uses: ./.github/actions/setup-zig
-      - name: Build host, examples and run framework tests
+      - name: Build host, examples and run framework, visibility and SDK matrix tests
         run: python -B -X utf8 src/framework/tools/v3mf_build.py --all --no-update-manifest --werror
 
   win64:
@@ -161,9 +161,11 @@ jobs:
           if ($LASTEXITCODE -or $pending -match '^\[\d+/\d+\]') {
             throw "Unchanged build still has pending work: $pending"
           }
-      - name: Verify both loader layouts, embedded notices and built-in chain forwarding
+      - name: Verify both loader layouts, embedded notices, chain forwarding and settings visibility
         if: matrix.build == 'Standard'
-        run: python -B -m unittest tests.bootstrap tests.chain
+        run: |
+          python -B -m unittest tests.bootstrap tests.chain
+          python -B -X utf8 src/framework/tests/test_settings_visibility.py
       - name: Verify both loader layouts and embedded notices
         if: matrix.build == 'TaskTiming'
         run: python -B -m unittest tests.bootstrap

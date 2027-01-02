@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::state_trades_soa {
 
@@ -16,7 +17,7 @@ constexpr std::uintptr_t kRvaCalcTradeUsed = 0xdd5b80u;
 constexpr std::uintptr_t kRvaBatch1CapCall = 0xdd70d1u;
 constexpr std::uintptr_t kRvaSerialCapCall = 0xda600bu;
 constexpr std::uintptr_t kRetSerialCapSite = 0xda6010u;
-constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
+constexpr std::uintptr_t kRvaMpFlag = v3::mp_state::kRvaMpRole;
 
 // Phase 2: 0xda5940 (pack 8 GoodsMaps) + 0x8a2ce0 (destroy 8 GoodsMaps) FLS pool.
 constexpr std::uintptr_t kRvaPackMaps = 0xda5940u;

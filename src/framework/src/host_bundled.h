@@ -46,7 +46,7 @@ static int v3mf_bundled_plugin(const wchar_t *game_dir, const wchar_t *dll,
         pe->manifest_struct_size != sizeof(V3MF_PluginManifest) || pe->manifest_min_api_version != 2 ||
         pe->manifest_flags != V3MF_FLAG_EARLY_INIT || strcmp(pe->version, "1.0.0") ||
         strcmp(pe->author, "V3Performance") || strcmp(pe->game_builds, "*") ||
-        *pe->dependencies || *pe->capabilities) return 0;
+        *pe->dependencies || (*pe->capabilities && strcmp(pe->capabilities, "config"))) return 0;
     const char *row = bundle_row(pe->id);
     size_t len = strlen(pe->id);
     if (!row || memcmp(row, pe->id, len) || strlen(pe->sha256) != 64 ||

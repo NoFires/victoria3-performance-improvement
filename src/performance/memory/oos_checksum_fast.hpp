@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::oos_checksum_fast {
 
@@ -11,7 +12,7 @@ inline constexpr std::uintptr_t kTokenWriteRva = 0x3e4b180u;
 inline constexpr std::uintptr_t kFletcherUpdateRva = 0x3de69f0u;
 inline constexpr std::uintptr_t kTokenMgrPtrRva = 0x5c72830u;
 inline constexpr std::size_t kTokenMgrMaxOff = 0x60u;
-inline constexpr std::uintptr_t kMpRoleRva = 0x5c9d578u;
+inline constexpr std::uintptr_t kMpRoleRva = v3::mp_state::kRvaMpRole;
 inline constexpr std::uintptr_t kChecksumSinkVtblRva = 0x4b31610u;
 inline constexpr std::size_t kWriterSinkOff = 0x08u;
 inline constexpr std::size_t kWriterBinaryFlagOff = 0x14u;
@@ -162,7 +163,7 @@ inline std::uintptr_t write_token_fast_with_base(const unsigned char* base,
                                                  std::uint32_t id,
                                                  OrigFn orig) noexcept {
     if (!base || !w) return cold_token_fallback(w, id, orig);
-    if (__atomic_load_n(base + kMpRoleRva, __ATOMIC_RELAXED) > 2u) {
+    if (v3::mp_state::role_relaxed(base) > 2u) {
         return cold_token_fallback(w, id, orig);
     }
     const auto* wb = static_cast<const unsigned char*>(w);

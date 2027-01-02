@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include "../scheduling/features.hpp"
+#include "../scheduling/mp_state.hpp"
 
 void record_stage(int, int, long long, long long);
 
@@ -55,7 +56,7 @@ void WINAPI on_visit(Byte* node, void* argument) {
 
 void WINAPI on_check(const Byte* action, void* actor, void* target, void* result, void* text) {
     if (__builtin_return_address(0) != image + 0x15ebc00 || text || !action || !actor ||
-        !target || !result || load<unsigned long long>(result) != 0 || image[0x5c9d578])
+        !target || !result || load<unsigned long long>(result) != 0 || v3::mp_state::role_relaxed(image) != 0u)
         return check(action, actor, target, result, text);
     auto& c = local();
     const bool sample = !(c.add(checks) & 63);

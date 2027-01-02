@@ -4,6 +4,7 @@
 #include <MinHook.h>
 
 #include "stream_save.hpp"
+#include "../scheduling/mp_state.hpp"
 
 #include <array>
 #include <atomic>
@@ -29,7 +30,6 @@ inline constexpr std::uintptr_t rva_zip_fn = 0x3ba8dd0u;
 inline constexpr std::uintptr_t rva_deflate_fn = 0x3ba7a50u;
 inline constexpr std::uintptr_t rva_ifile_vtbl = 0x4b31bc8u;
 inline constexpr std::uintptr_t rva_default_alloc = 0x5439dc0u;
-inline constexpr std::uintptr_t rva_mp_flag = 0x5c9d578u;
 
 using SaveWriteFn = bool(WINAPI*)(void* out, std::uint8_t format, const void* meta,
                                   int method, int level, std::uintptr_t arg6, void* ctx);
@@ -210,7 +210,7 @@ extern "C" std::uint8_t stream_save_capture(std::int32_t count, Section* parts,
     CaptureCtx* ctx = get_capture();
     if (!ctx || !ctx->active || ctx->captured || !ctx->ring || !g_base) return 0u;
     if (count <= 0 || count > kMaxSegs || !parts || !r15_ptr) return 0u;
-    if (__atomic_load_n(g_base + rva_mp_flag, __ATOMIC_RELAXED) != 0) return 0u;
+    if (v3::mp_state::role_relaxed(g_base) != 0u) return 0u;
 
     ULONG_PTR stack_low = 0, stack_high = 0;
     GetCurrentThreadStackLimits(&stack_low, &stack_high);
@@ -364,7 +364,7 @@ bool WINAPI on_save_write(void* out, std::uint8_t format, const void* meta,
     const auto ret = reinterpret_cast<std::uintptr_t>(__builtin_return_address(0));
     if (!g_base || ret != g_image + rva_save_write_ret ||
         (format != 2u && format != 3u) ||
-        __atomic_load_n(g_base + rva_mp_flag, __ATOMIC_RELAXED) != 0) {
+        v3::mp_state::role_relaxed(g_base) != 0u) {
         return g_orig_save_write(out, format, meta, method, level, arg6, ctx_arg);
     }
 

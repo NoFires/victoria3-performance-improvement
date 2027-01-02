@@ -13,11 +13,11 @@
 
 | 范围 | 已有离线证据 | 仍需完成 |
 |---|---|---|
-| 启动和公共插件接口 | API v2 保留 v1 前 352 字节，宿主接受引导提供的 EXE 身份或自行缓存。早期插件可先申请内容包，在 `main_ready` 注册界面。管理器和实际子进程加载顺序已核对。 | 实机验证资源枚举窗口、超时回退、早期耗时和 MSVC 兼容。 |
-| 会话与服务 | [公开服务表](../src/framework/sdk/v3mf_services.h)由现有任务模块提供。重置先同步失效缓存，再投递带代次的主线程通知。故障服务对并发新查询立即不可见。 | 完成任务、内存、图形和地图等服务，解除对任务模块的依赖，验证停用内置优化后的可用性。 |
-| 菜单与示例 | 第三方原生候选触发菜单，禁用、隔离和初始化失败仍可查看原因。[独立调度示例](../src/framework/examples/11_dispatch_cpp/README.md)演示可编辑资源、配置、原生 GUI、重置和服务缺失降级。 | 真实鼠标、缩放、UI MOD 共存、图形覆盖层与地图线路。 |
-| 安装升级 | 新装内置版使用 `V3Performance`，旧数据根存在时保留原路径。已支持[同目录校验升级与跨目录隔离演练](CONTRIBUTING.md)。 | 旧安装的正式迁移和清理、更新器跨根切换、中断恢复及 Steam 实际启动。 |
-| 内置性能插件 | [五个插件](V3MF_OFFICIAL_PLUGINS.md)已接入公共插件接口，共享运行库执行高频代码和统一批处理。 | 两套 MinHook 仍分别启停。逐插件实机回退、性能和联机对照待验收。 |
+| 启动和公共插件接口 | API v2 保留 v1 前 352 字节，宿主接受引导提供的 EXE 身份或自行缓存。早期插件可先申请内容包，在 `main_ready` 注册界面。管理器和实际子进程加载顺序已核对。`v3mf_manager.py` 的 `new-mod --profile heavy` 已支持 `gfx` 模板、`min_api_version=2`/`early_init`、资源脚本与 CTest。 | 实机验证资源枚举窗口、超时回退、早期耗时与完整多编译器矩阵（含 MSYS2 UCRT64 / CI `win64`）。 |
+| 会话与服务 | [公开服务表](../src/framework/sdk/v3mf_services.h)及新增 `v3mf.{vfs,gui_vars,gfx,map_overlay,task,memory}.v1` 头文件与离线单测正在分波接入，故障服务对并发新查询立即不可见。 | 完成宿主总集成接线，并实机验证停用内置优化后的全链路可用性。 |
+| 菜单与示例 | 第三方原生候选触发菜单，禁用、隔离和初始化失败仍可查看原因；五内置插件仅放行空权限或单一 `"config"`（无第三方时仍隐藏菜单）。[独立调度示例](../src/framework/examples/11_dispatch_cpp/README.md)已补齐重打包保护与 MSVC CMake/CTest 离线验证。 | 图形调试覆盖层示例全量集成，以及真实鼠标、缩放、UI MOD 共存与地图线路实机验收。 |
+| 安装升级 | 新装内置版使用 `V3Performance`，旧数据根存在时保留原路径。已实现五阶段事务迁移引擎 [v3_migrate.py](../scripts/v3_migrate.py)、管理器按需延迟调用 `migrate` 子命令、更新器跨根预演与 Steam 启动项回滚，以及跨文件 20 项清单 / 14 项保留名一致性单测与 Py3.13 `check_docs.py` 兼容。 | Wave 3 `deploy.ps1`/`version_chain.hpp` 总集成，以及真实环境下的跨目录切换、中断恢复与 Steam 实机启动。 |
+| 内置性能插件 | [五个插件](V3MF_OFFICIAL_PLUGINS.md)已接入公共插件接口，共享运行库执行高频代码和统一批处理。 | 两套 MinHook 统一回滚总集成、MSYS2 UCRT64 双构建与逐插件实机回退、性能和双端联机对照。 |
 
 ## 1. 交付边界
 
@@ -90,12 +90,12 @@ V3MF_EXPORT int v3mf_host_init_early_sync(void);
 - **`v3mf_build.py` 能力门控 PE 校验**：
   - 分层白名单：`FORBIDDEN_RUNTIME_DLLS`（永远无条件封禁 `libgcc`/`libstdc++`/`libwinpthread`/`vcruntime140`/`msvcp140` 等 动态运行库）、`BASE_ALLOWED_SYSTEM_DLLS`（宿主始终仅限基础白名单）、`CAPABILITY_SYSTEM_DLLS`（新增 `"gfx": {"d3d11.dll", "dxgi.dll", "d3dcompiler_47.dll", "dwmapi.dll"}`，仅当 `plugin.json` 与静态 manifest 同时声明 `gfx` 时放行）。
   - 新增 `--check-plugin <dir>` 子命令：统一验证任意编译器产出的 PE32+ x64、导出入口、`plugin.json` schema、`dll_sha256` 一致性与能力门控导入匹配。
-- **`v3mf_manager.py` 诊断与脚手架**：
-  - `doctor D004` 复用能力门控导入校验、JSON 数组 `capabilities`、`min_api_version <= 2` 与 `V3MF_FLAG_EARLY_INIT`。
-  - `doctor D002`/`D003` 覆盖 5 类老用户遗留代理与抢占风险：`binaries\v3mod_framework.dll` 抢占内置 `V3Performance\V3ModFramework.dll`、`V3Performance\chain_dll.txt` 自定义 `-ChainName`、`V3ModFramework\chain_dll.txt`、`version_orig.dll`、`.chain-install` / `plugins\V3PerformanceLoader.dll` 与 `V3ModFramework\plugins\` 旧重名残留。
-  - `new-mod` 增加 `--profile lite|heavy`。构建、安装、更新和卸载共用发行文件清单，只管理有明确归属的文件。开发分支使用二十项白名单，含五组插件、菜单 GUI 和中英文资源，不得整目录覆盖用户插件。
+- **`v3mf_manager.py` 诊断、迁移与脚手架**：
+  - `doctor D004` 复用能力门控导入校验、JSON 数组 `capabilities`、`min_api_version <= 2` 与 `V3MF_FLAG_EARLY_INIT`；校验通过的五个官方内置插件仅放行 `[]` 或 `["config"]`。
+  - `doctor D002`/`D003` 覆盖 5 类老用户遗留代理与抢占风险（`binaries\v3mod_framework.dll` 抢占内置 `V3Performance\V3ModFramework.dll`、`V3Performance\chain_dll.txt` 自定义 `-ChainName`、`V3ModFramework\chain_dll.txt`、`version_orig.dll`、`.chain-install` / `plugins\V3PerformanceLoader.dll` 与 `V3ModFramework\plugins\` 旧重名残留），并额外提示双根并存及迁移后须重新审核 `trust\` 授权；检测到内置宿主时无论 `mode` 为何一律禁止写入第二宿主 `v3mod_framework.dll`，链式保留名全仓统一为 14 项（含 `v3mod_framework.dll` 与五个内置插件 DLL）。
+  - `new-mod` 支持 `--profile lite|heavy`、`--template gfx`（D3D11/ImGui 宿主接口 + `native/plugin.rc`）、`--min-api-version 2`、`--early-init` 与 CTest 集成；`migrate` 子命令按需延迟定位仓库 `scripts/v3_migrate.py`（不在顶层导入，保证 `src/framework/` 稀疏检出零断链）。构建、安装、更新和卸载共用二十项发行清单，含五组插件、菜单 GUI 和中英文资源，不得整目录覆盖用户插件。
 - **公共插件接口与示例**　开发者按[接入步骤](../src/framework/README.md#从仓库使用公共插件接口)克隆仓库，选择与目标运行包匹配的分支或标签。接口头文件、服务声明、CMake 配置、工程模板、示例和指南随 `src/framework/` 维护，不单独发布开发包或源码压缩包。发行附件仅提供运行包与校验单。用干净检出的源码在仓库外构建插件，检查示例不依赖宿主私有头文件或导出。
-  - `build.ps1` 的 `$fwFiles` 已覆盖 `sdk/*.h` 和 `*.inc`，需补齐 `*.hpp` 并验证单改 `v3mf.hpp` 能触发 Ninja 重建。
+  - `build.ps1` 的 `$fwFiles` 已包含 `*.hpp`（`-Include *.c,*.h,*.hpp,*.inc,*.def`）并写入 `framework` stamp；单改 `v3mf.hpp` 触发 Ninja 重建的实编验证须在含 MSYS2 UCRT64 的环境或 CI `win64` 完成。
 - 扩展 [公共插件接口兼容测试](../src/framework/tests/test_sdk_compat.c) 和 [管理器测试](../src/framework/tests/test_manager_py.py)，新增 `tests/test_services_abi.c`，覆盖两阶段主线程绑定、`capabilities` 数组与 `gfx` 授权、软排序、512 槽、服务撤销顺序、异步事件及 `doctor` 新检项。
 
 ## 3. 公共服务与第三方插件
@@ -200,8 +200,9 @@ binaries/
     ├── V3TaskQueue.dll
     ├── framework.ini
     ├── update_config.txt
-    ├── logs/
-    ├── cache/
+    ├── v3mf.log / v3perf_error.log / updater.log  # 本期核心运行日志留数据根目录保兼容
+    ├── logs/                                       # 扩展与插件日志保留子目录
+    ├── cache/                                      # 扩展与插件可重建缓存保留子目录
     ├── content_packs/
     └── plugins/
         ├── v3_scheduler/
@@ -212,7 +213,7 @@ binaries/
         └── <第三方插件>/
 ```
 
-每个新插件目录至少包含 `plugin.json` 和清单指向的 DLL。插件配置、数据与资源按需放在自身目录，用 `plugin_dir_utf8()` 定位。框架公共资源归 `content_packs/`，运行日志归 `logs/`，仅可重新生成的缓存放入 `cache/`。公共插件接口和开发工具随仓库维护，玩家只需运行包。
+每个新插件目录至少包含 `plugin.json` 和清单指向的 DLL。插件配置、数据与资源按需放在自身目录，用 `plugin_dir_utf8()` 定位。框架公共资源归 `content_packs/`；为维持现有诊断工具、日志解析与自动化测试兼容，核心运行日志（`v3mf.log`、`v3perf_error.log`、`updater.log`）本期继续保留在数据根目录，`logs/` 与 `cache/` 保留为扩展与插件专用子目录（仅放扩展日志与可重新生成的缓存），迁移脚本同时无损迁移数据根目录日志及 `logs/`、`cache/` 子目录。公共插件接口和开发工具随仓库维护，玩家只需运行包。
 
 发行清单记录内置插件 ID、相对路径和受更新器管理的文件及校验值。宿主和管理器据此识别内置插件，不能仅凭目录前缀或插件自行声明判断。更新与卸载只处理归属明确的发行文件，保留第三方插件和用户配置。验证第三方插件使用 `v3_` 前缀时仍触发设置菜单，也不会被更新器覆盖。
 
