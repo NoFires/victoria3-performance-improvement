@@ -77,9 +77,19 @@ if(V3MF_BUILD_EXAMPLES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples")
     set_target_properties(v3mf_inspector PROPERTIES PREFIX "" OUTPUT_NAME "v3mf-inspector")
     v3mf_apply_common_flags(v3mf_inspector)
     target_link_libraries(v3mf_inspector PRIVATE kernel32 user32)
+    set(_errors_dir plugins/v3mf-script-errors)
+    add_library(v3mf_script_errors SHARED
+        ${_errors_dir}/script_errors.c ${_errors_dir}/error_parser.c ${_errors_dir}/log_reader.c
+        ${_errors_dir}/mod_resolver.c ${_errors_dir}/report.c ${_errors_dir}/panel.c
+        ${_errors_dir}/source.c ${_errors_dir}/diagnosis.c ${_errors_dir}/baseline.c
+        ${_errors_dir}/service.c ${_errors_dir}/editor.c ${_errors_dir}/symbols.c)
+    set_target_properties(v3mf_script_errors PROPERTIES PREFIX "" OUTPUT_NAME "v3mf-script-errors")
+    v3mf_apply_common_flags(v3mf_script_errors)
+    target_link_libraries(v3mf_script_errors PRIVATE kernel32 user32 bcrypt advapi32)
     if(MINGW)
         target_link_options(v3mf_overlay PRIVATE -static-libgcc)
         target_link_options(v3mf_inspector PRIVATE -static-libgcc)
+        target_link_options(v3mf_script_errors PRIVATE -static-libgcc)
     endif()
     file(GLOB V3MF_EXAMPLE_DIRS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/examples/*")
     foreach(_ex_dir ${V3MF_EXAMPLE_DIRS})
@@ -96,6 +106,8 @@ if(V3MF_BUILD_EXAMPLES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples")
                 set_target_properties("example_${_ex_name}" PROPERTIES PREFIX "" OUTPUT_NAME "${_ex_name}")
                 if(_ex_name STREQUAL "13_panel_c")
                     set_target_properties(example_13_panel_c PROPERTIES OUTPUT_NAME "panel_demo")
+                elseif(_ex_name STREQUAL "14_errors_c")
+                    set_target_properties(example_14_errors_c PROPERTIES OUTPUT_NAME "error_stats")
                 endif()
                 v3mf_apply_common_flags("example_${_ex_name}")
                 if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -117,6 +129,8 @@ if(V3MF_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests")
         target_link_libraries("${_test_name}" PRIVATE kernel32 user32 advapi32 shell32)
         if(_test_name STREQUAL "test_panel")
             target_link_libraries(test_panel PRIVATE gdi32)
+        elseif(_test_name MATCHES "^test_script_errors")
+            target_link_libraries("${_test_name}" PRIVATE bcrypt)
         endif()
         add_test(NAME "${_test_name}" COMMAND "${_test_name}")
     endforeach()
@@ -125,6 +139,7 @@ if(V3MF_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     if(Python3_Interpreter_FOUND)
         foreach(_py_test
             test_manager_py.py
+            test_error_log.py
             test_bundled_plugins.py
             test_settings_visibility.py
             test_sdk_matrix.py

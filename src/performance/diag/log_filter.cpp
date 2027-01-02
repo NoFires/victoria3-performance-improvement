@@ -9,7 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
-#include "log_filter.hpp"
+#include "log_counts.hpp"
 
 namespace v3::log_filter {
 namespace {
@@ -22,6 +22,20 @@ Config g_cfg{};
 bool g_active = false;
 SRWLOCK g_lock = SRWLOCK_INIT;
 FilterState g_state{};
+ErrorCounts g_errors{};
+std::atomic<bool> g_reporting{false};
+std::atomic<std::uint64_t> g_err_exempt{0}, g_critical{0};
+
+int read_counts(const V3PerfLogKey* key, V3PerfLogCounts* out) noexcept {
+    if (!out || out->struct_size < sizeof(*out)) return V3MF_EARG;
+    if (!g_reporting.load(std::memory_order_acquire)) return V3MF_ENOTFOUND;
+    if (!TryAcquireSRWLockShared(&g_lock)) return V3MF_EBUSY;
+    const auto value = g_errors.read(key, g_err_exempt.load(std::memory_order_relaxed),
+                                    g_critical.load(std::memory_order_relaxed));
+    ReleaseSRWLockShared(&g_lock);
+    *out = value;
+    return V3MF_OK;
+}
 
 // Relaxed diagnostic mirrors so summary() stays non-blocking on exit.
 // Fast-path exempt calls never touch g_lock; combine both counters in summary().
@@ -57,6 +71,8 @@ void WINAPI on_sink_it(void* logger, const LogMsg* msg) {
 
     // Fast path outside lock for exempt messages (errors, criticals, sync/OOS, Processing Tick).
     if (is_exempt(*msg)) {
+        if (msg->level == 4) g_err_exempt.fetch_add(1, std::memory_order_relaxed);
+        if (msg->level == kLevelCritical) g_critical.fetch_add(1, std::memory_order_relaxed);
         g_exempt_fast.fetch_add(1u, std::memory_order_relaxed);
         orig_sink_it(logger, msg);
         return;
@@ -66,6 +82,7 @@ void WINAPI on_sink_it(void* logger, const LogMsg* msg) {
     Decision dec{};
     AcquireSRWLockExclusive(&g_lock);
     dec = g_state.record(*msg, now_ms, g_cfg);
+    g_errors.record(*msg, dec);
     // Publish counters while holding g_lock so snapshots stay strictly monotonic.
     g_seen.store(g_state.stats.seen, std::memory_order_relaxed);
     g_kept.store(g_state.stats.kept, std::memory_order_relaxed);
@@ -95,7 +112,14 @@ void WINAPI on_sink_it(void* logger, const LogMsg* msg) {
 
 } // namespace
 
+const V3PerfLogFilterV1 counts_service{sizeof(V3PerfLogFilterV1), 1, read_counts};
+
+void enable_counts() noexcept {
+    g_reporting.store(g_active, std::memory_order_release);
+}
+
 bool prepare(unsigned char* base, bool enable) {
+    g_reporting.store(false, std::memory_order_release);
     g_image = base;
     g_active = false;
     g_cfg = Config{};

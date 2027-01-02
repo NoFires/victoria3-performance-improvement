@@ -90,6 +90,7 @@ int main(void) {
     assert(!panel_client_current());
     assert(!api_get_service(V3MF_PANEL_CLIENTS_SERVICE));
     assert(api_register_service(V3MF_PANEL_CLIENTS_SERVICE, a) == V3MF_EPERM);
+    assert(api_register_service(V3PERF_LOG_FILTER_SERVICE, a) == V3MF_EPERM);
     assert(api_register_service(V3MF_PANEL_SERVICE, a) == V3MF_EPERM);
     g_plugins[0].capabilities = V3MF_CAP_GUI;
     g_plugins[1].capabilities = V3MF_CAP_GUI;

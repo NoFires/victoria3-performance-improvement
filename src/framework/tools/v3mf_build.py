@@ -576,7 +576,7 @@ def _plugin_command(repo_root: Path, tc: Toolchain, sources: list[Path], output:
     flags += ["-O0", "-g", "-gcodeview"] if debug else ["-O2", "-shared"]
     if werror:
         flags.append("-Werror")
-    return [*flags, "-o", str(output), *map(str, sources), "-lkernel32", "-luser32", "-lgdi32"]
+    return [*flags, "-o", str(output), *map(str, sources), "-lkernel32", "-luser32", "-lgdi32", "-lbcrypt", "-ladvapi32"]
 
 
 def test_plugin(repo_root: Path, tc: Toolchain, project: Path, *, run: bool,
@@ -741,7 +741,7 @@ def build_examples(
 
     # These developer tools ship separately from the five built-in plugins.
     # Only build known projects, never everything in a user's plugins folder.
-    for name in ("v3mf-overlay", "v3mf-inspector"):
+    for name in ("v3mf-overlay", "v3mf-inspector", "v3mf-script-errors"):
         plugin = repo_root / "plugins" / name
         if plugin.is_dir():
             targets.append(plugin)
@@ -822,6 +822,7 @@ def run_tests(repo_root: Path, tc: Toolchain, werror: bool = False) -> bool:
             "-luser32",
             "-lgdi32",
             "-ladvapi32",
+            "-lbcrypt",
             "-lshell32",
         ]
         if werror:
@@ -849,6 +850,7 @@ def run_tests(repo_root: Path, tc: Toolchain, werror: bool = False) -> bool:
 
     for py_test in (
         tests_dir / "test_manager_py.py",
+        tests_dir / "test_error_log.py",
         tests_dir / "test_bundled_plugins.py",
         tests_dir / "test_settings_visibility.py",
         tests_dir / "test_sdk_matrix.py",

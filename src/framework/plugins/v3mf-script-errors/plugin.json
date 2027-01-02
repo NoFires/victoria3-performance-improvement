@@ -1,0 +1,19 @@
+{
+  "id": "v3mf-script-errors",
+  "name": "V3MF Script Errors",
+  "author": "V3MF",
+  "version": "1.3.0",
+  "description": "Script error diagnostics for Victoria 3",
+  "min_api_version": 2,
+  "early_init": false,
+  "require_build": false,
+  "dll": "v3mf-script-errors.dll",
+  "dll_sha256": "",
+  "dependencies": [
+    "v3mf-overlay"
+  ],
+  "capabilities": [
+    "gui",
+    "config"
+  ]
+}
