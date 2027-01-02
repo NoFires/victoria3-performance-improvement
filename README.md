@@ -29,11 +29,15 @@ Steam 版 `1.15.3` · Windows x64
 
 > [!IMPORTANT]
 > **v0.5.7 安装与升级提示**
-> - **升级方式**　`v0.5.5` 与 `v0.5.6` 标准版可正常自动更新。仍在使用 `v0.5.4` 的玩家请[手动安装完整包](#升级与卸载)，以免旧更新器漏装 `V3ModFramework.dll`。
-> - **原生插件**　内置框架默认加载手动安装在 `binaries\V3Performance\plugins\` 或旧目录 `binaries\V3ModFramework\plugins\` 的兼容插件。默认不扫描已启用 Mod 的 `native\` 目录。如需开启，请在 `binaries\V3ModFramework\framework.ini` 的 `[discovery]` 节设置 `scan_enabled_mods=1`。只加载可信插件。设置 `V3PERF_MOD_FRAMEWORK=0` 可关闭框架。
+> - **升级方式**　`v0.5.4–v0.5.7` 标准版可自动升级：旧更新器直接换入新版 `Play.exe` 后，下次启动会自动补齐全部 20 个文件；断网时安全跳过，不影响游玩。手动覆盖 `v0.1.0–v0.5.3` 时，文件齐备后会自动离线清理旧版文件。
+> - **第三方原生插件**　首次使用或升级后，请先在[插件管理器](src/framework/README.md#授权与解除隔离)审核授权。框架默认扫描 `binaries\V3Performance\plugins\` 和旧目录 `binaries\V3ModFramework\plugins\`。若需扫描已启用 Mod 的 `native\` 目录，在 `framework.ini` 的 `[discovery]` 节设置 `scan_enabled_mods=1`。只加载可信插件。
 > - **自动更新**　标准版的 `Play.exe` 默认在后台检查更新，游戏退出后安装。普通插件版跳过标准包自动更新。**联机时请保持所有玩家的补丁和插件版本一致。**
 > - **画面防撕裂**：建议在游戏图形设置中开启 **垂直同步（VSync）**，避免五速与操作切换高帧率时出现画面撕裂。
 > - **双语 Steam 一键启动**：包内附带 `设置Steam一键启动.cmd` 与 `Setup_Steam_Launch.cmd`，可自动备份并配置或还原 Steam 启动项。
+
+**开发分支（尚未发布）**　五个内置性能插件随包提供，与第三方插件共用公共插件接口。`v0.5.4–v0.5.7` 标准版支持自动升级，[升级说明见下文](#升级与卸载)。下方实测数据来自标注的历史版本。
+
+开发版中，`V3PERF_MOD_FRAMEWORK=0` 或 `framework.ini` 的 `[general] enabled=0` 仅禁用第三方原生插件。内置插件在 `[plugins]` 中[逐个启停](docs/TROUBLESHOOTING.md#开发版插件设置)，诊断按需开启。仅有内置插件或普通工坊 Mod 时隐藏[模组设置](src/framework/README.md#启用模组设置)。
 
 **首次安装请先看[安装指南](#安装与使用)**。如果 `binaries` 里已有 `version.dll`，请保留原件。安装后用 `V3Performance\Play.exe`（或运行一键启动脚本配置 Steam 直接启动）进入游戏。
 
@@ -111,7 +115,9 @@ Steam 版 `1.15.3` · Windows x64
 
 1. 打开[最新发布页](https://github.com/NoFires/victoria3-performance-improvement/releases/latest)，在 **Assets** 下下载以 `V3Performance-` 开头的 ZIP 和同一版本的 `SHA256SUMS.txt`。跳过两个 `Source code` 源码包，按[校验说明](docs/TROUBLESHOOTING.md#核对下载与安装)核对 ZIP。
 2. 先解压到游戏目录外。把包里的 `version.dll` 和整个 `V3Performance` 文件夹复制到 `binaries`。如果提示替换或合并，取消操作并检查已有文件。
-3. 对照下面的目录。标准包共 **10 个文件**，`victoria3.exe` 是游戏原有文件。确认无误后直接看[启动与验证](#启动与验证)。
+3. `v0.5.7` 发布包有 **10 个文件**，包含 `version.dll`、`Play.exe`、三个 Steam 脚本及 `V3Performance.dll`、`V3Scheduler.dll`、`V3Memory.dll`、`V3TaskQueue.dll`、`V3ModFramework.dll`。按原包核对后直接看[启动与验证](#启动与验证)。
+
+**开发版标准包（未发布，20 个文件）** 的目录如下。`victoria3.exe` 是游戏原有文件。五个插件各含一个 DLL 和一份 `plugin.json`。
 
 ```text
 Victoria 3\binaries\
@@ -119,11 +125,18 @@ Victoria 3\binaries\
 ├── version.dll
 └── V3Performance\
     ├── Play.exe
-    ├── V3Performance.dll
-    ├── V3Scheduler.dll
     ├── V3TaskQueue.dll
-    ├── V3Memory.dll
     ├── V3ModFramework.dll
+    ├── plugins\
+    │   ├── v3_scheduler\     v3_scheduler.dll + plugin.json
+    │   ├── v3_memory\        v3_memory.dll + plugin.json
+    │   ├── v3_simulation\    v3_simulation.dll + plugin.json
+    │   ├── v3_rendering\     v3_rendering.dll + plugin.json
+    │   └── v3_diagnostics\   v3_diagnostics.dll + plugin.json
+    ├── content_packs\v3mf.settings\
+    │   ├── gui\V3MFSettings.gui
+    │   ├── localization\english\v3mf_settings_l_english.yml
+    │   └── localization\simp_chinese\v3mf_settings_l_simp_chinese.yml
     ├── 设置Steam一键启动.cmd
     ├── Setup_Steam_Launch.cmd
     └── setup_steam_launch.ps1
@@ -135,7 +148,7 @@ Victoria 3\binaries\
 
 1. **最简方法（推荐）**：把游戏 `binaries\` 里原有的第三方 `version.dll` 改名为 **`version_orig.dll`**，然后直接解压本单 ZIP（放入本包的 `version.dll` 和 `V3Performance\`），无需安装器或任何额外配置即可共存（源码部署也可用 `./deploy.ps1 -GameDir $gameDir -ChainName version_orig.dll`）。
 2. **自定义文件名**　把改名后的加载器留在 `binaries\`，在 `binaries\V3Performance\chain_dll.txt` 中用 UTF-8 写一行文件名，例如 `my_loader.dll`。只指定一个可信 DLL。不要填路径，也不要将旧加载器放入 `plugins\`。改名后需同步更新这行配置。文件名不能含 `..`，也不能与本项目 DLL 或 `steam_api64.dll` 同名。
-3. **直启/更新与插件说明**：即使不走 `Play.exe` 直接从 Steam 启动原版，或未来游戏更新版本，我们的 `version.dll` 仍会继续代为转发改名后的第三方 DLL（`V3Performance.dll` 仍严格校验 `1.15.3`，不会强行加载不兼容的优化模块）；若第三方加载器原生支持 `plugins\` 目录，也仍可通过源码构建 `-Plugin`（`plugins\V3PerformanceLoader.dll`）。
+3. **直接启动与转发**　从 Steam 直接启动原版时，`version.dll` 仍会转发给改名后的第三方 DLL。优化模块只在游戏版本校验通过后启用。支持插件入口的加载器也可使用下方普通插件版。
 
 ### 普通插件版
 
@@ -146,7 +159,7 @@ Victoria 3\binaries\
 保持 Steam 运行，双击 **`binaries\V3Performance\Play.exe`**。若出现 Paradox 启动器，选择播放集并在 15 分钟内进入游戏。
 
 - **Steam 一键启动脚本（推荐）**　**先完全关闭 Steam**（脚本在检测到 `steam.exe` 运行时会拒绝写入），再双击 `V3Performance\设置Steam一键启动.cmd`（英文版为 `Setup_Steam_Launch.cmd`）。脚本会自动备份 `localconfig.vdf.v3perf.bak`、保留已有启动参数，并支持菜单一键安装、查看状态或卸载还原。也可手工在 Steam 启动项填入 `"<游戏路径>\binaries\V3Performance\Play.exe" --steam-wrap -- %command%`。
-- **标准版自动更新（默认开启）**　`Play.exe` 从官方 GitHub 发布页检查更新，按 `SHA256SUMS.txt` 校验压缩包与文件。游戏退出后，更新器先备份到 `.update_backup\`，只替换标准包中的 10 个白名单文件，保留链式转发设置、更新配置和用户插件。失败时回滚，记录见 `V3Performance\updater.log`。
+- **标准版自动更新（默认开启）**　`Play.exe` 从官方 GitHub 发布页检查更新，按 `SHA256SUMS.txt` 校验压缩包与文件。游戏退出后，更新器先备份到 `.update_backup\`，只替换该版本标准包中的白名单文件，保留链式转发设置、更新配置和用户插件。失败时回滚，记录见 `V3Performance\updater.log`。
   - **关闭自动更新**：在 Steam 启动项 `--` 前加 `--no-update`（如 `"...Play.exe" --no-update --steam-wrap -- %command%`，也识别 `-no-update`），或设 `V3PERF_NO_UPDATE=1`，或在 `V3Performance\update_config.txt` 中写入 `auto_update=off`。**多人联机请务必保持房主与全部客机版本一致。**
 - **画面防撕裂**　建议在游戏图形设置中开启 **垂直同步（VSync）**，减少五速推进与鼠标操作切回高帧率时的画面撕裂。
 
@@ -158,13 +171,22 @@ Victoria 3\binaries\
 
 ### 升级与卸载
 
-先退出游戏和启动器，备份日志。手动升级或切换时，**先用原来的方式卸载，再安装新包**。源码版请在重新构建前用旧构建卸载。
+退出游戏和启动器，在游戏目录外备份旧包、日志、配置和用户数据。切换入口前按下表卸载原入口。若从源码升级同一种入口，先保留旧构建，再按[贡献指南](docs/CONTRIBUTING.md#常用命令)使用 `-UpgradeFrom`。
 
-从 `v0.5.4` 自动升级后，请检查 `binaries\V3Performance\V3ModFramework.dll`。旧更新器只处理原有 9 个文件。缺少框架时，请按上面的[标准版步骤](#标准版)安装完整包，保留原有第三方组件。
+**从旧版升级到开发版**　玩家主发布包名为 `V3Performance-<版本>-win64-v3-1.15.3.zip`（去掉 `-runtime` 后缀，保留 `-v3-1.15.3` 用于提示适用游戏版本，无需额外跳板包）。自动更新器不锁死单一游戏版本，游戏后续更新并有对应新版发布时仍可自动升级。
+
+- **`v0.5.4–v0.5.7` 自动升级**：旧更新器会直接换入新版 `Play.exe`。下次启动时，`Play.exe` 最多等待 5 秒尝试自动下载并补齐缺失的内置插件与菜单资源（断网或超时则转入后台继续，不阻塞进游戏，退出后落盘）。
+- **手动覆盖 `v0.1.0–v0.5.3`**：全部必需文件就绪后，`Play.exe` 会自动离线清理已退役的 `V3Performance.dll`、`V3Memory.dll`、`V3Scheduler.dll` 与 `MinHook-LICENSE.txt`（文件尚未齐备时不会误删旧文件）。
+- **目录切换与插件授权**：后续版本切换至 `V3ModFramework\` 目录时，自动更新器会自动兼容转发并按系统语言提示；已迁移的第三方插件只要实际 DLL 的 SHA-256 一致且无隔离标记，原有 `trust\` 授权会自动续期（哈希变化或被隔离的插件仍需在管理器重新审核，原 `trust\` 会保留备份）。
+
+需要手动核对或处理旧独立框架收据时，按以下步骤操作：
+
+1. 对照旧包和校验清单，仅移出归属明确的旧文件。保留 `V3Performance\` 和 `V3ModFramework\` 里的用户配置、授权、第三方插件和备份；核心运行日志（`v3perf_error.log`、`v3mf.log`、`updater.log`）保留在数据根目录，`logs\` 与 `cache\` 作为扩展/插件保留子目录一并留存。若仍有旧独立框架收据或链式入口指向 `v3mod_framework.dll`，请先停止手工覆盖，使用完整仓库中的 `scripts/v3_migrate.py`（或 `v3mf_manager.py migrate`）完成校验迁移，避免重复加载第二宿主。
+2. 按[开发版目录](#标准版)复制同一构建的全部 20 个文件。遇到未确认的同名文件就停止。验证启动和用户配置前保留原件，失败时移出本次新增文件并还原备份。
 
 | 目前安装的版本 | 如何移除 |
 |---|---|
-| 标准版 | 对照原包，只移走上图中本项目的 10 个文件（若曾通过一键启动脚本修改 Steam 启动项，先关闭 Steam 并运行卸载选项还原，或手工清掉 `--steam-wrap -- %command%`；如存在 `updater.log` / `update_config.txt` / `.update_backup\` 可一并移走）。若使用链式转发，同时移走自己创建的 `chain_dll.txt`（如有），再把 `version_orig.dll`（或自定义文件名）改回 `version.dll`。用源码脚本部署的，按[贡献指南](docs/CONTRIBUTING.md#常用命令)用匹配构建卸载（脚本会自动还原原组件）。 |
+| 标准版 | 对照原包，只移走该版本随包提供的文件，保留原有配置、插件和用户数据（若曾通过一键启动脚本修改 Steam 启动项，先关闭 Steam 并运行卸载选项还原，或手工清掉 `--steam-wrap -- %command%`）。若使用链式转发，同时备份并移出自己创建的 `chain_dll.txt`（如有），再把 `version_orig.dll`（或自定义文件名）改回 `version.dll`。用源码脚本部署的，按[贡献指南](docs/CONTRIBUTING.md#常用命令)用匹配构建卸载（脚本会自动还原原组件）。 |
 | 普通插件版 | 在原构建目录按[插件版说明](docs/CONTRIBUTING.md#已有第三方-versiondll-时使用插件入口)用 `-Plugin -Uninstall` 卸载。保留第三方 `version.dll` 和其他插件。 |
 
 卸载后若 `V3Performance` 里只剩日志，请将日志移到别处保存，再移走空目录，再部署标准版或普通插件版。还有不认识的文件时，请先查明来源。
@@ -176,7 +198,7 @@ Victoria 3\binaries\
 | 日志中的 `reason` / 现象 | 含义与自查方式 |
 |---|---|
 | `smart_app_control_blocked`（`0xc0e90002` / Win32 `4551`、`577`） | Windows 11 智能应用控制拦截了 DLL。请核对下载来源和 Windows 安全中心的保护历史记录。 |
-| `dll_corrupt_or_blocked` | 检查 `version.dll` 和 `V3Performance\` 下的 4 个核心 DLL 是否缺失、为空或被隔离。核对日志中的文件名、大小和 SHA-256。按原安装方式修复，勿混用不同入口的文件。 |
+| `dll_corrupt_or_blocked` | 检查 `version.dll` 和 `V3Performance\` 下的核心 DLL（`v0.5.7` 正式版为 5 个核心 DLL；开发版为 `V3TaskQueue.dll`、`V3ModFramework.dll` 及 `plugins\` 下已启用的内置插件 DLL）是否缺失、为空或被隔离。核对日志中的文件名、大小和 SHA-256。按原安装方式修复，勿混用不同入口的文件。 |
 | `exe_not_found` | 检查解压时是否多套了一层目录。`Play.exe` 的上级目录应包含 `victoria3.exe`。 |
 | `version_dll_missing`（旧版） | 先确认安装方式。仅标准版从匹配的标准包补回缺失的 `version.dll`。其他版本请查原安装包和备份。 |
 | `chain_config_invalid` 或 `partner_*`（链式转发） | 检查 `V3Performance\chain_dll.txt` 格式（单行安全 `.dll` 文件名、UTF-8、无路径或保留名）及对应文件是否存在、可加载；转发失败不会阻断 `V3Performance` 启动。 |
@@ -198,7 +220,7 @@ Victoria 3\binaries\
 ## 常见问题（FAQ）
 
 <details>
-<summary><b>弹窗报「V3Memory.dll 没有被指定在 Windows 上运行（0xc0e90002）」或双击 Play.exe 没反应怎么办？</b></summary>
+<summary><b>DLL 弹窗提示「没有被指定在 Windows 上运行（0xc0e90002）」或双击 Play.exe 没反应怎么办？</b></summary>
 
 先检查解压目录和 DLL 是否完整，再查看[日志中的错误原因](#报错排查与日志反馈)。`0xc0e90002` 通常与 Windows 11 智能应用控制有关。若启动失败且弹窗提供直启选项，可选择直接启动，或运行 `Play.exe --direct`。
 
@@ -293,7 +315,7 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 | | `gui_update_skip` | 五速空闲、无提示框且游戏状态静止时跳过同一刻内的重复控件遍历；提示框打开、操作界面、切换焦点、跨刻或有命令在途时完整刷新 |
 | | `yield_fast_skip`、`release_short_label` | 跳过 11 处无效自愿让锁构造，消除短标签堆分配 |
 | | `wait` | 按本机 `PAUSE` 耗时自适应校准任务等待轮询间隔 |
-| | `V3Scheduler.dll`、`V3Memory.dll` | 动态提示 Windows 将忙线程调度至可用物理核（不改硬亲和性）；启用 mimalloc 按需提交与平滑回收延迟 |
+| | `v3_scheduler`、`v3_memory` | 动态提示 Windows 将忙线程调度至可用物理核（不改硬亲和性）；启用 mimalloc 按需提交与平滑回收延迟 |
 | **经济与贸易** | `state_trades_fast` | 州贸易更新作用域内对只读市场贸易条约与商品成本查询启用线程本地缓存，退出作用域立即按代失效 |
 | | `market_delta_fast` | 零堆分配内联市场商品增量评估，复用未变商品中间项并严格复现原版定点数溢出与裁剪语义 |
 | | `pricing_grain`、`market_grain` | 细分州价格与市场更新并行粒度，不改变作业数与归并顺序 |
@@ -309,20 +331,21 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 | | `military_gui_cache` | 对 7 处（`v0.5.4` 由 4 处扩至 7 处）未缓存军事编队只读 GUI 查询启用零堆分配线程本地缓存，命令或选择变化时立即失效 |
 | | `compact_save` | 预估压缩存档总长以降低写入期间的多余缓冲区扩容峰值 |
 
-- **启动自检与只读诊断（`v0.4.2`）**：`Play.exe` 启动前预检全部 5 个 DLL（含 Smart App Control 识别）并在启动异常时提供一键直启回退；内置 `mp_gui_diag` 只读遥测自动记录过周耗时拆解、卡顿峰值及 GUI/联机错误到 `v3perf_error.log`，零玩法改动、不计入上述 27 项特性位。
+- **启动自检与只读诊断（`v0.4.2` 起）**：`Play.exe` 启动前预检入口、核心运行库及已启用模块 DLL（`v0.4.2`–`v0.5.4` 为 5 个核心 DLL，开发版同步校验 `V3TaskQueue.dll`、`V3ModFramework.dll` 及已启用内置插件清单，含 Smart App Control 识别）并在启动异常时提供一键直启回退；内置 `mp_gui_diag` 只读遥测自动记录过周耗时拆解、卡顿峰值及 GUI/联机错误到 `v3perf_error.log`，零玩法改动、不计入上述 27 项特性位。
 
 <details>
-<summary><b>查看发布包文件清单</b></summary>
+<summary><b>查看开发版标准包文件清单（20 个文件，尚未发布）</b></summary>
+
+`version.dll` 或可选的 `plugins/V3PerformanceLoader.dll` 启动共享运行时 `V3TaskQueue.dll`，由它完成校验并启动宿主 `V3ModFramework.dll`，再由宿主加载已启用的插件。
 
 | 文件 | 作用 |
 |---|---|
 | `version.dll` | 转发 17 个系统版本查询导出。按游戏继承的激活标记或有效的一次性凭证加载优化模块 |
-| `V3Performance/Play.exe` | 校验游戏版本、标准包的 5 个 DLL 及存在时的插件入口，按启动模式请求 Steam、调用 Paradox 启动器或直启游戏；支持 `--steam-wrap` 与退出后静默自动更新（`--no-update` 可关闭） |
-| `V3Performance/V3Performance.dll` | 二次校验游戏版本、加载玩家配置并协调采样调度 |
-| `V3Performance/V3Scheduler.dll` | 动态匹配活跃线程与物理核心（Windows 首选处理器提示） |
-| `V3Performance/V3TaskQueue.dll` | 运行时 MinHook 签名校验、原有特性位与按角色启用的优化 |
-| `V3Performance/V3Memory.dll` | 配置 mimalloc 按需提交及回收延迟 |
-| `V3Performance/V3ModFramework.dll` | 加载手动安装的兼容原生插件。扫描已启用 Mod 的 `native\` 目录需另行开启 |
+| `V3Performance/Play.exe` | 核对游戏版本、入口、运行时、宿主及已启用内置插件的 DLL 和清单，按所选方式启动游戏 |
+| `V3Performance/V3TaskQueue.dll` | 共享运行时，负责游戏版本复核、任务队列和运行时校验 |
+| `V3Performance/V3ModFramework.dll` | 统一宿主，加载内置插件和已获授权的第三方原生插件 |
+| `V3Performance/plugins/<ID>/` | 五组 DLL 和清单，共 10 个文件，分别负责调度、内存、模拟、渲染和按需诊断 |
+| `V3Performance/content_packs/v3mf.settings/` | 模组设置界面、英文及简体中文文本，共 3 个文件 |
 | `V3Performance/设置Steam一键启动.cmd` | 中文入口：一键配置、查询或还原 Steam 启动项（需先关闭 Steam） |
 | `V3Performance/Setup_Steam_Launch.cmd` | 英文入口：一键配置、查询或还原 Steam 启动项（需先关闭 Steam） |
 | `V3Performance/setup_steam_launch.ps1` | Steam `localconfig.vdf` 安全解析、自动备份与原子写入脚本 |
@@ -359,10 +382,12 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 | 想修改的部分 | 源码入口 |
 | --- | --- |
 | 游戏引擎优化 | [src/performance/](src/performance/) 按模拟、内存、调度等功能划分。先看 [engine.cpp](src/performance/engine.cpp) 和[任务初始化](src/performance/scheduling/tasks.cpp) |
-| 原生 Mod 框架、插件 SDK 和示例 | [src/framework/](src/framework/README.md) |
+| 原生 Mod 框架、公共插件接口和示例 | [src/framework/](src/framework/README.md) |
 | `version.dll` 入口和第三方加载器转发 | [src/bootstrap/](src/bootstrap/) |
 | `Play.exe`、自动更新和 Steam 启动脚本 | [src/launcher/](src/launcher/) |
 | 多个组件共用的版本信息、日志和启动约定 | [src/shared/](src/shared/) |
+
+**开发插件**　[克隆仓库并编译示例](src/framework/README.md#从仓库使用公共插件接口)。头文件、模板和开发指南随源码维护，不单独发布开发包。
 
 根目录的 [build.ps1](build.ps1) 和 [deploy.ps1](deploy.ps1) 负责构建与部署。[scripts/](scripts/) 提供基准、对比和诊断工具，[tests/](tests/) 存放集成测试和脚本测试。原生模块的单测与源码放在一起。更多目录约定见[贡献指南](docs/CONTRIBUTING.md#目录职责)。
 
@@ -373,7 +398,7 @@ DX11 下，显卡驱动、地形和加载缓冲占用了大量内存。原有贴
 
 ### 源码构建与部署
 
-Windows x64、MSYS2 UCRT64（`g++` 13+，C++20）、PowerShell、Python 3.11+。以下为**初装**示例。升级前请先按[贡献指南](docs/CONTRIBUTING.md#常用命令)使用匹配旧版的 `dist` 卸载，再重新构建。
+Windows x64、MSYS2 UCRT64（`g++` 13+，C++20）、PowerShell、Python 3.11+。以下为**初装**示例。重新构建前，按[贡献指南](docs/CONTRIBUTING.md#常用命令)另存匹配当前安装的 `dist` 或 `dist-plugin`，供升级或卸载时核验。
 
 ```powershell
 # 仅开发诊断时先运行 ./build.ps1 -TaskTiming，正式版必须最后构建

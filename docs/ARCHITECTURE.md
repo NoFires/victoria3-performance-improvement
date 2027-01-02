@@ -2,7 +2,7 @@
 
 **简体中文** | [English](en/ARCHITECTURE.md)
 
-本文档面向外部贡献者与二次开发者，说明 **V3Performance（v0.5.5）** 的完整模块加载链、内置统一原生 Mod 框架宿主 `V3ModFramework.dll`、原有 27 个特性位和按角色启用的优化、`Play.exe` 自动更新与双语 Steam 一键启动、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
+本文档面向外部贡献者与二次开发者，说明 **V3Performance（#33 开发分支）** 的完整模块加载链、内置统一原生 Mod 框架宿主 `V3ModFramework.dll`、原有 27 个特性位和按角色启用的优化、`Play.exe` 自动更新与双语 Steam 一键启动、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
 
 > 目标版本：《维多利亚 3》Steam Windows x64 `1.15.3`（映像校验与底层 RVA 细节见 [ENGINE_RE_NOTES.md](ENGINE_RE_NOTES.md)，后续开发蓝图见 [ROADMAP_SPECS.md](ROADMAP_SPECS.md)）。
 >
@@ -12,43 +12,49 @@
 
 ## 1. 模块组成与启动加载链
 
-标准发布包在 `<Victoria 3>\binaries\` 下增加 **10 个文件**，保留游戏原文件。从 Steam 库直接启动时，游戏未继承激活标记且没有有效启动凭证，代理才会默认停留在转发层。
+开发分支的标准包在 `<Victoria 3>\binaries\` 下增加 **20 个文件**，保留游戏原文件。从 Steam 库直接启动时，游戏未继承激活标记且没有有效启动凭证，代理才会默认停留在转发层。
 
 ```text
 <Victoria 3>\binaries\
 ├── version.dll                       # 系统版本 API 转发与激活条件检查
 └── V3Performance\
     ├── Play.exe                      # 防呆启动器、--steam-wrap 包装与退出后静默自动更新
-    ├── V3Performance.dll             # 主控引擎（版本校验、VEH/UEF、统一 Mod 框架拉起与 1s 监控）
-    ├── V3TaskQueue.dll               # MinHook、原有 27 位、Project Alice 风格 SoA/SIMD 与 M1 诊断
-    ├── V3Scheduler.dll               # Windows CPU-Set 软亲和提示（不改硬亲和）
-    ├── V3Memory.dll                  # mimalloc 双层默认值修复、只读回读与实验对象池
-    ├── V3ModFramework.dll            # 内置统一原生 Mod 框架宿主（默认读取手动安装的插件，按配置扫描 Mod 的 native/ 目录）
+    ├── V3TaskQueue.dll               # 共享执行运行库，含 V3Run、任务队列和公共底层实现
+    ├── V3ModFramework.dll            # 宿主，发现插件并提供公共插件接口
+    ├── plugins\
+    │   ├── v3_scheduler\              # v3_scheduler.dll + plugin.json
+    │   ├── v3_memory\                 # v3_memory.dll + plugin.json
+    │   ├── v3_simulation\             # v3_simulation.dll + plugin.json
+    │   ├── v3_rendering\              # v3_rendering.dll + plugin.json
+    │   └── v3_diagnostics\            # v3_diagnostics.dll + plugin.json
+    ├── content_packs\v3mf.settings\  # 设置菜单的 GUI 和两份本地化文件
     ├── 设置Steam一键启动.cmd         # 中文 Steam 启动项一键配置/卸载入口（-Lang zh）
     ├── Setup_Steam_Launch.cmd        # 英文 Steam 启动项一键配置/卸载入口（-Lang en）
     └── setup_steam_launch.ps1        # 双语 KeyValues VDF 精确修改脚本（-Lang auto|zh|en）
 ```
 
-> **自动更新与联网隔离边界**：**游戏内全部 DLL 绝不联网**；仅 `Play.exe`（`src/launcher/updater.{hpp,cpp}`）在游戏进程成功拉起后于后台线程静默检查 `https://api.github.com/repos/NoFires/victoria3-performance-improvement/releases/latest`（动态加载 `winhttp.dll`/`bcrypt.dll`/`ws2_32.dll`，总探测预算 `<= 4 s`，离线零阻塞）。代理按「环境变量 → IE/系统代理 → 直连 → 本机 `127.0.0.1:{7890,7897,10808,10809}` `200 ms` TCP 探测」回退。强制 `WINHTTP_OPTION_REDIRECT_POLICY_NEVER`、严限官方 GitHub 域名/仓库路径、`1.15.3` 版本匹配、语义化版本严格大于 `kPatchVersion` 与 `BCrypt` SHA-256 核对 `SHA256SUMS.txt`；内建纯标量 RFC 1951 Inflate（防 zip-slip/32-bit 溢出/ZIP64 伪造），待游戏退出与句柄释放后仅白名单原子替换上述 **10 文件**（向后兼容旧 9 文件包；`Play.exe -> Play.exe.old` 下次启动清理，失败全量回滚，绝不触碰 `version_orig.dll`/`chain_dll.txt`/`update_config.txt`）。可通过 `--no-update`（须在 `--` 前）、`V3PERF_NO_UPDATE=1` 或 `V3Performance\update_config.txt` 写入 `auto_update=off` 关闭；`V3PERF_TEST_TRACE` 基准环境自动跳过。
+**升级到插件版布局**。玩家主发布包名为 `V3Performance-<版本>-win64-v3-1.15.3.zip`（去掉 `-runtime` 后缀，保留 `-v3-1.15.3` 提示适用游戏版本，本期无需额外跳板包）。线上 `v0.5.4–v0.5.7` 更新器会直接换入新版 `Play.exe`，下次启动由新版 `Play.exe` 在 5 秒启动前预算内自动补齐缺失的 20 文件布局（超时或离线转入后台继续，不阻塞进游戏）。手动覆盖 `v0.1.0–v0.5.3` 后，仅当全部必需文件已齐备时，`Play.exe` 才会离线清理 4 个退役文件（`V3Performance.dll`、`V3Scheduler.dll`、`V3Memory.dll`、`MinHook-LICENSE.txt`），避免离线或半装状态误删旧文件。后续切至 `V3ModFramework\` 目录时，更新器支持兼容转发、系统语言提示与基于 SHA-256 的第三方 `trust\` 授权自动续期（哈希变化或存在隔离标记仍须重审，原 `trust\` 保留备份）。
+
+> **自动更新与联网隔离边界**：**游戏内全部 DLL 绝不联网**；仅 `Play.exe`（`src/launcher/updater.{hpp,cpp}`）在游戏进程成功拉起后于后台线程静默检查 `https://api.github.com/repos/NoFires/victoria3-performance-improvement/releases/latest`（动态加载 `winhttp.dll`/`bcrypt.dll`/`ws2_32.dll`，总探测预算 `<= 4 s`，离线零阻塞）。代理按「环境变量 → IE/系统代理 → 直连 → 本机 `127.0.0.1:{7890,7897,10808,10809}` `200 ms` TCP 探测」回退。强制 `WINHTTP_OPTION_REDIRECT_POLICY_NEVER`、严限官方 GitHub 域名/仓库路径、不将远端包锁死在单一 `1.15.3` 游戏版本（同时接受任意合法 `-v3-<ver>.zip`、无版本后缀 `-win64.zip` 及旧版 `-runtime.zip` 兜底；同根优先匹配当前游戏版本，其次取最高版本；跨根并存时严格优先 `V3ModFramework-*`）、版本检查放行 `remote > current` 或需自愈/跨根升级时的 `remote == current`、以及 `BCrypt` SHA-256 核对 `SHA256SUMS.txt`。布局残缺或游戏版本不符时复用同一后台任务等待最多 `5 s` 尝试启动前同步自愈（同版连续失败 2 次写入 `.repair_cooldown.txt` 冷却，成功清除）。内建纯标量 RFC 1951 Inflate（防 zip-slip/32-bit 溢出/ZIP64 伪造），待游戏退出与句柄释放后仅按发行白名单更新（`Play.exe -> Play.exe.old` 下次启动清理，失败全量回滚，绝不触碰 `version_orig.dll`/`chain_dll.txt`/`update_config.txt`）。可通过 `--no-update`（须在 `--` 前）、`V3PERF_NO_UPDATE=1` 或 `V3Performance\update_config.txt` 写入 `auto_update=off` 关闭；`V3PERF_TEST_TRACE` 基准环境自动跳过。
 >
 > **`--steam-wrap -- <target> [args...]`**：`src/launcher/steam/setup_steam_launch.ps1` 将 Steam `529340` 的 `LaunchOptions` 包装为 `"<Play.exe>" --steam-wrap -- %command%`（已有 `%command%` 包装则前置；修改前备份一次 `localconfig.vdf.v3perf.bak`）。`Play.exe` 先清理 `Play.exe.old`、读 `V3PERF_NO_UPDATE`（先于 `clear_experiment_env()`），校验游戏/DLL、设 `V3PERF_ACTIVE=1` 并写 `.launch_armed`，原样透传 `--` 后全部参数启动目标程序（裸 `PATH` 包装传 `lpApplicationName=nullptr`），退出时应用待装更新（启动器关闭未开游戏约 `10 s` 宽限退出）。
 
 许可原文由 `src/launcher/licenses.rc` 直接读取仓库中的 `LICENSE`、`third_party/minhook/LICENSE.txt` 和 `src/framework/LICENSE`，作为资源嵌入 `Play.exe`。在仓库根目录构建，确保 `windres.exe` 能定位三份原文。运行 `Play.exe --licenses` 可在游戏校验前查看。打包时检查三份原文是否完整，旧版七文件基准仍可在 `scripts/compare.py` 中读取。
 
-**可选插件入口**。源码构建的 `dist-plugin/` 也有 10 个文件。它用 `plugins\V3PerformanceLoader.dll` 替代本项目的 `version.dll`，共用 `V3Performance\` 中的 9 个文件。仅当已有可信的第三方 `version.dll` 和兼容宿主，能在游戏启动早期加载插件并保留至进程退出时，才按[贡献指南](CONTRIBUTING.md)部署插件。不要同时安装两个入口。插件不转发系统 API，沿用相同的激活条件。在本次 `session_active` 记录中核对 `bootstrap=plugin_entry`。
+**可选插件入口**。源码构建的 `dist-plugin/` 也有 20 个文件。它用 `plugins\V3PerformanceLoader.dll` 替代本项目的 `version.dll`，共用 `V3Performance\` 中的 19 个文件。仅当已有可信的第三方 `version.dll` 和兼容宿主，能在游戏启动早期加载插件并保留至进程退出时，才按[贡献指南](CONTRIBUTING.md)部署插件。不要同时安装两个入口。插件不转发系统 API，沿用相同的激活条件。在本次 `session_active` 记录中核对 `bootstrap=plugin_entry`。
 
 **内置链式转发（标准 `version.dll`）**。标准包与单 ZIP 内置反向委托，无需第二个发布包或 DPAPI 安装器。普通插件版需要第三方主动发起加载，两种方向需独立验证，且一次只装一种入口。
 
 - [入口](../src/bootstrap/version.cpp)与[分发表](../src/bootstrap/version_chain.hpp)通过 `INIT_ONCE` 在工作线程中调用 `GetSystemDirectoryW` + `\version.dll` 预解析系统原生全部 17 个导出至 `system_procs[17]`（先于加载第三方 DLL 执行，免硬编码 `.idata`、兼容 Wine/Proton 并避免在 Loader Lock 内触发 `LoadLibraryW`）。线程内重入和未提供的接口直接回退系统实现，第三方主动返回的失败和 `GetLastError()` 原样保留。
 - 目标文件名解析：优先读取 `V3Performance\chain_dll.txt`（普通文件、`<= 4096 B`、UTF-8、可选 BOM、跳过空行与 `#` 注释，校验首条单层安全 `.dll` 文件名，禁止路径分隔符、`..`、控制字符、本项目 DLL 及 `steam_api64.dll`）；缺省或全为空/注释时默认 `version_orig.dll`。配置非法记 `chain_config_invalid`，显式指定的目标缺失记 `partner_missing`，默认 `version_orig.dll` 不存在时静默返回且零日志；均不阻断 `StartPerformance`。
-- `DllMain` 仅在宿主 basename 为 `victoria3.exe`（忽略大小写）时检查激活标记/凭证与链式候选（`version_orig.dll` 或 `chain_dll.txt`）。两者皆无时直接 `return TRUE`（零工作线程、零日志）。存在链式候选时，即使原版直启、`V3PERF_ACTIVE=0` 或游戏更新导致哈希变化，代理仍会加载并转发第三方 DLL；`V3Performance.dll` 内部仍严格校验 `1.15.3` 大小与 SHA-256。
+- `DllMain` 仅在宿主 basename 为 `victoria3.exe`（忽略大小写）时检查激活标记/凭证与链式候选（`version_orig.dll` 或 `chain_dll.txt`）。两者皆无时直接 `return TRUE`（零工作线程、零日志）。存在链式候选时，即使原版直启、`V3PERF_ACTIVE=0` 或游戏更新导致哈希变化，代理仍会加载并转发第三方 DLL；`V3TaskQueue.dll` 内部仍严格校验 `1.15.3` 大小与 SHA-256。
 - 第三方 `DllMain` 仍由 Windows 在加载时执行，须遵守[加载器限制](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain)。同一 PID 中确认 `stage=version_chain`（`reason=chain_ready` 或零导出组件的 `reason=chain_loaded_no_overrides`）及 `stage=runtime`/`reason=session_active` 即可验证两层均已启动。
 
 ### 1.1 标准包加载时序
 
 ```mermaid
 flowchart TD
-    A["Play.exe 解析参数，核对游戏和 5 个 DLL"] --> B{"启动方式"}
+    A["Play.exe 解析参数，核对游戏、入口、运行库、宿主和已启用的内置插件"] --> B{"启动方式"}
     B -->|"无参数或仅 --steam"| T["写入有效期 900 秒的 .launch_armed"]
     B -->|"--steam 另带参数"| F["保留参数直启或取消"]
     T -->|"写入成功"| E["ShellExecuteW 请求 steam://rungameid/529340"]
@@ -69,14 +75,16 @@ flowchart TD
     H -->|"否"| I["仅透明转发 17 个 Win32 version API"]
     H -->|"是"| J["CreateThread -> StartPerformance (Loader Lock 外)"]
     J -->|"凭证无效且无环境激活标记"| I
-    J -->|"环境变量已启用或一次性凭证有效<br/>记录激活来源并 LoadLibraryExW"| K["V3Performance.dll::V3Run()"]
-    K -->|"1. 校验 victoria3.exe 体积与 SHA-256<br/>2. runtime::install (VEH/UEF/日志)<br/>3. V3StartTasks(mode, record)"| L["V3TaskQueue.dll (MinHook 批量装钩 + mp_gui_diag)"]
-    K -->|"4. 1s 后台巡检循环"| M["V3ScheduleSample (V3Scheduler.dll)<br/>V3MemorySnapshot (V3Memory.dll)<br/>V3HasPendingDiagAlert / 60s 活跃快照"]
+    J -->|"确认激活并加载共享运行库"| K["V3TaskQueue.dll::V3Run()"]
+    K -->|"校验游戏版本和请求掩码，发布启动参数"| L["V3ModFramework.dll"]
+    L -->|"早期初始化"| P["五个内置性能插件按开关注册服务"]
+    P -->|"汇总可用策略并检查最终掩码"| Q["V3TaskQueue.dll 准备共享任务与挂钩"]
+    Q -->|"通知启动等待方"| M["按需采样、检查告警、记录统计"]
 ```
 
 `v0.4.3` 双击 `Play.exe` 默认请求 Steam。`v0.4.2` 默认直接调用 `dowser.exe`。模式标志不区分大小写，只有未加引号的标志才生效，以最后一个为准。`--help` 等其他参数按原顺序传递。
 
-`Play.exe` 在创建游戏或 `dowser.exe` 子进程前设置 `V3PERF_ACTIVE=1` 并补齐缺失的四项 `MIMALLOC_*` 默认值。只有创建 `dowser.exe` 时才临时补齐缺失的 `SteamAppId`、`SteamGameId`。最多等 5 秒检查其退出码，非零即提供直启，零则再用最多 3 秒确认启动器或游戏存活。若写凭证失败，仍可创建 `dowser.exe`，已运行的启动器可能无法继承这些变量。回退弹窗出现前，`Play.exe` 会尝试清理本次写入的凭证。
+`Play.exe` 在创建游戏或 `dowser.exe` 子进程前设置 `V3PERF_ACTIVE=1`，启用 `v3_memory` 时补齐缺失的四项 `MIMALLOC_*` 默认值。只有创建 `dowser.exe` 时才临时补齐缺失的 `SteamAppId`、`SteamGameId`。最多等 5 秒检查其退出码，非零即提供直启，零则再用最多 3 秒确认启动器或游戏存活。若写凭证失败，仍可创建 `dowser.exe`，已运行的启动器可能无法继承这些变量。回退弹窗出现前，`Play.exe` 会尝试清理本次写入的凭证。
 
 Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。这条路径依赖一次性凭证，不保证启动器出现或 Steam 服务可用。
 
@@ -86,15 +94,71 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 
 | 模块 | 核心源文件 | 职责与硬性约束 |
 |---|---|---|
-| `Play.exe` | `src/launcher/play.cpp`, `src/shared/play_launch.hpp` | 无 `V3Memory.dll` 或独立 MinGW 运行时静态依赖。校验游戏版本，检查 `version.dll`、4 个核心 DLL 和存在时的 `plugins\V3PerformanceLoader.dll` 的非空大小（`<= 64 MiB`）及 x64 PE 头，用 `CryptHashCertificate2` 计算 SHA-256，并以 `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)` 检查加载策略。遇到 Win32 `4551` / `0xC0E90002` 或 `577` 时给出双语提示。 |
-| `version.dll` | `src/bootstrap/version.cpp` | 转发 17 个系统导出到 `%SystemRoot%\System32\version.dll`（内置链式转发）。`DllMain` 只用栈缓冲检查激活标记、凭证及链式候选，无激活且无链式候选时直接返回。激活且非 `V3_PLUGIN_ENTRY` 时，在 `DllMain` 仅以原子指针替换 `GetCommandLineW` IAT（`0x456f7b8`），主线程于 Loader Lock 外先检查 `V3PERF_TEST_TRACE`、`V3PERF_AUTO_TASKTHREADS=0` 与原命令行是否已含 `-taskthreads`，未指定时再按混合核拓扑零竞态追加 `-taskthreads=<rec>`（只读校验凭证，不抢先删除；同构 CPU 不介入）。`StartPerformance` 在加载器锁之外消费 `.launch_armed` 并加载 `V3Performance.dll`。 |
-| `V3Performance.dll` | `src/performance/engine.cpp`, `src/shared/build_id*.hpp`, `src/performance/diag/runtime_diag.hpp`, `src/shared/diag_log.hpp` | 核验宿主 `victoria3.exe` 大小与 SHA-256；注册 VEH/UEF 崩溃捕获；调用 `V3StartTasks` 并在任务信号就绪后自动按需加载同级 `V3ModFramework.dll`（`LOAD_LIBRARY_SEARCH_SYSTEM32`，默认开启，`V3PERF_MOD_FRAMEWORK=0` 或 `record` 基准模式跳过，防与旧链式 `v3mod_framework.dll` 重复加载）；每秒轮询 CPU 拓扑与内存快照；玩家会话中（`!record && mode != memory_only`）每秒检查 `V3HasPendingDiagAlert()`（命中即落盘 `diag_alert`），每 60 秒比对活动计数指纹，变化时追加 `periodic_snapshot`；退出时在 `DLL_PROCESS_DETACH` 写入 `session_exit`。 |
-| `V3ModFramework.dll` | `src/framework/src/host_core.c`, `src/framework/include/v3mf.h` | 零 `version.dll` 导出的内置统一原生 Mod 框架宿主（Clang/MSVC `-fms-extensions` SEH 编译）。使用原子 `PeekMessageW` IAT 交换回主线程唤醒；双目录发现顺序为先扫描 `binaries\V3ModFramework\plugins\`，再扫描 `binaries\V3Performance\plugins\`（同一 ID 不区分大小写，以 `V3Performance\plugins\` 为准；均仅限最大深度 `1`）。在 `binaries\V3ModFramework\framework.ini` 的 `[discovery]` 显式设置 `scan_enabled_mods=1` 后，内置版才按 `<userdir>\content_load.json` 加载已启用 Paradox Mod 下的 `<mod>\native\*.dll`（深度 `1`，去重优先级：`global plugins/ > mod native/`，同层后者覆盖前者；支持 Kahn DAG 依赖排序、`V3NL_PluginInit` 兼容、W^X 永久 Trampoline 池与帧级 `__try/__except` SEH 故障隔离回滚）。离线巡检工具 `src/framework/tools/v3mf_manager.py` 的 `list-plugins`/`doctor`（`D001..D012`）与运行时保持相同发现与优先级语义。 |
-| `V3TaskQueue.dll` | `src/performance/scheduling/tasks.cpp` 及各子系统 `.cpp` | 校验 `v3::feature::valid(mode)` 和每个入口的 24 字节签名。核心模块准备失败或 M3A 缺少必需观察槽时，整批执行 `MH_Uninitialize()`。其余 M1 诊断挂钩可逐项跳过。`v0.4.4` 起统一放开 15 项确定性与本地渲染优化至 `role <= 2`（仅 `migration_direct_lookup` 限单机），并在 `market_delta_fast` / `pop_qual_fast` 下挂载 `goods_price_fast`（`0x148b030`/`148b170`/`148a380`/`148a570`）与 `employment_commit_fast`（`0xa39bd0`/`e79b80`/`e709e0`/`95b640` 便携 SSE2），以及在 `smart_pace` 下挂载帧限器 `0x0682060` 高频自旋让核。`v0.5.0` 新增 `oos_checksum_fast`（`0x3e4b180`/`0x3de69f0`）、Wave 3 `invest_priority_fast`（`0x166b2d0`，随 `queue_eval_fast` 挂载、`wall_profile` 下跳过）、`state_trades_fast` P1（`0xda4650` 原地零拷贝栈快照）、安全的联机空闲渲染墙钟节流（`pace`）与同 tick 静止帧 `gui_update_fast` 复用，以及 `infra_sync_fix`（联机将 `0xdde080` 强制切回确定性串行位 `2`）。导出 `V3StartTasks`、`V3TaskStats(19)`、`V3ExtraStats(43)`、`V3FormatDiagSummary`、`V3HasPendingDiagAlert`。 |
-| `V3Scheduler.dll` | `src/performance/scheduling/worker.cpp`, `topology.hpp` | 动态关闭 Win11 EcoQoS（`PowerThrottling`），读取 `GetProcessDefaultCpuSets` / `GetSystemCpuSetInformation`（不再排除闲置停放核 `Parked`，仅排除他进程独占核），按最近 CPU 周期增量对活跃工作线程设置 `SetThreadIdealProcessorEx` 软提示；**永不修改硬亲和掩码或线程显式 CPU Set**。 |
-| `V3Memory.dll` | `src/performance/memory/options.cpp`, `task_objects.cpp` | 提供 `V3PrepareMemory`、`V3MemorySnapshot`（通过 `VirtualQuery` + `ReadProcessMemory` 只读验证内置 mimalloc 选项表 `base+0x5436bb0`）、`V3CommitSnapshot`（只读 `base+0x5beb4c0`）以及未默认启用的实验任务对象池（`feature::pool`）。 |
+| `Play.exe` | `src/launcher/play.cpp`, `src/shared/play_launch.hpp` | 校验游戏版本，检查 `version.dll`、共享运行库、宿主、已启用的内置插件 DLL 和存在时的 `plugins\V3PerformanceLoader.dll` 的非空大小（`<= 64 MiB`）及 x64 PE 头，逐项检查内置插件清单非空，用 `CryptHashCertificate2` 计算 SHA-256，并以 `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)` 检查加载策略。遇到 Win32 `4551` / `0xC0E90002` 或 `577` 时给出双语提示。 |
+| `version.dll` | `src/bootstrap/version.cpp` | 转发 17 个系统导出到 `%SystemRoot%\System32\version.dll`（内置链式转发）。`DllMain` 只用栈缓冲检查激活标记、凭证及链式候选，无激活且无链式候选时直接返回。激活且非 `V3_PLUGIN_ENTRY` 时，在 `DllMain` 仅以原子指针替换 `GetCommandLineW` IAT（`0x456f7b8`），主线程于 Loader Lock 外先检查 `V3PERF_TEST_TRACE`、`V3PERF_AUTO_TASKTHREADS=0` 与原命令行是否已含 `-taskthreads`，未指定时再按混合核拓扑零竞态追加 `-taskthreads=<rec>`（只读校验凭证，不抢先删除；同构 CPU 不介入）。`StartPerformance` 在加载器锁之外消费 `.launch_armed` 并加载 `V3TaskQueue.dll`。 |
+| `V3TaskQueue.dll` | `src/performance/engine.cpp`、`scheduling/tasks.cpp`、`memory/task_objects.cpp` | `V3Run` 核验游戏大小与 SHA-256，协调宿主早期初始化、基本诊断、任务就绪事件和按秒巡检。合并后的运行库保留任务对象池、共用状态和高频执行代码。线程退出回调仍可能使用对象池，禁止提前卸载其所在模块。 |
+| `V3ModFramework.dll` | `src/framework/src/host_core.c`、`src/framework/include/v3mf.h` | 宿主在引导线程执行早期初始化，首次 `PeekMessageW` 绑定主线程后派发 `main_ready` 并加载其余插件。官方身份由内置清单核对安装路径、插件 ID、DLL 和清单摘要，保留 ID 的校验失败记为 `bundle_mismatch`。普通插件仍按依赖和授权加载，详见[发现与加载结果](../src/framework/README.md#检查插件加载结果)。 |
+| 共享任务执行 | `src/performance/scheduling/tasks.cpp` 及各子系统 `.cpp` | 校验 `v3::feature::valid(mode)` 和各挂钩入口签名。核心模块准备失败或 M3A 缺少必需观察槽时，整批执行 `MH_Uninitialize()`。其余 M1 诊断挂钩可逐项跳过。`v0.4.4` 起统一放开 15 项确定性与本地渲染优化至 `role <= 2`（仅 `migration_direct_lookup` 限单机），并在 `market_delta_fast` / `pop_qual_fast` 下挂载 `goods_price_fast`（`0x148b030`/`148b170`/`148a380`/`148a570`）与 `employment_commit_fast`（`0xa39bd0`/`e79b80`/`e709e0`/`95b640` 便携 SSE2），以及在 `smart_pace` 下挂载帧限器 `0x0682060` 高频自旋让核。`v0.5.0` 新增 `oos_checksum_fast`（`0x3e4b180`/`0x3de69f0`）、Wave 3 `invest_priority_fast`（`0x166b2d0`，随 `queue_eval_fast` 挂载、`wall_profile` 下跳过）、`state_trades_fast` P1（`0xda4650` 原地零拷贝栈快照）、安全的联机空闲渲染墙钟节流（`pace`）与同 tick 静止帧 `gui_update_fast` 复用，以及 `infra_sync_fix`（联机将 `0xdde080` 强制切回确定性串行位 `2`）。保留 `V3StartTasks`、`V3TaskStats(19)`、`V3ExtraStats(43)`、`V3FormatDiagSummary`、`V3HasPendingDiagAlert`。 |
+| `v3_scheduler` | `src/performance/scheduling/worker.cpp`, `topology.hpp` | 按秒采样并在退出时恢复线程提示。动态关闭 Win11 EcoQoS（`PowerThrottling`），读取 `GetProcessDefaultCpuSets` / `GetSystemCpuSetInformation`（不再排除闲置停放核 `Parked`，仅排除他进程独占核），按最近 CPU 周期增量对活跃工作线程设置 `SetThreadIdealProcessorEx` 软提示；**永不修改硬亲和掩码或线程显式 CPU Set**。 |
+| `v3_memory` | `src/performance/memory/options.cpp` | 补齐环境默认值并调用 `V3ApplyMemoryDefaults`，保留显式配置。提供三个分配器选项和四个内存计数的快照，选择 `compact_save`、`pool` 与独占的 `memory_only`。 |
+| `v3_simulation` | `src/performance/plugins/v3_simulation.cpp` | 选择任务、经济、人口、AI、军事和联机策略及玩家专用路径，实际执行仍复用任务队列。 |
+| `v3_rendering` | `src/performance/plugins/v3_rendering.cpp` | 选择节流、GUI、地图与场景缓存策略。输入、选中项、命令或会话变化时须重新检查缓存有效性。 |
+| `v3_diagnostics` | `src/performance/plugins/v3_diagnostics.cpp` | 按构建选择诊断位，负责输出 `engine.csv`。计数、底层探针与 `V3FlushDiagnostics` 留在共享运行库。关闭此插件仍保留启动、崩溃和插件加载日志。 |
+
+### 内置插件的激活与失效边界
+
+1. 五个插件均通过公开的 `v3mf_plugin_load` 在早期阶段读取 [`v3perf.boot.v1`](../src/framework/sdk/v3mf_performance.h)，注册各自的只读服务表。宿主和运行库按服务版本与结构长度检查可用性。请求掩码给出上限，插件只选择自己负责的部分。实际模式由可用服务共同决定。完整默认组合的 27 位见第 2.1 节。 运行库将各服务的掩码取并集，再与原始请求取交集。结果为零或 `memory_only` 时跳过 `V3StartTasks`。
+
+   新装从 `V3Performance\framework.ini` 读取开关。保留旧数据根时，先检查 `V3ModFramework\framework.ini`。隔离测试的 `V3MF_FRAMEWORK_DIR` 优先级最高。
+
+2. 在生效配置的 `[plugins]` 下设置 `v3_rendering=0` 等单项开关或 `disabled=id1,id2`，重启生效。调度、内存、模拟、渲染默认开启。`v3_diagnostics` 默认仅在设置 `V3PERF_TEST_TRACE` 后启用，显式禁用优先。`V3PERF_TASK_TEST` 仅在记录模式读取，诊断专用位仍要求 `V3_PROFILE`。显式测试模式默认不运行调度采样，包含 `mp_resync_guard` 且设置 `V3PERF_TEST_SCHEDULER=1` 才例外。
+3. 标准包中 `V3PERF_MOD_FRAMEWORK=0` 或 `[general] enabled=0` 关闭第三方插件加载，内置插件仍需宿主。记录模式默认跳过第三方，允许第三方时可用 `V3PERF_MOD_FRAMEWORK=1` 显式开启。仅 `[discovery] scan_enabled_mods=1` 时扫描播放集 MOD 的 `native\`。仅有内置插件或普通工坊内容时，默认隐藏模组设置。
+4. 启动时先核对游戏版本、插件身份和服务。宿主早期初始化失败时记录 `early_init_unavailable`，通知等待方后结束本次启动流程。插件服务缺失或版本不符时不得调用缺失接口，核心挂钩准备失败须撤销整批。切换战局、热加入与重同步时，先同步失效人口、补给、贸易、军事界面、节流及内存回收状态，再通知插件。消费者核对会话代号，丢弃旧引用，服务撤销后重新查询。
+
+[`v3perf.game.v1`](../src/framework/sdk/v3mf_services.h) 提供会话、界面和资源失效接口。`session_gen()` 用于识别换档，`is_singleplayer()` 同时检查两个联机标记，不能据此推断战局已就绪。内容更新后调用 `invalidate_vfs_neg_cache()` 清除原先“文件不存在”的查询结果。界面数据变化后调用 `mark_gui_dirty()` 推进刷新代号，无需直接修改控件。
 
 ---
+
+### Hook 入口归属与只读订阅
+
+[V3TaskQueue 的链接包装](../src/performance/scheduling/task_hooks.cpp)和 [V3MF 的 Hook 管理](../src/framework/src/safe_hook.c)共用[进程内登记表](../src/framework/src/hook_registry.c)。两边各自保留 MinHook，批量启停和回滚只影响自己的入口。每个入口由一个管理方写入。V3MF 内部的 `hook_safe` 仍允许最多 8 个订阅者共用一次跳转。任务模块的调用继续直达原有优化函数。
+
+- **加载顺序**。宿主先独立登记时沿用宿主表，任务模块先登记或双方同时初始化时可用任务模块的表。双方只查询已加载的模块，无需额外 DLL。一起使用时请成套更新，保留原文件名。检测到已加载的对端缺少对应版本的接口或布局大小不符时，新模块拒绝登记。旧版和自行改写代码的第三方 DLL 不受此协议约束。
+- **写入范围**。创建前预留入口，按半开区间 `[target - 5, target + 5)` 保守覆盖 x64 MinHook 的两种跳转位置。`patch_bytes` 登记实际字节区间，跨边界也判冲突。相邻函数可能因此被保守拒绝。登记范围不覆盖整个函数或全部被复制的指令，不能据此推断其余位置可安全改写。跨模块写锁串行化 MinHook 操作和页面权限切换，不参与日常模拟。
+- **释放时机**。创建失败撤销预留。任务批量禁用后仍保留入口，成功移除或反初始化后才释放。框架最后一个订阅撤销并成功停钩后释放入口，复用保留的跳板前重新登记。停钩或补丁还原失败保留冲突保护。
+- **扩展方式**。新增 V3P 观察点时用 `v3_hook_counter` 绑定已有原子统计，不在游戏函数里调用插件。主线程按需采样，插件使用[只读接口](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#读取-v3p-统计)。新增写入口请沿用现有五个 MinHook 链接包装所覆盖的调用，新增 API 或编译路径需另测登记与撤销。
+
+### 插件授权与故障隔离
+
+[加载策略](../src/framework/src/plugin_policy.c)在按 ID 选择副本后、依赖排序前检查授权，并在每次 `LoadLibraryW` 前复核。PE 预检持有的只读文件句柄保留到映射完成。失败时不降级到低优先级副本。授权由[离线管理器](../src/framework/tools/v3mf_manager.py)原子替换写入，宿主按规范化绝对路径摘要、来源、ID、DLL 摘要、游戏 PE 构建和申请权限掩码逐项匹配。权限只能收窄。启停开关与授权独立，游戏内菜单只显示授权和隔离状态。
+
+`trust\` 下的 `.allow` 按路径保存，`.pending` 和 `.fault` 的文件名再绑定 DLL 摘要。加载前独占创建 `.pending`，结束后删除。若进程中断，下一次启动会跳过该文件。捕获插件异常后生成 `.fault`，记录阶段与异常码。宿主在插件表锁内一次性标记根故障和所有已加载的必需依赖方，释放锁后逆序回滚，派发旧快照前复查所属插件是否仍可执行。处理完成后刷新 `plugins.last.tsv`。主程序、插件和第三方库同进程运行，这套机制只覆盖框架控制的入口和资源。验证过程见[权限声明和故障处理](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#权限声明和故障处理)。
+
+### 游戏启动与内容包
+
+[启动模块](../src/framework/src/startup.c)复用宿主主线程消息轮询、服务查询和事件总线，无需新增引擎挂钩。脚本关键词发布和 `plugins_loaded` 完成后，宿主检查 VFS 搜索路径，在 `vfs_ready` 回调结束后封闭申请队列，再次检查路径并按序挂载。`content_ready` 提供本轮结果，`first_frame` 在首轮主线程任务和逐帧回调前发出。错过窗口时跳过 `vfs_ready`，其他两个事件仍可报告失败。详见[接口约定](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#启动事件与内容包)和[挂载窗口验证](ENGINE_RE_NOTES.md#212-启动阶段与内容包挂载)。
+
+### 原生 GUI 绑定与菜单生成
+
+可选的 [GUI 服务](../src/framework/sdk/v3mf_gui.h)在主线程绑定后核对构建、注册窗口及 13 处基础签名和 6 处文本签名。主线程在插件加载后、`plugins_loaded` 前将无参动作、布尔查询和 UTF-8 文本查询交给游戏。每个函数对应一个固定的宿主回调，静态槽保存所属 DLL 和用户数据。回调期间恢复插件身份，异常触发宿主回滚。引擎可能继续持有函数地址，已禁用槽永久保留，后续动作忽略，查询返回假或空串。服务不增加 Hook 或 `V3MF_API` 表项。
+
+普通 Mod 的 GUI 可直接引用已注册函数。需要由宿主装入主菜单、市场或州面板时，再启用内容包。`vfs_ready` 阶段，宿主核对 `gui` 和 `content` 权限，按插件目录申请内容包和控件。仅成功挂载的包参与[合成界面](../src/framework/src/gui_menu.h)。每个目标分别检查完整文件冲突、原版摘要和插入位置，按目标生成独立缓存，在同一批次末尾挂载并统一刷新。`content_ready` 后分别查询目录和目标结果。语言文件由游戏按当前语言读取。详见[主菜单验证](ENGINE_RE_NOTES.md#213-原生-gui-绑定与本地化)。
+
+[数据服务](../src/framework/sdk/v3mf_data.h)由 `[data]` 独立启用。插件在主线程任务中读取玩家和日期，按需重新获取州或市场商品行。上下文、模型和分配器均留在宿主，插件只拿到文本副本或行数。两个面板跳转还要求 `gui` 权限和 GUI 服务。禁止在 GUI 和游戏脚本回调内取数。示例按需缓存，按钮只记录意图。详见[引擎边界与验证](ENGINE_RE_NOTES.md#214-游戏数据绑定与战局面板)。
+
+[对象服务](../src/framework/sdk/v3mf_objects.h)在数据服务可用并核对七类数据库与取值缓存后发布。`host_core.c` 按当前插件及主线程回调分配引用有效期，嵌套回调返回后恢复外层身份。`objects.c` 每次访问时检查完整 ID、槽位代数及对象自身 ID。取值在数据服务的 `Interface` 保护范围内完成，只向插件交付引用值和文本。显式脚本调用另需 `script` 权限，释放 `Interface` 后才把选定的类型和 ID 交给脚本解析器与执行器。旧入口仍以玩家国家为根。详见[用法和限制](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#游戏对象和显式脚本作用域)。
+
+### 原生插件配置与模组设置
+
+[配置服务](../src/framework/src/config.c)按 DLL 所属插件隔离注册、读取和写入，插件清单声明 `config`。它使用发现阶段已确认的插件 ID、依赖和版本信息。未加载的插件也能修改下次启动开关。配置写入仅影响 `framework.ini` 的目标键，`[plugins]` 与外部管理器共用。`[cfg.<id>]` 保存插件自己的选项。即时改动合并通知所属插件，重启项保持旧运行值，详情见[开发指南](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#插件配置与自定义页面)。
+
+[菜单](../src/framework/src/config_menu.h)以独立宿主槽提供翻页、草稿、选择、重置和状态显示，不占用插件的 64 个 GUI 槽。识别到第三方原生候选即默认开启，即使全部禁用或未通过授权也保留入口。普通工坊内容不触发菜单。`[config] menu=0` 可单独隐藏。显示还依赖 GUI、内容服务与[菜单资源](../src/framework/content_packs/v3mf.settings/)。同一套控件附加到主菜单和战局暂停菜单，各自核对原版文件和冲突。选项使用引擎按当前语言解析的静态键。每页文本通过主线程任务缓存，内部语言键解析不向插件开放玩家数据接口。
+
+### 游戏生命周期事件
+
+在 `[general] enabled=1` 且 `[lifecycle] enabled=1` 时，[宿主](../src/framework/src/host_core.c)在加载插件前启动[只读观察器](../src/framework/src/lifecycle.c)。两个入口共用上述登记机制。构建或签名不符就跳过，第二处安装失败时撤销第一处。插件通过 `v3mf.lifecycle.v1` 判断能力，沿用 v1 事件总线订阅。没有新增 `V3MF_API` 表项。
+
+引擎线程只提交定长记录。每次操作占一个槽位，主线程分发结束后才释放。`PeekMessageW` 在主线程按发布顺序处理可用记录，再处理 `run_on_main` 和 `on_frame`。序号尚未发布完整时留到下次轮询，避免等待工作线程。正常退出先尝试分发生命周期记录，再发送 `process_exit`。详见[事件约定与积压处理](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#游戏生命周期事件)。
 
 ### 1.3 理想处理器提示与线程池预算
 
@@ -109,7 +173,7 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
 
 ## 2. 特性位完整清单（`src/performance/scheduling/features.hpp`）
 
-`v3::feature::player = 3816307413915568132ULL` 仍选择原有 **27 项生产特性**。当前源码的正式构建在 `mode == feature::player` 时按下表自动启用优化，不占新位。`v0.5.0` 起，18 个确定性和本地渲染位开放至 `role <= 2`；`smart_pace` 在联机改用墙钟控制空闲节流，`gui_update_skip` 在单机与联机统一限定为 `tt_cnt == 0` 且同一静止模拟瞬间全跳或全不跳。普通 `Play.exe` 启动和使用相同掩码的 Release 基准都适用。历史五档成绩只覆盖当时的组合。
+`v3::feature::player = 3816307413915568132ULL` 仍选择原有 **27 项生产特性**。下表列出默认组合中不占新位的路径。`v3_simulation` 按非诊断构建和原始请求 `requested == feature::player` 选择玩家策略，单独关闭渲染或内存插件不会改变这项判定。`v0.5.0` 起，18 个确定性和本地渲染位开放至 `role <= 2`；`smart_pace` 在联机改用墙钟控制空闲节流，`gui_update_skip` 在单机与联机统一限定为 `tt_cnt == 0` 且同一静止模拟瞬间全跳或全不跳。普通 `Play.exe` 启动和使用相同掩码的 Release 基准都适用。历史五档成绩只覆盖当时的组合。
 
 | 优化 | 单机 | 房主 | 客户端 | 范围 |
 |---|---|---|---|---|
@@ -220,7 +284,7 @@ Steam 链接走异步请求，`ok_steam_uri` 仅表示系统接受了请求。�
   - `opt_probe`（bit 37，与 `timing`、`wall_profile`、`map_diorama_opt`、`military_gui_cache` 互斥）。`VirtualAlloc` 和 `VirtualFree` 缺少已核验的 24 字节入口签名，两项均停用。`[direction4_virtual_alloc]` 保留列头，`va_hooks=0 not_sampled` 表示未采样，不输出零计数。mimalloc 大块分配探针（`0x4404a20`）独立校验，查看 `mi_hook` 判定是否启用。
   - `wall_profile`（bit 46，与 `timing`、`opt_probe` 互斥；启用时跳过与已启用优化位冲突的内层探针）。
   - [热加入实验](ROADMAP_SPECS.md) `mp_join_fast`（bit 63）要求 `mp_resync_guard`（bit 62），与 `timing` 互斥。
-- **M2 会话重置**。Release 与 `-TaskTiming` 均可显式启用 bit 62。给游戏进程同时传入 `V3PERF_TEST_TRACE` 与 `V3PERF_TASK_TEST=8427993432342956036`（原有掩码加 bit 62），核对 `engine.csv` 第 9 列。正式包的玩家掩码也安装会话复位，但只在显式增加 bit 62 时切换为迁移表完整复制。Release 拒绝 bit 63，不含换代历史、`[diag_sync]` 和 `[diag_join]`。`v0.4.4` 起 18 个确定性/本地渲染位对 `role <= 2` 生效（仅 `smart_pace`、`adaptive_pace`、`gui_update_skip`、`compact_save`、`migration_direct_lookup` 维持单机限制），保持 19/43 列统计接口不变。
+- **M2 会话重置**。Release 与 `-TaskTiming` 均可显式启用 bit 62。给游戏进程同时传入 `V3PERF_TEST_TRACE` 与 `V3PERF_TASK_TEST=8427993432342956036`（原有掩码加 bit 62），核对 `engine.csv` 第 9 列。正式包的玩家掩码也安装会话复位，但只在显式增加 bit 62 时切换为迁移表完整复制。Release 拒绝 bit 63，不含换代历史、`[diag_sync]` 和 `[diag_join]`。`v0.4.4` 起 18 个确定性/本地渲染位对 `role <= 2` 生效。`adaptive_pace`、`compact_save` 和 `migration_direct_lookup` 仍限单机。联机节流与 GUI 跳过条件见第 2.1 节。保留 19/43 列统计接口。
 - **造船队列与 AI 提交**。在 `-TaskTiming` 下单独启用造船优化须显式选择 bit 61、62、追踪文件及 `V3PERF_MP_UNLOCK=32`。普通队列求值仍按 bit 61 的单机条件执行。AI 目标耗时探针另需 `V3PERF_AI_PROBE=1`、追踪文件、显式 bit 62 且不启用联机计算实验。正式包不含该探针。
 - **M3A 热加入**。仅 `-TaskTiming` 接受 `13835058055282163712`（bit 62、63），可与 `4611686018427387904`（仅 bit 62）配对测进房。bit 63 仍需 bit 62，可省略 bit 32。bit 32 和 bit 63 各自与另占休眠入口的 `timing` 互斥。未开 bit 32 时，会话命令入口记录角色，仍缺图形帧和周段任务样本。
 - **房主重建**。`-TaskTiming` 单独测试时需 bit 62、63、追踪文件及 `V3PERF_MP_UNLOCK=64`。唯一允许的联合实验是掩码恰好为 `16140901068790824960`（32、61、62、63）时显式设置 `V3PERF_MP_UNLOCK=96`，同时验证造船。仅在热加入房主同代、同一命令线程、最外层 `h_rebuild` 内，优化已核验调用点的无提示文本战斗单位修正计算。每个键只计算一次散列，再按原顺序查询各表，保留重复键、原生引用计数和定点乘法。跨次调用不保留查表结果。客户端与平时的模拟仍走原函数。

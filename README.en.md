@@ -26,11 +26,15 @@ Starting with `v0.5.5`, one installation of **V3 Performance** enables both engi
 
 > [!IMPORTANT]
 > **Installing and upgrading to v0.5.7**
-> - **Upgrades.** Standard `v0.5.5` and `v0.5.6` installations can update automatically. If you still use `v0.5.4`, [install the complete ZIP manually](#upgrading-and-uninstalling) because the old updater skips `V3ModFramework.dll`.
-> - **Native plugins.** By default, the bundled framework loads compatible plugins installed manually in `binaries\V3Performance\plugins\` or the legacy `binaries\V3ModFramework\plugins\` folder. To also scan enabled mods’ `native\` folders, set `scan_enabled_mods=1` under `[discovery]` in `binaries\V3ModFramework\framework.ini`. This scan is off by default. Only load plugins you trust. Set `V3PERF_MOD_FRAMEWORK=0` to disable the framework.
+> - **Upgrades.** Standard `v0.5.4–v0.5.7` installations can update automatically: after swapping in the new `Play.exe`, the next launch downloads and fills in all 20 files automatically (and safely continues offline if unreachable). Manual overwrites of `v0.1.0–v0.5.3` automatically clean up retired files once the package is complete.
+> - **Third-party native plugins.** Review approvals in the [plugin manager](src/framework/tools/v3mf_manager.py) before the first launch and after upgrades. By default the host looks in `binaries\V3Performance\plugins\` and the legacy `binaries\V3ModFramework\plugins\` folder. To scan enabled mods’ `native\` folders too, set `scan_enabled_mods=1` under `[discovery]` in `framework.ini`. Only load plugins you trust.
 > - **Automatic updates.** The standard `Play.exe` checks in the background by default and installs updates after the game exits. Source-built plugin installations skip standard ZIP updates. **All multiplayer participants should use matching patch and plugin versions.**
 > - **Anti-tearing reminder:** Enable **VSync** in Victoria 3 graphics settings to avoid screen tearing when frame rates ramp back up during Speed-5 interactions.
 > - **Bilingual Steam one-click setup:** Includes `Setup_Steam_Launch.cmd` and `设置Steam一键启动.cmd` to configure or restore Steam launch options with automatic backup.
+
+**Development branch (unreleased).** The five built-in performance plugins ship with the player package and use the same public plugin interfaces as third-party plugins. Standard `v0.5.4–v0.5.7` installations update automatically; see [upgrading and uninstalling](#upgrading-and-uninstalling). The benchmarks below refer to the versions shown.
+
+In development builds, `V3PERF_MOD_FRAMEWORK=0` or `enabled=0` under `[general]` in `framework.ini` disables third-party native plugins only. [Toggle individual built-in plugins](docs/en/TROUBLESHOOTING.md#development-plugin-settings) under `[plugins]`. Diagnostics are opt-in. Official plugins and ordinary Workshop mods alone leave the mod settings menu hidden.
 
 **Read the [installation guide](#installation) before copying files.** Keep any existing `version.dll` in `binaries` until you identify it. Launch the game with `V3Performance\Play.exe` (or configure Steam directly via the setup script).
 
@@ -108,7 +112,11 @@ The filename alone tells you nothing about plugin support. Check the component's
 
 1. Open the [latest release](https://github.com/NoFires/victoria3-performance-improvement/releases/latest). Under **Assets**, download the ZIP starting with `V3Performance-` and the matching `SHA256SUMS.txt`. Skip both `Source code` archives. [Verify the ZIP](docs/en/TROUBLESHOOTING.md#verify-the-download-and-installation).
 2. Extract the ZIP outside the game folder. Copy `version.dll` and the entire `V3Performance` folder into `binaries`. Cancel if prompted to merge folders or replace files.
-3. Check the layout below and skip to [launch and verification](#launch-and-verification). The archive contains **ten files**. The game already supplies `victoria3.exe`.
+3. The `v0.5.7` release includes **10 files**. Check `version.dll`, `Play.exe`, the three Steam scripts, `V3Performance.dll`, `V3Scheduler.dll`, `V3Memory.dll`, `V3TaskQueue.dll` and `V3ModFramework.dll` against the archive, then go to [launch and verification](#launch-and-verification).
+
+**Development package (unreleased, 20 files).** Each plugin has its own DLL and `plugin.json`. The game already supplies `victoria3.exe`.
+
+The standard `version.dll` or optional `plugins\V3PerformanceLoader.dll` entry starts the shared runtime `V3TaskQueue.dll`. It verifies the game build and starts `V3ModFramework.dll`, which loads enabled plugins through the public plugin interfaces.
 
 ```text
 Victoria 3\binaries\
@@ -116,11 +124,18 @@ Victoria 3\binaries\
 ├── version.dll
 └── V3Performance\
     ├── Play.exe
-    ├── V3Performance.dll
-    ├── V3Scheduler.dll
     ├── V3TaskQueue.dll
-    ├── V3Memory.dll
     ├── V3ModFramework.dll
+    ├── plugins\
+    │   ├── v3_scheduler\     v3_scheduler.dll + plugin.json
+    │   ├── v3_memory\        v3_memory.dll + plugin.json
+    │   ├── v3_simulation\    v3_simulation.dll + plugin.json
+    │   ├── v3_rendering\     v3_rendering.dll + plugin.json
+    │   └── v3_diagnostics\   v3_diagnostics.dll + plugin.json
+    ├── content_packs\v3mf.settings\
+    │   ├── gui\V3MFSettings.gui
+    │   ├── localization\english\v3mf_settings_l_english.yml
+    │   └── localization\simp_chinese\v3mf_settings_l_simp_chinese.yml
     ├── 设置Steam一键启动.cmd
     ├── Setup_Steam_Launch.cmd
     └── setup_steam_launch.ps1
@@ -132,7 +147,7 @@ If `binaries\` already holds a trusted third-party `version.dll` that tolerates 
 
 1. **Simplest setup (recommended):** Rename the existing third-party `version.dll` in `binaries\` to **`version_orig.dll`**, then extract the single standard ZIP (copying this package's `version.dll` and `V3Performance\` folder). No installer or extra configuration is required (source deployments can also use `./deploy.ps1 -GameDir $gameDir -ChainName version_orig.dll`).
 2. **Custom filename**  Keep the renamed loader in `binaries\`. Write its filename, such as `my_loader.dll`, on one line in `binaries\V3Performance\chain_dll.txt` using UTF-8. Select one trusted DLL. Do not enter a path or put a legacy loader in `plugins\`. Update the entry if you rename the file again. Names containing `..`, project DLL names and `steam_api64.dll` are reserved.
-3. **Direct launches, updates, and plugin option:** Even when launching vanilla directly from Steam without `Play.exe`—or on a future game update day—our `version.dll` continues forwarding the renamed partner DLL (`V3Performance.dll` still enforces `1.15.3` strictly and refuses to activate incompatible optimizations). If your loader natively supports a `plugins\` folder, you can still build `-Plugin` from source (`plugins\V3PerformanceLoader.dll`).
+3. **Direct launch and forwarding.** When you start the game directly from Steam, `version.dll` still forwards calls to the renamed partner DLL. Optimizations require a supported game build. Loaders that support a plugin entry can also use the source-built option below.
 
 ### Plugin
 
@@ -143,7 +158,7 @@ Check that your host can load `plugins\V3PerformanceLoader.dll` early in `victor
 Keep Steam open and run **`binaries\V3Performance\Play.exe`**. If the Paradox launcher appears, choose your playset and start the game within 15 minutes.
 
 - **One-click Steam launch setup (recommended).** **Close Steam completely first** (the script refuses to write while `steam.exe` is running), then run `V3Performance\Setup_Steam_Launch.cmd` (or `设置Steam一键启动.cmd` for Chinese). It backs up `localconfig.vdf.v3perf.bak`, preserves existing launch options and `%command%` wrappers, and supports one-click uninstall/restore. You can also set Steam launch options manually to `"<game-path>\binaries\V3Performance\Play.exe" --steam-wrap -- %command%`.
-- **Standard package auto-update (on by default).** `Play.exe` checks the official GitHub releases and verifies the ZIP and its files against `SHA256SUMS.txt`. After the game exits, the updater backs up files to `.update_backup\` and replaces only the ten allowlisted files, preserving forwarding settings, update preferences and your plugins. It rolls back on failure and logs the outcome in `V3Performance\updater.log`.
+- **Standard package auto-update (on by default).** `Play.exe` checks the official GitHub releases and verifies the ZIP and its files against `SHA256SUMS.txt`. After the game exits, the updater backs up files to `.update_backup\` and replaces only that version’s allowlisted files, preserving forwarding settings, update preferences and your plugins. It rolls back on failure and logs the outcome in `V3Performance\updater.log`.
   - **Opt out:** Add `--no-update` (or `-no-update`) **before `--`** in Steam launch options (e.g. `"...Play.exe" --no-update --steam-wrap -- %command%`), set `V3PERF_NO_UPDATE=1`, or put `auto_update=off` in `V3Performance\update_config.txt`. **Keep all multiplayer players on the same version.**
 - **Anti-tearing.** Enable **VSync** in Victoria 3 graphics settings to prevent screen tearing during Speed-5 transitions.
 
@@ -155,13 +170,22 @@ Find this launch by `timestamp_utc` in `V3Performance\v3perf_error.log`. Every m
 
 ### Upgrading and uninstalling
 
-Close the game and launcher and back up any logs you need. **Remove the old installation before a manual upgrade or switch.** For a source build, uninstall before rebuilding.
+Exit the game and launcher. Back up the old package, logs, settings and user data outside the game folder. Before switching entry types, remove the previous entry as described below. For a source upgrade using the same entry, save the matching old build and pass its folder to `-UpgradeFrom`.
 
-After an automatic update from `v0.5.4`, check for `binaries\V3Performance\V3ModFramework.dll`. The old updater handles only the original nine files. If the framework is missing, follow the [standard installation steps](#standard-package) for the complete ZIP and keep third-party components intact.
+**Upgrading to the development layout.** The standard player ZIP is named `V3Performance-<tag>-win64-v3-1.15.3.zip` (without the `-runtime` suffix; `-v3-1.15.3` marks the target game version, and no separate trampoline archive is needed). The auto-updater is not locked to one game version, so future releases can still update automatically after the game itself updates.
+
+- **Automatic upgrade from `v0.5.4–v0.5.7`.** Existing updaters swap in the new `Play.exe` directly. On the next launch, `Play.exe` waits up to 5 seconds to download and fill in any missing built-in plugins and menu files (falling back to background download on timeout or offline without blocking launch, then applying on exit).
+- **Manual overwrite of `v0.1.0–v0.5.3`.** Once all required files are present, `Play.exe` automatically removes the retired `V3Performance.dll`, `V3Memory.dll`, `V3Scheduler.dll` and `MinHook-LICENSE.txt` offline (leaving legacy files untouched while the layout is incomplete).
+- **Directory transition and plugin approvals.** When a future release moves to `V3ModFramework\`, the updater handles compatibility forwarding automatically with prompts in your system language. Valid third-party `trust\` approvals renew automatically when the migrated DLL SHA-256 matches with no quarantine markers (changed or quarantined plugins still need re-approval in the manager, and the original `trust\` folder is backed up).
+
+If you need to inspect or migrate a legacy standalone framework receipt manually:
+
+1. Compare the old installation with its archive and checksums and move only verified package files out of the game folder. Preserve settings, approvals, third-party plugins, root logs (`v3perf_error.log`, `v3mf.log`, `updater.log`), reserved `logs\`/`cache\` extension subdirectories and backups in both `V3Performance\` and `V3ModFramework\`. If a legacy standalone/chained framework receipt or `v3mod_framework.dll` chain entry is still present, stop manual copying and run `scripts/v3_migrate.py` (or `v3mf_manager.py migrate`) from a full checkout so two hosts are never loaded.
+2. Copy all 20 files from a single build into the [development layout](#standard-package). Stop if an existing file has unknown ownership. Keep the originals until startup and settings are verified. If the upgrade fails, remove only the files added in this step and restore the backup.
 
 | Installed version | Removal |
 |---|---|
-| Standard | Match the original archive and remove only the ten project files shown above. If you used the Steam launch script, close Steam and run its uninstall option first (or remove `--steam-wrap -- %command%` manually); remove `updater.log`, `update_config.txt`, or `.update_backup\` if present. If chaining, remove `chain_dll.txt` (if created) and rename `version_orig.dll` (or your custom filename) back to `version.dll`. For scripted deployments use the [matching build](docs/en/CONTRIBUTING.md), which restores the partner DLL automatically. |
+| Standard | Match the original archive and remove only files shipped with that version. Keep existing settings, plugins and user data. If you used the Steam launch script, close Steam and run its uninstall option first (or remove `--steam-wrap -- %command%` manually). If chaining, back up and move `chain_dll.txt` out of the game directory (if created) and rename `version_orig.dll` (or your custom filename) back to `version.dll`. For scripted deployments use the [matching build](docs/en/CONTRIBUTING.md), which restores the partner DLL automatically. |
 | Plugin | Follow the [plugin instructions](docs/en/CONTRIBUTING.md#optional-plugin-entry-for-an-existing-third-party-versiondll) with `-Plugin -Uninstall` from the original build. Keep the third-party `version.dll` and other plugins. |
 
 If only logs remain in `V3Performance`, move them elsewhere and move the empty folder out before installing the standard package or plugin. Investigate any unfamiliar files first.
@@ -258,13 +282,13 @@ Current release builds enable investment goods preparation (`eval_goods`) by def
 | Area | What changes |
 |---|---|
 | Construction queue and weekly updates | Use queue counts, foreign-investment buckets and cached validation results (`queue_eval_fast`) alongside finer construction parallelism (`construction_grain`). The full patch reduced the slowest weekly update day in *[Cold War Project](https://steamcommunity.com/sharedfiles/filedetails/?id=2941771030)* from `109.96 s` to `2.60 s`. |
-| Rendering and scheduling | Pace idle Speed-5 frames (`smart_pace`, `adaptive_pace`), skip redundant idle UI tree walks (`gui_update_skip`), avoid redundant lock yields and short-label allocations (`yield_fast_skip`, `release_short_label`), calibrate waits (`wait`), suggest available physical cores to Windows (`V3Scheduler.dll`), and tune mimalloc decommit delays (`V3Memory.dll`). |
+| Rendering and scheduling | Pace idle Speed-5 frames (`smart_pace`, `adaptive_pace`), skip redundant idle UI tree walks (`gui_update_skip`), avoid redundant lock yields and short-label allocations (`yield_fast_skip`, `release_short_label`), calibrate waits (`wait`), suggest available physical cores to Windows (`v3_scheduler`), and tune mimalloc decommit delays (`v3_memory`). |
 | Economy, trade and markets | Reuse read-only trade-treaty and goods-cost queries within state trade scopes (`state_trades_fast`), inline unchanged market delta work with zero heap allocations (`market_delta_fast`), and refine pricing and market parallelism (`pricing_grain`, `market_grain`). |
 | Population and politics | Batch economic migration commits with zero-copy lookups (`migration_commit_fast`, `migration_direct_lookup`, `copy_slots`), index pop sets for removal (`pop_set_fast`), parallelize movement evaluation with deterministic merge order (`cnpm_fast`), and streamline pop qualification updates (`pop_qual_fast`). |
 | AI, pathfinding and diplomacy | Reuse A* generation markers, passability and supply-route caches (`astar_fast`, `supply_astar_fast`), remove temporary diplomacy allocations (`diplomacy_fast`), use exact SSE2 integer square roots (`fast_isqrt`), and refine modifier parallelism (`modifiers`). |
 | Map, interface and saves | Defer out-of-view and fog diorama syncs without dropping models (`map_diorama_opt`), short-circuit unchanged map markers (`marker_diff_fast`), cache read-only military panel queries (`military_gui_cache`), and pre-reserve compressed save buffers (`compact_save`). |
 
-- **Launch preflight and read-only diagnostics (`v0.4.2`):** `Play.exe` verifies all five DLLs (including Smart App Control checks) and offers direct-launch fallback on failure, while built-in `mp_gui_diag` records weekly breakdowns, stall peaks and GUI/multiplayer errors to `v3perf_error.log` without changing gameplay or counting toward the 27 feature bits.
+- **Launch preflight and read-only diagnostics (`v0.4.2`+):** `Play.exe` verifies the entry point, core runtime and enabled module DLLs before launch (the original five core DLLs in `v0.4.2`–`v0.5.4`, or `V3TaskQueue.dll`, `V3ModFramework.dll` and enabled built-in plugin manifests in development builds, including Smart App Control checks) and offers direct-launch fallback on failure, while built-in `mp_gui_diag` records weekly breakdowns, stall peaks and GUI/multiplayer errors to `v3perf_error.log` without changing gameplay or counting toward the 27 feature bits.
 
 ## Development
 
@@ -288,10 +312,12 @@ For issues with plugin discovery or initialization, start with the [framework ho
 | Component | Source |
 | --- | --- |
 | Engine optimizations | [src/performance/](src/performance/) groups simulation, memory and scheduling code by feature. Start with [engine.cpp](src/performance/engine.cpp) and [task initialization](src/performance/scheduling/tasks.cpp) |
-| Native mod host, SDK and examples | [src/framework/](src/framework/README.md) |
+| Native mod host, public plugin interfaces and examples | [src/framework/](src/framework/README.md) |
 | `version.dll` entry point and third-party loader forwarding | [src/bootstrap/](src/bootstrap/) |
 | `Play.exe`, updater and Steam launch scripts | [src/launcher/](src/launcher/) |
 | Shared build IDs, logging and launch settings | [src/shared/](src/shared/) |
+
+**Plugin development.** [Clone the repository and build an example](src/framework/README.md#从仓库使用公共插件接口). Headers, templates and guides are maintained in the repository. There is no separate developer download.
 
 Run [build.ps1](build.ps1) and [deploy.ps1](deploy.ps1) from the repository root. [scripts/](scripts/) contains benchmark, comparison and diagnostic tools. [tests/](tests/) covers integration and script tests. Native unit tests live with their components. See the [contribution guide](docs/en/CONTRIBUTING.md#project-layout) for the full layout.
 
@@ -308,7 +334,7 @@ python -B -m unittest
 python -B -m unittest tests.bootstrap
 ```
 
-Both profiling and production builds write to `dist`. Read the [upgrade instructions](docs/en/CONTRIBUTING.md#build-and-deploy) before rebuilding an installed copy. [Benchmark saves](docs/save/README.md) use Git LFS and are optional for developers. The offline population kernel is experimental and excluded from runtime performance results.
+Both profiling and production builds write to `dist`. Save the matching `dist` or `dist-plugin` folder before rebuilding an installed copy. Use `./deploy.ps1 -GameDir $gameDir -UpgradeFrom $oldDist` to keep the same entry type. Add `-Plugin` for the optional plugin entry. [Benchmark saves](docs/save/README.md) use Git LFS and are optional for developers. The offline population kernel is experimental and excluded from runtime performance results.
 
 Scheduling and allocation work draws on [TrueMultiThreadingStellaris](https://github.com/tom63001/TrueMultiThreadingStellaris). Runtime hooks use [MinHook 1.3.4](https://github.com/TsudaKageyu/minhook/tree/v1.3.4).
 

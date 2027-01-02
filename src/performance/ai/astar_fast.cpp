@@ -7,6 +7,7 @@
 #include <cstring>
 #include <new>
 #include "../scheduling/features.hpp"
+#include "../scheduling/mp_state.hpp"
 #include "../scheduling/session_reset.hpp"
 #include "../diag/mp_gui_diag.hpp"
 #include "astar_fast.hpp"
@@ -76,7 +77,7 @@ __attribute__((noinline)) T* alloc_tls_once() noexcept {
 thread_local bool tl_in_astar = false;
 
 bool WINAPI on_astar(unsigned char* self, unsigned char* query) {
-    const auto role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
+    const auto role = v3::mp_state::role_relaxed(image);
     if (role > 2) {
         mp_gui_diag::on_mp_astar_bypass();
         return orig_astar(self, query);

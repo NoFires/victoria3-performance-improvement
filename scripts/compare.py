@@ -11,7 +11,7 @@ from benchmark import (DAYS, IW1920_MOD_NAME, VC1878_MOD_NAME, custom_plan, fixt
                        measure, state_digest, tick_times_any_speed, window, window_days)
 from benchmark_config import scheduler_metrics, selected_renderer, verify_config
 from benchmark_errors import read_errors
-from benchmark_install import LEGACY_NOTICE, MODULES, OPTIONAL_FRAMEWORK
+from benchmark_package import LEGACY_MODULES, LEGACY_NOTICE, MODULES, OPTIONAL_FRAMEWORK
 from benchmark_save import read_date
 from benchmark_startup import debug_logs, startup_logs
 from benchmark_threads import thread_evidence
@@ -88,9 +88,10 @@ def engine_proof(meta, records, *, text_save_bytes=()):
         raise ValueError('Failed to verify allocator options')
     if mode:
         files = meta.get('files_verified', {})
-        expected = {str(name) for name in MODULES}
-        optional = {str(LEGACY_NOTICE), str(OPTIONAL_FRAMEWORK)}
-        if (not isinstance(files, dict) or not expected <= files.keys() <= expected | optional
+        current = {str(name) for name in MODULES}
+        legacy = {str(name) for name in LEGACY_MODULES}
+        if (not isinstance(files, dict) or
+                files.keys() - {str(LEGACY_NOTICE)} not in (current, legacy, legacy | {str(OPTIONAL_FRAMEWORK)})
                 or not all(map(valid_hash, files.values()))
                 or files[str(Path('V3Performance/V3TaskQueue.dll'))] != meta.get('queue_sha256')):
             raise ValueError('Incomplete or inconsistent installed module hashes')

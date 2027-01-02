@@ -366,11 +366,24 @@ struct BufWriter {
         if (buf && cap > 0) buf[0] = '\0';
     }
 
-    template <typename... Args>
-    void printf(const char* fmt, Args... args) noexcept {
+    void printf(const char* text) noexcept {
+        if (!buf || cap == 0 || pos + 1 >= cap || !text) return;
+        const std::size_t rem = cap - pos;
+        const int n = std::snprintf(buf + pos, rem, "%s", text);
+        if (n <= 0) return;
+        if (static_cast<std::size_t>(n) >= rem) {
+            pos = cap - 1;
+            buf[pos] = '\0';
+        } else {
+            pos += static_cast<std::size_t>(n);
+        }
+    }
+
+    template <typename Arg0, typename... Args>
+    void printf(const char* fmt, Arg0 arg0, Args... args) noexcept {
         if (!buf || cap == 0 || pos + 1 >= cap) return;
         const std::size_t rem = cap - pos;
-        const int n = std::snprintf(buf + pos, rem, fmt, args...);
+        const int n = std::snprintf(buf + pos, rem, fmt, arg0, args...);
         if (n <= 0) return;
         if (static_cast<std::size_t>(n) >= rem) {
             pos = cap - 1;
@@ -1905,6 +1918,7 @@ void set_steam_send_observer(SteamSendObserver cb) noexcept;
 void set_inv_score_167_delegate(InvScore167Delegate cb) noexcept;
 
 // Runtime module entry points (implemented in mp_gui_diag.cpp).
+std::uint32_t prepare(unsigned char* base, std::uint64_t mode, bool player_paths) noexcept;
 std::uint32_t prepare(unsigned char* base, std::uint64_t mode) noexcept;
 bool is_167fca0_hooked() noexcept;
 #ifdef V3_PROFILE

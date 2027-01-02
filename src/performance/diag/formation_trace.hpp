@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include "../scheduling/mp_state.hpp"
 #include "../scheduling/session_reset.hpp"
 #include "../memory/oos_checksum_fast.hpp"
 
@@ -347,7 +348,7 @@ struct CheckTimer {
     ~CheckTimer() noexcept {
         if (!outer || !complete || !valid || in_checks.load()!=1 || overlaps.load()!=prior ||
             generation!=session_reset::generation() ||
-            role!=__atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) ||
+            role!=v3::mp_state::role_relaxed(image) ||
             hour!=read<u32>(logic,8) || costs_busy.test_and_set(std::memory_order_acquire)) {
             ++lost_checks;
         } else {
@@ -479,7 +480,7 @@ inline u32 pop_check(CheckTimer& timer) {
     const DWORD error = GetLastError();
     pop_db.store(nullptr, std::memory_order_release);
     h.error = !h.rows || pop_invalid.load() || h.generation != session_reset::generation() ||
-        h.role != __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) ||
+        h.role != v3::mp_state::role_relaxed(image) ||
         h.hour != read<u32>(logic, 8) || state != read<Bytes>(logic, 0x120) ||
         !db || h.rows != read<u32>(db, 0x14) || !db[0x50];
     for (u32 i = 0; !h.error && i < h.rows; ++i) {
@@ -521,7 +522,7 @@ inline bool save() noexcept {
 inline u32 WINAPI on_check(const void* logic, u32 category) {
     if ((category != 54 && category != 6) || !logic || !enabled.load(std::memory_order_acquire))
         return original_check(logic, category);
-    const auto role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
+    const auto role = v3::mp_state::role_relaxed(image);
     if (role != 1 && role != 2) return original_check(logic, category);
     CheckTimer timer(logic,category,role);
     if (category == 6) return pop_check(timer);
@@ -562,7 +563,7 @@ inline u32 WINAPI on_check(const void* logic, u32 category) {
     const DWORD error = GetLastError();
     guard.stop();
     if (!c.complete || session_reset::generation() != h.generation ||
-        __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) != role)
+        v3::mp_state::role_relaxed(image) != role)
         ++skipped;
     else if (timer.measure(timer.cost.write,save)) ++saved;
     else ++failed;

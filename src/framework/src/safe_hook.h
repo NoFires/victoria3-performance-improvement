@@ -22,7 +22,8 @@ extern "C" {
 typedef HMODULE (*v3mf_owner_swap_fn)(HMODULE next_owner);
 typedef void    (*v3mf_hook_fault_fn)(HMODULE owner, uint32_t exception_code, const char *stage);
 
-int  v3mf_hook_subsystem_init(v3mf_owner_swap_fn owner_swap, v3mf_hook_fault_fn fault_cb);
+int  v3mf_hook_subsystem_init(v3mf_owner_swap_fn owner_swap, v3mf_hook_fault_fn fault_cb,
+                              int (*running)(HMODULE));
 
 /* Core hooking / patching operations (serialized by a single global lock) */
 int  v3mf_hook_safe_add(HMODULE owner, void *target, v3mf_hook_fn pre, v3mf_hook_fn post, void *user);

@@ -6,6 +6,7 @@
 #include "migration.hpp"
 #include "lookup.hpp"
 #include "../scheduling/features.hpp"
+#include "../scheduling/mp_state.hpp"
 #ifdef V3_PROFILE
 #include <cstdio>
 #endif
@@ -27,8 +28,7 @@ std::atomic<unsigned long long> bound{}, consumed{}, misses{}, different{}, avoi
 #endif
 
 const void** WINAPI find_once(const void* table, const void** out, const void* key) {
-    if (__atomic_load_n(reinterpret_cast<const unsigned char*>(base + 0x5c9d578),
-                        __ATOMIC_ACQUIRE) != 0) {
+    if (v3::mp_state::role_acquire(reinterpret_cast<const unsigned char*>(base)) != 0u) {
         lookup = {};
         return find(table, out, key);
     }
@@ -68,8 +68,7 @@ const void** WINAPI find_once(const void* table, const void** out, const void* k
 template<bool record>
 const void* WINAPI copy_table(void* dst, const void* src) {
     const auto at = reinterpret_cast<uintptr_t>(__builtin_return_address(0)) - base;
-    const auto role = __atomic_load_n(reinterpret_cast<const unsigned char*>(base + 0x5c9d578),
-                                      __ATOMIC_ACQUIRE);
+    const auto role = v3::mp_state::role_acquire(reinterpret_cast<const unsigned char*>(base));
     if (role > 2) {
         lookup = {};
         return original(dst, src);

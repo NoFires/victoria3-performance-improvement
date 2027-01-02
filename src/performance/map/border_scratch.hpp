@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <MinHook.h>
 #include <cstring>
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::border_scratch {
 using Byte = unsigned char;
@@ -22,7 +23,7 @@ inline Reserve reserve;
 
 __attribute__((noinline)) inline void* WINAPI create(void* slot) {
     if (__builtin_return_address(0) != image + 0x2f47038 ||
-        __atomic_load_n(image + 0x5c9d578, __ATOMIC_ACQUIRE) != 0)
+        v3::mp_state::role_acquire(image) != 0)
         return create_original(slot);
     // Original two array ctors, omitting only the two eager 128-element reserves.
     array_init(slot);
@@ -45,7 +46,7 @@ __attribute__((noinline)) inline void WINAPI generate(void* dst, const void* src
                                                       Byte mode, void* transform, void* style) {
     // The engine clears the destination and appends one output per filtered source.
     if (__builtin_return_address(0) == image + 0x2ec7133 &&
-        __atomic_load_n(image + 0x5c9d578, __ATOMIC_ACQUIRE) == 0)
+        v3::mp_state::role_acquire(image) == 0)
         reserve_empty(dst, src, image + 0x5439dc0);
     generate_original(dst, src, x, y, mode, transform, style);
 }

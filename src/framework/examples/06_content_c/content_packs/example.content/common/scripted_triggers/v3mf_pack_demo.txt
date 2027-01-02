@@ -1,0 +1,3 @@
+﻿v3mf_pack_probe = {
+    v3mf_content_native = yes
+}

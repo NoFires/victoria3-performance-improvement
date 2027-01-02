@@ -20,7 +20,7 @@
 ## Project layout
 
 - The root holds the [English](../../README.en.md) and [Chinese](../../README.md) home pages, [build.ps1](../../build.ps1) and [deploy.ps1](../../deploy.ps1).
-- [src/](../../src/) separates [engine optimizations](../../src/performance/), the [native mod framework and SDK](../../src/framework/README.md), the [DLL entry point](../../src/bootstrap/), the [launcher and Steam scripts](../../src/launcher/) and [shared headers](../../src/shared/).
+- [src/](../../src/) separates [engine optimizations](../../src/performance/), the [native mod framework and public plugin interfaces](../../src/framework/README.md), the [DLL entry point](../../src/bootstrap/), the [launcher and Steam scripts](../../src/launcher/) and [shared headers](../../src/shared/).
 - [scripts/](../../scripts/) contains Python tools and helpers, including [benchmarking](../../scripts/benchmark.py) and [population extraction](../../scripts/extract_pops.py).
 - [tests/](../../tests/) holds Python tests and the [deployment test](../../tests/test_deploy.ps1).
 - [docs/](../) holds Chinese guides, results and release notes. English guides use the same filenames in [docs/en/](./).
@@ -35,9 +35,11 @@ After upgrading Zig in place, move `.local/native/` aside before rebuilding. Nin
 
 **Install only one project entry.** Close the game and launcher before deployment. For the [plugin](#optional-plugin-entry-for-an-existing-third-party-versiondll) entry or [built-in chain forwarding](#built-in-chain-forwarding), stop before the standard deployment command and use the matching instructions below.
 
-**Upgrading or uninstalling the standard entry?** Before rebuilding, set `$gameDir` to the installed binaries directory and run `./deploy.ps1 -GameDir $gameDir -Uninstall` with the matching old `dist`. The script verifies hashes and moves files to a local backup. Check for leftover logs and back them up. Installation refuses to overwrite an existing `version.dll` or `V3Performance` directory.
+**Upgrading or uninstalling the standard entry?** Before rebuilding, save the matching `dist` or `dist-plugin` folder outside the build directory as `$oldDist`, set `$gameDir` to the installed `binaries` directory, and run `./deploy.ps1 -GameDir $gameDir -UpgradeFrom $oldDist` (add `-Plugin` for the plugin entry; chained setups keep their existing configuration). The script recognizes 9-, 10-, 13-, and 20-file layouts, verifies every installed file's SHA-256 before moving old files to `.local/removed-*`, and refuses to overwrite unfamiliar files or unverified dual-root setups. For uninstalling, run `./deploy.ps1 -GameDir $gameDir -Uninstall` with the matching build.
 
-Run commands from the repository root. `python -B -m unittest` discovers `tests/test_*.py`. To run one module, use a command such as `python -B -m unittest tests.test_mp`. The deployment test uses temporary files. Run `tests/bootstrap.py` separately after each build because it checks the compiled files.
+**Migration & rehearsal.** Use [scripts/rehearse_upgrade.py](../../scripts/rehearse_upgrade.py) for disposable read-only rehearsals, and [scripts/v3_migrate.py](../../scripts/v3_migrate.py) (also available via `v3mf_manager.py migrate <plan|apply|resume|rollback|status>` in a full checkout; sparse checkouts of `src/framework/` still work without it) for transactional legacy migration with resume/rollback. Legacy `V3ModFramework\` directories are only removed after verifying `install_receipt.json` and the entry SHA-256 (any `Play.exe` or `V3TaskQueue.dll` blocks removal); same-path content conflicts preserve both copies and halt old-root cleanup; `binaries\freight\` and third-party plugins are protected; migrated third-party plugins invalidate old `trust\*.allow` grants and require explicit re-approval. Core runtime logs (`v3perf_error.log`, `v3mf.log`, `updater.log`) remain in the active data root for tool compatibility, while `logs\` and `cache\` are reserved extension/plugin subdirectories migrated losslessly alongside root logs.
+
+Run commands from the repository root. `python -B -m unittest` discovers `tests/test_*.py` (including `tests.test_release_archive`, which checks cross-file parity for the 20-file release manifest and 14 reserved chain DLL names). To run one module, use a command such as `python -B -m unittest tests.test_mp`. The deployment test uses temporary files. Run `tests/bootstrap.py` separately after each build because it checks the compiled files. Offline test suites do not replace real-game launch, multi-plugin runtime, or two-PC multiplayer verification.
 
 **Fresh installation or reinstall.** Both builds write to `dist`. Build the [unified profiling version](BENCHMARKING.md#diagnose-slow-ticks-and-autonomous-investment) first and production last. Stop if a step fails.
 
@@ -58,7 +60,7 @@ python -B -m unittest tests.bootstrap
 
 Source builds also produce `dist-plugin/`. Use it only with a trusted host that loads `binaries\plugins\V3PerformanceLoader.dll` early in `victoria3.exe` and keeps it loaded until the process exits. The presence of `version.dll` alone does not establish plugin support. This project neither installs nor configures a host. The standard release still uses `dist/`.
 
-Each output contains ten files. The entry differs, and the nine files under `V3Performance\` are identical. Run `V3Performance\Play.exe --licenses` to read the embedded project, MinHook and V3ModFramework licenses. Incremental builds remove the old `MinHook-LICENSE.txt` from both output directories. If both the old build and the installation contain this file, uninstall verifies it along with the other files before moving anything. If only the installation has a copy, uninstall leaves it in place.
+Each development output contains **20 files**. The entry differs (`version.dll` vs. `plugins\V3PerformanceLoader.dll`), and the 19 files under `V3Performance\` are identical: `Play.exe`, the three Steam scripts, `V3TaskQueue.dll`, `V3ModFramework.dll`, five built-in plugin pairs (`<id>.dll` + `plugin.json`), and three `content_packs\v3mf.settings\` menu assets. Builds no longer emit the retired `V3Performance.dll`, `V3Memory.dll`, or `V3Scheduler.dll`. Run `V3Performance\Play.exe --licenses` to read the embedded project, MinHook and V3ModFramework licenses. Incremental builds remove the old `MinHook-LICENSE.txt` from both output directories. If both the old build and the installation contain this file, uninstall verifies it along with the other files before moving anything. If only the installation has a copy, uninstall leaves it in place.
 
 Complete the offline checks above, skip the standard deployment command and keep both output directories from the same build. Close the game before deploying.
 
@@ -70,7 +72,7 @@ Start through `V3Performance\Play.exe` as usual and check this session's log in 
 
 ### Built-in chain forwarding
 
-The standard `dist/version.dll` includes chain forwarding directly, so there is only one release ZIP. When deploying alongside a trusted third-party `version.dll`, rename it to `version_orig.dll` (or write a custom single-line `.dll` filename in `V3Performance\chain_dll.txt`) before copying the ten standard files, or use `deploy.ps1 -ChainName`:
+The standard `dist/version.dll` includes chain forwarding directly, so there is only one release ZIP. When deploying alongside a trusted third-party `version.dll`, rename it to `version_orig.dll` (or write a custom single-line `.dll` filename in `V3Performance\chain_dll.txt`, avoiding the 14 reserved project/system DLL names including `v3mod_framework.dll` and the five `v3_*.dll` built-in plugins) before copying the 20 standard files, or use `deploy.ps1 -ChainName`:
 
 ```powershell
 # Atomically rename the existing third-party version.dll and restore it on uninstall
@@ -100,7 +102,7 @@ The standard `dist/version.dll` includes chain forwarding directly, so there is 
 - **Save handling** — load an old save with the patch, save separately, disable the patch, reload and continue. Hashes alone cannot verify this.
 - **Rendering** — compare the same scene at different zoom levels and in motion. Check legibility and normal refresh after idle Speed 5, input and pause.
 - **Code** — run both builds and Python tests. Exclude generated files, game data and local paths.
-- **Documentation** — update the relevant Chinese reference with reusable findings and verification steps. English guides summarize the workflows. Update affected instructions when they change. Keep raw benchmark tables in [docs/RESULTS.md](../RESULTS.md).
+- **Documentation** — update the relevant Chinese reference with reusable findings and verification steps. English guides summarize the workflows. Update affected instructions when they change. Keep raw benchmark tables in [docs/RESULTS.md](../RESULTS.md). `scripts/check_docs.py` runs on Python 3.11+ (including Python 3.13 via a built-in surrogate-free `GithubSlugger` compatibility fallback with golden anchor checks).
 
 ```powershell
 python -m pip install -r scripts/docs-requirements.txt

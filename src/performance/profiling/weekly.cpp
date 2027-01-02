@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "../scheduling/features.hpp"
+#include "../scheduling/mp_state.hpp"
 #include "../diag/seed_trace.hpp"
 #include "weekly_trace.hpp"
 #include "weekly_cost.hpp"
@@ -105,7 +106,7 @@ void WINAPI tick(Byte* self) {
     // alignments have a start and a following tick for every interval.
     if (!count && h < window.start - 6) return original_tick(self);
     if (count >= capacity || h != window.start - 6 + 6 * count ||
-        __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED)) {
+        mp_state::role_relaxed(image) != 0u) {
         failed.store(true);
         return original_tick(self);
     }
@@ -137,16 +138,21 @@ bool write(FILE* out) {
 
 bool active() noexcept { return image != nullptr; }
 
-bool prepare(Byte* base, uint64_t mode) {
+bool prepare(Byte* base, uint64_t mode, uint64_t requested_mode) {
     wchar_t value[24]{};
     const auto n = GetEnvironmentVariableW(L"V3PERF_WEEK_WINDOW", value, 24);
     if (!n) return true;
     LARGE_INTEGER freq{};
-    if (!base || n >= 24 || mode != feature::player ||
+    if (!base || n >= 24 || requested_mode != feature::player ||
         GetEnvironmentVariableW(L"V3PERF_TASK_TEST", nullptr, 0) ||
         GetEnvironmentVariableW(L"V3PERF_SCHEDULE", nullptr, 0) ||
         !read_window(value, window) ||
         !QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return false;
+    // Disabling v3_memory/v3_rendering leaves requested_mode == player with queue_eval_fast
+    // still active; disabling v3_simulation removes queue_eval_fast so skip weekly cleanly.
+    if ((mode & feature::queue_eval_fast) == 0) return true;
+    if (!feature::valid(mode) ||
+        (mode & (feature::timing | feature::wall_profile | feature::opt_probe)) != 0) return false;
     if (!profiling::tick_signature(base) || !profiling::task_signature(base)) return false;
     capacity = (window.end - window.start) / 6 + 3;
     std::unique_ptr<Frame[]> data(new (std::nothrow) Frame[capacity]);
@@ -160,6 +166,10 @@ bool prepare(Byte* base, uint64_t mode) {
     frequency = freq.QuadPart;
     image = base;
     return true;
+}
+
+bool prepare(Byte* base, uint64_t mode) {
+    return prepare(base, mode, mode);
 }
 
 void flush(const wchar_t* path) {

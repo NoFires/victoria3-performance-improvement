@@ -8,6 +8,7 @@
 #include <limits>
 #include <new>
 #include <vector>
+#include "../scheduling/mp_state.hpp"
 #ifdef V3_PROFILE
 #include <iterator>
 #include <windows.h>
@@ -57,7 +58,7 @@ constexpr std::uintptr_t rva_culture_has_homeland = 0xb633f0;
 constexpr std::uintptr_t rva_read_modifier = 0x850830;
 constexpr std::uintptr_t rva_find_src_cult_pop = 0x680260;
 
-constexpr std::uintptr_t rva_mp_flag = 0x5c9d578;
+constexpr std::uintptr_t rva_mp_flag = v3::mp_state::kRvaMpRole;
 constexpr std::uintptr_t rva_cultures_tbl = 0x5cabfc0;
 constexpr std::uintptr_t rva_null_culture = 0x5ca7800;
 constexpr std::uintptr_t rva_countries_tbl = 0x5c3e220;

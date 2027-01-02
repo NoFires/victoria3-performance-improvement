@@ -113,7 +113,7 @@ A complete capture contains individual task intervals in `engine.csv.timings`, i
 
 ## Isolate an optimization
 
-The standard commands run the default feature set. At startup, `scripts/benchmark.py` clears inherited `V3PERF_*` variables. `Play.exe` keeps only the `V3PERF_` preferences for `PACE_MS`, `PACE_MAX_MS`, `MP_PACE_MS`, `GUI_TICKS` and `AUTO_TASKTHREADS`. A running Steam or launcher process retains its own environment. Setting `V3PERF_TASK_TEST` in the shell alone has no effect.
+The standard commands run the default feature set. At startup, `scripts/benchmark.py` clears inherited `V3PERF_*` variables. `Play.exe` keeps only the `V3PERF_` preferences for `PACE_MS`, `PACE_MAX_MS`, `MP_PACE_MS`, `GUI_TICKS`, `AUTO_TASKTHREADS`, `LOW_MEM` and `MOD_FRAMEWORK`. A running Steam or launcher process retains its own environment. Setting `V3PERF_TASK_TEST` in the shell alone has no effect.
 
 The public CLI has no option to select a single experimental feature. A development harness must pass both `V3PERF_TEST_TRACE` and `V3PERF_TASK_TEST` to the game process at launch. Check the recorded mode in column 9 of `engine.csv` (`r[8]` in [scripts/compare.py](../../scripts/compare.py)) against the intended bitmask before attributing any gain to a single optimization.
 

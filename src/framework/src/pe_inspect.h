@@ -41,6 +41,8 @@ typedef struct V3mfPeInspectResult {
 
 /* Pure scalar FIPS 180-4 SHA-256 producing 64 lowercase hex characters + NUL */
 void v3mf_sha256_bytes(const void *data, size_t len, char out_hex[65]);
+/* Stream a file without mapping it. Failure leaves an empty identity. */
+int v3mf_sha256_file_w(const wchar_t *path, uint64_t *size, char out_hex[65]);
 
 /* Bounded offline PE64 DLL validator + manifest reader. Retains file_handle on success (rc == 0). */
 int  v3mf_pe_inspect_file(const wchar_t *path, V3mfPeInspectResult *out);

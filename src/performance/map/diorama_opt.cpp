@@ -10,6 +10,7 @@
 #include "diorama_opt.hpp"
 #include "../gui/live_logic.hpp"
 #include "../scheduling/features.hpp"
+#include "../scheduling/mp_state.hpp"
 #include "../scheduling/pace.hpp"
 #include "../scheduling/session_reset.hpp"
 #ifdef V3_PROFILE
@@ -98,7 +99,7 @@ struct MapFrameGuard {
 };
 
 UiLogic map_owner() noexcept {
-    return __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED) <= 2 ? live_logic(image) : UiLogic{};
+    return v3::mp_state::role_relaxed(image) <= 2 ? live_logic(image) : UiLogic{};
 }
 
 bool live_frame() noexcept {

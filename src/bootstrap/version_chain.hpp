@@ -151,7 +151,13 @@ inline bool is_safe_partner_dll_name(std::wstring_view name) noexcept {
         L"V3TaskQueue.dll",
         L"V3Memory.dll",
         L"V3ModFramework.dll",
+        L"v3mod_framework.dll",
         L"V3PerformanceLoader.dll",
+        L"v3_scheduler.dll",
+        L"v3_memory.dll",
+        L"v3_simulation.dll",
+        L"v3_rendering.dll",
+        L"v3_diagnostics.dll",
         L"steam_api64.dll",
     };
     for (const std::wstring_view r : kReserved) {
@@ -342,7 +348,7 @@ inline Result prepare(const std::wstring& dir, HMODULE self) {
 
 // Invoked on a worker thread after DLL initialization. Never wait in DllMain.
 // Only gates on the victoria3.exe basename so partner forwarding keeps working
-// on game update day (V3Performance.dll still enforces the exact 1.15.3 build hash).
+// on game update day (V3TaskQueue.dll still enforces the exact 1.15.3 build hash).
 inline bool initialize(HMODULE self) {
     wchar_t exe[32768]{}, module[32768]{};
     const DWORD n = GetModuleFileNameW(nullptr, exe, 32768);

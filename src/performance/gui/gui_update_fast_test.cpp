@@ -46,7 +46,7 @@ void reset_ui_thread_for_test() noexcept {
 
 enum class Change { none, before_walk, between_walks, after_walks, open_tip_between,
                     close, reenter, command, refocus, change_session,
-                    pause, slow, new_stamp, change_root, tick_between };
+                    pause, slow, new_stamp, change_root, tick_between, external_dirty };
 Change change;
 unsigned walks;
 
@@ -67,6 +67,7 @@ void WINAPI native_update(unsigned char* ctx) {
     if (change == Change::between_walks) store<uint32_t>(ctx + 0x1c4, 1);
     if (change == Change::open_tip_between) store<uint32_t>(ctx + 0x1c4, 1);
     if (change == Change::command) epoch += v3::pace::ActivityScope::step;
+    if (change == Change::external_dirty) mark_gui_dirty();
     if (change == Change::tick_between) store<int32_t>(logic + 8, load<int32_t>(logic + 8) + 6);
     if (change == Change::change_root) store<uintptr_t>(ctx + 0xd8, load<uintptr_t>(ctx + 0xd8) + 1);
     if (change == Change::change_session) ++v3::session_reset::g_session_gen;
@@ -134,6 +135,11 @@ void check_issue30_and_all_or_nothing() {
             store(logic + 8, start);
             frame(2, true);  // arms cache
             frame(0, true);  // same tick, quiescent, tt_cnt==0 -> skips both walks!
+            const auto before_dirty = gui_dirty_epoch();
+            std::thread(mark_gui_dirty).join();
+            assert(gui_dirty_epoch() == before_dirty + 1);
+            frame(2, true);  // external update forces a fresh pair without touching dirty_150
+            frame(0, true);
 
             // Cross-tick (+6h) MUST run even when tt_cnt == 0 (closes Issue #30 cross-tick hole!).
             store(logic + 8, date);
@@ -161,7 +167,7 @@ void check_issue30_and_all_or_nothing() {
             // Event between Walk 1 and Walk 2 when Walk 1 was skipped: MUST still skip Walk 2
             // (all-or-nothing, walks == 0, NEVER walks == 1), restore stamp, and invalidate cache!
             for (auto event : {Change::between_walks, Change::open_tip_between,
-                               Change::command, Change::tick_between,
+                               Change::command, Change::tick_between, Change::external_dirty,
                                Change::change_root, Change::change_session}) {
                 const auto saved_date = load<int32_t>(logic + 8);
                 const auto saved_root = load<uintptr_t>(gui + 0xd8);

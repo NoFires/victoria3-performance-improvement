@@ -1,27 +1,31 @@
 #include "../shared/build_id.hpp"
 #include "../shared/diag_log.hpp"
 #include "diag/runtime_diag.hpp"
+#include "memory/gfx_driver_opt.hpp"
 #include "memory/options.hpp"
+#include "memory/token_lookup_fast.hpp"
 #include "scheduling/features.hpp"
+#include "scheduling/session_reset.hpp"
+#include "scheduling/task_selection.hpp"
+#include "../framework/include/v3mf.h"
+#include "../framework/sdk/v3mf_performance.h"
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
 #include <string>
 #ifdef V3_PROFILE
-extern "C" __declspec(dllimport) void WINAPI V3FlushDiagnostics(const wchar_t*, uint64_t);
+extern "C" void WINAPI V3FlushDiagnostics(const wchar_t*, uint64_t);
 #endif
 
-extern "C" __declspec(dllimport) unsigned WINAPI V3ScheduleSample();
-extern "C" __declspec(dllimport) BOOL WINAPI V3ApplyMemoryDefaults();
-extern "C" __declspec(dllimport) BOOL WINAPI V3MemorySnapshot(int*);
-extern "C" __declspec(dllimport) BOOL WINAPI V3CommitSnapshot(unsigned long long*);
-extern "C" __declspec(dllimport) BOOL WINAPI V3StartTasks(uint64_t, BOOL);
-extern "C" __declspec(dllimport) void WINAPI V3TaskStats(unsigned long long*);
-extern "C" __declspec(dllimport) void WINAPI V3ExtraStats(unsigned long long*);
-extern "C" __declspec(dllimport) size_t WINAPI V3FormatDiagSummary(char*, size_t, BOOL);
-extern "C" __declspec(dllimport) BOOL WINAPI V3HasPendingDiagAlert();
+extern "C" int V3BindFrameworkServices(const unsigned char*, v3mf_register_host_service_fn,
+                                        v3mf_post_host_event_main_fn);
+extern "C" void WINAPI V3TaskStats(unsigned long long*);
+extern "C" void WINAPI V3ExtraStats(unsigned long long*);
+extern "C" size_t WINAPI V3FormatDiagSummary(char*, size_t, BOOL);
+extern "C" BOOL WINAPI V3HasPendingDiagAlert();
 
 namespace {
 uint64_t snapshot_fingerprint(const unsigned long long task[19],
@@ -49,41 +53,57 @@ void signal_tasks_ready_event() noexcept {
         CloseHandle(h);
     }
 }
-void maybe_load_mod_framework(const std::wstring& log_dir, bool record) noexcept {
-    wchar_t opt[16]{};
-    const DWORD n = GetEnvironmentVariableW(L"V3PERF_MOD_FRAMEWORK", opt, 16);
-    const bool explicit_on = (n == 1 && opt[0] == L'1');
-    const bool explicit_off = (n == 1 && opt[0] == L'0');
-    if (explicit_off) return;
-    if (record && !explicit_on) return;
+template<class T>
+const T* service(const V3MF_API* api, const char* id, const char* name) {
+    const auto* table = static_cast<const T*>(api->get_service_from(id, name));
+    return table && table->struct_size >= sizeof(T) && table->abi_version == 1 ? table : nullptr;
+}
 
+const V3MF_API* load_framework(const std::wstring& log_dir, const BuildCheck& check,
+                               const V3PerfBootV1& boot) noexcept {
     if (GetModuleHandleW(L"V3ModFramework.dll") || GetModuleHandleW(L"v3mod_framework.dll")) {
         v3::diag::append_error_log(log_dir, "mod_framework", "framework_already_loaded", 0, {});
-        return;
+        return nullptr;
     }
 
     const std::wstring fw_path = v3::diag::join_path(log_dir, L"V3ModFramework.dll");
     const DWORD attr = GetFileAttributesW(fw_path.c_str());
     if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        return;
+        return nullptr;
     }
 
     HMODULE h = LoadLibraryExW(fw_path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!h) {
         v3::diag::append_error_log(log_dir, "mod_framework", "framework_load_failed",
                                    GetLastError(), "dll=V3ModFramework.dll\n");
-        return;
+        return nullptr;
     }
     v3::diag::append_error_log(log_dir, "mod_framework", "framework_loaded",
                                0, "dll=V3ModFramework.dll\n");
+    const auto early = std::bit_cast<v3mf_host_init_early_sync_fn>(GetProcAddress(h, "v3mf_host_init_early_sync"));
+    const auto identify = std::bit_cast<v3mf_set_exe_identity_fn>(GetProcAddress(h, "v3mf_set_exe_identity"));
+    const auto publish = std::bit_cast<v3mf_register_host_service_fn>(GetProcAddress(h, "v3mf_register_host_service"));
+    const auto post = std::bit_cast<v3mf_post_host_event_main_fn>(GetProcAddress(h, "v3mf_post_host_event_main"));
+    const auto api = std::bit_cast<v3mf_get_api_fn>(GetProcAddress(h, "v3mf_get_api"));
+    if (!early || !identify || !publish || !post || !api || !GetProcAddress(h, "v3mf_bundled_plugins_v1") ||
+        !check.has_hash || identify(check.actual_size, check.actual_sha256) != V3MF_OK ||
+        publish(V3PERF_BOOT_SERVICE, &boot) != V3MF_OK ||
+        V3BindFrameworkServices(reinterpret_cast<const unsigned char*>(GetModuleHandleW(nullptr)),
+                                publish, post) != V3MF_OK || early() != V3MF_OK) return nullptr;
+    return api();
 }
 } // namespace
 
-BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
+BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(self);
     } else if (reason == DLL_PROCESS_DETACH) {
+        v3::diag::set_host_logger(nullptr);
         v3::diag::runtime::log_session_exit();
+        if (!reserved) {
+            v3::gfx_driver_opt::rollback();
+        }
+        v3::token_lookup_fast::shutdown();
     }
     return TRUE;
 }
@@ -96,7 +116,10 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
 
     wchar_t exe[32768]{};
     auto n = GetModuleFileNameW(nullptr, exe, 32768);
-    if (!n || n >= 32768) return;
+    if (!n || n >= 32768) {
+        signal_tasks_ready_event();
+        return;
+    }
     const std::wstring exe_dir = v3::diag::dir_of(std::wstring(exe, n));
     const std::wstring log_dir = v3::diag::join_path(exe_dir, L"V3Performance");
     const BuildCheck check = check_build(exe);
@@ -136,10 +159,41 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
             return;
         }
     }
-    v3::memory::prepare_environment();
-    V3ApplyMemoryDefaults();
+#ifdef V3_PROFILE
+    constexpr int profile = 1;
+#else
+    constexpr int profile = 0;
+#endif
+    static const V3PerfBootV1 boot{sizeof(boot), 1, mode, record, length != 0, profile};
+    const auto* api = load_framework(log_dir, check, boot);
+    if (!V3MF_HAS(api, get_service_from)) {
+        v3::diag::append_error_log(log_dir, "mod_framework", "early_init_unavailable", 0, {});
+        signal_tasks_ready_event();
+        return;
+    }
+    if (V3MF_HAS(api, log)) {
+        v3::diag::set_host_logger(api->log);
+    }
+    auto* const exe_image = reinterpret_cast<unsigned char*>(GetModuleHandleW(nullptr));
+    // Install the 5 public session_reset hooks unconditionally so v3perf.session.v1
+    // and V3MF_EVENT_SESSION_RESET remain live even when all 5 built-in plugins are
+    // disabled or memory_only skips V3StartTasks.
+    if (!v3::session_reset::install_standalone(exe_image)) {
+        v3::diag::append_error_log(log_dir, "v3run", "session_reset_install_failed", GetLastError(), {});
+    }
+    const auto* memory = service<V3PerfMemoryV1>(api, "v3_memory", V3PERF_MEMORY_SERVICE);
+    const auto* simulation = service<V3PerfSimulationV1>(api, "v3_simulation", V3PERF_SIMULATION_SERVICE);
+    const auto* rendering = service<V3PerfRenderingV1>(api, "v3_rendering", V3PERF_RENDERING_SERVICE);
+    const auto* diagnostics = service<V3PerfDiagnosticsV1>(api, "v3_diagnostics", V3PERF_DIAGNOSTICS_SERVICE);
+    mode = v3::feature::sanitize_subset(
+        boot.requested & ((memory ? memory->mask : 0) | (simulation ? simulation->mask : 0) |
+                          (rendering ? rendering->mask : 0) | (diagnostics ? diagnostics->mask : 0)));
+    const bool run_tasks = mode && mode != v3::feature::memory_only;
     v3::diag::runtime::install(log_dir, mode, &V3TaskStats, &V3ExtraStats, &V3FormatDiagSummary);
-    if (mode != v3::feature::memory_only && !V3StartTasks(mode, record)) {
+    const v3::TaskSelection selected{memory != nullptr, diagnostics != nullptr, simulation,
+                                     rendering && rendering->scene_caches ? rendering : nullptr,
+                                     boot.requested};
+    if (run_tasks && !V3StartTasks(mode, record, selected)) {
         char buf[128]{};
         std::snprintf(buf, sizeof(buf), "mode=%llu\nrecord=%d\n",
                       static_cast<unsigned long long>(mode), record ? 1 : 0);
@@ -148,13 +202,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
         return;
     }
     signal_tasks_ready_event();
-    if (mode != v3::feature::memory_only) v3::diag::runtime::mark_tasks_ready();
-    maybe_load_mod_framework(log_dir, record);
-    bool run_scheduler = !length;
-    if (record && length && (mode & v3::feature::mp_resync_guard)) {
-        wchar_t opt[2]{};
-        run_scheduler = GetEnvironmentVariableW(L"V3PERF_TEST_SCHEDULER", opt, 2) == 1 && opt[0] == L'1';
-    }
+    if (run_tasks) v3::diag::runtime::mark_tasks_ready();
     bool logged_session = false;
     bool logged_mem_warn = false;
     bool logged_zero_cores = false;
@@ -166,14 +214,21 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
     uint64_t last_snap_fp = 0;
     bool has_snap_fp = false;
     for (;;) {
-        const unsigned active = run_scheduler ? V3ScheduleSample() : 0;
+        // Tables are borrowed. A provider may have been retired since the previous sample.
+        const auto* scheduler = service<V3PerfSchedulerV1>(api, "v3_scheduler", V3PERF_SCHEDULER_SERVICE);
+        memory = service<V3PerfMemoryV1>(api, "v3_memory", V3PERF_MEMORY_SERVICE);
+        const bool run_scheduler = scheduler && scheduler->active && scheduler->sample;
+        const unsigned active = run_scheduler ? scheduler->sample() : 0;
+        const auto read_memory = [memory](int* values) {
+            return memory && memory->snapshot && memory->snapshot(values);
+        };
         if (!logged_session) {
             int init_vals[3]{};
-            const BOOL init_ready = V3MemorySnapshot(init_vals);
+            const BOOL init_ready = read_memory(init_vals);
             v3::diag::runtime::log_session_active(
                 static_cast<void*>(GetModuleHandleW(nullptr)), active,
                 init_ready != FALSE, init_vals, exe_dir);
-            if (!init_ready || init_vals[0] != 0 || init_vals[1] != 10 || init_vals[2] != segment_delay) {
+            if (memory && (!init_ready || init_vals[0] != 0 || init_vals[1] != 10 || init_vals[2] != segment_delay)) {
                 char wbuf[128]{};
                 std::snprintf(wbuf, sizeof(wbuf), "mem_ready=%d\nmimalloc_opts=%d,%d,%d\n",
                               init_ready ? 1 : 0, init_vals[0], init_vals[1], init_vals[2]);
@@ -194,7 +249,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
                 zero_core_streak = 0;
             }
         }
-        if ((sample_tick++ % 10u) == 0u && mode != v3::feature::memory_only) {
+        if ((sample_tick++ % 10u) == 0u && run_tasks) {
             if (!logged_astar_fb && (mode & v3::feature::astar_fast)) {
                 unsigned long long extra[43]{};
                 V3ExtraStats(extra);
@@ -206,9 +261,9 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
                     logged_astar_fb = true;
                 }
             }
-            if (!logged_mem_warn && sample_tick == 11u) {
+            if (memory && !logged_mem_warn && sample_tick == 11u) {
                 int chk[3]{};
-                const BOOL ok = V3MemorySnapshot(chk);
+                const BOOL ok = read_memory(chk);
                 if (!ok || chk[0] != 0 || chk[1] != 10 || chk[2] != segment_delay) {
                     char wbuf[128]{};
                     std::snprintf(wbuf, sizeof(wbuf), "mem_ready=%d\nmimalloc_opts=%d,%d,%d\n",
@@ -218,7 +273,7 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
                 }
             }
         }
-        if (!record && mode != v3::feature::memory_only) {
+        if (!record && run_tasks) {
             if (!has_snap_fp) {
                 unsigned long long task[19]{};
                 unsigned long long extra[43]{};
@@ -248,29 +303,22 @@ extern "C" __declspec(dllexport) void WINAPI V3Run() {
                 }
             }
         }
-        if (record) {
+        diagnostics = service<V3PerfDiagnosticsV1>(api, "v3_diagnostics", V3PERF_DIAGNOSTICS_SERVICE);
+        if (record && diagnostics && diagnostics->write) {
 #ifdef V3_PROFILE
             if ((mode & v3::feature::mp_resync_guard) && sample_tick % 60u == 0u)
                 v3::diag::runtime::log_diag_snapshot("mp_snapshot", FALSE);
             V3FlushDiagnostics(trace, mode);
 #endif
             int values[3]{};
-            const BOOL ready = V3MemorySnapshot(values);
-            if (FILE* file = _wfopen(trace, L"a")) {
-                std::fprintf(file, "%lu,%llu,%p,%u,%d,%d,%d,%d", GetCurrentProcessId(),
-                             GetTickCount64(), static_cast<void*>(GetModuleHandleW(nullptr)),
-                             active, ready, values[0], values[1], values[2]);
-                if (mode) {
-                    unsigned long long counters[66]{};
-                    V3TaskStats(counters);
-                    V3CommitSnapshot(counters + 19);
-                    V3ExtraStats(counters + 23);
-                    std::fprintf(file, ",%llu", static_cast<unsigned long long>(mode));
-                    for (auto counter : counters) std::fprintf(file, ",%llu", counter);
-                }
-                std::fputc('\n', file);
-                std::fclose(file);
+            const BOOL ready = read_memory(values);
+            unsigned long long counters[66]{};
+            if (mode) {
+                V3TaskStats(counters);
+                if (memory && memory->commit) memory->commit(counters + 19);
+                V3ExtraStats(counters + 23);
             }
+            diagnostics->write(trace, mode, active, ready, values, counters);
         }
         Sleep(1000);
     }

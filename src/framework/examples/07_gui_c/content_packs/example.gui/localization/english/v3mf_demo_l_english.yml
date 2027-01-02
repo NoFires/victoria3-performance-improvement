@@ -1,0 +1,7 @@
+﻿l_english:
+ V3MF_DEMO_TITLE:0 "V3MF · Native plugin"
+ V3MF_DEMO_IDLE:0 "Waiting for a signal"
+ V3MF_DEMO_SEND:0 "Send test signal"
+ V3MF_DEMO_REPLY:0 "#P Native plugin replied#!"
+ V3MF_DEMO_RESET:0 "Reset"
+ V3MF_DEMO_HINT:0 "Test the plugin from the main menu without changing your save."

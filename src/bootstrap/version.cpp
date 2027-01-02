@@ -6,6 +6,7 @@
 #include <string>
 #include "../shared/diag_log.hpp"
 #include "../shared/play_launch.hpp"
+#include "../shared/plugin_switch.hpp"
 #include "../performance/memory/options.hpp"
 #ifndef V3_PLUGIN_ENTRY
 #include "version_chain.hpp"
@@ -40,6 +41,7 @@ std::int64_t CurrentUtcSec() noexcept {
 
 #ifndef V3_PLUGIN_ENTRY
 HANDLE g_tasks_ready_event = nullptr;
+volatile LONG g_scheduler_enabled = 0;
 
 void SignalTasksReady() noexcept {
   if (g_tasks_ready_event) SetEvent(g_tasks_ready_event);
@@ -146,8 +148,6 @@ std::uintptr_t ActivationModeFromEnvOrToken(const wchar_t* exe_path, std::size_t
 
 DWORD WINAPI StartPerformance(LPVOID param) {
   const auto mode = reinterpret_cast<std::uintptr_t>(param);
-  // Zero-allocation fast path for typical Windows paths so MIMALLOC_* env vars are set
-  // in microseconds before early victoria3.exe allocations latch stock defaults.
   wchar_t short_path[1024]{};
   DWORD n = GetModuleFileNameW(nullptr, short_path, 1024);
   const wchar_t* path_ptr = short_path;
@@ -179,6 +179,7 @@ DWORD WINAPI StartPerformance(LPVOID param) {
     return 0;
   }
   const std::size_t dir_len = static_cast<std::size_t>(slash - path_ptr);
+  const std::wstring perf_dir = std::wstring(path_ptr, dir_len) + L"\\V3Performance";
 
   wchar_t stack_token_path[1088]{};
   std::wstring heap_token_path;
@@ -196,8 +197,6 @@ DWORD WINAPI StartPerformance(LPVOID param) {
     DWORD tok_err = 0;
     char tok_details[256]{};
     if (!ConsumeValidArmedToken(token_path_ptr, tok_err, tok_details)) {
-      std::wstring perf_dir(path_ptr, dir_len);
-      perf_dir += L"\\V3Performance";
       v3::diag::append_error_log(perf_dir, kStage,
                                  "armed_token_invalid_or_expired", tok_err, tok_details);
 #ifndef V3_PLUGIN_ENTRY
@@ -207,14 +206,17 @@ DWORD WINAPI StartPerformance(LPVOID param) {
     }
     SetEnvironmentVariableW(L"V3PERF_ACTIVE", L"1");
     SetEnvironmentVariableW(L"V3PERF_ACTIVATE_VIA", L"token");
-    v3::memory::prepare_environment();
   } else {
     SetEnvironmentVariableW(L"V3PERF_ACTIVATE_VIA", L"env");
-    v3::memory::prepare_environment();
     // Also consume any leftover one-shot token when launched via inherited V3PERF_ACTIVE=1
     // (e.g., Play.exe --launcher -> fresh dowser.exe -> victoria3.exe), so later vanilla runs stay clean.
     DeleteFileW(token_path_ptr);
   }
+
+  // Only the worker may read framework.ini. Play also prepares the child before
+  // launch when it controls the environment; Steam token launches arrive here.
+  const auto ini = v3::read_plugin_ini(perf_dir);
+  if (v3::plugin_enabled_in_ini(ini, "v3_memory")) v3::memory::prepare_environment();
 
   HMODULE pinned = nullptr;
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -225,16 +227,14 @@ DWORD WINAPI StartPerformance(LPVOID param) {
     return 0;
   }
 
-  std::wstring perf_dir(path_ptr, dir_len);
-  perf_dir += L"\\V3Performance";
-  const auto dll = perf_dir + L"\\V3Performance.dll";
+  const auto dll = perf_dir + L"\\V3TaskQueue.dll";
   const auto module = LoadLibraryExW(dll.c_str(), nullptr,
       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (!module) {
     const DWORD err = GetLastError();
     std::string details = "exe_name=" + v3::diag::module_basename_utf8(path_ptr) + "\n";
     details += "dll_name=" + v3::diag::module_basename_utf8(dll.c_str()) + "\n";
-    v3::diag::append_error_log(perf_dir, kStage, "load_v3performance_failed", err, details);
+    v3::diag::append_error_log(perf_dir, kStage, "load_v3taskqueue_failed", err, details);
 #ifndef V3_PLUGIN_ENTRY
     SignalTasksReady();
 #endif
@@ -251,6 +251,9 @@ DWORD WINAPI StartPerformance(LPVOID param) {
 #endif
     return 0;
   }
+#ifndef V3_PLUGIN_ENTRY
+  if (v3::plugin_enabled_in_ini(ini, "v3_scheduler")) InterlockedExchange(&g_scheduler_enabled, 1);
+#endif
   run();
   return 0;
 }
@@ -266,25 +269,9 @@ constexpr unsigned char kSigCmdLineCall[24] = {
 
 using GetCommandLineWFn = LPWSTR (WINAPI*)();
 GetCommandLineWFn g_orig_get_cmdline_w = nullptr;
-std::uintptr_t g_cmdline_mode = 0;
 INIT_ONCE g_cmdline_once = INIT_ONCE_STATIC_INIT;
 LPWSTR g_cmdline_result = nullptr;
 wchar_t g_cmdline_buf[32768]{};
-
-bool IsValidArmedTokenReadOnly(const wchar_t* token_path) noexcept {
-  char buf[256]{};
-  DWORD got = 0;
-  HANDLE f = CreateFileW(token_path, GENERIC_READ,
-                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (f == INVALID_HANDLE_VALUE) return false;
-  const BOOL ok = ReadFile(f, buf, sizeof(buf) - 1, &got, nullptr);
-  CloseHandle(f);
-  if (!ok || got == 0) return false;
-  std::int64_t token_sec = 0;
-  if (!v3::play_launch::parse_armed_token(std::string_view(buf, got), token_sec)) return false;
-  return v3::play_launch::is_armed_token_valid(token_sec, CurrentUtcSec());
-}
 
 unsigned DetectHybridTaskThreads() noexcept {
   using CpuSetFn = BOOL (WINAPI*)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
@@ -389,32 +376,19 @@ unsigned DetectHybridTaskThreads() noexcept {
 
 BOOL CALLBACK InitAutoTaskThreadsCmdLine(PINIT_ONCE, PVOID, PVOID*) noexcept {
   g_cmdline_result = g_orig_get_cmdline_w ? g_orig_get_cmdline_w() : nullptr;
-  if (!g_cmdline_result) return TRUE;
-
   wchar_t env[16]{};
+  if (GetEnvironmentVariableW(L"V3PERF_ACTIVE", env, 16) == 1 && env[0] == L'0') return TRUE;
+  // The worker validates the one-shot token and reads plugin settings before
+  // V3Run signals readiness. Never reopen a token it may already have consumed.
+  // Keep the startup barrier for texture streaming even with scheduling off.
+  if (!g_tasks_ready_event || WaitForSingleObject(g_tasks_ready_event, 5000u) != WAIT_OBJECT_0 ||
+      !g_cmdline_result || !InterlockedCompareExchange(&g_scheduler_enabled, 0, 0)) return TRUE;
   if (GetEnvironmentVariableW(L"V3PERF_TEST_TRACE", env, 16) != 0 ||
       GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
     return TRUE;
   }
   const DWORD auto_len = GetEnvironmentVariableW(L"V3PERF_AUTO_TASKTHREADS", env, 16);
   if (auto_len == 1 && env[0] == L'0') return TRUE;
-
-  if (g_cmdline_mode == kActivateByToken) {
-    const DWORD act_len = GetEnvironmentVariableW(L"V3PERF_ACTIVE", env, 16);
-    if (act_len == 1 && env[0] == L'0') return TRUE;
-    if (!(act_len == 1 && env[0] == L'1')) {
-      wchar_t exe[1024]{};
-      const DWORD n = GetModuleFileNameW(nullptr, exe, 1024);
-      if (!n || n >= 1024) return TRUE;
-      const wchar_t* slash = FindLastSlash(exe, n);
-      wchar_t token_path[1088]{};
-      if (!slash || !BuildPathStack(exe, static_cast<std::size_t>(slash - exe),
-                                    L"\\V3Performance\\.launch_armed", token_path) ||
-          !IsValidArmedTokenReadOnly(token_path)) {
-        return TRUE;
-      }
-    }
-  }
 
   const unsigned rec = DetectHybridTaskThreads();
   if (rec >= 4u &&
@@ -424,42 +398,15 @@ BOOL CALLBACK InitAutoTaskThreadsCmdLine(PINIT_ONCE, PVOID, PVOID*) noexcept {
   return TRUE;
 }
 
-void WaitForTasksReadyIfActive() noexcept {
-  if (!g_tasks_ready_event) return;
-  wchar_t active_check[16]{};
-  const DWORD act_len = GetEnvironmentVariableW(L"V3PERF_ACTIVE", active_check, 16);
-  if (act_len == 1 && active_check[0] == L'0') return;
-  if (g_cmdline_mode == kActivateByToken && !(act_len == 1 && active_check[0] == L'1')) {
-    wchar_t exe[1024]{};
-    const DWORD n = GetModuleFileNameW(nullptr, exe, 1024);
-    const wchar_t* slash = (n && n < 1024) ? FindLastSlash(exe, n) : nullptr;
-    wchar_t token_path[1088]{};
-    if (!slash || !BuildPathStack(exe, static_cast<std::size_t>(slash - exe),
-                                  L"\\V3Performance\\.launch_armed", token_path) ||
-        !IsValidArmedTokenReadOnly(token_path)) {
-      return;
-    }
-  }
-  // Bounded wait ensures V3StartTasks has installed 0x3c5da70 (texture_streaming)
-  // and 0x3e1f7d0 (N/BN pool rebalance) before 0x67d0d0 / 0x37a9bf0 execute.
-  WaitForSingleObject(g_tasks_ready_event, 5000u);
-}
-
-BOOL CALLBACK InitCmdLineAndSync(PINIT_ONCE once, PVOID param, PVOID* ctx) noexcept {
-  InitAutoTaskThreadsCmdLine(once, param, ctx);
-  WaitForTasksReadyIfActive();
-  return TRUE;
-}
-
 LPWSTR WINAPI v3_GetCommandLineW() noexcept {
   const DWORD saved = GetLastError();
-  InitOnceExecuteOnce(&g_cmdline_once, &InitCmdLineAndSync, nullptr, nullptr);
+  InitOnceExecuteOnce(&g_cmdline_once, &InitAutoTaskThreadsCmdLine, nullptr, nullptr);
   SetLastError(saved);
   return g_cmdline_result;
 }
 
 // Loader-lock-safe IAT hook for Victoria 3 1.15.3 GetCommandLineW (no heap, no file I/O).
-void InstallCmdLineIatHook(HINSTANCE self, std::uintptr_t mode) noexcept {
+void InstallCmdLineIatHook(HINSTANCE self) noexcept {
   HMODULE exe_mod = GetModuleHandleW(nullptr);
   if (!exe_mod) return;
   auto* const base = reinterpret_cast<unsigned char*>(exe_mod);
@@ -487,7 +434,6 @@ void InstallCmdLineIatHook(HINSTANCE self, std::uintptr_t mode) noexcept {
   if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) return;
   if (*slot == real_fn) {
     g_orig_get_cmdline_w = reinterpret_cast<GetCommandLineWFn>(real_fn);
-    g_cmdline_mode = mode;
     InterlockedExchangePointer(slot, reinterpret_cast<void*>(&v3_GetCommandLineW));
   }
   DWORD dummy = 0;
@@ -501,6 +447,7 @@ DWORD WINAPI StartChain(LPVOID param) {
                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                           reinterpret_cast<LPCWSTR>(&StartChain), &self) ||
       !self) {
+    SignalTasksReady();
     return 0;
   }
   if (!v3::chain::initialize(self)) {
@@ -621,10 +568,9 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
       HasEntryStack(exe_path, dir_len, L"\\V3Performance\\chain_dll.txt", false);
   if (mode == 0 && !has_chain_candidate) return TRUE;
   if (has_chain_candidate && !v3::chain::pin(self)) return TRUE;
-  if (mode == kActivateByEnv) v3::memory::prepare_environment();
   if (mode != 0) {
     EnsureTasksReadyEventCreated();
-    InstallCmdLineIatHook(self, mode);
+    InstallCmdLineIatHook(self);
   }
 
   const auto entry = has_chain_candidate ? &StartChain : &StartPerformance;
@@ -647,7 +593,6 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
 
     const std::uintptr_t mode = ActivationModeFromEnvOrToken(exe_path, dir_len);
     if (mode == 0) return TRUE;
-    if (mode == kActivateByEnv) v3::memory::prepare_environment();
 
     HANDLE thread = CreateThread(nullptr, 0, &StartPerformance,
                                  reinterpret_cast<LPVOID>(mode), 0, nullptr);

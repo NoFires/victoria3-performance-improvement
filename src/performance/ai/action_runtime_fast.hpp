@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::action_runtime_fast {
 
@@ -21,7 +22,7 @@ constexpr std::uintptr_t kRvaPeriodDynA = 0x161a719u;
 constexpr std::uintptr_t kRvaPeriodDynB = 0x161a765u;
 constexpr std::uintptr_t kRvaPeriodJumpTable = 0x161a9b4u;
 constexpr std::uintptr_t kRvaPeriodDispatch = 0x161a9e4u;
-constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
+constexpr std::uintptr_t kRvaMpFlag = v3::mp_state::kRvaMpRole;
 constexpr std::uintptr_t kRvaInitAccess = 0x54658c8u;
 constexpr std::uintptr_t kRvaPoolA = 0x5c3e220u;
 constexpr std::uintptr_t kRvaPoolB = 0x5cabd88u;

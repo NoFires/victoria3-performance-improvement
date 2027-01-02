@@ -1,0 +1,24 @@
+types V3MFPreviewTypes {
+    type V3MFPreview = widget {
+        size = { 600 220 }
+        visible = "[V3MFPreviewActive]"
+        using = Window_Background_Popup
+        text_single = {
+            parentanchor = hcenter
+            position = { 0 42 }
+            text = "V3MF_SAMPLE_TITLE"
+            default_format = "#gold"
+        }
+        text_single = {
+            parentanchor = hcenter
+            position = { 0 94 }
+            using = fontsize_large
+            raw_text = "[V3MFPreviewText]"
+        }
+        text_single = {
+            parentanchor = hcenter
+            position = { 0 151 }
+            text = "V3MF_SAMPLE_FOOT"
+        }
+    }
+}

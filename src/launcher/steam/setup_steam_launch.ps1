@@ -1,9 +1,11 @@
 ﻿param(
-    [ValidateSet('menu', 'install', 'uninstall', 'status')]
+    [ValidateSet('menu', 'install', 'uninstall', 'status', 'rollback')]
     [string]$Action = 'menu',
     [string]$SteamRoot = '',
     [string]$PlayExe = '',
     [string]$SteamId3 = '',
+    [string]$OnlyIfCurrentMatches = '',
+    [string]$SnapshotPath = '',
     [switch]$SkipSteamCheck,
     [switch]$ForceShutdown,
     [ValidateSet('auto', 'zh', 'en')]
@@ -37,6 +39,9 @@ function Msg {
 
 function Unescape-VdfString {
     param([string]$Text)
+    if ($Text.IndexOf('\') -lt 0) {
+        return $Text
+    }
     $sb = New-Object System.Text.StringBuilder($Text.Length)
     for ($i = 0; $i -lt $Text.Length; $i++) {
         $ch = $Text[$i]
@@ -78,97 +83,56 @@ function Escape-VdfString {
     return $sb.ToString()
 }
 
+$script:VdfTokenRegex = New-Object System.Text.RegularExpressions.Regex(
+    '//[^\r\n]*|\s+|(\{|\})|"((?:\\[\s\S]|[^"\\])*)"|(")|(\[[^\]]*\])|(\[)|([^\s\{\}"]+)',
+    [System.Text.RegularExpressions.RegexOptions]::Compiled
+)
+
 function Read-VdfTokens {
     param([string]$Text)
     $tokens = New-Object System.Collections.Generic.List[object]
     $len = $Text.Length
-    $i = 0
+    $startOffset = 0
     if ($len -gt 0 -and $Text[0] -eq [char]0xFEFF) {
-        $i = 1
+        $startOffset = 1
     }
-    while ($i -lt $len) {
-        $ch = $Text[$i]
-        if ([char]::IsWhiteSpace($ch)) {
-            $i++
-            continue
-        }
-        if ($ch -eq '/' -and ($i + 1) -lt $len -and $Text[$i + 1] -eq '/') {
-            $i += 2
-            while ($i -lt $len -and $Text[$i] -ne "`n") {
-                $i++
-            }
-            continue
-        }
-        if ($ch -eq '{' -or $ch -eq '}') {
+    $matches = $script:VdfTokenRegex.Matches($Text, $startOffset)
+    foreach ($m in $matches) {
+        if ($m.Groups[1].Success) {
+            $v = $m.Groups[1].Value
             $tokens.Add([pscustomobject]@{
-                Kind  = $ch.ToString()
-                Value = $ch.ToString()
-                Start = $i
-                End   = $i + 1
+                Kind  = $v
+                Value = $v
+                Start = $m.Index
+                End   = $m.Index + 1
             })
-            $i++
-            continue
-        }
-        if ($ch -eq '"') {
-            $start = $i
-            $i++
-            $rawStart = $i
-            $closed = $false
-            while ($i -lt $len) {
-                $c = $Text[$i]
-                if ($c -eq '\' -and ($i + 1) -lt $len) {
-                    $i += 2
-                    continue
-                }
-                if ($c -eq '"') {
-                    $rawEnd = $i
-                    $i++
-                    $closed = $true
-                    $raw = $Text.Substring($rawStart, $rawEnd - $rawStart)
-                    $tokens.Add([pscustomobject]@{
-                        Kind  = 'str'
-                        Value = (Unescape-VdfString -Text $raw)
-                        Start = $start
-                        End   = $i
-                    })
-                    break
-                }
-                $i++
-            }
-            if (-not $closed) {
-                throw (Msg "VDF 解析失败：offset $start 处引号未闭合。" "VDF parse failed: unclosed quote at offset $start.")
-            }
-            continue
-        }
-        if ($ch -eq '[') {
-            $start = $i
-            $i++
-            while ($i -lt $len -and $Text[$i] -ne ']') {
-                $i++
-            }
-            if ($i -ge $len) {
-                throw (Msg "VDF 解析失败：offset $start 处条件标签未闭合。" "VDF parse failed: unclosed condition tag at offset $start.")
-            }
-            $i++
+        } elseif ($m.Groups[2].Success) {
+            $raw = $m.Groups[2].Value
+            $tokens.Add([pscustomobject]@{
+                Kind  = 'str'
+                Value = $(if ($raw.IndexOf('\') -ge 0) { Unescape-VdfString -Text $raw } else { $raw })
+                Start = $m.Index
+                End   = $m.Index + $m.Length
+            })
+        } elseif ($m.Groups[3].Success) {
+            throw (Msg "VDF 解析失败：offset $($m.Index) 处引号未闭合。" "VDF parse failed: unclosed quote at offset $($m.Index).")
+        } elseif ($m.Groups[4].Success) {
             $tokens.Add([pscustomobject]@{
                 Kind  = 'cond'
-                Value = $Text.Substring($start, $i - $start)
-                Start = $start
-                End   = $i
+                Value = $m.Groups[4].Value
+                Start = $m.Index
+                End   = $m.Index + $m.Length
             })
-            continue
+        } elseif ($m.Groups[5].Success) {
+            throw (Msg "VDF 解析失败：offset $($m.Index) 处条件标签未闭合。" "VDF parse failed: unclosed condition tag at offset $($m.Index).")
+        } elseif ($m.Groups[6].Success) {
+            $tokens.Add([pscustomobject]@{
+                Kind  = 'str'
+                Value = $m.Groups[6].Value
+                Start = $m.Index
+                End   = $m.Index + $m.Length
+            })
         }
-        $start = $i
-        while ($i -lt $len -and -not [char]::IsWhiteSpace($Text[$i]) -and
-               $Text[$i] -ne '{' -and $Text[$i] -ne '}' -and $Text[$i] -ne '"') {
-            $i++
-        }
-        $tokens.Add([pscustomobject]@{
-            Kind  = 'str'
-            Value = $Text.Substring($start, $i - $start)
-            Start = $start
-            End   = $i
-        })
     }
     return $tokens
 }
@@ -329,9 +293,12 @@ function Resolve-PlayExePath {
     $parent = Split-Path -Parent $PSScriptRoot
     $candidates = New-Object System.Collections.Generic.List[string]
     $candidates.Add((Join-Path $PSScriptRoot 'Play.exe'))
+    $candidates.Add((Join-Path $parent 'V3ModFramework\Play.exe'))
     $candidates.Add((Join-Path $parent 'V3Performance\Play.exe'))
+    $candidates.Add((Join-Path $PSScriptRoot 'V3ModFramework\Play.exe'))
     $candidates.Add((Join-Path $PSScriptRoot 'V3Performance\Play.exe'))
     if (-not [string]::IsNullOrWhiteSpace($ResolvedSteamRoot)) {
+        $candidates.Add((Join-Path $ResolvedSteamRoot 'steamapps\common\Victoria 3\binaries\V3ModFramework\Play.exe'))
         $candidates.Add((Join-Path $ResolvedSteamRoot 'steamapps\common\Victoria 3\binaries\V3Performance\Play.exe'))
         $libVdf = Join-Path $ResolvedSteamRoot 'steamapps\libraryfolders.vdf'
         if (Test-Path -LiteralPath $libVdf -PathType Leaf) {
@@ -345,6 +312,7 @@ function Resolve-PlayExePath {
                         $pathNode = Find-VdfChild -Children $entry.Children -Key 'path' -Kind 'pair'
                         if ($pathNode -and -not [string]::IsNullOrWhiteSpace($pathNode.Value)) {
                             $libPath = ($pathNode.Value -replace '/', '\').TrimEnd('\')
+                            $candidates.Add((Join-Path $libPath 'steamapps\common\Victoria 3\binaries\V3ModFramework\Play.exe'))
                             $candidates.Add((Join-Path $libPath 'steamapps\common\Victoria 3\binaries\V3Performance\Play.exe'))
                         }
                     }
@@ -358,7 +326,7 @@ function Resolve-PlayExePath {
             return [System.IO.Path]::GetFullPath($cand)
         }
     }
-    throw (Msg "无法自动定位 Play.exe，请将本脚本放在 V3Performance 目录内，或通过 -PlayExe 指定。" "Could not locate Play.exe automatically. Place this script inside V3Performance or pass -PlayExe.")
+    throw (Msg "无法自动定位 Play.exe，请将本脚本放在 Play.exe 所在安装目录内（如 V3Performance 或 V3ModFramework），或通过 -PlayExe 指定。" "Could not locate Play.exe automatically. Place this script next to Play.exe (e.g. inside V3Performance or V3ModFramework) or pass -PlayExe.")
 }
 
 function Get-SteamAccounts {
@@ -520,6 +488,116 @@ function Assert-SteamStopped {
 }
 
 $script:WrapPrefixPattern = '(?i)(?:"[^"]*?Play\.exe"|[^\s"]*?Play\.exe)(?:\s+--?[a-z0-9-]+)*\s+--?steam-wrap(?:\s+--?[a-z0-9-]+)*\s+--\s*'
+$script:WrapPlayCapturePattern = '(?i)(?:"([^"]*?Play\.exe)"|([^\s"]*?Play\.exe))(?:\s+--?[a-z0-9-]+)*\s+--?steam-wrap(?:\s+--?[a-z0-9-]+)*\s+--\s*'
+
+function Get-NormalizedExePath {
+    param([string]$RawPath)
+    if ([string]::IsNullOrWhiteSpace($RawPath)) {
+        return ''
+    }
+    $trimmed = $RawPath.Trim()
+    if ($trimmed.Length -ge 2 -and $trimmed[0] -eq '"' -and $trimmed[$trimmed.Length - 1] -eq '"') {
+        $trimmed = $trimmed.Substring(1, $trimmed.Length - 2)
+    }
+    $trimmed = $trimmed.Replace('/', '\')
+    try {
+        return [System.IO.Path]::GetFullPath($trimmed)
+    } catch {
+        return $trimmed
+    }
+}
+
+function Get-WrappedPlayExeFromLaunchOptions {
+    param([string]$Current)
+    if ([string]::IsNullOrWhiteSpace($Current)) {
+        return $null
+    }
+    $m = [regex]::Match($Current, $script:WrapPlayCapturePattern)
+    if (-not $m.Success) {
+        return $null
+    }
+    if ($m.Groups[1].Success) {
+        return $m.Groups[1].Value
+    }
+    if ($m.Groups[2].Success) {
+        return $m.Groups[2].Value
+    }
+    return $null
+}
+
+function Write-VdfSnapshotAtomic {
+    param(
+        [string]$SourcePath,
+        [string]$DestPath
+    )
+    $srcItem = Get-Item -LiteralPath $SourcePath -Force
+    if ($srcItem.PSIsContainer -or ($srcItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        throw (Msg "源 VDF 文件无效：$SourcePath" "Source VDF file is invalid: $SourcePath")
+    }
+    $destParent = Split-Path -Parent $DestPath
+    if (-not [string]::IsNullOrWhiteSpace($destParent) -and -not (Test-Path -LiteralPath $destParent -PathType Container)) {
+        New-Item -ItemType Directory -Path $destParent -Force | Out-Null
+    }
+    $bytes = [System.IO.File]::ReadAllBytes($SourcePath)
+    $tmp = "$DestPath.snap.tmp.$PID"
+    try {
+        [System.IO.File]::WriteAllBytes($tmp, $bytes)
+        if (Test-Path -LiteralPath $DestPath -PathType Leaf) {
+            [System.IO.File]::Replace($tmp, $DestPath, [NullString]::Value)
+        } else {
+            Move-Item -LiteralPath $tmp -Destination $DestPath -Force
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Restore-VdfFromSnapshotAtomic {
+    param(
+        [string]$SnapshotFile,
+        [string]$TargetCfgPath
+    )
+    if (-not (Test-Path -LiteralPath $SnapshotFile -PathType Leaf)) {
+        throw (Msg "未找到可用于回滚的 VDF 快照文件：$SnapshotFile" "VDF rollback snapshot not found: $SnapshotFile")
+    }
+    $snapItem = Get-Item -LiteralPath $SnapshotFile -Force
+    if ($snapItem.PSIsContainer -or ($snapItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or $snapItem.Length -le 0) {
+        throw (Msg "VDF 快照文件无效或为空：$SnapshotFile" "VDF rollback snapshot is invalid or empty: $SnapshotFile")
+    }
+    $rawBytes = [System.IO.File]::ReadAllBytes($SnapshotFile)
+    $snapText = [System.Text.Encoding]::UTF8.GetString($rawBytes)
+    $ast = Parse-Vdf -Text $snapText
+    $rootSec = Find-VdfChild -Children $ast -Key 'UserLocalConfigStore' -Kind 'section'
+    if (-not $rootSec) {
+        throw (Msg "VDF 快照缺少根区块 'UserLocalConfigStore'，已拒绝回滚。" "VDF snapshot is missing root section 'UserLocalConfigStore'; refusing rollback.")
+    }
+    $tmp = "$TargetCfgPath.v3perf.rb.tmp.$PID"
+    try {
+        [System.IO.File]::WriteAllBytes($tmp, $rawBytes)
+        if (Test-Path -LiteralPath $TargetCfgPath -PathType Leaf) {
+            [System.IO.File]::Replace($tmp, $TargetCfgPath, [NullString]::Value)
+        } else {
+            Move-Item -LiteralPath $tmp -Destination $TargetCfgPath -Force
+        }
+        $afterBytes = [System.IO.File]::ReadAllBytes($TargetCfgPath)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $expectedHash = [System.BitConverter]::ToString($sha.ComputeHash($rawBytes))
+            $actualHash = [System.BitConverter]::ToString($sha.ComputeHash($afterBytes))
+        } finally {
+            $sha.Dispose()
+        }
+        if ($afterBytes.Length -ne $rawBytes.Length -or $actualHash -ne $expectedHash) {
+            throw (Msg "VDF 回滚校验失败：文件内容校验不一致。" "VDF rollback verification failed: content checksum mismatch.")
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
 
 function Build-InstalledLaunchOptions {
     param(
@@ -567,11 +645,16 @@ function Build-UninstalledLaunchOptions {
 }
 
 function Get-CurrentLaunchOptions {
-    param([string]$Text)
-    $ast = Parse-Vdf -Text $Text
+    param(
+        [string]$Text,
+        [System.Collections.Generic.List[object]]$Ast = $null
+    )
+    if ($null -eq $Ast) {
+        $Ast = Parse-Vdf -Text $Text
+    }
     $node = $null
     $path = @('UserLocalConfigStore', 'Software', 'Valve', 'Steam', 'apps', $script:AppId)
-    $children = $ast
+    $children = $Ast
     foreach ($segment in $path) {
         $node = Find-VdfChild -Children $children -Key $segment -Kind 'section'
         if (-not $node) {
@@ -589,15 +672,18 @@ function Get-CurrentLaunchOptions {
 function Set-LaunchOptionsInVdfText {
     param(
         [string]$Text,
-        [string]$NewValue
+        [string]$NewValue,
+        [System.Collections.Generic.List[object]]$Ast = $null
     )
-    $ast = Parse-Vdf -Text $Text
+    if ($null -eq $Ast) {
+        $Ast = Parse-Vdf -Text $Text
+    }
     $path = @('UserLocalConfigStore', 'Software', 'Valve', 'Steam', 'apps', $script:AppId)
     $nl = Get-VdfNewline -Text $Text
     $escaped = Escape-VdfString -Text $NewValue
     $quotedNew = '"' + $escaped + '"'
 
-    $rootSec = Find-VdfChild -Children $ast -Key $path[0] -Kind 'section'
+    $rootSec = Find-VdfChild -Children $Ast -Key $path[0] -Kind 'section'
     if (-not $rootSec) {
         throw (Msg "localconfig.vdf 缺少根区块 'UserLocalConfigStore'，已拒绝修改。" "localconfig.vdf is missing root section 'UserLocalConfigStore'; refusing to modify.")
     }
@@ -726,6 +812,30 @@ function Invoke-Action {
         return
     }
 
+    if ($SelectedAction -ne 'install' -and -not [string]::IsNullOrWhiteSpace($OnlyIfCurrentMatches)) {
+        throw (Msg "参数 -OnlyIfCurrentMatches 仅支持与 -Action install 配合使用。" "Parameter -OnlyIfCurrentMatches is only valid with -Action install.")
+    }
+
+    if ($SelectedAction -eq 'rollback') {
+        if (-not $SkipSteamCheck) {
+            Assert-SteamStopped -Root $root -Interactive $Interactive -AllowShutdown $ForceShutdown.IsPresent
+        }
+        $explicitSnap = -not [string]::IsNullOrWhiteSpace($SnapshotPath)
+        $snapFile = if ($explicitSnap) {
+            [System.IO.Path]::GetFullPath($SnapshotPath.Trim())
+        } else {
+            $cfgPath + '.v3switch.snap'
+        }
+        Restore-VdfFromSnapshotAtomic -SnapshotFile $snapFile -TargetCfgPath $cfgPath
+        if (-not $explicitSnap -and (Test-Path -LiteralPath $snapFile -PathType Leaf)) {
+            Remove-Item -LiteralPath $snapFile -Force -ErrorAction SilentlyContinue
+        }
+        Write-Host (Msg '已从切换前快照原子回滚 localconfig.vdf！' 'Atomically rolled back localconfig.vdf from pre-switch snapshot!') -ForegroundColor Green
+        Write-Host (Msg "账号 SteamID3：$($acct.SteamId3)" "Account SteamID3: $($acct.SteamId3)")
+        Write-Host "ROLLED_BACK=$cfgPath"
+        return
+    }
+
     $resolvedPlay = ''
     if ($SelectedAction -eq 'install') {
         # Resolve Play.exe before stopping Steam so missing binaries fail fast.
@@ -737,34 +847,83 @@ function Invoke-Action {
     }
 
     $text = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
-    $cur = Get-CurrentLaunchOptions -Text $text
+    $ast = Parse-Vdf -Text $text
+    $cur = Get-CurrentLaunchOptions -Text $text -Ast $ast
 
     if ($SelectedAction -eq 'install') {
+        if (-not [string]::IsNullOrWhiteSpace($OnlyIfCurrentMatches)) {
+            $wrappedPlay = Get-WrappedPlayExeFromLaunchOptions -Current $cur.Value
+            if ([string]::IsNullOrWhiteSpace($wrappedPlay)) {
+                Write-Host (Msg '当前未启用 Steam 一键启动包装，按 -OnlyIfCurrentMatches 策略跳过写入。' 'Steam launch wrapper is not currently enabled; skipping update due to -OnlyIfCurrentMatches.') -ForegroundColor Yellow
+                Write-Host 'SKIPPED=not_installed'
+                return
+            }
+            $normCurrent = Get-NormalizedExePath -RawPath $wrappedPlay
+            $normExpected = Get-NormalizedExePath -RawPath $OnlyIfCurrentMatches
+            $normTarget = Get-NormalizedExePath -RawPath $resolvedPlay
+            if (-not [string]::Equals($normCurrent, $normExpected, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $candidateVal = Build-InstalledLaunchOptions -Current $cur.Value -TargetPlayExe $resolvedPlay
+                if ([string]::Equals($normCurrent, $normTarget, [System.StringComparison]::OrdinalIgnoreCase) -and
+                    $cur.HasValue -and $cur.Value -eq $candidateVal) {
+                    Write-Host (Msg 'Steam 一键启动已指向目标路径且无需重复修改（幂等）。' 'Steam one-click launch already targets the new Play.exe (no changes needed).') -ForegroundColor Green
+                    Write-Host "LaunchOptions=$candidateVal"
+                    return
+                }
+                Write-Host (Msg "当前启动路径（$normCurrent）与 -OnlyIfCurrentMatches（$normExpected）不匹配，已跳过写入。" "Current wrapped Play.exe ($normCurrent) does not match -OnlyIfCurrentMatches ($normExpected); skipping update.") -ForegroundColor Yellow
+                Write-Host 'SKIPPED=mismatch'
+                return
+            }
+        }
+
         $newVal = Build-InstalledLaunchOptions -Current $cur.Value -TargetPlayExe $resolvedPlay
         if ($cur.HasValue -and $cur.Value -eq $newVal) {
             Write-Host (Msg 'Steam 一键启动已配置且无需重复修改（幂等）。' 'Steam one-click launch is already configured (no changes needed).') -ForegroundColor Green
             Write-Host "LaunchOptions=$newVal"
             return
         }
-        $updated = Set-LaunchOptionsInVdfText -Text $text -NewValue $newVal
-        Write-LocalConfigAtomic -Path $cfgPath -Content $updated -CreateBackup $true
+        $updated = Set-LaunchOptionsInVdfText -Text $text -NewValue $newVal -Ast $ast
+        $snapFile = if (-not [string]::IsNullOrWhiteSpace($SnapshotPath)) {
+            [System.IO.Path]::GetFullPath($SnapshotPath.Trim())
+        } else {
+            $cfgPath + '.v3switch.snap'
+        }
+        Write-VdfSnapshotAtomic -SourcePath $cfgPath -DestPath $snapFile
+        try {
+            Write-LocalConfigAtomic -Path $cfgPath -Content $updated -CreateBackup $true
+            $readBackText = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
+            if ($readBackText -cne $updated) {
+                $readBack = Get-CurrentLaunchOptions -Text $readBackText
+                if (-not $readBack.HasValue -or $readBack.Value -ne $newVal) {
+                    throw (Msg '写入后回读 localconfig.vdf 校验失败。' 'Post-write localconfig.vdf read-back verification failed.')
+                }
+            }
+        } catch {
+            try {
+                Restore-VdfFromSnapshotAtomic -SnapshotFile $snapFile -TargetCfgPath $cfgPath
+            } catch {
+            }
+            throw
+        }
+        $playDirName = Split-Path -Leaf (Split-Path -Parent $resolvedPlay)
+        if ([string]::IsNullOrWhiteSpace($playDirName)) { $playDirName = 'Play.exe' }
         Write-Host (Msg '已成功配置 Victoria 3 (AppID 529340) Steam 一键启动！' 'Successfully configured Victoria 3 (AppID 529340) Steam one-click launch!') -ForegroundColor Green
         Write-Host (Msg "账号 SteamID3：$($acct.SteamId3)" "Account SteamID3: $($acct.SteamId3)")
         Write-Host "LaunchOptions=$newVal"
-        Write-Host (Msg "提示：现在可直接从 Steam 点「开始游戏」启动（含后台静默自动更新）。如需关闭自动更新，请在启动项的 -- 之前添加 --no-update（例如 `"...Play.exe`" --no-update --steam-wrap -- %command%），或在 V3Performance\update_config.txt 写入 auto_update=off。" "Tip: You can now launch directly from Steam with silent background auto-updates. To disable auto-update, place --no-update BEFORE -- (e.g. `"...Play.exe`" --no-update --steam-wrap -- %command%), or set auto_update=off in V3Performance\update_config.txt.") -ForegroundColor Cyan
+        Write-Host "SNAPSHOT=$snapFile"
+        Write-Host (Msg "提示：现在可直接从 Steam 点「开始游戏」启动（含后台静默自动更新）。如需关闭自动更新，请在启动项的 -- 之前添加 --no-update（例如 `"...Play.exe`" --no-update --steam-wrap -- %command%），或在 $playDirName\update_config.txt 写入 auto_update=off。" "Tip: You can now launch directly from Steam with silent background auto-updates. To disable auto-update, place --no-update BEFORE -- (e.g. `"...Play.exe`" --no-update --steam-wrap -- %command%), or set auto_update=off in $playDirName\update_config.txt.") -ForegroundColor Cyan
         return
     }
 
     if ($SelectedAction -eq 'uninstall') {
         $res = Build-UninstalledLaunchOptions -Current $cur.Value
         if (-not $res.Changed) {
-            Write-Host (Msg '未检测到 V3Performance 一键启动包装，无需卸载。' 'No V3Performance Steam launch wrapper detected; nothing to uninstall.') -ForegroundColor Yellow
+            Write-Host (Msg '未检测到 Steam 一键启动包装，无需卸载。' 'No Steam launch wrapper detected; nothing to uninstall.') -ForegroundColor Yellow
             return
         }
-        $updated = Set-LaunchOptionsInVdfText -Text $text -NewValue $res.Value
+        $updated = Set-LaunchOptionsInVdfText -Text $text -NewValue $res.Value -Ast $ast
         Write-LocalConfigAtomic -Path $cfgPath -Content $updated -CreateBackup $false
         $emptyText = Msg '<空>' '<empty>'
-        Write-Host (Msg '已成功卸载 V3Performance Steam 一键启动包装并还原原参数！' 'Successfully removed the V3Performance Steam launch wrapper and restored original options!') -ForegroundColor Green
+        Write-Host (Msg '已成功卸载 Steam 一键启动包装并还原原参数！' 'Successfully removed the Steam launch wrapper and restored original options!') -ForegroundColor Green
         Write-Host (Msg "账号 SteamID3：$($acct.SteamId3)" "Account SteamID3: $($acct.SteamId3)")
         Write-Host "LaunchOptions=$(if ($res.Value) { $res.Value } else { $emptyText })"
         return

@@ -215,6 +215,14 @@ inline RootClass classify_normalized_root(const char* root_norm, const char* gam
     return RootClass::other;
 }
 
+// Hints and concurrent probes borrow immutable roots. Retire their predictions
+// without freeing their storage or re-indexing user content in an I/O callback.
+inline std::atomic<std::uint64_t> g_cache_epoch{};
+
+inline void invalidate_vfs_neg_cache() noexcept {
+    g_cache_epoch.fetch_add(1, std::memory_order_release);
+}
+
 // Compact sorted, deduplicated u64 FNV-1a (| 1) array (8 bytes/key, zero hash slack).
 // Collisions can only report "maybe present" -> native OS check (ZERO false negatives).
 class RootHashSet {
@@ -224,6 +232,10 @@ public:
 
     RootHashSet(const RootHashSet&) = delete;
     RootHashSet& operator=(const RootHashSet&) = delete;
+
+    bool current() const noexcept {
+        return epoch_ == g_cache_epoch.load(std::memory_order_acquire);
+    }
 
     void release() noexcept {
         std::free(hashes_);
@@ -294,6 +306,7 @@ public:
     std::size_t size() const noexcept { return count_; }
 
 private:
+    const std::uint64_t epoch_ = g_cache_epoch.load(std::memory_order_acquire);
     std::uint64_t* hashes_ = nullptr;
     std::size_t count_ = 0u;
     std::size_t cap_ = 0u;

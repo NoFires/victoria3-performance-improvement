@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include "../scheduling/features.hpp"
+#include "../scheduling/mp_state.hpp"
 #include "fast_paths.hpp"
 
 namespace v3::ai {
@@ -45,7 +46,7 @@ void WINAPI on_diplomacy(const void* action, void* actor, void* target,
                          Result* out, const void* text) {
     const auto ret = static_cast<u32>(reinterpret_cast<uintptr_t>(__builtin_return_address(0)) -
                                       reinterpret_cast<uintptr_t>(image));
-    const auto role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
+    const auto role = v3::mp_state::role_relaxed(image);
     if (ret == 0x15ebc00u && !text && action && actor && target && out &&
         role <= 2 &&
         out->priority == 0 && out->reason == 0) {

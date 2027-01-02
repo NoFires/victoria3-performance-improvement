@@ -77,8 +77,7 @@ class WeeklyLaunchTests(unittest.TestCase):
             clock.datetime.now.return_value.strftime.side_effect = ['_release', '_diagnostic']
             for enabled in (False, True):
                 marker = b'V3FlushDiagnostics\0valuation,3,' if enabled else b'production'
-                for name in ('V3TaskQueue.dll', 'V3Performance.dll'):
-                    (folder / name).write_bytes(marker)
+                (folder / 'V3TaskQueue.dll').write_bytes(marker)
                 benchmark.replay('tuned')
                 meta = run.call_args.args[4]
                 self.assertIsNone(meta['taskthreads'])

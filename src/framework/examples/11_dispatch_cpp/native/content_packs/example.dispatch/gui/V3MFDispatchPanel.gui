@@ -1,0 +1,26 @@
+types V3MFDispatchTypes {
+    type V3MFDispatchPanel = widget {
+        size = { 304 142 }
+        using = Window_Background_Popup
+
+        text_single = {
+            parentanchor = hcenter
+            position = { 0 15 }
+            text = "V3MF_DISPATCH_TITLE"
+            default_format = "#gold"
+            using = fontsize_large
+        }
+        text_single = {
+            parentanchor = hcenter
+            position = { 0 50 }
+            raw_text = "[V3MFDispatchRoute]"
+        }
+        button_primary_big = {
+            parentanchor = hcenter|bottom
+            position = { 0 -16 }
+            text = "V3MF_DISPATCH_NEXT"
+            tooltip = "V3MF_DISPATCH_HINT"
+            onclick = "[V3MFDispatchNext]"
+        }
+    }
+}

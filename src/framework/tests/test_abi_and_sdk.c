@@ -76,6 +76,12 @@ static void test_abi_layout(void) {
     EXPECT(sizeof(V3MF_PluginManifest) == 72, "V3MF_PluginManifest size == 72 on x64");
 }
 
+static int dummy_query(const void *target, V3MF_HookInfo *info) {
+    (void)target;
+    (void)info;
+    return V3MF_ENOTFOUND;
+}
+
 static void test_v3mf_has_boundaries(void) {
     V3MF_API api;
     memset(&api, 0, sizeof(api));
@@ -86,6 +92,21 @@ static void test_v3mf_has_boundaries(void) {
     EXPECT(!V3MF_HAS((const V3MF_API *)NULL, log), "V3MF_HAS(NULL, ...) must be false");
     EXPECT(V3MF_HAS(&api, log), "V3MF_HAS must be true for present non-null field");
     EXPECT(!V3MF_HAS(&api, hook_safe), "V3MF_HAS must be false for NULL field");
+
+    EXPECT(offsetof(V3MF_API, query_hook) == 320, "preserve all 39 legacy v1 functions on x64");
+    EXPECT(offsetof(V3MF_API, unsubscribe_hook) == 344, "preserve final v1 observer on x64");
+    EXPECT(offsetof(V3MF_API, exe_sha256) == 352, "first v2 field follows the complete v1 table");
+    EXPECT(offsetof(V3MF_API, exe_size) == 360, "v2 executable file length");
+    EXPECT(offsetof(V3MF_API, is_early_init_phase) == 368, "v2 startup phase");
+    EXPECT(offsetof(V3MF_API, get_service_from) == 376, "provider lookup follows the v2 bootstrap fields");
+    EXPECT(V3MF_API_VERSION == 2u && V3MF_FLAG_EARLY_INIT == 4u && V3MF_MODE_BUNDLED_HOST == 5u,
+           "v2 bootstrap constants");
+    EXPECT(sizeof(V3MF_HookInfo) == 96, "hook snapshot layout on x64");
+    api.query_hook = dummy_query;
+    api.struct_size = 320;
+    EXPECT(!V3MF_HAS(&api, query_hook), "old host has no hook query");
+    api.struct_size += sizeof(api.query_hook);
+    EXPECT(V3MF_HAS(&api, query_hook), "query available at exact size boundary");
 
     /* 模拟旧版宿主提供的较小 struct_size */
     api.struct_size = (uint32_t)offsetof(V3MF_API, log);

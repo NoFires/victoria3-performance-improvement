@@ -38,13 +38,27 @@ Ninja 在 `.local/native/` 下按源码路径和编译选项复用对象文件�
 
 原地升级 Zig 或需要全量重建时，先等构建结束再移走 `.local/native/`。框架宿主的依赖记录无法识别同一路径下的所有工具链变化。若还要排除编译器缓存，先在当前终端设置 `$env:CCACHE_DISABLE = '1'`。
 
-本地可选用 `ccache`。CI 只在主分支推送成功后写入编译缓存，PR 只读，发布标签和手动构建从头编译。比较两次构建产物时请使用同一路径，保留原有库顺序和输出路径的斜杠写法，避免 MinGW 的链接布局或 DLL 基址发生变化。
+本地可选用 `ccache`。CI 在主线和开发分支原生构建通过后保存各自的编译缓存，PR 只读。分支与 PR 还会复用固定版本的 Zig 和标准库缓存。发布标签和手动构建从头编译。比较两次构建产物时请使用同一路径，保留原有库顺序和输出路径的斜杠写法，避免 MinGW 的链接布局或 DLL 基址发生变化。
 
 ### 常用命令
 
 在仓库根目录运行以下命令。`python -B -m unittest` 自动发现 `tests/test_*.py`，单独复测联机脚本可用 `python -B -m unittest tests.test_mp`。部署测试使用临时文件。入口测试 `tests/bootstrap.py` 依赖构建产物，每次构建后单独运行。
 
-**升级或卸载**时先关闭游戏，保留与已安装文件完全匹配的旧版 `dist`。指定同一游戏目录运行 `./deploy.ps1 -GameDir $gameDir -Uninstall`，其中 `$gameDir` 为实际的 `binaries` 路径。脚本校验哈希后将文件移到本地备份目录。若旧目录仍有日志，请先备份并检查剩余内容。安装程序不会覆盖已有的 `version.dll` 或 `V3Performance` 目录。
+在 Windows 下，`build.ps1` 会把当前 PowerShell 会话的 `TEMP` 和 `TMP` 指向 `.local`。构建后重跑全量 Python 测试时请使用新终端或恢复原来的临时目录。否则 `test_public_room` 可能在临时用户目录里建立共享 `shadercache` 联接，随后作为文件读取时报 `PermissionError`。无需删除缓存。
+
+改动 Hook 管理时，`build.ps1` 会用[双 DLL 用例](../tests/hook_service.cpp)验证两种加载顺序、并发争用、字节区间、撤销和主线程采样。另在 `src/framework/` 运行 `python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --all --no-update-manifest --werror`，核对旧 API 边界和插件异常回滚。向 `V3MF_API` 末尾追加可选字段时，同步更新[兼容性测试](../src/framework/tests/test_sdk_compat.c)的完整模拟表，保留旧表截断和最后一个指针不完整的检查。构造[管理器测试 DLL](../src/framework/tests/test_manager_py.py)时，即使没有清单，也要把普通入口的 RVA 留在导出目录之外。落在目录内的入口会被宿主识别为转发导出并拒绝加载。实机验证需确认框架在游戏进程内加载，参见[跨模块 Hook 对照](BENCHMARKING.md#跨模块-hook-对照)。
+
+**插件开发工具**　修改 [公共插件接口](../src/framework/sdk/v3mf_sdk.h)、测试夹具、工程模板或打包脚本时，先在 `src/framework/` 完成框架全量测试。Windows 下启动管理器测试子进程时也要传 `-X utf8`，父进程的命令行选项不会自动继承，重定向中文编译日志时可能触发 `UnicodeEncodeError`。再按[接入步骤](../src/framework/README.md#从仓库使用公共插件接口)克隆仓库，在独立目录运行[建项目、编译、静态检查、离线测试](../src/framework/docs/PLUGIN_DEVELOPER_GUIDE.md#工程模板与调试)。使用带空格和中文的目录，覆盖 C11、C++20、同名冲突、缺失服务和清单不匹配。分别用 `--profile lite` 和 `--profile heavy` 生成工程，检查仓库中的 `V3MF::SDK` 只暴露公开头文件。`new-mod --profile heavy` 支持 `--template gfx`（含 `v3mf_gfx.h`、可选 ImGui/D3D11 接入点与 `native/plugin.rc` 资源脚本）、`--min-api-version 2`、`--early-init` 以及内建 CTest 集成。两种构建均用 `--check-plugin` 核对成品，另在管理器 D004 确认单方声明 `gfx` 和动态运行库导入会被报告；校验通过的五个官方内置插件仅放行空权限或单一 `"config"`（无第三方插件时模组设置菜单仍保持隐藏）。调试符号可携带本机路径，不能进入发布包。测试真实插件时通过 `debug-plugin --dll` 确认选中副本的 SHA-256 和上次加载记录，避免误测旧文件。
+
+**升级前**先关闭游戏，将与当前安装匹配的 `dist` 或 `dist-plugin` 保存到构建目录外的 `$oldDist`。`$gameDir` 指向实际的 `binaries` 目录。开发版主发布包名为 `V3Performance-<版本>-win64-v3-1.15.3.zip`（去掉 `-runtime` 后缀，保留 `-v3-1.15.3` 提示适用游戏版本，无需额外跳板包）。线上 `v0.5.4–v0.5.7` 可直接自动升级并补齐全部 20 个文件；自动更新器不锁死单一游戏版本，后续跨根切至 `V3ModFramework-*` 时优先匹配新包。构建并验证新版后，保持原入口类型，使用 `./deploy.ps1 -GameDir $gameDir -UpgradeFrom $oldDist`。插件入口另加 `-Plugin`，链式入口沿用原配置，无需再传 `-ChainName`。
+
+部署脚本识别 9、10、13 和 20 项布局，按旧包逐项核对已安装文件的 SHA-256。混合布局、被修改的旧 DLL 或未登记的同名插件文件会阻止升级。旧文件移到仓库的 `.local/removed-*`，新文件逐一校验后才启用入口。安装报错时尝试恢复旧文件。进程被强制终止时应先核对备份与安装目录，避免直接覆盖。卸载时保留匹配的构建产物，运行 `./deploy.ps1 -GameDir $gameDir -Uninstall`。用户配置、第三方插件和改过的菜单资源会留在原处。
+
+**跨目录升级演练与事务迁移**　只读沙箱演练使用[演练脚本](../scripts/rehearse_upgrade.py)。把可信的新版 `SHA256SUMS.txt` 放到解压包根目录，与 `version.dll` 并列。旧标准包提供对应版本的原始校验清单，执行 `python -B scripts/rehearse_upgrade.py "$gameDir" "<新版解压目录>" --previous-sums "<旧版清单路径>"`。全新安装或只装了旧独立框架时省略 `--previous-sums`。旧独立及链式框架另需匹配的 `install_receipt.json` 和入口 DLL。旧插件入口、归属不明或同路径内容冲突时停止。
+
+正式旧安装迁移使用五阶段事务引擎 [scripts/v3_migrate.py](../scripts/v3_migrate.py)（也可通过完整仓库中的 `python -B -X utf8 src/framework/tools/v3mf_manager.py migrate <plan|apply|resume|rollback|status>` 按需延迟调用；仅稀疏检出 `src/framework/` 时省略 `migrate` 不影响管理器其他命令）。引擎支持断点恢复、幂等重跑与失败自动回滚，除已验真 `install_receipt.json` 外亦兼容 `v0.5.5–v0.5.7` 内置创建的纯数据 `binaries\V3ModFramework\` 目录（须无收据/入口/冲突文件且符合已知数据项与正特征，发现 `Play.exe` 或 `V3TaskQueue.dll` 即拒删）；退役文件清单含 `V3Performance.dll`、`V3Memory.dll`、`V3Scheduler.dll` 与 `MinHook-LICENSE.txt`；同名异内容文件保留双方并中止清理旧目录；旧 `plugins\V3PerformanceLoader.dll` 仅在核验旧发行哈希与替代标准入口后移入备份，且仅删空 `plugins\`、绝对保留其他插件与 `binaries\freight\`。迁移第三方插件后，仅对实际迁移 DLL 的 SHA-256 一致且无 `.fault`/`.pending` 隔离标记的原有效 `trust\*.allow` 自动按新路径键与 `host_source="primary"` 续期（不提权，外置 `"mod"` 授权无隔离保活）；未续期或变更的插件记入 `reapproval_required`，原 `trust\` 完整保留备份。核心运行日志（`v3perf_error.log`、`v3mf.log`、`updater.log`）本期继续留在数据根目录以保持现有工具与测试兼容，`logs\` 与 `cache\` 作为扩展和插件保留子目录在迁移时一并无损搬迁。
+
+演练只在临时目录生成并校验副本，退出后清理副本。`python -B -m unittest tests.test_framework_upgrade tests.test_steam_launch tests.test_release_archive` 分别核对迁移状态机、模拟 Steam 启动路径切换回滚以及跨文件 20 项发行清单与 14 项链式保留名（含 `v3mod_framework.dll` 与五个内置插件 DLL）一致性。离线测试不能替代真实 Steam 启动、实机多插件加载或双端联机验证。
 
 **初装或升级后重装**时按以下顺序执行。两次构建共用 `dist`，先验证[统一诊断版](BENCHMARKING.md#定位每周慢-tick-与自治投资开销)，最后生成正式版。任一步失败时先排查原因，不要部署。
 
@@ -91,7 +105,13 @@ python -B -m tests.regressions 26 27 mp save
 
 源码构建还会生成独立的 `dist-plugin/`。仅当你已有可信的插件宿主，能在 `victoria3.exe` 启动早期加载 `binaries\plugins\V3PerformanceLoader.dll` 并保持加载至进程退出时，才选用此入口。仅凭存在 `version.dll` 无法判断宿主能力。项目不安装或配置宿主，标准发布包仍使用 `dist/`。
 
-两个输出目录各有十个文件，入口不同，`V3Performance\` 内的九个文件相同。用 `V3Performance\Play.exe --licenses` 查看内嵌的项目、MinHook 和 V3ModFramework 许可。增量构建会清理两个输出目录中的旧版 `MinHook-LICENSE.txt`。卸载旧版时，若旧构建与安装目录中都有该文件，脚本会在移动任何文件前一并校验它。若只有安装目录中有该文件，脚本会保留它。
+自动更新仅接收白名单内的三份设置菜单资源。替换不同内容前，更新器把原件保存为 `V3Performance\<原文件名>.<原件 SHA256>.bak`。备份同名但内容不符时停止更新，保留双方。运行 `updater_test` 验证备份冲突、锁定后回滚和原包重试。旧版更新器不会补齐这三份资源。
+
+开发分支的 `dist` 和 `dist-plugin` 各有 20 个文件。标准入口为 `version.dll`，可选入口为 `plugins\V3PerformanceLoader.dll`。`V3Performance\` 内的 19 个文件相同，包含 `Play.exe`、三个 Steam 脚本、`V3TaskQueue.dll`、`V3ModFramework.dll`、五组内置插件 DLL 与 `plugin.json`，以及 `content_packs\v3mf.settings\` 下的三个菜单资源。构建不再生成 `V3Performance.dll`、`V3Memory.dll` 或 `V3Scheduler.dll`。升级时仅将归属已确认的旧模块移入备份。
+
+两种入口都先加载共享运行时 `V3TaskQueue.dll` 完成校验，再通过 `V3ModFramework.dll` 按配置加载已启用的插件。按[开发版插件设置](TROUBLESHOOTING.md#开发版插件设置)逐项核对启停，常规启动默认关闭诊断。`V3PERF_MOD_FRAMEWORK=0` 和 `[general] enabled=0` 只停用第三方原生插件。运行 `python -B -m unittest tests.test_release_archive tests.test_framework_upgrade` 和 `./tests/test_deploy.ps1` 检查打包、旧版迁移与回滚。离线结果不覆盖游戏内验证。
+
+用 `V3Performance\Play.exe --licenses` 查看内嵌的项目、MinHook 和 V3ModFramework 许可。增量构建会清理两个输出目录中的旧版 `MinHook-LICENSE.txt`（`Play.exe` 在必需文件齐备后也会自动离线清理安装目录中的该退役文件）。卸载旧版时，若旧构建与安装目录中都有该文件，脚本会在移动任何文件前一并校验它。若只有安装目录中有该文件，脚本会保留它。
 
 按上方步骤完成离线检查，跳过默认部署命令。保留同一次构建的两个输出目录，在游戏关闭时执行插件部署。
 
@@ -99,7 +119,7 @@ python -B -m tests.regressions 26 27 mp save
 ./deploy.ps1 -GameDir $gameDir -Plugin
 ```
 
-仍使用 `V3Performance\Play.exe` 启动。按[排错指南](TROUBLESHOOTING.md)核对本次运行记录。标准版（含内置链式转发）和普通插件版只选一种。升级或切换前，关闭游戏，在重新构建前用匹配的旧构建执行 `./deploy.ps1 -GameDir $gameDir -Plugin -Uninstall`。脚本逐一校验后只移走项目文件，保留第三方 `version.dll`、其他插件及日志。若仅剩日志，请将其备份到别处并移走空的 `V3Performance` 目录再部署。
+仍使用 `V3Performance\Play.exe` 启动。按[排错指南](TROUBLESHOOTING.md)核对本次运行记录。标准版（含内置链式转发）和普通插件版只选一种。切换入口前，关闭游戏，用匹配的旧构建执行 `./deploy.ps1 -GameDir $gameDir -Plugin -Uninstall`。脚本逐一校验后只移走项目文件，保留第三方 `version.dll`、其他插件及日志。若仅剩日志，请将其备份到别处并移走空的 `V3Performance` 目录再部署。
 
 ---
 
@@ -118,7 +138,7 @@ python -B -m tests.regressions 26 27 mp save
 ```
 
 - `./build.ps1` 会在测试区编译 `.local/chain-test/{host.exe, partner.dll, partner2.dll, partner_no_exports.dll}`。随后运行 `python -B -m unittest tests.bootstrap tests.chain` 直接以真实的 `dist/version.dll` 验证默认转发、自定义 `chain_dll.txt`（BOM/注释/空行/非法拒绝）、零导出组件、缺失/加载失败、非 `victoria3.exe` 拒绝及跨版本转发行为。
-- `./tests/test_deploy.ps1` 在临时夹具中覆盖 `-ChainName version_orig.dll`、自定义 `-ChainName`、非法名称拒绝、与 `-Plugin` 互斥以及安装/卸载失败回滚。
+- `./tests/test_deploy.ps1` 在临时夹具中覆盖默认和自定义 `-ChainName`、非法名称拒绝、与 `-Plugin` 互斥、`-UpgradeFrom` 旧包校验、用户资源保留及安装、升级和卸载失败回滚。
 - 实机验证时建议先用隔离副本确认两层日志（`stage=version_chain` 与 `stage=runtime`/`reason=session_active`）、原组件功能、读档/退出及停用优化时的转发行为。不要将第三方原件、个人路径、原始日志或本机产物入库。
 
 ## 三、新增一项引擎优化的标准流程
@@ -147,7 +167,7 @@ python -B -m tests.regressions 26 27 mp save
 ### 目录职责
 
 - **根目录**保留 [中文首页](../README.md)、[英文首页](../README.en.md)、[构建脚本](../build.ps1) 和 [部署脚本](../deploy.ps1)。
-- **[src/](../src/)** 按组件组织。引擎优化和 C++ 单测在 [performance/](../src/performance/)，原生 Mod 宿主、SDK、示例与框架测试在 [framework/](../src/framework/README.md)。
+- **[src/](../src/)** 按组件组织。引擎优化和 C++ 单测在 [performance/](../src/performance/)，原生 Mod 宿主、公共插件接口、示例与框架测试在 [framework/](../src/framework/README.md)。
 - [bootstrap/](../src/bootstrap/) 负责游戏入口与链式转发。[launcher/](../src/launcher/) 包含启动器、更新器和 [Steam 启动脚本](../src/launcher/steam/)。跨组件使用的头文件放在 [shared/](../src/shared/)。
 - [third_party/](../third_party/) 与 [框架内的 third_party/](../src/framework/third_party/) 各自保留所依赖的 MinHook 版本。[workshop/](../workshop/) 仅存放创意工坊发布材料。
 - **[scripts/](../scripts/)** 存放 Python 入口和辅助模块，包括[基准测试](../scripts/benchmark.py)、[对比](../scripts/compare.py)与[人口提取](../scripts/extract_pops.py)。
@@ -174,7 +194,7 @@ python -B -m tests.regressions 26 27 mp save
 
 只改一种语言的正文时，也要同时提交 `workshop/listing.json` 中对应的标题。单独提交 `schinese` 正文会清空中文标题，即使 Steam 返回成功。发布后分别用 `&l=schinese` 和 `&l=english` 检查访客页的标题、排版和下载链接。
 
-两版首页共用 `docs/RESULTS.md` 的五组实测表。在第一列按 `**年份 · 中文名称** / English name（Mod 名称，测试窗口…）` 填写场景。Mod 只写名称并链接到对应的 Steam 创意工坊条目。更新数据后运行 `python -B scripts/check_docs.py --sync` 并检查差异。文档检查使用 Python 3.11+，在项目根目录运行以下命令。
+两版首页共用 `docs/RESULTS.md` 的五组实测表。在第一列按 `**年份 · 中文名称** / English name（Mod 名称，测试窗口…）` 填写场景。Mod 只写名称并链接到对应的 Steam 创意工坊条目。更新数据后运行 `python -B scripts/check_docs.py --sync` 并检查差异。文档检查支持 Python 3.11+（内建无代理字符的 `GithubSlugger` 兼容实现并附黄金锚点自检，避免 `github-slugger==0.0.3` 在 Python 3.13 下触发 `UnicodeEncodeError`，同时保持与 Python 3.12 锚点输出一致），在项目根目录运行以下命令。
 
 ```powershell
 python -m pip install -r scripts/docs-requirements.txt
@@ -190,6 +210,12 @@ python -B scripts/check_docs.py
 - **画面**：涉及渲染时，对比同一场景的远景、近景和镜头移动效果，说明可见差异。检查地图、战场和界面信息是否清晰，以及五速无操作后恢复操作或暂停时刷新是否正常。
 - **代码**按 [CI 工作流](../.github/workflows/release.yml) 和[常用命令](#常用命令)运行自动发现的 Python 单测及部署测试。改动原生代码时验证诊断版和正式版，每次构建后立即运行 `python -B -m unittest tests.bootstrap`。
 - **所有提交**：更新相关文档或测试，排除 `.local/`、`dist/`、构建产物、临时存档和个人路径。
+
+有写权限的协作者可直接推送 `feat/v3mf-v2-platform`，其他贡献者可从 fork 向该分支提交 PR。开发分支推送不打包、不发布，连续推送只保留最新一次检查。工作流从上一次成功推送起计算累计差异，避免漏掉被取消的提交。找不到可用基线时执行完整检查。
+
+- 开发分支推送和以它为目标的 PR 按改动选择检查。仅改 Markdown 时检查文档和元数据，普通 Python 改动追加单测和部署测试，单独改框架示例或测试时追加框架验证。引导、链路、共享夹具、宿主和构建配置改动执行完整检查。
+- 开发分支向 `main` 提交草稿时，以推送检查为准。转为正式审查后，CI 对合并结果执行完整检查。确认同一提交已有可合并的正式 PR 时，开发分支推送会让 PR 承担验证。
+- 完整检查并行运行框架与公共插件接口、正式版、诊断版及 Python 测试。`Win64 (Standard)` 汇总原生构建和框架结果，查看失败原因时先打开对应的构建日志。主线推送、版本标签和手动构建始终执行完整检查。
 
 PR 始终检查文档和版本信息。只改 Markdown 时到此结束。其余改动仅涉及 Python 时加跑脚本和部署测试。修改 `tests/bootstrap.py`、`tests/chain.py`、原生源码、工作流或其他文件时，还会并行验证 Win64 标准版与诊断版（标准版矩阵跑 `tests.bootstrap` 与 `tests.chain`）。改名时同时检查新旧路径。同一 PR 推送新提交会取消旧检查。PR 不打包，只有 `v*` 版本标签可触发发布单一标准 ZIP。
 

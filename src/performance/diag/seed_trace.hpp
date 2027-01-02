@@ -33,6 +33,7 @@ inline std::size_t dump_recent(char*, std::size_t, std::size_t = 32, bool = fals
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include "../scheduling/mp_state.hpp"
 #include "../scheduling/session_reset.hpp"
 
 namespace v3::seed_trace {
@@ -44,7 +45,7 @@ constexpr std::uintptr_t kRvaRetSite = 0x1486d6du; // call 0x1480100 at 0x1486d6
 constexpr std::uintptr_t kRvaSaveSeed = 0x147396du;
 constexpr std::uintptr_t kRvaSetSeed = 0x37ad620u; // optional setter origin probe (7 bytes)
 constexpr std::uintptr_t kRvaSeedCount = 0x5c70d8cu; // uint32_t RANDOM_COUNT
-constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;    // uint8_t role (0=SP,1=Client,2=Host)
+constexpr std::uintptr_t kRvaMpFlag = v3::mp_state::kRvaMpRole;    // uint8_t role (0=SP,1=Client,2=Host)
 
 constexpr std::size_t kLogicHourOff = 0x08u;
 constexpr std::size_t kLogicSerialPtrOff = 0x108u;
@@ -391,7 +392,7 @@ struct ExecGuard {
         seed_before = __atomic_load_n(
             reinterpret_cast<const std::uint32_t*>(img + kRvaSeedCount), __ATOMIC_RELAXED);
         cmd_before = read_serial(logic_ptr);
-        role = __atomic_load_n(img + kRvaMpFlag, __ATOMIC_ACQUIRE);
+        role = v3::mp_state::role_acquire(img);
         logic = logic_ptr;
         image = img;
         ring = &r;

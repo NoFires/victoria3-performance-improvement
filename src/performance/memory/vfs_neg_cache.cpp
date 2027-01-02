@@ -348,7 +348,7 @@ ProbeDecision probe_decision(void* opaque_raw, const char* fname) noexcept {
         g_unsafe_paths.fetch_add(1u, std::memory_order_relaxed);
         return ProbeDecision::pass;
     }
-    if (entry->keys.contains(key_hash)) return ProbeDecision::pass;
+    if (entry->keys.contains(key_hash) || !entry->keys.current()) return ProbeDecision::pass;
 
     g_pred_misses.fetch_add(1u, std::memory_order_relaxed);
     if (g_mode == Mode::on) {

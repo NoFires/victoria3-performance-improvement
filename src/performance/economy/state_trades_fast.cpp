@@ -14,6 +14,7 @@
 #include "../diag/mp_gui_diag.hpp"
 #endif
 #include "state_trades_fast.hpp"
+#include "../scheduling/mp_state.hpp"
 #include "../scheduling/session_reset.hpp"
 
 namespace v3::state_trades_fast {
@@ -37,7 +38,6 @@ constexpr std::uintptr_t kRvaEvalTradeSim = 0xda4650u;
 constexpr std::uintptr_t kRvaCalcTradeBase = 0xc8c210u;
 constexpr std::uintptr_t kRvaAdjustTrade = 0xdafb90u;
 constexpr std::uintptr_t kRvaResolveState = 0x735760u;
-constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
 constexpr std::uint64_t kHitFlushMask = 63u;
 
 UpdateStateTradesFn orig_de08e0 = nullptr;
@@ -106,7 +106,7 @@ inline void record_hit(std::atomic<unsigned long long>& global, std::uint64_t& p
 }
 
 inline std::uint8_t role() noexcept {
-    return __atomic_load_n(image + kRvaMpFlag, __ATOMIC_ACQUIRE);
+    return v3::mp_state::role_acquire(image);
 }
 
 inline bool can_store(std::uint64_t epoch) noexcept {

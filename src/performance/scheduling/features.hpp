@@ -94,21 +94,22 @@ constexpr bool player_paths(uint64_t mode) {
 #endif
 }
 
+constexpr uint64_t needs_timer = render_budget | short_label | wake | observe_calls |
+                                 trivial_action | observe_save | pulse_filter | fast_rate |
+                                 country_grain | audit_lookup | direct_lookup | audit_distance | fast_distance |
+                                 widget_counts;
+constexpr uint64_t diagnostic = timing | needs_timer | search | opt_probe | wall_profile | mp_join_fast;
+constexpr uint64_t tasks = batch | wait | pool | growth | init_rows | migration |
+                           copy_slots | quick_wait | modifiers | pricing_grain | market_grain | compact_save |
+                           smart_pace | release_short_label | construction_grain |
+                           diplomacy_fast | fast_isqrt | yield_fast_skip | smart_lock_gate |
+                           map_diorama_opt | marker_diff_fast | military_gui_cache |
+                           astar_fast | pop_qual_fast | migration_direct_lookup |
+                           state_trades_fast | migration_commit_fast | adaptive_pace |
+                           gui_update_skip | cnpm_fast | market_delta_fast |
+                           supply_astar_fast | pop_set_fast | queue_eval_fast | mp_resync_guard;
+
 constexpr bool valid(uint64_t mode) {
-    constexpr uint64_t needs_timer = render_budget | short_label | wake | observe_calls |
-                                     trivial_action | observe_save | pulse_filter | fast_rate |
-                                     country_grain | audit_lookup | direct_lookup | audit_distance | fast_distance |
-                                     widget_counts;
-    constexpr uint64_t diagnostic = timing | needs_timer | search | opt_probe | wall_profile | mp_join_fast;
-    constexpr uint64_t tasks = batch | wait | pool | growth | init_rows | migration |
-                               copy_slots | quick_wait | modifiers | pricing_grain | market_grain | compact_save |
-                               smart_pace | release_short_label | construction_grain |
-                               diplomacy_fast | fast_isqrt | yield_fast_skip | smart_lock_gate |
-                               map_diorama_opt | marker_diff_fast | military_gui_cache |
-                               astar_fast | pop_qual_fast | migration_direct_lookup |
-                               state_trades_fast | migration_commit_fast | adaptive_pace |
-                               gui_update_skip | cnpm_fast | market_delta_fast |
-                               supply_astar_fast | pop_set_fast | queue_eval_fast | mp_resync_guard;
     if (mode == memory_only) return true;
     if (!mode || (mode & ~(tasks | diagnostic))) return false;
     if ((mode & mp_join_fast) && !(mode & mp_resync_guard)) return false;
@@ -138,4 +139,117 @@ constexpr bool valid(uint64_t mode) {
 #endif
     return true;
 }
+
+// Prune bits whose prerequisites were removed when intersecting a valid requested
+// mask with the union of enabled official plugins. Never adds bits.
+constexpr uint64_t sanitize_subset(uint64_t mode) noexcept {
+    if (mode == memory_only) return memory_only;
+    mode &= ~memory_only;
+    mode &= (tasks | diagnostic);
+#ifndef V3_PROFILE
+    mode &= ~diagnostic;
+#endif
+    constexpr std::uint64_t kNeedsObserveCalls =
+        trivial_action | pulse_filter | fast_rate | country_grain |
+        audit_distance | fast_distance | widget_counts;
+    for (;;) {
+        const uint64_t prev = mode;
+        if (!(mode & mp_resync_guard)) mode &= ~mp_join_fast;
+        if (!(mode & timing)) mode &= ~needs_timer;
+        if (!(mode & smart_pace)) mode &= ~(smart_lock_gate | adaptive_pace | gui_update_skip);
+        if (!(mode & observe_calls)) mode &= ~kNeedsObserveCalls;
+        if (!(mode & copy_slots)) mode &= ~(audit_lookup | direct_lookup | migration_direct_lookup);
+        if (mode == prev) break;
+    }
+    return mode;
+}
+
+namespace detail {
+inline constexpr std::uint64_t kMaskMemory = compact_save | memory_only | pool;
+inline constexpr std::uint64_t kMaskRendering =
+    smart_pace | release_short_label | yield_fast_skip | smart_lock_gate |
+    map_diorama_opt | marker_diff_fast | military_gui_cache | adaptive_pace | gui_update_skip;
+inline constexpr std::uint64_t kMaskSimulation =
+    batch | wait | growth | init_rows | migration | copy_slots | quick_wait | modifiers |
+    pricing_grain | market_grain | construction_grain | diplomacy_fast | fast_isqrt |
+    astar_fast | pop_qual_fast | migration_direct_lookup | state_trades_fast |
+    migration_commit_fast | cnpm_fast | market_delta_fast | supply_astar_fast |
+    pop_set_fast | queue_eval_fast | mp_resync_guard | mp_join_fast;
+inline constexpr std::uint64_t kMaskDiagnostics =
+    timing | render_budget | short_label | wake | pulse_filter | observe_calls |
+    trivial_action | observe_save | fast_rate | country_grain | audit_lookup |
+    direct_lookup | audit_distance | fast_distance | widget_counts | search |
+    opt_probe | wall_profile;
+
+static_assert((kMaskMemory & kMaskRendering) == 0);
+static_assert((kMaskMemory & kMaskSimulation) == 0);
+static_assert((kMaskMemory & kMaskDiagnostics) == 0);
+static_assert((kMaskRendering & kMaskSimulation) == 0);
+static_assert((kMaskRendering & kMaskDiagnostics) == 0);
+static_assert((kMaskSimulation & kMaskDiagnostics) == 0);
+static_assert((kMaskMemory | kMaskRendering | kMaskSimulation | kMaskDiagnostics) ==
+              (tasks | diagnostic | memory_only));
+
+constexpr bool check_subset_closure_for(uint64_t req) noexcept {
+    if (!valid(req)) return false;
+    // Check all 16 official-plugin on/off subsets.
+    for (unsigned s = 0; s < 16u; ++s) {
+        const uint64_t combined =
+            ((s & 1u) ? kMaskMemory : 0ULL) |
+            ((s & 2u) ? kMaskSimulation : 0ULL) |
+            ((s & 4u) ? kMaskRendering : 0ULL) |
+            ((s & 8u) ? kMaskDiagnostics : 0ULL);
+        const uint64_t inter = req & combined;
+        const uint64_t cleaned = sanitize_subset(inter);
+        if ((cleaned & ~inter) != 0ULL) return false;
+        if (cleaned != 0ULL && !valid(cleaned)) return false;
+        if (sanitize_subset(cleaned) != cleaned) return false;
+        if (valid(inter) && cleaned != inter) return false;
+    }
+    // Check single-bit removals across every set bit in req.
+    for (unsigned b = 0; b < 64u; ++b) {
+        const uint64_t bit = 1ULL << b;
+        if (!(req & bit)) continue;
+        const uint64_t sub = req & ~bit;
+        const uint64_t cleaned = sanitize_subset(sub);
+        if ((cleaned & ~sub) != 0ULL) return false;
+        if (cleaned != 0ULL && !valid(cleaned)) return false;
+        if (sanitize_subset(cleaned) != cleaned) return false;
+        if (valid(sub) && cleaned != sub) return false;
+    }
+    return true;
+}
+
+constexpr bool verify_sanitize_closure() noexcept {
+    const uint64_t common_reqs[] = {
+        player,
+        memory_only,
+        player | mp_resync_guard,
+        player | pool | batch | growth | init_rows | migration,
+        smart_pace | smart_lock_gate | adaptive_pace | gui_update_skip,
+        quick_wait | copy_slots | migration_direct_lookup,
+    };
+    for (uint64_t req : common_reqs) {
+        if (!check_subset_closure_for(req)) return false;
+    }
+#ifdef V3_PROFILE
+    const uint64_t profile_reqs[] = {
+        player | mp_resync_guard | mp_join_fast,
+        player | wall_profile,
+        timing | copy_slots | audit_lookup | observe_calls | country_grain |
+            widget_counts | fast_distance | trivial_action | pulse_filter | fast_rate |
+            wake | render_budget | short_label | observe_save,
+        timing | copy_slots | direct_lookup | observe_calls | audit_distance,
+        adaptive_search | copy_slots | migration_direct_lookup | compact_save,
+        (player & ~(map_diorama_opt | military_gui_cache)) | opt_probe | smart_lock_gate,
+    };
+    for (uint64_t req : profile_reqs) {
+        if (!check_subset_closure_for(req)) return false;
+    }
+#endif
+    return true;
+}
+
+static_assert(verify_sanitize_closure(), "sanitize_subset must keep every valid request closed under plugin subsets");
+} // namespace detail
 } // namespace v3::feature

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::ai_a39_fast {
 
@@ -37,7 +38,7 @@ inline constexpr std::uintptr_t kSiteOtherCallSub2 = 0x1541262u;
 inline constexpr std::uintptr_t kSiteWrapCallInit = 0x154b553u;
 inline constexpr std::uintptr_t kSiteWrapVtblRef = 0x154b542u;
 
-inline constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
+inline constexpr std::uintptr_t kRvaMpFlag = v3::mp_state::kRvaMpRole;
 
 inline constexpr std::size_t kPathNodeSize = 24u;
 inline constexpr std::size_t kTravelResultSize = 6u;

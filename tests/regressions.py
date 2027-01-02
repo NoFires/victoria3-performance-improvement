@@ -19,7 +19,10 @@ GROUPS = {
     '27': ('Wartime routes and naval visibility',
            ['ai/astar_fast', 'ai/formation_astar_fast', 'ai/supply_astar_fast', 'map/diorama_opt'], []),
     '28': ('Launcher, upgrade and packaging', ['launcher/play', 'launcher/updater'],
-           ['tests.test_release_archive', 'tests.test_steam_launch']),
+           ['tests.test_release_archive', 'tests.test_steam_launch', 'tests.test_framework_upgrade']),
+    'plugins': ('Official plugins, selection closure and settings visibility',
+                ['tests/official_selection'],
+                ['tests.test_official_plugins']),
     '30': ('Tooltip lifetime', ['gui/gui_update_fast'], []),
     'mp': ('4:Counters, resync and session reset',
            ['diag/infra_sync_fix', 'diag/load_crash_guard', 'scheduling/session_reset'], ['tests.test_mp']),
@@ -41,12 +44,15 @@ def compiler():
 
 def build_inputs(target, lines):
     # Use the same translation units and import libraries as the full build.
-    prefix = 'src/' if target.startswith('launcher/') else 'src/performance/'
-    source = prefix + target + '_test.cpp'
+    if target.startswith('tests/'):
+        source = target + '_test.cpp'
+    else:
+        prefix = 'src/' if target.startswith('launcher/') else 'src/performance/'
+        source = prefix + target + '_test.cpp'
     matches = [s.split() for s in lines if s.strip().startswith('Build-Target ' + source + ' ')]
     if len(matches) != 1:
         raise ValueError(f'Expected one Build-Target for {source}, found {len(matches)}')
-    return [arg for arg in matches[0] if arg.endswith('.cpp') or arg.startswith('-l')]
+    return [arg for arg in matches[0] if arg.endswith('.cpp') or arg.startswith('-l') or arg.startswith('-D') or arg == '.local/hook_registry.o']
 
 
 def native(case, target, folder, gxx, inputs):
@@ -55,8 +61,19 @@ def native(case, target, folder, gxx, inputs):
     flags = ['-std=c++20', '-O2', '-static', '-I', 'third_party/minhook/include']
     if case == 'mp':
         flags.append('-DV3_PROFILE')  # Includes synchronized two-thread fixtures.
+    resolved_inputs = []
+    pre_cmds = []
+    for item in inputs:
+        if item == '.local/hook_registry.o':
+            obj = folder / 'hook_registry.o'
+            gcc = gxx.with_name('gcc.exe')
+            pre_cmds.append([gcc, '-std=c11', '-O2', '-DV3_TASK_QUEUE', '-c',
+                             'src/framework/src/hook_registry.c', '-o', obj])
+            resolved_inputs.append(obj)
+        else:
+            resolved_inputs.append(item)
     try:
-        for cmd in ([gxx, *flags, *inputs, '-o', exe], [exe]):
+        for cmd in (*pre_cmds, [gxx, *flags, *resolved_inputs, '-o', exe], [exe]):
             subprocess.run(cmd, cwd=ROOT, env=env, check=True, timeout=180,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:

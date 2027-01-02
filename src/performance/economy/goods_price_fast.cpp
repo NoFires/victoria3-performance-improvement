@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include "goods_price_fast.hpp"
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::goods_price_fast {
 namespace {
@@ -29,7 +30,6 @@ constexpr std::uintptr_t kRvaFn1489920 = 0x1489920u;
 constexpr std::uintptr_t kRvaFn1489980 = 0x1489980u;
 constexpr std::uintptr_t kRvaFn7d0400 = 0x7d0400u;
 constexpr std::uintptr_t kRvaFn9761c0 = 0x9761c0u;
-constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
 #ifdef V3_PROFILE
 constexpr std::uint64_t kHitFlushMask = 63u;
 #endif
@@ -73,7 +73,7 @@ inline const unsigned char* goods_manager() noexcept {
 }
 
 unsigned char* WINAPI on_148b030(unsigned char* dst, const unsigned char* src) {
-    const std::uint8_t role = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+    const std::uint8_t role = v3::mp_state::role_relaxed(image);
     if (role <= 2 && apply_goods_map_fast<false>(dst, src, goods_manager())) {
 #ifdef V3_PROFILE
         record_hit(g_fast_add, tl_pending_add);
@@ -84,7 +84,7 @@ unsigned char* WINAPI on_148b030(unsigned char* dst, const unsigned char* src) {
 }
 
 unsigned char* WINAPI on_148b170(unsigned char* dst, const unsigned char* src) {
-    const std::uint8_t role = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+    const std::uint8_t role = v3::mp_state::role_relaxed(image);
     if (role <= 2 && apply_goods_map_fast<true>(dst, src, goods_manager())) {
 #ifdef V3_PROFILE
         record_hit(g_fast_sub, tl_pending_sub);
@@ -97,7 +97,7 @@ unsigned char* WINAPI on_148b170(unsigned char* dst, const unsigned char* src) {
 std::int64_t* WINAPI on_148a380(const unsigned char* map,
                                 std::int64_t* out,
                                 std::uint8_t filter_type) {
-    const std::uint8_t role = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+    const std::uint8_t role = v3::mp_state::role_relaxed(image);
     if (role <= 2 && eval_148a380_fast(map, out, filter_type, goods_manager())) {
 #ifdef V3_PROFILE
         record_hit(g_fast_ratio, tl_pending_ratio);
@@ -108,7 +108,7 @@ std::int64_t* WINAPI on_148a380(const unsigned char* map,
 }
 
 void WINAPI on_148a570(const PriceAccumCtx* ctx, std::int32_t good_idx) {
-    const std::uint8_t role = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+    const std::uint8_t role = v3::mp_state::role_relaxed(image);
     if (role <= 2 && eval_148a570_fast(ctx, good_idx, goods_manager())) {
 #ifdef V3_PROFILE
         record_hit(g_fast_accum, tl_pending_accum);

@@ -12,6 +12,8 @@
 #include "frame_telemetry.hpp"
 #include "../memory/tex_upload_pace.hpp"
 #include "../scheduling/features.hpp"
+#include "../../shared/diag_log.hpp"
+#include "../../framework/src/hook_registry.h"
 
 #include <algorithm>
 #include <array>
@@ -37,6 +39,7 @@ TwoPtrFn g_orig_tex_up = nullptr;
 
 std::atomic<bool> g_enabled{false};
 std::atomic<std::uint32_t> g_hooks_mask{0};
+std::atomic<bool> g_lock_hook_skipped{false};
 long long g_hz = 0;
 
 // Histograms (zero heap, zero emutls, zero atexit).
@@ -261,6 +264,7 @@ bool enabled() noexcept {
 }
 
 bool prepare(unsigned char* base, std::uint64_t mode) noexcept {
+    g_lock_hook_skipped.store(false, std::memory_order_release);
     if (!base || !trace_requested()) return true;
     LARGE_INTEGER f{};
     QueryPerformanceFrequency(&f);
@@ -268,12 +272,29 @@ bool prepare(unsigned char* base, std::uint64_t mode) noexcept {
     if (g_hz <= 0) return true;
 
     std::uint32_t mask = 0u;
-    // Skip 0x36af840 when wall_profile or timing owns it (no double-hooking).
+    // Skip 0x36af840 when wall_profile/timing owns it, when V3PERF_SKIP_ACCESS_HOOKS=1,
+    // or when v3_hook_query reports the slot is already claimed by another manager.
     if (!(mode & (feature::wall_profile | feature::timing))) {
-        if (match_sig(base, kRvaLockWait, "48895c2408574883ec30c60100488d057460db0148894108") &&
-            MH_CreateHook(base + kRvaLockWait, reinterpret_cast<void*>(&on_lock_wait),
-                          reinterpret_cast<void**>(&g_orig_lock_wait)) == MH_OK) {
-            mask |= (1u << 0);
+        V3MF_HookInfo info{};
+        info.struct_size = sizeof(info);
+        if (env_is_one("V3PERF_SKIP_ACCESS_HOOKS")) {
+            g_lock_hook_skipped.store(true, std::memory_order_release);
+            v3::diag::mirror_to_host_log(v3::diag::kHostLogWarn, "frame_telemetry",
+                                         "access_hook_skipped", 0, "rva=0x36af840 cause=env_skip");
+        } else if (v3_hook_query(base + kRvaLockWait, &info) == V3MF_OK) {
+            g_lock_hook_skipped.store(true, std::memory_order_release);
+            v3::diag::mirror_to_host_log(v3::diag::kHostLogWarn, "frame_telemetry",
+                                         "access_hook_skipped", 0, "rva=0x36af840 cause=already_claimed");
+        } else if (match_sig(base, kRvaLockWait, "48895c2408574883ec30c60100488d057460db0148894108")) {
+            const MH_STATUS st = MH_CreateHook(base + kRvaLockWait, reinterpret_cast<void*>(&on_lock_wait),
+                                               reinterpret_cast<void**>(&g_orig_lock_wait));
+            if (st == MH_OK) {
+                mask |= (1u << 0);
+            } else if (st == MH_ERROR_ALREADY_CREATED) {
+                g_lock_hook_skipped.store(true, std::memory_order_release);
+                v3::diag::mirror_to_host_log(v3::diag::kHostLogWarn, "frame_telemetry",
+                                             "access_hook_skipped", 0, "rva=0x36af840 cause=already_created");
+            }
         }
     }
     // Use 32B unique signature for 0x28b88d0 (its bare 24B prologue matches 802 functions).
@@ -452,10 +473,11 @@ std::size_t format_summary(char* buf, std::size_t cap,
     std::size_t n = 0u;
     const int hdr = std::snprintf(
         buf + n, cap - n,
-        "[frame_trace] hooks=0x%x map430=%llu(max=%.2fms) map_vis=%llu(max=%.2fms) "
+        "[frame_trace] hooks=0x%x lock_hook_skipped=%u map430=%llu(max=%.2fms) map_vis=%llu(max=%.2fms) "
         "naval=%llu(max=%.2fms) city_gfx=%llu(max=%.2fms) map_move=%llu(max=%.2fms) "
         "tex_enq=%llu(max=%.2fms) tex_up=%llu(max=%.2fms)\n",
         g_hooks_mask.load(std::memory_order_relaxed),
+        g_lock_hook_skipped.load(std::memory_order_relaxed) ? 1u : 0u,
         static_cast<unsigned long long>(g_map430_calls.load(std::memory_order_relaxed)),
         static_cast<double>(g_map430_max_us.load(std::memory_order_relaxed)) / 1000.0,
         static_cast<unsigned long long>(g_map_vis_calls.load(std::memory_order_relaxed)),

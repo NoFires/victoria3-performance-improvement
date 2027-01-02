@@ -27,8 +27,29 @@
 #include "../sdk/v3mf_safe.h"
 #include "../third_party/minhook/include/MinHook.h"
 #include "pe_inspect.h"
+#include "plugin_policy.h"
 #include "proxy_version.h"
 #include "safe_hook.h"
+#include "hook_registry.h"
+#include "script.h"
+#include "lifecycle.h"
+#include "startup.h"
+#include "gui.h"
+#include "data.h"
+#include "objects.h"
+#include "config.h"
+#include "vfs.h"
+#include "gui_vars.h"
+#include "session_host.h"
+#include "gfx.h"
+#include "map_overlay.h"
+#include "task.h"
+#include "memory_diag.h"
+#include "host_identity.h"
+#include "host_bundled.h"
+#include "host_cmdline.h"
+#include "host_events.h"
+#include "host_log.h"
 
 #if !defined(V3MF_BUILD_VERSION_PROXY)
 #define V3MF_BUILD_VERSION_PROXY 0
@@ -50,24 +71,34 @@
 #define V3MF_CAP_PATCH  (1u << 1)
 #define V3MF_CAP_EXEC   (1u << 2)
 #define V3MF_CAP_SCRIPT (1u << 3)
-#define V3MF_CAP_ALL    (V3MF_CAP_HOOK | V3MF_CAP_PATCH | V3MF_CAP_EXEC | V3MF_CAP_SCRIPT)
+#define V3MF_CAP_CONTENT (1u << 4)
+#define V3MF_CAP_GUI    (1u << 5)
+#define V3MF_CAP_DATA   (1u << 6)
+#define V3MF_CAP_CONFIG (1u << 7)
+#define V3MF_CAP_ALL    (V3MF_CAP_HOOK | V3MF_CAP_PATCH | V3MF_CAP_EXEC | V3MF_CAP_SCRIPT | V3MF_CAP_CONTENT | V3MF_CAP_GUI | V3MF_CAP_DATA | V3MF_CAP_CONFIG)
 
 #define V3MF_PLUGIN_LOADED   1
 #define V3MF_PLUGIN_FAILED   2
 #define V3MF_PLUGIN_FAULTED  3
 #define V3MF_PLUGIN_SKIPPED  4
+#define V3MF_PLUGIN_LOADING  5
 
 typedef DWORD (WINAPI *v3nl_plugin_init_fn)(LPVOID param);
 typedef BOOL  (WINAPI *peek_message_w_fn)(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax, UINT wRemoveMsg);
 typedef VOID  (NTAPI  *rtl_exit_user_process_fn)(LONG ExitStatus);
 
+typedef struct V3mfDeps {
+    char ids[V3MF_MAX_DEPS][128];
+    int count;
+    int overflow;
+} V3mfDeps;
+
 typedef struct V3mfCandidate {
     int                active;
-    int                from_global; /* 1 = V3ModFramework/plugins/, 0 = mod native/ */
+    const char        *source; /* primary, legacy, override or mod */
     int                order_index;
-    int                load_state;
-    int                has_json_sha;
-    uint32_t           capabilities;
+    V3mfPolicy         policy;
+    int                bundle_mismatch;
     wchar_t            dll_path_w[1024];
     wchar_t            plugin_dir_w[1024];
     char               plugin_dir_utf8[1024];
@@ -76,9 +107,7 @@ typedef struct V3mfCandidate {
     char               author[128];
     char               description[256];
     char               game_builds[512];
-    char               expected_sha256[65];
-    char               deps[V3MF_MAX_DEPS][128];
-    int                dep_count;
+    V3mfDeps deps, optional;
     V3mfPeInspectResult pe;
 } V3mfCandidate;
 
@@ -86,6 +115,9 @@ typedef struct V3mfPluginSlot {
     int      in_use;
     int      state;
     int      is_v3nl;
+    const char *source;
+    const char *reason;
+    char     blocked_by[128];
     HMODULE  module;
     uint32_t capabilities;
     int      quota_frames;
@@ -98,6 +130,8 @@ typedef struct V3mfPluginSlot {
     char     description[256];
     char     plugin_dir_utf8[1024]; /* Immutable after registration */
     char     sha256[65];
+    char     path_key[65];
+    V3mfDeps deps;
 } V3mfPluginSlot;
 
 typedef struct V3mfCmdEntry {
@@ -129,6 +163,9 @@ typedef struct V3mfEventEntry {
     char          name[96];
     v3mf_event_fn fn;
     void         *user;
+    const void   *sample_target;
+    uint64_t      last_value;
+    int           delivered;
 } V3mfEventEntry;
 
 typedef struct V3mfServiceEntry {
@@ -143,7 +180,8 @@ typedef struct V3mfServiceEntry {
  * ============================================================================ */
 
 static HMODULE                  g_self_module = NULL;
-static INIT_ONCE                g_init_once = INIT_ONCE_STATIC_INIT;
+enum { HOST_IDLE, HOST_STARTING, HOST_EARLY, HOST_BINDING, HOST_READY };
+static volatile LONG            g_phase;
 static DWORD                    g_tls_owner = TLS_OUT_OF_INDEXES;
 static DWORD                    g_tls_capture = TLS_OUT_OF_INDEXES;
 static volatile LONG            g_initialized = 0;
@@ -167,7 +205,6 @@ static char                    *g_ini_text = NULL;
 static size_t                   g_ini_len = 0;
 static int                      g_default_log_level = V3MF_LOG_INFO;
 static int                      g_console_enabled = 0;
-static HANDLE                   g_log_file = INVALID_HANDLE_VALUE;
 static CRITICAL_SECTION         g_log_cs;
 static int                      g_log_cs_ready = 0;
 
@@ -190,6 +227,7 @@ static uint32_t                 g_main_q_count = 0;
 
 static SRWLOCK                  g_event_lock = SRWLOCK_INIT;
 static V3mfEventEntry           g_events[V3MF_MAX_EVENTS];
+static volatile LONG            g_sample_watchers;
 
 static SRWLOCK                  g_service_lock = SRWLOCK_INIT;
 static V3mfServiceEntry         g_services[V3MF_MAX_SERVICES];
@@ -199,6 +237,7 @@ static rtl_exit_user_process_fn g_orig_rtl_exit = NULL;
 static V3MF_API                 g_api;
 
 typedef struct V3mfCaptureCtx {
+    HMODULE owner;
     v3mf_capture_fn sink;
     void           *user;
 } V3mfCaptureCtx;
@@ -319,17 +358,6 @@ static char *read_entire_file_w(const wchar_t *path, size_t max_bytes, size_t *o
     return buf;
 }
 
-static void write_text_file_w(const wchar_t *path, const char *text) {
-    HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return;
-    DWORD written = 0;
-    if (text && text[0] != '\0') {
-        WriteFile(h, text, (DWORD)strlen(text), &written, NULL);
-    }
-    CloseHandle(h);
-}
-
 /* ============================================================================
  * TLS Owner Attribution & SEH Guard
  * ============================================================================ */
@@ -351,7 +379,6 @@ static HMODULE resolve_caller_owner(void *retaddr) {
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            (LPCWSTR)retaddr, &mod)) {
-        if (mod == g_self_module) return NULL;
         return mod;
     }
     return NULL;
@@ -367,17 +394,82 @@ static V3mfPluginSlot *find_plugin_by_module_locked(HMODULE mod) {
     return NULL;
 }
 
+/* The executable is the offline harness (or the game itself). Unknown DLLs
+ * and failed plugin owners have no authority to call protected functions. */
 static int caller_has_cap(HMODULE owner, uint32_t cap_bit) {
-    if (!owner) return 1; /* Host / external test harness has full capabilities */
-    int allowed = 1;
+    if (!owner) return 0;
+    if (owner == g_self_module || owner == (HMODULE)g_image_base) return 1;
     AcquireSRWLockShared(&g_plugins_lock);
     V3mfPluginSlot *slot = find_plugin_by_module_locked(owner);
-    if (slot) {
-        allowed = ((slot->capabilities & cap_bit) != 0);
-    }
+    int allowed = slot && !slot->is_v3nl &&
+                  (slot->state == V3MF_PLUGIN_LOADING || slot->state == V3MF_PLUGIN_LOADED) &&
+                  (!cap_bit || (slot->capabilities & cap_bit));
     ReleaseSRWLockShared(&g_plugins_lock);
     return allowed;
 }
+
+static int owner_running(HMODULE owner) {
+    return !owner || caller_has_cap(owner, 0);
+}
+
+/* Only an active, attributed plugin callback may use privileged services.
+ * A cached table, arbitrary worker thread or legacy DLL cannot grant permission. */
+static HMODULE active_caller(uint32_t capability) {
+    HMODULE owner = resolve_caller_owner(NULL);
+    if (!owner) return NULL;
+    AcquireSRWLockShared(&g_plugins_lock);
+    V3mfPluginSlot *slot = find_plugin_by_module_locked(owner);
+    int ok = slot && !slot->is_v3nl && (slot->state == V3MF_PLUGIN_LOADING || slot->state == V3MF_PLUGIN_LOADED) &&
+             (slot->capabilities & capability);
+    ReleaseSRWLockShared(&g_plugins_lock);
+    return ok ? owner : NULL;
+}
+
+static HMODULE script_caller(void) { return active_caller(V3MF_CAP_SCRIPT); }
+static int data_access(int navigate) {
+    if (!active_caller(V3MF_CAP_DATA) || (navigate && (!active_caller(V3MF_CAP_GUI) || !v3mf_gui_service())))
+        return V3MF_EPERM;
+    return (!g_initialized || v3mf_gui_busy() || v3mf_script_busy()) ? V3MF_EBUSY : V3MF_OK;
+}
+/* Object references belong to one invocation, including nested dispatch.
+ * Only the main thread reads or changes this window. */
+typedef struct { HMODULE owner; uint64_t id; } ObjectWindow;
+static ObjectWindow g_window;
+static uint64_t g_window_serial;
+
+static ObjectWindow object_enter(HMODULE owner) {
+    if (GetCurrentThreadId() != g_main_thread_id) return (ObjectWindow){0};
+    ObjectWindow saved = g_window;
+    g_window = (ObjectWindow){owner, ++g_window_serial};
+    return saved;
+}
+
+static void object_leave(ObjectWindow saved) {
+    if (GetCurrentThreadId() == g_main_thread_id) g_window = saved;
+}
+
+static uint64_t object_lifetime(int scripted) {
+    if (GetCurrentThreadId() != g_main_thread_id || !g_window.owner ||
+        active_caller(V3MF_CAP_DATA) != g_window.owner ||
+        (scripted && script_caller() != g_window.owner)) return 0;
+    return g_window.id;
+}
+
+static HMODULE config_caller(void) { return active_caller(V3MF_CAP_CONFIG); }
+static int config_busy(void) { return !g_initialized || v3mf_gui_busy() || v3mf_script_busy(); }
+static HMODULE gui_caller(void) { return active_caller(V3MF_CAP_GUI); }
+static HMODULE content_caller(void) { return active_caller(V3MF_CAP_CONTENT); }
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+static HMODULE gfx_caller(void) { return active_caller(V3MF_CAP_GFX); }
+static HMODULE task_caller(void) {
+    HMODULE owner = resolve_caller_owner(NULL);
+    return (owner && caller_has_cap(owner, 0)) ? owner : NULL;
+}
+static int is_diagnostics_default_off(const char *id) {
+    return v3mf_has_bundle() && id && v3mf_ascii_ieq(id, "v3_diagnostics") &&
+           !(GetEnvironmentVariableW(L"V3PERF_TEST_TRACE", NULL, 0) > 1);
+}
+#endif
 
 static void owner_id_str(HMODULE owner, char *out, size_t cap) {
     if (!out || cap == 0) return;
@@ -397,7 +489,9 @@ static void owner_id_str(HMODULE owner, char *out, size_t cap) {
 }
 
 /* Forward declaration */
+static void write_plugin_report(void);
 static void host_rollback_and_fault(HMODULE owner, uint32_t exc_code, const char *stage);
+static int invoke_cmd_seh(HMODULE owner, v3mf_command_fn fn, const char *args, void *user, const char *stage);
 
 /* ============================================================================
  * Logging & Console Output
@@ -434,6 +528,12 @@ static int api_log_level(const char *tag) {
     return g_default_log_level;
 }
 
+static void flush_init_log(void) {
+    EnterCriticalSection(&g_log_cs);
+    v3mf_host_log_flush();
+    LeaveCriticalSection(&g_log_cs);
+}
+
 static void host_log_v(int level, const char *tag, const char *fmt, va_list ap) {
     if (level > api_log_level(tag)) return;
     char msg[1536];
@@ -449,12 +549,10 @@ static void host_log_v(int level, const char *tag, const char *fmt, va_list ap) 
                      (unsigned)st.wSecond, (unsigned)st.wMilliseconds,
                      log_level_name(level), tag ? tag : "v3mf", clean);
     if (n <= 0) return;
+    if ((size_t)n >= sizeof(line)) n = (int)sizeof(line) - 1;
 
     if (g_log_cs_ready) EnterCriticalSection(&g_log_cs);
-    if (g_log_file != INVALID_HANDLE_VALUE) {
-        DWORD written = 0;
-        WriteFile(g_log_file, line, (DWORD)n, &written, NULL);
-    }
+    v3mf_host_log_write(line, (size_t)n, level <= V3MF_LOG_WARN);
     if (g_console_enabled) {
         HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
         if (hOut != NULL && hOut != INVALID_HANDLE_VALUE) {
@@ -484,16 +582,17 @@ static int V3MF_PRINTF(1, 2) api_print(const char *fmt, ...) {
     if (g_tls_capture != TLS_OUT_OF_INDEXES) {
         V3mfCaptureCtx *cap = (V3mfCaptureCtx *)TlsGetValue(g_tls_capture);
         if (cap && cap->sink) {
-            cap->sink(buf, cap->user);
+            /* A capture sink belongs to the requester, even when a built-in
+             * command produced the text. Suppress recursive capture in the sink. */
+            TlsSetValue(g_tls_capture, NULL);
+            invoke_cmd_seh(cap->owner, cap->sink, buf, cap->user, "command_capture");
+            TlsSetValue(g_tls_capture, cap);
             return n;
         }
     }
 
     if (g_log_cs_ready) EnterCriticalSection(&g_log_cs);
-    if (g_log_file != INVALID_HANDLE_VALUE) {
-        DWORD written = 0;
-        WriteFile(g_log_file, buf, (DWORD)strlen(buf), &written, NULL);
-    }
+    v3mf_host_log_write(buf, strlen(buf), 0);
     if (g_console_enabled) {
         HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
         if (hOut != NULL && hOut != INVALID_HANDLE_VALUE) {
@@ -552,7 +651,7 @@ static int api_build_matches(const char *build_list) {
 }
 
 static uint32_t parse_capabilities(const char *caps) {
-    if (!caps || caps[0] == '\0') return V3MF_CAP_ALL;
+    if (!caps || !*caps || v3mf_ascii_ieq(caps, "none")) return 0;
     uint32_t mask = 0;
     const char *p = caps;
     while (*p) {
@@ -569,27 +668,31 @@ static uint32_t parse_capabilities(const char *caps) {
         else if (v3mf_ascii_ieq(tok, "patch"))  mask |= V3MF_CAP_PATCH;
         else if (v3mf_ascii_ieq(tok, "exec"))   mask |= V3MF_CAP_EXEC;
         else if (v3mf_ascii_ieq(tok, "script")) mask |= V3MF_CAP_SCRIPT;
+        else if (v3mf_ascii_ieq(tok, "config")) mask |= V3MF_CAP_CONFIG;
+        else if (v3mf_ascii_ieq(tok, "data")) mask |= V3MF_CAP_DATA;
+        else if (v3mf_ascii_ieq(tok, "gui")) mask |= V3MF_CAP_GUI;
+        else if (v3mf_ascii_ieq(tok, "gfx")) mask |= V3MF_CAP_GFX;
+        else if (v3mf_ascii_ieq(tok, "content")) mask |= V3MF_CAP_CONTENT;
         else if (v3mf_ascii_ieq(tok, "all") || strcmp(tok, "*") == 0) mask |= V3MF_CAP_ALL;
+        else return UINT32_MAX;
     }
-    return mask;
+    return mask ? mask : UINT32_MAX;
 }
 
-static void add_dep_unique(V3mfCandidate *c, const char *dep) {
-    if (!c || !dep || dep[0] == '\0') return;
-    if (strcmp(dep, c->id) == 0) {
-        /* Keep self-dependency so DAG detects cycle cleanly */
+static void add_dep_unique(V3mfDeps *deps, const char *id) {
+    if (!id || !*id) return;
+    for (int i = 0; i < deps->count; ++i) {
+        if (v3mf_ascii_ieq(deps->ids[i], id)) return;
     }
-    for (int i = 0; i < c->dep_count; ++i) {
-        if (v3mf_ascii_ieq(c->deps[i], dep)) return;
+    if (deps->count >= V3MF_MAX_DEPS) {
+        deps->overflow = 1; /* Never silently discard a required dependency. */
+        return;
     }
-    if (c->dep_count < V3MF_MAX_DEPS) {
-        snprintf(c->deps[c->dep_count], sizeof(c->deps[0]), "%s", dep);
-        c->dep_count++;
-    }
+    snprintf(deps->ids[deps->count++], sizeof(deps->ids[0]), "%s", id);
 }
 
-static void parse_dep_list_str(V3mfCandidate *c, const char *list) {
-    if (!c || !list || list[0] == '\0') return;
+static void parse_dep_list_str(V3mfDeps *deps, const char *list) {
+    if (!list || list[0] == '\0') return;
     const char *p = list;
     while (*p) {
         while (*p == ';' || *p == ',' || *p == ' ' || *p == '\t') ++p;
@@ -601,7 +704,7 @@ static void parse_dep_list_str(V3mfCandidate *c, const char *list) {
             ++p;
         }
         tok[n] = '\0';
-        add_dep_unique(c, tok);
+        add_dep_unique(deps, tok);
     }
 }
 
@@ -748,10 +851,9 @@ typedef struct V3mfPluginJson {
     int  valid;
     char id[128];
     char dll[256];
-    char dll_sha256[65];
+    char dll_sha256[65], json_sha256[65];
     char capabilities[256];
-    char deps[V3MF_MAX_DEPS][128];
-    int  dep_count;
+    V3mfDeps deps, optional;
 } V3mfPluginJson;
 
 static void parse_plugin_json(const wchar_t *dir_w, V3mfPluginJson *out) {
@@ -762,6 +864,7 @@ static void parse_plugin_json(const wchar_t *dir_w, V3mfPluginJson *out) {
     size_t len = 0;
     char *text = read_entire_file_w(path_w, 256u * 1024u, &len);
     if (!text) return;
+    if (v3mf_has_bundle()) v3mf_sha256_bytes(text, len, out->json_sha256);
 
     const char *p = text;
     if (len >= 3 && (unsigned char)p[0] == 0xEFu && (unsigned char)p[1] == 0xBBu && (unsigned char)p[2] == 0xBFu) {
@@ -788,19 +891,47 @@ static void parse_plugin_json(const wchar_t *dir_w, V3mfPluginJson *out) {
             json_parse_string(&p, out->dll, sizeof(out->dll));
         } else if (strcmp(key, "dll_sha256") == 0 && *p == '"') {
             json_parse_string(&p, out->dll_sha256, sizeof(out->dll_sha256));
-        } else if (strcmp(key, "capabilities") == 0 && *p == '"') {
-            json_parse_string(&p, out->capabilities, sizeof(out->capabilities));
-        } else if (strcmp(key, "dependencies") == 0) {
+        } else if (strcmp(key, "capabilities") == 0) {
+            if (*p == '"') {
+                if (!json_parse_string(&p, out->capabilities, sizeof(out->capabilities))) break;
+            } else if (*p == '[') {
+                ++p;
+                size_t used = 0;
+                int bad = 0;
+                json_skip_ws(&p);
+                while (*p && *p != ']') {
+                    char item[256];
+                    if (*p != '"' || !json_parse_string(&p, item, sizeof(item))) { bad = 1; break; }
+                    size_t n = strlen(item);
+                    if (!n || used + n + 1 >= sizeof(out->capabilities)) { bad = 1; break; }
+                    if (used) out->capabilities[used++] = ',';
+                    memcpy(out->capabilities + used, item, n + 1);
+                    used += n;
+                    json_skip_ws(&p);
+                    if (*p == ']') break;
+                    if (*p != ',') { bad = 1; break; }
+                    ++p;
+                    json_skip_ws(&p);
+                }
+                if (bad || *p != ']') { strcpy(out->capabilities, "!"); break; }
+                if (!used) strcpy(out->capabilities, "none");
+                ++p;
+            } else {
+                strcpy(out->capabilities, "!");
+                json_skip_value(&p, 1);
+            }
+        } else if (strcmp(key, "dependencies") == 0 || strcmp(key, "optional_dependencies") == 0) {
+            V3mfDeps *dest = *key == 'o' ? &out->optional : &out->deps;
             if (*p == '[') {
                 ++p;
                 while (*p) {
                     json_skip_ws(&p);
                     if (*p == ']') { ++p; break; }
+                    if (*p == '}') break;
                     if (*p == '"') {
                         char dep[128];
-                        if (json_parse_string(&p, dep, sizeof(dep)) && out->dep_count < V3MF_MAX_DEPS) {
-                            snprintf(out->deps[out->dep_count++], sizeof(out->deps[0]), "%s", dep);
-                        }
+                        if (!json_parse_string(&p, dep, sizeof(dep))) break;
+                        add_dep_unique(dest, dep);
                     } else {
                         json_skip_value(&p, 1);
                     }
@@ -810,21 +941,7 @@ static void parse_plugin_json(const wchar_t *dir_w, V3mfPluginJson *out) {
             } else if (*p == '"') {
                 char dep_str[512];
                 if (json_parse_string(&p, dep_str, sizeof(dep_str))) {
-                    const char *dp = dep_str;
-                    while (*dp) {
-                        while (*dp == ';' || *dp == ',' || *dp == ' ' || *dp == '\t') ++dp;
-                        if (*dp == '\0') break;
-                        char tok[128];
-                        size_t tn = 0;
-                        while (*dp && *dp != ';' && *dp != ',' && *dp != ' ' && *dp != '\t') {
-                            if (tn + 1 < sizeof(tok)) tok[tn++] = *dp;
-                            ++dp;
-                        }
-                        tok[tn] = '\0';
-                        if (out->dep_count < V3MF_MAX_DEPS) {
-                            snprintf(out->deps[out->dep_count++], sizeof(out->deps[0]), "%s", tok);
-                        }
-                    }
+                    parse_dep_list_str(dest, dep_str);
                 }
             } else {
                 json_skip_value(&p, 1);
@@ -845,8 +962,9 @@ static void parse_plugin_json(const wchar_t *dir_w, V3mfPluginJson *out) {
  * ============================================================================ */
 
 static int invoke_frame_seh(HMODULE owner, v3mf_frame_fn fn, void *user, const char *stage) {
-    if (!fn) return 0;
+    if (!fn || !owner_running(owner)) return 0;
     HMODULE prev = owner_swap_tls(owner);
+    ObjectWindow saved = object_enter(owner);
     uint32_t code = 0;
     int faulted = 0;
 #if defined(_MSC_VER) || defined(__clang__)
@@ -858,14 +976,16 @@ static int invoke_frame_seh(HMODULE owner, v3mf_frame_fn fn, void *user, const c
 #else
     fn(user);
 #endif
+    object_leave(saved);
     owner_swap_tls(prev);
     if (faulted) host_rollback_and_fault(owner, code, stage);
     return faulted;
 }
 
 static int invoke_event_seh(HMODULE owner, v3mf_event_fn fn, const char *ev, void *data, void *user) {
-    if (!fn) return 0;
+    if (!fn || !owner_running(owner)) return 0;
     HMODULE prev = owner_swap_tls(owner);
+    ObjectWindow saved = object_enter(owner);
     uint32_t code = 0;
     int faulted = 0;
 #if defined(_MSC_VER) || defined(__clang__)
@@ -877,14 +997,16 @@ static int invoke_event_seh(HMODULE owner, v3mf_event_fn fn, const char *ev, voi
 #else
     fn(ev, data, user);
 #endif
+    object_leave(saved);
     owner_swap_tls(prev);
     if (faulted) host_rollback_and_fault(owner, code, "event_handler");
     return faulted;
 }
 
-static int invoke_cmd_seh(HMODULE owner, v3mf_command_fn fn, const char *args, void *user) {
-    if (!fn) return 0;
+static int invoke_cmd_seh(HMODULE owner, v3mf_command_fn fn, const char *args, void *user, const char *stage) {
+    if (!fn || !owner_running(owner)) return 0;
     HMODULE prev = owner_swap_tls(owner);
+    ObjectWindow saved = object_enter(owner);
     uint32_t code = 0;
     int faulted = 0;
 #if defined(_MSC_VER) || defined(__clang__)
@@ -896,31 +1018,120 @@ static int invoke_cmd_seh(HMODULE owner, v3mf_command_fn fn, const char *args, v
 #else
     fn(args, user);
 #endif
+    object_leave(saved);
     owner_swap_tls(prev);
-    if (faulted) host_rollback_and_fault(owner, code, "command_handler");
+    if (faulted) host_rollback_and_fault(owner, code, stage);
     return faulted;
 }
 
-static void host_emit_event(const char *event_name, void *data) {
+static void host_emit_selected(HMODULE target, const char *event_name, void *data) {
     if (!event_name || event_name[0] == '\0') return;
     V3mfEventEntry snap[V3MF_MAX_EVENTS];
     int count = 0;
 
     AcquireSRWLockShared(&g_event_lock);
     for (int i = 0; i < V3MF_MAX_EVENTS; ++i) {
-        if (g_events[i].in_use && v3mf_ascii_ieq(g_events[i].name, event_name)) {
+        if (g_events[i].in_use && !g_events[i].sample_target && (!target || target == g_events[i].owner) &&
+            v3mf_ascii_ieq(g_events[i].name, event_name)) {
             snap[count++] = g_events[i];
         }
     }
     ReleaseSRWLockShared(&g_event_lock);
 
+    const int removed = v3mf_ascii_ieq(event_name, V3MF_EVENT_SERVICE_REMOVED);
+    const int reset = v3mf_ascii_ieq(event_name, V3MF_EVENT_SESSION_RESET);
+    const int lifecycle = v3mf_lifecycle_reserved(event_name);
+    const int startup = v3mf_startup_reserved(event_name);
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+    if (reset && data) {
+        V3SessionResetEventV1 reset_ev;
+        memcpy(&reset_ev, data, sizeof(reset_ev));
+        v3mf_map_overlay_on_session_reset(reset_ev.session_gen);
+    }
+#endif
     for (int i = 0; i < count; ++i) {
-        invoke_event_seh(snap[i].owner, snap[i].fn, event_name, data, snap[i].user);
+        if (!snap[i].fn) continue;
+        V3MF_LifecycleEvent copy;
+        V3MF_StartupEvent phase;
+        V3MF_ServiceRemoved service;
+        V3SessionResetEventV1 session;
+        if (reset) memcpy(&session, data, sizeof(session));
+        if (removed) service = *(const V3MF_ServiceRemoved *)data;
+        if (startup) phase = *(const V3MF_StartupEvent *)data;
+        if (lifecycle) copy = *(const V3MF_LifecycleEvent *)data;
+        if (invoke_event_seh(snap[i].owner, snap[i].fn, event_name,
+                             lifecycle ? (void *)&copy : startup ? (void *)&phase :
+                             removed ? (void *)&service : reset ? (void *)&session : data, snap[i].user)) {
+            /* This owner's registrations have just been rolled back. */
+            for (int j = i + 1; j < count; ++j)
+                if (snap[j].owner == snap[i].owner) snap[j].fn = NULL;
+        }
     }
 }
 
-static void unregister_all_host_resources_for_owner(HMODULE owner) {
+static void host_emit_event(const char *event_name, void *data) {
+    host_emit_selected(NULL, event_name, data);
+}
+static void config_changed(HMODULE owner) {
+    host_emit_selected(owner, V3MF_EVENT_CONFIG_CHANGED, NULL);
+}
+
+/* Keep names reserved through both notifications. A NULL table in an occupied
+ * slot blocks new queries and nested removal, including a fault inside a listener.
+ * Service tables are borrowed, not owned or freed by the registry. */
+typedef struct {
+    V3mfServiceEntry *slots[V3MF_MAX_SERVICES];
+    unsigned count;
+} ServiceRetirements;
+
+static void retire_owner_services(HMODULE owner, ServiceRetirements *batch) {
+    AcquireSRWLockExclusive(&g_service_lock);
+    for (int i = 0; i < V3MF_MAX_SERVICES; ++i) {
+        V3mfServiceEntry *s = &g_services[i];
+        if (s->in_use && s->table && s->owner == owner) {
+            s->table = NULL;
+            batch->slots[batch->count++] = s;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_service_lock);
+}
+
+static void finish_retirements(ServiceRetirements *batch, V3MF_PluginFaultInfo *fault) {
+    for (unsigned i = 0; i < batch->count; ++i) {
+        V3MF_ServiceRemoved event = {sizeof(event), {0}};
+        memcpy(event.name, batch->slots[i]->name, sizeof(event.name));
+        host_emit_event(V3MF_EVENT_SERVICE_REMOVED, &event);
+    }
+    if (fault) host_emit_event(V3MF_EVENT_PLUGIN_FAULTED, fault);
+    AcquireSRWLockExclusive(&g_service_lock);
+    for (unsigned i = 0; i < batch->count; ++i)
+        memset(batch->slots[i], 0, sizeof(*batch->slots[i]));
+    ReleaseSRWLockExclusive(&g_service_lock);
+}
+
+static void unregister_all_host_resources_for_owner(HMODULE owner, ServiceRetirements *batch) {
     if (!owner) return;
+    v3mf_startup_cancel(owner);
+    v3mf_script_disable(owner);
+    v3mf_gui_disable(owner);
+    v3mf_config_disable(owner);
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+    v3mf_vfs_disable(owner);
+    v3mf_gui_vars_disable(owner);
+    v3mf_gfx_disable(owner);
+    v3mf_map_overlay_disable(owner);
+    v3mf_task_disable_owner(owner);
+#endif
+
+    AcquireSRWLockExclusive(&g_queue_lock);
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < g_main_q_count; ++i) {
+        V3mfMainTask task = g_main_queue[(g_main_q_head + i) % V3MF_MAX_MAIN_QUEUE];
+        if (task.owner != owner) g_main_queue[(g_main_q_head + kept++) % V3MF_MAX_MAIN_QUEUE] = task;
+    }
+    g_main_q_count = kept;
+    g_main_q_tail = (g_main_q_head + kept) % V3MF_MAX_MAIN_QUEUE;
+    ReleaseSRWLockExclusive(&g_queue_lock);
 
     AcquireSRWLockExclusive(&g_cmd_lock);
     for (int i = 0; i < V3MF_MAX_CMDS; ++i) {
@@ -941,18 +1152,13 @@ static void unregister_all_host_resources_for_owner(HMODULE owner) {
     AcquireSRWLockExclusive(&g_event_lock);
     for (int i = 0; i < V3MF_MAX_EVENTS; ++i) {
         if (g_events[i].in_use && g_events[i].owner == owner) {
+            if (g_events[i].sample_target) InterlockedDecrement(&g_sample_watchers);
             memset(&g_events[i], 0, sizeof(g_events[i]));
         }
     }
     ReleaseSRWLockExclusive(&g_event_lock);
 
-    AcquireSRWLockExclusive(&g_service_lock);
-    for (int i = 0; i < V3MF_MAX_SERVICES; ++i) {
-        if (g_services[i].in_use && g_services[i].owner == owner) {
-            memset(&g_services[i], 0, sizeof(g_services[i]));
-        }
-    }
-    ReleaseSRWLockExclusive(&g_service_lock);
+    retire_owner_services(owner, batch);
 
     AcquireSRWLockExclusive(&g_plugins_lock);
     V3mfPluginSlot *slot = find_plugin_by_module_locked(owner);
@@ -971,15 +1177,46 @@ static void host_rollback_and_fault(HMODULE owner, uint32_t exc_code, const char
     api_log(V3MF_LOG_ERROR, "fault", "plugin '%s' faulted in %s (SEH=0x%08X); rolling back",
             pid, stage ? stage : "?", exc_code);
 
-    v3mf_hook_rollback_owner(owner);
-    unregister_all_host_resources_for_owner(owner);
-
+    /* Revoke the whole live dependency chain before releasing any callbacks.
+     * Slots are process-lifetime records. Roll back leaves before providers,
+     * never call plugin code or MinHook while holding the registry lock. */
+    V3mfPluginSlot *failed[V3MF_MAX_PLUGINS];
+    int count = 0;
     AcquireSRWLockExclusive(&g_plugins_lock);
     V3mfPluginSlot *slot = find_plugin_by_module_locked(owner);
-    if (slot) {
+    if (slot && (slot->state == V3MF_PLUGIN_LOADING || slot->state == V3MF_PLUGIN_LOADED)) {
         slot->state = V3MF_PLUGIN_FAULTED;
+        slot->reason = "exception";
+        failed[count++] = slot;
+        for (int n = 0; n < count; ++n) {
+            for (int i = 0; i < V3MF_MAX_PLUGINS; ++i) {
+                V3mfPluginSlot *p = &g_plugins[i];
+                if (!p->in_use || (p->state != V3MF_PLUGIN_LOADED && p->state != V3MF_PLUGIN_LOADING)) continue;
+                for (int d = 0; d < p->deps.count; ++d) {
+                    if (!v3mf_ascii_ieq(p->deps.ids[d], failed[n]->id)) continue;
+                    p->state = V3MF_PLUGIN_SKIPPED;
+                    p->reason = "dependency_failed";
+                    memcpy(p->blocked_by, p->deps.ids[d], sizeof(p->blocked_by));
+                    failed[count++] = p;
+                    break;
+                }
+            }
+        }
     }
     ReleaseSRWLockExclusive(&g_plugins_lock);
+    if (slot && !count) return;
+    if (slot && !v3mf_policy_fault(g_framework_dir_w, slot->path_key, slot->sha256,
+                                   stage ? stage : "unknown", exc_code))
+        api_log(V3MF_LOG_ERROR, "guard", "cannot persist quarantine for '%s'", pid);
+    ServiceRetirements batch = {0};
+    while (count > 1) {
+        HMODULE dependent = failed[--count]->module;
+        v3mf_hook_rollback_owner(dependent);
+        unregister_all_host_resources_for_owner(dependent, &batch);
+    }
+    v3mf_hook_rollback_owner(owner);
+    unregister_all_host_resources_for_owner(owner, &batch);
+    if (slot && g_initialized) write_plugin_report();
 
     V3MF_PluginFaultInfo info;
     info.struct_size = (uint32_t)sizeof(info);
@@ -987,7 +1224,37 @@ static void host_rollback_and_fault(HMODULE owner, uint32_t exc_code, const char
     info.plugin_id = pid;
     info.module_handle = (void *)owner;
     info.stage = stage ? stage : "unknown";
-    host_emit_event(V3MF_EVENT_PLUGIN_FAULTED, &info);
+    finish_retirements(&batch, &info);
+}
+
+/* Sample existing counters only when requested. No plugin executes inside a
+ * task detour. Re-check each registration after callbacks (including faults). */
+static void deliver_hook_samples(void) {
+    static ULONGLONG next_sample;
+    static int delivering;
+    if (!InterlockedCompareExchange(&g_sample_watchers, 0, 0) || delivering) return;
+    ULONGLONG now = GetTickCount64();
+    if (now < next_sample) return;
+    next_sample = now + 250;
+    delivering = 1;
+    AcquireSRWLockExclusive(&g_event_lock);
+    for (int i = 0; i < V3MF_MAX_EVENTS; ++i) {
+        V3mfEventEntry *sub = &g_events[i];
+        if (!sub->sample_target) continue;
+        V3MF_HookInfo info;
+        info.struct_size = sizeof(info);
+        if (v3_hook_query(sub->sample_target, &info) != V3MF_OK ||
+            info.state != V3MF_HOOK_ACTIVE || !info.counter[0] ||
+            (sub->delivered && sub->last_value == info.value)) continue;
+        sub->delivered = 1;
+        sub->last_value = info.value;
+        V3mfEventEntry call = *sub;
+        ReleaseSRWLockExclusive(&g_event_lock);
+        invoke_event_seh(call.owner, call.fn, V3MF_EVENT_HOOK_SAMPLE, &info, call.user);
+        AcquireSRWLockExclusive(&g_event_lock);
+    }
+    ReleaseSRWLockExclusive(&g_event_lock);
+    delivering = 0;
 }
 
 static void drain_main_queue_and_frames(void) {
@@ -1006,6 +1273,8 @@ static void drain_main_queue_and_frames(void) {
         if (!has) break;
         invoke_frame_seh(task.owner, task.fn, task.user, "run_on_main");
     }
+
+    deliver_hook_samples();
 
     /* 2. Run on_frame callbacks */
     V3mfFrameEntry snap[V3MF_MAX_FRAMES];
@@ -1055,6 +1324,7 @@ static const char *api_plugin_dir_utf8(void) {
 static int api_register_command(const char *name, const char *help, v3mf_command_fn fn, void *user) {
     if (!name || name[0] == '\0' || !fn) return V3MF_EARG;
     HMODULE owner = resolve_caller_owner(__builtin_return_address(0));
+    if (!caller_has_cap(owner, 0)) return V3MF_EPERM;
 
     if (owner) {
         AcquireSRWLockExclusive(&g_plugins_lock);
@@ -1108,6 +1378,7 @@ static int api_register_command(const char *name, const char *help, v3mf_command
 static int api_unregister_command(const char *name) {
     if (!name || name[0] == '\0') return V3MF_EARG;
     HMODULE owner = resolve_caller_owner(__builtin_return_address(0));
+    if (!caller_has_cap(owner, 0)) return V3MF_EPERM;
     AcquireSRWLockExclusive(&g_cmd_lock);
     for (int i = 0; i < V3MF_MAX_CMDS; ++i) {
         if (g_cmds[i].in_use && v3mf_ascii_ieq(g_cmds[i].name, name)) {
@@ -1176,7 +1447,7 @@ static int exec_command_internal(const char *line) {
     }
 
     if (g_cmd_exec_cs_ready) EnterCriticalSection(&g_cmd_exec_cs);
-    invoke_cmd_seh(entry.owner, entry.fn, line, entry.user);
+    invoke_cmd_seh(entry.owner, entry.fn, line, entry.user, "command_handler");
     if (g_cmd_exec_cs_ready) LeaveCriticalSection(&g_cmd_exec_cs);
     return V3MF_OK;
 }
@@ -1192,6 +1463,7 @@ static int api_exec_capture(const char *line, v3mf_capture_fn sink, void *user) 
     if (!caller_has_cap(owner, V3MF_CAP_EXEC)) return V3MF_EPERM;
     if (g_tls_capture == TLS_OUT_OF_INDEXES) return V3MF_EFAIL;
     V3mfCaptureCtx ctx;
+    ctx.owner = owner;
     ctx.sink = sink;
     ctx.user = user;
     void *prev = TlsGetValue(g_tls_capture);
@@ -1233,6 +1505,7 @@ static int api_patch_bytes(void *addr, const void *data, size_t len) {
 static int api_on_frame(v3mf_frame_fn fn, void *user) {
     if (!fn) return V3MF_EARG;
     HMODULE owner = resolve_caller_owner(__builtin_return_address(0));
+    if (!caller_has_cap(owner, 0)) return V3MF_EPERM;
     if (owner) {
         AcquireSRWLockExclusive(&g_plugins_lock);
         V3mfPluginSlot *ps = find_plugin_by_module_locked(owner);
@@ -1267,6 +1540,7 @@ static int api_on_frame(v3mf_frame_fn fn, void *user) {
 static int api_off_frame(v3mf_frame_fn fn, void *user) {
     if (!fn) return V3MF_EARG;
     HMODULE owner = resolve_caller_owner(__builtin_return_address(0));
+    if (!caller_has_cap(owner, 0)) return V3MF_EPERM;
     AcquireSRWLockExclusive(&g_frame_lock);
     for (int i = 0; i < V3MF_MAX_FRAMES; ++i) {
         if (g_frames[i].in_use && g_frames[i].fn == fn && g_frames[i].user == user &&
@@ -1289,6 +1563,7 @@ static int api_off_frame(v3mf_frame_fn fn, void *user) {
 static int api_run_on_main(v3mf_frame_fn fn, void *user) {
     if (!fn) return V3MF_EARG;
     HMODULE owner = resolve_caller_owner(__builtin_return_address(0));
+    if (!caller_has_cap(owner, 0)) return V3MF_EPERM;
     AcquireSRWLockExclusive(&g_queue_lock);
     if (g_main_q_count >= V3MF_MAX_MAIN_QUEUE) {
         ReleaseSRWLockExclusive(&g_queue_lock);
@@ -1303,9 +1578,10 @@ static int api_run_on_main(v3mf_frame_fn fn, void *user) {
     return V3MF_OK;
 }
 
-static int api_on_event(const char *event_name, v3mf_event_fn fn, void *user) {
+static int register_event(HMODULE owner, const char *event_name, v3mf_event_fn fn,
+                          void *user, const void *sample_target) {
+    if (!caller_has_cap(owner, 0)) return V3MF_EPERM;
     if (!event_name || event_name[0] == '\0' || !fn) return V3MF_EARG;
-    HMODULE owner = resolve_caller_owner(__builtin_return_address(0));
     if (owner) {
         AcquireSRWLockExclusive(&g_plugins_lock);
         V3mfPluginSlot *ps = find_plugin_by_module_locked(owner);
@@ -1324,6 +1600,8 @@ static int api_on_event(const char *event_name, v3mf_event_fn fn, void *user) {
             snprintf(g_events[i].name, sizeof(g_events[i].name), "%s", event_name);
             g_events[i].fn = fn;
             g_events[i].user = user;
+            g_events[i].sample_target = sample_target;
+            if (sample_target) InterlockedIncrement(&g_sample_watchers);
             ReleaseSRWLockExclusive(&g_event_lock);
             return V3MF_OK;
         }
@@ -1338,14 +1616,16 @@ static int api_on_event(const char *event_name, v3mf_event_fn fn, void *user) {
     return V3MF_EQUOTA;
 }
 
-static int api_off_event(const char *event_name, v3mf_event_fn fn, void *user) {
+static int unregister_event(HMODULE owner, const char *event_name, v3mf_event_fn fn,
+                            void *user, const void *sample_target) {
+    if (!caller_has_cap(owner, 0)) return V3MF_EPERM;
     if (!event_name || !fn) return V3MF_EARG;
-    HMODULE owner = resolve_caller_owner(__builtin_return_address(0));
     AcquireSRWLockExclusive(&g_event_lock);
     for (int i = 0; i < V3MF_MAX_EVENTS; ++i) {
         if (g_events[i].in_use && v3mf_ascii_ieq(g_events[i].name, event_name) &&
-            g_events[i].fn == fn && g_events[i].user == user &&
+            g_events[i].fn == fn && g_events[i].user == user && g_events[i].sample_target == sample_target &&
             (!owner || g_events[i].owner == owner)) {
+            if (sample_target) InterlockedDecrement(&g_sample_watchers);
             memset(&g_events[i], 0, sizeof(g_events[i]));
             ReleaseSRWLockExclusive(&g_event_lock);
             if (owner) {
@@ -1361,15 +1641,55 @@ static int api_off_event(const char *event_name, v3mf_event_fn fn, void *user) {
     return V3MF_ENOTFOUND;
 }
 
+static int api_on_event(const char *event_name, v3mf_event_fn fn, void *user) {
+    return register_event(resolve_caller_owner(__builtin_return_address(0)), event_name, fn, user, NULL);
+}
+
+static int api_off_event(const char *event_name, v3mf_event_fn fn, void *user) {
+    return unregister_event(resolve_caller_owner(__builtin_return_address(0)), event_name, fn, user, NULL);
+}
+
+static int api_subscribe_hook(const void *target, v3mf_event_fn fn, void *user) {
+    V3MF_HookInfo info;
+    info.struct_size = sizeof(info);
+    int rc = v3_hook_query(target, &info);
+    if (rc != V3MF_OK) return rc;
+    if (!info.counter[0] || info.state != V3MF_HOOK_ACTIVE) return V3MF_EPERM;
+    return register_event(resolve_caller_owner(__builtin_return_address(0)),
+                          V3MF_EVENT_HOOK_SAMPLE, fn, user, target);
+}
+
+static int api_unsubscribe_hook(const void *target, v3mf_event_fn fn, void *user) {
+    if (!target) return V3MF_EARG;
+    return unregister_event(resolve_caller_owner(__builtin_return_address(0)),
+                            V3MF_EVENT_HOOK_SAMPLE, fn, user, target);
+}
+
 static int api_emit_event(const char *event_name, void *data) {
     if (!event_name || event_name[0] == '\0') return V3MF_EARG;
+    if (!caller_has_cap(resolve_caller_owner(__builtin_return_address(0)), 0)) return V3MF_EPERM;
+    if (v3mf_host_event_reserved(event_name)) return V3MF_EPERM;
     host_emit_event(event_name, data);
     return V3MF_OK;
 }
 
-static int api_register_service(const char *service_name, const void *service_table) {
+static int register_service(HMODULE owner, const char *service_name, const void *service_table) {
     if (!service_name || service_name[0] == '\0' || !service_table) return V3MF_EARG;
-    HMODULE owner = resolve_caller_owner(__builtin_return_address(0));
+    if (strlen(service_name) >= sizeof(g_services[0].name)) return V3MF_EARG;
+    if (v3mf_ascii_ieq(service_name, V3MF_SCRIPT_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_CONFIG_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_DATA_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_OBJECTS_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_GUI_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_CONTENT_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_LIFECYCLE_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_VFS_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_GUI_VARS_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_GFX_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_MAP_OVERLAY_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_TASK_SERVICE) ||
+        v3mf_ascii_ieq(service_name, V3MF_MEMORY_SERVICE)) return V3MF_EPERM;
+    if (!caller_has_cap(owner, 0)) return V3MF_EPERM;
     if (owner) {
         AcquireSRWLockExclusive(&g_plugins_lock);
         V3mfPluginSlot *ps = find_plugin_by_module_locked(owner);
@@ -1381,6 +1701,11 @@ static int api_register_service(const char *service_name, const void *service_ta
         ReleaseSRWLockExclusive(&g_plugins_lock);
     }
     AcquireSRWLockExclusive(&g_service_lock);
+    /* No plugin lock is held when rollback takes the service lock. */
+    if (!owner_running(owner)) {
+        ReleaseSRWLockExclusive(&g_service_lock);
+        return V3MF_EPERM;
+    }
     for (int i = 0; i < V3MF_MAX_SERVICES; ++i) {
         if (g_services[i].in_use && v3mf_ascii_ieq(g_services[i].name, service_name)) {
             ReleaseSRWLockExclusive(&g_service_lock);
@@ -1413,9 +1738,32 @@ static int api_register_service(const char *service_name, const void *service_ta
     return V3MF_EQUOTA;
 }
 
+static int api_register_service(const char *service_name, const void *service_table) {
+    return register_service(resolve_caller_owner(__builtin_return_address(0)), service_name, service_table);
+}
+
+V3MF_EXPORT int v3mf_register_host_service(const char *service_name, const void *service_table) {
+    if (g_phase != HOST_IDLE) return V3MF_EBUSY;
+    return register_service(g_self_module, service_name, service_table);
+}
+
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+static int register_session_host_service(const char *service_name, const void *service_table) {
+    return register_service(g_self_module, service_name, service_table);
+}
+
+static void startup_deliver_event(const char *event_name, void *data) {
+    host_emit_event(event_name, data);
+    if (event_name && v3mf_ascii_ieq(event_name, V3MF_EVENT_VFS_READY)) {
+        v3mf_vfs_seal_registration();
+    }
+}
+#endif
+
 static int api_unregister_service(const char *service_name) {
     if (!service_name || service_name[0] == '\0') return V3MF_EARG;
     HMODULE owner = resolve_caller_owner(__builtin_return_address(0));
+    if (!caller_has_cap(owner, 0)) return V3MF_EPERM;
     AcquireSRWLockExclusive(&g_service_lock);
     for (int i = 0; i < V3MF_MAX_SERVICES; ++i) {
         if (g_services[i].in_use && v3mf_ascii_ieq(g_services[i].name, service_name)) {
@@ -1423,8 +1771,14 @@ static int api_unregister_service(const char *service_name) {
                 ReleaseSRWLockExclusive(&g_service_lock);
                 return V3MF_EPERM;
             }
-            memset(&g_services[i], 0, sizeof(g_services[i]));
+            if (!g_services[i].table) {
+                ReleaseSRWLockExclusive(&g_service_lock);
+                return V3MF_EBUSY;
+            }
+            g_services[i].table = NULL;
+            ServiceRetirements batch = {{&g_services[i]}, 1};
             ReleaseSRWLockExclusive(&g_service_lock);
+            finish_retirements(&batch, NULL);
             if (owner) {
                 AcquireSRWLockExclusive(&g_plugins_lock);
                 V3mfPluginSlot *ps = find_plugin_by_module_locked(owner);
@@ -1438,18 +1792,55 @@ static int api_unregister_service(const char *service_name) {
     return V3MF_ENOTFOUND;
 }
 
-static const void *api_get_service(const char *service_name) {
-    if (!service_name || service_name[0] == '\0') return NULL;
-    const void *tbl = NULL;
+static const void *lookup_service(const char *id, const char *name) {
+    const void *table = NULL;
     AcquireSRWLockShared(&g_service_lock);
     for (int i = 0; i < V3MF_MAX_SERVICES; ++i) {
-        if (g_services[i].in_use && v3mf_ascii_ieq(g_services[i].name, service_name)) {
-            tbl = g_services[i].table;
-            break;
+        const V3mfServiceEntry *entry = &g_services[i];
+        if (!entry->in_use || !v3mf_ascii_ieq(entry->name, name)) continue;
+        /* A fault is visible before the retiring owner can reclaim the slot. */
+        if (!id) {
+            if (owner_running(entry->owner)) table = entry->table;
+        } else {
+            AcquireSRWLockShared(&g_plugins_lock);
+            const V3mfPluginSlot *slot = find_plugin_by_module_locked(entry->owner);
+            if (slot && slot->state == V3MF_PLUGIN_LOADED && v3mf_ascii_ieq(id, slot->id))
+                table = entry->table;
+            ReleaseSRWLockShared(&g_plugins_lock);
         }
+        break;
     }
     ReleaseSRWLockShared(&g_service_lock);
-    return tbl;
+    return table;
+}
+
+static const void *api_get_service_from(const char *id, const char *name) {
+    return id && *id && name && *name ? lookup_service(id, name) : NULL;
+}
+
+static const void *api_get_service(const char *service_name) {
+    if (!service_name || service_name[0] == '\0') return NULL;
+    if (v3mf_ascii_ieq(service_name, V3MF_CONFIG_SERVICE)) return v3mf_config_service();
+    if (v3mf_ascii_ieq(service_name, V3MF_OBJECTS_SERVICE))
+        return active_caller(V3MF_CAP_DATA) ? v3mf_objects_service() : NULL;
+    if (v3mf_ascii_ieq(service_name, V3MF_DATA_SERVICE)) return active_caller(V3MF_CAP_DATA) ? v3mf_data_service() : NULL;
+    if (v3mf_ascii_ieq(service_name, V3MF_GUI_SERVICE)) return gui_caller() ? v3mf_gui_service() : NULL;
+    if (v3mf_ascii_ieq(service_name, V3MF_CONTENT_SERVICE)) return content_caller() ? v3mf_content_service() : NULL;
+    if (v3mf_ascii_ieq(service_name, V3MF_SCRIPT_SERVICE)) return v3mf_script_service();
+    if (v3mf_ascii_ieq(service_name, V3MF_LIFECYCLE_SERVICE)) return v3mf_lifecycle_service();
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+    if (v3mf_ascii_ieq(service_name, V3MF_VFS_SERVICE)) return v3mf_vfs_service();
+    if (v3mf_ascii_ieq(service_name, V3MF_GUI_VARS_SERVICE)) return v3mf_gui_vars_service();
+    if (v3mf_ascii_ieq(service_name, V3MF_GFX_SERVICE)) return v3mf_gfx_service();
+    if (v3mf_ascii_ieq(service_name, V3MF_MAP_OVERLAY_SERVICE)) return v3mf_map_overlay_service();
+    if (v3mf_ascii_ieq(service_name, V3MF_TASK_SERVICE)) return v3mf_task_service();
+    if (v3mf_ascii_ieq(service_name, V3MF_MEMORY_SERVICE)) return v3mf_memory_service();
+#endif
+    return lookup_service(NULL, service_name);
+}
+
+static int api_is_early_init_phase(void) {
+    return !g_main_thread_id && (g_phase == HOST_STARTING || g_phase == HOST_EARLY);
 }
 
 static void populate_api_table(void) {
@@ -1495,6 +1886,14 @@ static void populate_api_table(void) {
     g_api.register_service   = api_register_service;
     g_api.unregister_service = api_unregister_service;
     g_api.get_service        = api_get_service;
+    g_api.query_hook         = v3_hook_query;
+    g_api.enum_hooks         = v3_hook_enum;
+    g_api.subscribe_hook     = api_subscribe_hook;
+    g_api.unsubscribe_hook   = api_unsubscribe_hook;
+    g_api.exe_sha256         = api_exe_sha256;
+    g_api.exe_size           = api_exe_size;
+    g_api.is_early_init_phase = api_is_early_init_phase;
+    g_api.get_service_from    = api_get_service_from;
 }
 
 /* ============================================================================
@@ -1518,22 +1917,37 @@ static void cmd_version(const char *args, void *user) {
               V3MF_LOADER_SEMVER, V3MF_API_VERSION, g_load_mode, g_game_version, g_game_build_id);
 }
 
+static const char *plugin_state_name(int state) {
+    switch (state) {
+    case V3MF_PLUGIN_LOADED: return "LOADED";
+    case V3MF_PLUGIN_FAILED: return "FAILED";
+    case V3MF_PLUGIN_FAULTED: return "FAULTED";
+    case V3MF_PLUGIN_SKIPPED: return "SKIPPED";
+    default: return "LOADING";
+    }
+}
+
 static void cmd_plugins(const char *args, void *user) {
     (void)args; (void)user;
-    AcquireSRWLockShared(&g_plugins_lock);
     int n = 0;
     for (int i = 0; i < V3MF_MAX_PLUGINS; ++i) {
-        if (!g_plugins[i].in_use) continue;
-        ++n;
-        const char *st = "LOADED";
-        if (g_plugins[i].state == V3MF_PLUGIN_FAILED) st = "FAILED";
-        else if (g_plugins[i].state == V3MF_PLUGIN_FAULTED) st = "FAULTED";
-        else if (g_plugins[i].state == V3MF_PLUGIN_SKIPPED) st = "SKIPPED";
-        api_print("  %-28s v%-10s %-8s%s\n",
-                  g_plugins[i].id, g_plugins[i].version[0] ? g_plugins[i].version : "?",
-                  st, g_plugins[i].is_v3nl ? " [v3nl-compat]" : "");
+        char line[512];
+        AcquireSRWLockShared(&g_plugins_lock);
+        const V3mfPluginSlot *p = &g_plugins[i];
+        int used = p->in_use;
+        if (used) {
+            snprintf(line, sizeof(line), "  %-28s v%-10s %-8s [%s]%s %s%s%s\n",
+                     p->id, p->version[0] ? p->version : "?", plugin_state_name(p->state),
+                     p->source, p->is_v3nl ? " [v3nl-compat]" : "", p->reason,
+                     p->blocked_by[0] ? " " : "", p->blocked_by);
+        }
+        ReleaseSRWLockShared(&g_plugins_lock);
+        /* api_print may call a plugin's capture sink and trigger rollback. */
+        if (used) {
+            ++n;
+            api_print("%s", line);
+        }
     }
-    ReleaseSRWLockShared(&g_plugins_lock);
     api_print("Total plugins tracked: %d\n", n);
 }
 
@@ -1625,12 +2039,7 @@ static void derive_id_from_dll_w(const wchar_t *dll_path_w, char out_id[128]) {
 
 static void register_candidate(V3mfCandidate *cands, int *cand_count, int *order_seq,
                                const wchar_t *dll_path_w, const wchar_t *dir_w,
-                               const V3mfPluginJson *pj, int from_global) {
-    if (*cand_count >= V3MF_MAX_PLUGINS) {
-        api_log(V3MF_LOG_WARN, "discover", "plugin limit reached (%d), skipping extra DLL", V3MF_MAX_PLUGINS);
-        return;
-    }
-
+                               const V3mfPluginJson *pj, const char *source) {
     char path_u8[1024];
     w_to_utf8(dll_path_w, path_u8, sizeof(path_u8));
 
@@ -1652,7 +2061,7 @@ static void register_candidate(V3mfCandidate *cands, int *cand_count, int *order
     V3mfCandidate c;
     memset(&c, 0, sizeof(c));
     c.active = 1;
-    c.from_global = from_global;
+    c.source = source;
     c.order_index = (*order_seq)++;
     c.pe = pe;
     wcsncpy(c.dll_path_w, dll_path_w, 1023);
@@ -1673,24 +2082,42 @@ static void register_candidate(V3mfCandidate *cands, int *cand_count, int *order
     snprintf(c.author, sizeof(c.author), "%s", pe.author);
     snprintf(c.description, sizeof(c.description), "%s", pe.description);
     snprintf(c.game_builds, sizeof(c.game_builds), "%s", pe.game_builds);
-    if (pe.has_manifest && pe.capabilities[0] != '\0') {
-        c.capabilities = parse_capabilities(pe.capabilities);
-    } else if (pj && pj->valid && pj->capabilities[0] != '\0') {
-        c.capabilities = parse_capabilities(pj->capabilities);
-    } else {
-        c.capabilities = V3MF_CAP_ALL;
+    v3mf_policy_key(&c.policy, c.dll_path_w);
+    if (pe.has_v3mf_load) {
+        uint32_t binary_caps = parse_capabilities(pe.has_manifest ? pe.capabilities : NULL);
+        uint32_t file_caps = parse_capabilities(pj && pj->valid ? pj->capabilities : NULL);
+        c.policy.requested = pe.has_manifest && pe.capabilities[0] ? binary_caps : file_caps;
+        if (binary_caps == UINT32_MAX || file_caps == UINT32_MAX ||
+            ((binary_caps ^ file_caps) & V3MF_CAP_GFX))
+            c.policy.requested = UINT32_MAX;
     }
 
     if (pe.has_manifest && pe.dependencies[0] != '\0') {
-        parse_dep_list_str(&c, pe.dependencies);
+        parse_dep_list_str(&c.deps, pe.dependencies);
     }
     if (pj && pj->valid) {
-        for (int i = 0; i < pj->dep_count; ++i) {
-            add_dep_unique(&c, pj->deps[i]);
+        c.optional = pj->optional;
+        if (pj->deps.overflow) c.deps.overflow = 1;
+        for (int i = 0; i < pj->deps.count; ++i) {
+            add_dep_unique(&c.deps, pj->deps.ids[i]);
         }
-        if (pj->dll_sha256[0] != '\0') {
-            c.has_json_sha = 1;
-            snprintf(c.expected_sha256, sizeof(c.expected_sha256), "%s", pj->dll_sha256);
+    }
+
+    if (v3mf_has_bundle() && g_load_mode == V3MF_MODE_BUNDLED_HOST) {
+        char stem[128];
+        derive_id_from_dll_w(dll_path_w, stem);
+        int reserved = v3mf_bundle_id(c.id);
+        const wchar_t *bundle_root = v3mf_bundle_root(g_game_dir_w);
+        if (!reserved && !strcmp(source, "primary") && bundle_root && v3mf_bundle_id(stem)) {
+            wchar_t expected[1024];
+            int n = swprintf(expected, 1024, L"%ls%ls\\plugins\\%hs\\%hs.dll", g_game_dir_w, bundle_root, stem, stem);
+            reserved = n > 0 && n < 1024 && !_wcsicmp(expected, dll_path_w);
+        }
+        if (reserved) {
+            c.policy.bundled = !strcmp(source, "primary") && pj && pj->valid &&
+                !strpbrk(pj->dll, "/\\") &&
+                v3mf_bundled_plugin(g_game_dir_w, c.dll_path_w, &c.pe, pj->json_sha256);
+            c.bundle_mismatch = !c.policy.bundled;
         }
     }
 
@@ -1698,7 +2125,7 @@ static void register_candidate(V3mfCandidate *cands, int *cand_count, int *order
     for (int i = 0; i < *cand_count; ++i) {
         if (!cands[i].active) continue;
         if (v3mf_ascii_ieq(cands[i].id, c.id)) {
-            if (cands[i].from_global && !c.from_global) {
+            if (cands[i].policy.bundled || (strcmp(cands[i].source, "mod") && !strcmp(c.source, "mod"))) {
                 api_log(V3MF_LOG_INFO, "discover", "keeping global plugin '%s' over mod copy '%s'", c.id, path_u8);
                 v3mf_pe_inspect_close(&c.pe);
                 return;
@@ -1710,11 +2137,16 @@ static void register_candidate(V3mfCandidate *cands, int *cand_count, int *order
         }
     }
 
+    if (*cand_count >= V3MF_MAX_PLUGINS) {
+        api_log(V3MF_LOG_WARN, "discover", "plugin limit reached (%d), skipping '%s'", V3MF_MAX_PLUGINS, c.id);
+        v3mf_pe_inspect_close(&c.pe);
+        return;
+    }
     cands[(*cand_count)++] = c;
 }
 
 static void scan_dir_for_plugins(V3mfCandidate *cands, int *cand_count, int *order_seq,
-                                 const wchar_t *base_dir_w, int from_global, int depth) {
+                                 const wchar_t *base_dir_w, const char *source, const wchar_t *already_seen) {
     if (!dir_exists_w(base_dir_w)) return;
 
     wchar_t dir_w[1024];
@@ -1736,10 +2168,12 @@ static void scan_dir_for_plugins(V3mfCandidate *cands, int *cand_count, int *ord
             normalize_slashes_w(rel_w);
             _snwprintf(json_dll_w, 1024, L"%s%s", dir_w, rel_w);
             json_dll_w[1023] = 0;
-            if (file_exists_w(json_dll_w)) {
+            const wchar_t *suffix = wcsrchr(json_dll_w, L'.');
+            if (suffix && !_wcsicmp(suffix, L".dll") && file_exists_w(json_dll_w) &&
+                (!already_seen || _wcsicmp(already_seen, json_dll_w))) {
                 wchar_t actual_dir_w[1024];
                 parent_dir_w(json_dll_w, actual_dir_w, 1024);
-                register_candidate(cands, cand_count, order_seq, json_dll_w, actual_dir_w, &pj, from_global);
+                register_candidate(cands, cand_count, order_seq, json_dll_w, actual_dir_w, &pj, source);
             }
         }
     }
@@ -1759,17 +2193,20 @@ static void scan_dir_for_plugins(V3mfCandidate *cands, int *cand_count, int *ord
         full_w[1023] = 0;
 
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-            if (depth == 0) {
-                scan_dir_for_plugins(cands, cand_count, order_seq, full_w, from_global, 1);
+            if (!already_seen) {
+                /* The root manifest may name a DLL in this child. Never register
+                 * it twice or drop its hash and dependencies on the second pass. */
+                scan_dir_for_plugins(cands, cand_count, order_seq, full_w, source, json_dll_w);
             }
         } else {
             size_t fn_len = wcslen(fd.cFileName);
             if (fn_len > 4 && _wcsicmp(fd.cFileName + fn_len - 4, L".dll") == 0) {
-                if (json_dll_w[0] != 0 && _wcsicmp(full_w, json_dll_w) == 0) {
+                if ((json_dll_w[0] && !_wcsicmp(full_w, json_dll_w)) ||
+                    (already_seen && !_wcsicmp(full_w, already_seen))) {
                     continue; /* Already processed via plugin.json */
                 }
                 const V3mfPluginJson *use_pj = (pj.valid && pj.dll[0] == '\0') ? &pj : NULL;
-                register_candidate(cands, cand_count, order_seq, full_w, dir_w, use_pj, from_global);
+                register_candidate(cands, cand_count, order_seq, full_w, dir_w, use_pj, source);
             }
         }
     } while (FindNextFileW(hf, &fd));
@@ -1812,6 +2249,8 @@ static void scan_enabled_mods(V3mfCandidate *cands, int *cand_count, int *order_
             while (*p) {
                 json_skip_ws(&p);
                 if (*p == ']') { ++p; break; }
+                if (*p == '}') break;
+                int mod_enabled = 1;
                 char mod_path_u8[1024];
                 mod_path_u8[0] = '\0';
 
@@ -1828,6 +2267,11 @@ static void scan_enabled_mods(V3mfCandidate *cands, int *cand_count, int *order_
                         json_skip_ws(&p);
                         if (strcmp(mk, "path") == 0 && *p == '"') {
                             json_parse_string(&p, mod_path_u8, sizeof(mod_path_u8));
+                        } else if (strcmp(mk, "enabled") == 0) {
+                            const char *value = p;
+                            json_skip_value(&p, 2);
+                            mod_enabled = (p - value == 4 && !strncmp(value, "true", 4)) ||
+                                          (p - value == 1 && *value == '1');
                         } else {
                             json_skip_value(&p, 2);
                         }
@@ -1840,7 +2284,7 @@ static void scan_enabled_mods(V3mfCandidate *cands, int *cand_count, int *order_
                     json_skip_value(&p, 1);
                 }
 
-                if (mod_path_u8[0] != '\0') {
+                if (mod_enabled && mod_path_u8[0] != '\0') {
                     wchar_t mod_w[1024];
                     utf8_to_w(mod_path_u8, mod_w, 1024);
                     normalize_slashes_w(mod_w);
@@ -1858,7 +2302,7 @@ static void scan_enabled_mods(V3mfCandidate *cands, int *cand_count, int *order_
                     wchar_t native_w[1024];
                     _snwprintf(native_w, 1024, L"%snative\\", full_mod_w);
                     native_w[1023] = 0;
-                    scan_dir_for_plugins(cands, cand_count, order_seq, native_w, 0, 0);
+                    scan_dir_for_plugins(cands, cand_count, order_seq, native_w, "mod", NULL);
                 }
 
                 json_skip_ws(&p);
@@ -1875,25 +2319,83 @@ static void scan_enabled_mods(V3mfCandidate *cands, int *cand_count, int *order_
     free(text);
 }
 
-static void record_plugin_slot(const V3mfCandidate *c, HMODULE mod, int state) {
+static void record_plugin_slot(const V3mfCandidate *c, HMODULE mod, int state,
+                               const char *reason, const char *blocked_by) {
     AcquireSRWLockExclusive(&g_plugins_lock);
     for (int i = 0; i < V3MF_MAX_PLUGINS; ++i) {
         if (!g_plugins[i].in_use) {
             g_plugins[i].in_use = 1;
             g_plugins[i].state = state;
+            g_plugins[i].source = c->source;
+            memcpy(g_plugins[i].path_key, c->policy.path_key, sizeof(c->policy.path_key));
+            g_plugins[i].deps = c->deps;
+            g_plugins[i].reason = reason;
+            if (blocked_by) snprintf(g_plugins[i].blocked_by, sizeof(g_plugins[i].blocked_by), "%s", blocked_by);
             g_plugins[i].is_v3nl = (!c->pe.has_v3mf_load && c->pe.has_v3nl_init);
             g_plugins[i].module = mod;
-            g_plugins[i].capabilities = c->capabilities;
+            g_plugins[i].capabilities = c->policy.granted;
             snprintf(g_plugins[i].id, sizeof(g_plugins[i].id), "%s", c->id);
             snprintf(g_plugins[i].version, sizeof(g_plugins[i].version), "%s", c->version);
             snprintf(g_plugins[i].author, sizeof(g_plugins[i].author), "%s", c->author);
             snprintf(g_plugins[i].description, sizeof(g_plugins[i].description), "%s", c->description);
             snprintf(g_plugins[i].plugin_dir_utf8, sizeof(g_plugins[i].plugin_dir_utf8), "%s", c->plugin_dir_utf8);
+            v3mf_config_track(mod, c->id, c->version, c->author, c->description,
+                              c->deps.ids, c->deps.count, reason, blocked_by);
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+            if (is_diagnostics_default_off(c->id)) v3mf_config_set_default(c->id, 0);
+#endif
             snprintf(g_plugins[i].sha256, sizeof(g_plugins[i].sha256), "%s", c->pe.sha256);
             break;
         }
     }
     ReleaseSRWLockExclusive(&g_plugins_lock);
+}
+
+static void skip_plugin(V3mfCandidate *c, const char *reason, const char *blocked_by) {
+    record_plugin_slot(c, NULL, V3MF_PLUGIN_SKIPPED, reason, blocked_by);
+    v3mf_pe_inspect_close(&c->pe);
+    c->active = 0;
+}
+
+/* The DAG only proves presence and ordering. Check actual entry-point results
+ * before mapping a dependent DLL, including any fault raised during startup. */
+static const char *unavailable_dependency(const V3mfCandidate *c) {
+    if (!c->deps.count) return NULL;
+    const char *missing = NULL;
+    AcquireSRWLockShared(&g_plugins_lock);
+    for (int i = 0; i < c->deps.count; ++i) {
+        const char *dep = c->deps.ids[i];
+        int ready = 0;
+        for (int j = 0; j < V3MF_MAX_PLUGINS; ++j) {
+            const V3mfPluginSlot *p = &g_plugins[j];
+            if (p->in_use && v3mf_ascii_ieq(p->id, dep)) {
+                ready = (p->state == V3MF_PLUGIN_LOADED);
+                break;
+            }
+        }
+        if (!ready) { missing = dep; break; }
+    }
+    ReleaseSRWLockShared(&g_plugins_lock);
+    return missing;
+}
+
+static int finish_plugin_init(HMODULE mod, int success) {
+    AcquireSRWLockExclusive(&g_plugins_lock);
+    V3mfPluginSlot *p = find_plugin_by_module_locked(mod);
+    /* A nested callback may already have faulted and rolled back this owner. */
+    if (p && p->state == V3MF_PLUGIN_LOADING) {
+        p->state = success ? V3MF_PLUGIN_LOADED : V3MF_PLUGIN_FAILED;
+        p->reason = success ? "" : "init";
+    }
+    int loaded = p && p->state == V3MF_PLUGIN_LOADED;
+    ReleaseSRWLockExclusive(&g_plugins_lock);
+    if (!loaded) {
+        v3mf_hook_rollback_owner(mod);
+        ServiceRetirements batch = {0};
+        unregister_all_host_resources_for_owner(mod, &batch);
+        finish_retirements(&batch, NULL);
+    }
+    return loaded;
 }
 
 static int call_v3mf_load_seh(HMODULE mod, v3mf_plugin_load_fn fn, uint32_t *out_code, int *out_rc) {
@@ -1936,22 +2438,81 @@ static int call_v3nl_init_seh(HMODULE mod, v3nl_plugin_init_fn fn, uint32_t *out
     return faulted;
 }
 
-static void discover_and_load_plugins(void) {
+/* Bounded, path-free startup report for the offline manager. Publish only a
+ * complete generation. Failure to write diagnostics must never affect loading. */
+static void write_plugin_snapshot(void) {
+    wchar_t path[1024], tmp[1024];
+    if (wcslen(g_framework_dir_w) + 40 >= 1024) return;
+    _snwprintf(path, 1024, L"%splugins.last.tsv", g_framework_dir_w);
+    _snwprintf(tmp, 1024, L"%splugins.last.%lu.tmp", g_framework_dir_w, (unsigned long)GetCurrentProcessId());
+    const size_t cap = 128 + V3MF_MAX_PLUGINS * 512u;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return;
+    size_t used = (size_t)snprintf(buf, cap, "source\tsha256\tpath_key\tstate\treason\tid\tblocked_by\n");
+    AcquireSRWLockShared(&g_plugins_lock);
+    for (int i = 0; i < V3MF_MAX_PLUGINS; ++i) {
+        const V3mfPluginSlot *p = &g_plugins[i];
+        if (!p->in_use) continue;
+        char id[128], dep[128];
+        v3mf_sanitize_line(id, sizeof(id), p->id);
+        v3mf_sanitize_line(dep, sizeof(dep), p->blocked_by);
+        int n = snprintf(buf + used, cap - used, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+                         p->source, p->sha256, p->path_key, plugin_state_name(p->state), p->reason, id, dep);
+        if (n < 0 || (size_t)n >= cap - used) { used = 0; break; }
+        used += (size_t)n;
+    }
+    ReleaseSRWLockShared(&g_plugins_lock);
+    if (used) {
+        FILE *fp = _wfopen(tmp, L"wb");
+        if (fp) {
+            int ok = fwrite(buf, 1, used, fp) == used;
+            if (fclose(fp) || !ok || !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+                DeleteFileW(tmp);
+            }
+        }
+    }
+    free(buf);
+}
+
+static void write_plugin_report(void) {
+    static SRWLOCK lock = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&lock);
+    write_plugin_snapshot();
+    ReleaseSRWLockExclusive(&lock);
+}
+
+/* Keep inspected candidates (including their file handles) until the main
+ * phase has consumed the same immutable plan. Only the phase owner writes. */
+static struct {
+    V3mfCandidate *items;
+    int count, order[V3MF_MAX_PLUGINS], length, early, content, gui, third_party;
+} plan;
+
+static void discover_plugins(int early) {
     V3mfCandidate *cands = (V3mfCandidate *)calloc(V3MF_MAX_PLUGINS, sizeof(V3mfCandidate));
     if (!cands) return;
     int cand_count = 0;
     int order_seq = 0;
 
     /* Channel 1 (global, higher priority than mod native/):
-     * Scan legacy binaries\V3ModFramework\plugins\ first, then primary unified
-     * binaries\V3Performance\plugins\ last so primary entries win deduplication. */
+     * Scan legacy plugins first, then primary active-root plugins last so
+     * primary entries win deduplication. A bundled host residing under
+     * binaries\V3ModFramework\ promotes V3ModFramework\plugins\ to primary
+     * and treats V3Performance\plugins\ as legacy; Gen 2 and SDK/proxy modes
+     * keep V3Performance\plugins\ as primary. */
+    const wchar_t *bundle_root = (v3mf_has_bundle() && g_load_mode == V3MF_MODE_BUNDLED_HOST)
+        ? v3mf_bundle_root(g_game_dir_w) : NULL;
+    int bundle_in_v3mf = bundle_root && _wcsicmp(bundle_root, L"V3ModFramework") == 0;
+    const wchar_t *legacy_dir_name = bundle_in_v3mf ? L"V3Performance" : L"V3ModFramework";
+    const wchar_t *primary_dir_name = bundle_in_v3mf ? L"V3ModFramework" : L"V3Performance";
+
     wchar_t legacy_plugins_w[1024];
-    _snwprintf(legacy_plugins_w, 1024, L"%sV3ModFramework\\plugins\\", g_game_dir_w);
+    _snwprintf(legacy_plugins_w, 1024, L"%s%s\\plugins\\", g_game_dir_w, legacy_dir_name);
     legacy_plugins_w[1023] = 0;
-    scan_dir_for_plugins(cands, &cand_count, &order_seq, legacy_plugins_w, 1, 0);
+    scan_dir_for_plugins(cands, &cand_count, &order_seq, legacy_plugins_w, "legacy", NULL);
 
     wchar_t primary_plugins_w[1024];
-    _snwprintf(primary_plugins_w, 1024, L"%sV3Performance\\plugins\\", g_game_dir_w);
+    _snwprintf(primary_plugins_w, 1024, L"%s%s\\plugins\\", g_game_dir_w, primary_dir_name);
     primary_plugins_w[1023] = 0;
 
     wchar_t fw_plugins_w[1024];
@@ -1959,9 +2520,9 @@ static void discover_and_load_plugins(void) {
     fw_plugins_w[1023] = 0;
     if (_wcsicmp(fw_plugins_w, legacy_plugins_w) != 0 &&
         _wcsicmp(fw_plugins_w, primary_plugins_w) != 0) {
-        scan_dir_for_plugins(cands, &cand_count, &order_seq, fw_plugins_w, 1, 0);
+        scan_dir_for_plugins(cands, &cand_count, &order_seq, fw_plugins_w, "override", NULL);
     }
-    scan_dir_for_plugins(cands, &cand_count, &order_seq, primary_plugins_w, 1, 0);
+    scan_dir_for_plugins(cands, &cand_count, &order_seq, primary_plugins_w, "primary", NULL);
 
     /* Channel 2: enabledMods from content_load.json -> <mod>\native\ */
     /* Updating V3Performance must not opt existing subscriptions into native code. */
@@ -1970,6 +2531,15 @@ static void discover_and_load_plugins(void) {
     if (scan_mods) {
         scan_enabled_mods(cands, &cand_count, &order_seq);
     }
+
+    plan.items = cands;
+    plan.count = cand_count;
+    wchar_t opt[2];
+    int recording = GetEnvironmentVariableW(L"V3PERF_TEST_TRACE", NULL, 0) > 1;
+    DWORD size = GetEnvironmentVariableW(L"V3PERF_MOD_FRAMEWORK", opt, 2);
+    int allow_third_party = !v3mf_has_bundle() ||
+        (v3mf_ini_get_bool(g_ini_text, g_ini_len, "general", "enabled", 1) &&
+         (size == 1 && (opt[0] == L'1' || opt[0] == L'0') ? opt[0] == L'1' : !recording));
 
     /* Check .crash_guard marker from previous aborted startup */
     wchar_t guard_path_w[1024];
@@ -1999,11 +2569,20 @@ static void discover_and_load_plugins(void) {
     /* Static pre-load filtering (disabled, crash_guard, api version, build requirement) */
     for (int i = 0; i < cand_count; ++i) {
         if (!cands[i].active) continue;
+        if (cands[i].bundle_mismatch) {
+            skip_plugin(&cands[i], "bundle_mismatch", NULL);
+            continue;
+        }
+        if (!cands[i].policy.bundled) {
+            if (!allow_third_party) {
+                skip_plugin(&cands[i], "framework_disabled", NULL);
+                continue;
+            }
+            plan.third_party = 1;
+        }
         if (crash_skip_id[0] != '\0' && v3mf_ascii_ieq(cands[i].id, crash_skip_id)) {
             api_log(V3MF_LOG_WARN, "discover", "skipping crash-guarded plugin '%s'", cands[i].id);
-            record_plugin_slot(&cands[i], NULL, V3MF_PLUGIN_SKIPPED);
-            v3mf_pe_inspect_close(&cands[i].pe);
-            cands[i].active = 0;
+            skip_plugin(&cands[i], "crash_guard", NULL);
             continue;
         }
         int in_disabled_list = 0;
@@ -2022,29 +2601,36 @@ static void discover_and_load_plugins(void) {
                 p = e;
             }
         }
-        if (in_disabled_list || !v3mf_ini_get_bool(g_ini_text, g_ini_len, "plugins", cands[i].id, 1)) {
+        int default_on = !cands[i].policy.bundled || recording || strcmp(cands[i].id, "v3_diagnostics");
+        if (in_disabled_list || !v3mf_ini_get_bool(g_ini_text, g_ini_len, "plugins", cands[i].id, default_on)) {
             api_log(V3MF_LOG_INFO, "discover", "plugin '%s' disabled by framework.ini", cands[i].id);
-            record_plugin_slot(&cands[i], NULL, V3MF_PLUGIN_SKIPPED);
-            v3mf_pe_inspect_close(&cands[i].pe);
-            cands[i].active = 0;
+            skip_plugin(&cands[i], "disabled", NULL);
+            continue;
+        }
+        if (cands[i].deps.overflow) {
+            api_log(V3MF_LOG_ERROR, "dag", "plugin '%s' exceeds %d required dependencies", cands[i].id, V3MF_MAX_DEPS);
+            skip_plugin(&cands[i], "dependency_limit", NULL);
             continue;
         }
         if (cands[i].pe.has_manifest && cands[i].pe.manifest_min_api_version > V3MF_API_VERSION) {
             api_log(V3MF_LOG_ERROR, "discover", "plugin '%s' requires API v%u (host is v%u)",
                     cands[i].id, cands[i].pe.manifest_min_api_version, V3MF_API_VERSION);
-            record_plugin_slot(&cands[i], NULL, V3MF_PLUGIN_SKIPPED);
-            v3mf_pe_inspect_close(&cands[i].pe);
-            cands[i].active = 0;
+            skip_plugin(&cands[i], "api_version", NULL);
             continue;
         }
         if (cands[i].pe.has_manifest && (cands[i].pe.manifest_flags & V3MF_FLAG_REQUIRE_BUILD) != 0 &&
             !api_build_matches(cands[i].game_builds)) {
             api_log(V3MF_LOG_WARN, "discover", "plugin '%s' build filter '%s' does not match '%s' / '%s'",
                     cands[i].id, cands[i].game_builds, g_game_version, g_game_build_id);
-            record_plugin_slot(&cands[i], NULL, V3MF_PLUGIN_SKIPPED);
-            v3mf_pe_inspect_close(&cands[i].pe);
-            cands[i].active = 0;
+            skip_plugin(&cands[i], "build", NULL);
             continue;
+        }
+        V3mfCandidate *c = &cands[i];
+        const char *denied = v3mf_policy_check(&c->policy, g_framework_dir_w, c->source,
+                                               c->id, c->pe.sha256, g_game_build_id);
+        if (denied) {
+            api_log(V3MF_LOG_WARN, "trust", "plugin '%s' skipped: %s", c->id, denied);
+            skip_plugin(c, denied, NULL);
         }
     }
 
@@ -2054,20 +2640,18 @@ static void discover_and_load_plugins(void) {
         changed = 0;
         for (int i = 0; i < cand_count; ++i) {
             if (!cands[i].active) continue;
-            for (int d = 0; d < cands[i].dep_count; ++d) {
+            for (int d = 0; d < cands[i].deps.count; ++d) {
                 int found = 0;
                 for (int j = 0; j < cand_count; ++j) {
-                    if (cands[j].active && v3mf_ascii_ieq(cands[j].id, cands[i].deps[d])) {
+                    if (cands[j].active && v3mf_ascii_ieq(cands[j].id, cands[i].deps.ids[d])) {
                         found = 1;
                         break;
                     }
                 }
                 if (!found) {
                     api_log(V3MF_LOG_ERROR, "dag", "plugin '%s' missing required dependency '%s'; skipping",
-                            cands[i].id, cands[i].deps[d]);
-                    record_plugin_slot(&cands[i], NULL, V3MF_PLUGIN_SKIPPED);
-                    v3mf_pe_inspect_close(&cands[i].pe);
-                    cands[i].active = 0;
+                            cands[i].id, cands[i].deps.ids[d]);
+                    skip_plugin(&cands[i], "missing_dependency", cands[i].deps.ids[d]);
                     changed = 1;
                     break;
                 }
@@ -2078,34 +2662,52 @@ static void discover_and_load_plugins(void) {
     /* Kahn DAG topological sort */
     int indeg[V3MF_MAX_PLUGINS];
     int processed[V3MF_MAX_PLUGINS];
-    int load_order[V3MF_MAX_PLUGINS];
+    int *load_order = plan.order;
     int load_len = 0;
     memset(indeg, 0, sizeof(indeg));
     memset(processed, 0, sizeof(processed));
 
     for (int i = 0; i < cand_count; ++i) {
         if (!cands[i].active) continue;
-        for (int d = 0; d < cands[i].dep_count; ++d) {
+        for (int d = 0; d < cands[i].deps.count; ++d) {
             indeg[i]++;
         }
     }
 
     for (;;) {
-        int picked = -1;
+        int picked = -1, fallback = -1;
         for (int i = 0; i < cand_count; ++i) {
-            if (!cands[i].active || processed[i] || indeg[i] != 0) continue;
-            if (picked < 0 || cands[i].order_index < cands[picked].order_index) {
-                picked = i;
+            const V3mfCandidate *c = cands + i;
+            if (!c->active || processed[i] || indeg[i]) continue;
+            if (early && !(c->pe.manifest_flags & V3MF_FLAG_EARLY_INIT)) continue;
+            if (fallback < 0 || c->order_index < cands[fallback].order_index) fallback = i;
+            /* Soft edges only break ties between ready nodes in this phase. */
+            int waiting = 0;
+            for (int j = 0; c->optional.count && j < cand_count && !waiting; ++j) {
+                if (!cands[j].active || processed[j] || indeg[j]) continue;
+                if (early && !(cands[j].pe.manifest_flags & V3MF_FLAG_EARLY_INIT)) continue;
+                for (int d = 0; d < c->optional.count; ++d) {
+                    if (v3mf_ascii_ieq(c->optional.ids[d], cands[j].id)) { waiting = 1; break; }
+                }
             }
+            if (!waiting && (picked < 0 || c->order_index < cands[picked].order_index)) picked = i;
         }
-        if (picked < 0) break;
+        if (picked < 0) picked = fallback; /* Soft cycle: use discovery order. */
+        if (picked < 0) {
+            if (!early) break;
+            early = 0;
+            continue;
+        }
+        if (early) ++plan.early;
+        if (cands[picked].policy.granted & V3MF_CAP_CONTENT) plan.content = 1;
+        if (cands[picked].policy.granted & V3MF_CAP_GUI) plan.gui = 1;
         processed[picked] = 1;
         load_order[load_len++] = picked;
 
         for (int j = 0; j < cand_count; ++j) {
             if (!cands[j].active || processed[j]) continue;
-            for (int d = 0; d < cands[j].dep_count; ++d) {
-                if (v3mf_ascii_ieq(cands[j].deps[d], cands[picked].id)) {
+            for (int d = 0; d < cands[j].deps.count; ++d) {
+                if (v3mf_ascii_ieq(cands[j].deps.ids[d], cands[picked].id)) {
                     indeg[j]--;
                 }
             }
@@ -2115,38 +2717,58 @@ static void discover_and_load_plugins(void) {
     /* Report cyclic dependencies */
     for (int i = 0; i < cand_count; ++i) {
         if (cands[i].active && !processed[i]) {
-            api_log(V3MF_LOG_ERROR, "dag", "plugin '%s' is part of a dependency cycle; skipping", cands[i].id);
-            record_plugin_slot(&cands[i], NULL, V3MF_PLUGIN_SKIPPED);
-            v3mf_pe_inspect_close(&cands[i].pe);
-            cands[i].active = 0;
+            api_log(V3MF_LOG_ERROR, "dag", "plugin '%s' is blocked by a dependency cycle; skipping", cands[i].id);
+            skip_plugin(&cands[i], "cycle", NULL);
         }
     }
 
-    /* Load plugins in verified DAG order */
-    for (int k = 0; k < load_len; ++k) {
-        V3mfCandidate *c = &cands[load_order[k]];
-        write_text_file_w(guard_path_w, c->id);
+    plan.length = load_len;
+}
+
+static void load_plugins(int first, int end) {
+    for (int k = first; k < end; ++k) {
+        V3mfCandidate *c = &plan.items[plan.order[k]];
+        const char *blocked_by = unavailable_dependency(c);
+        if (blocked_by) {
+            api_log(V3MF_LOG_ERROR, "dag", "plugin '%s' requires '%s' which did not load; skipping", c->id, blocked_by);
+            skip_plugin(c, "dependency_failed", blocked_by);
+            continue;
+        }
+        /* Recheck after earlier entry points have run. Keep the inspected DLL
+         * handle open until the loader has finished using this file. */
+        const char *denied = v3mf_policy_check(&c->policy, g_framework_dir_w, c->source,
+                                               c->id, c->pe.sha256, g_game_build_id);
+        if (denied) {
+            skip_plugin(c, denied, NULL);
+            continue;
+        }
+        HANDLE guard = v3mf_policy_begin(g_framework_dir_w, c->policy.path_key, c->pe.sha256);
+        if (guard == INVALID_HANDLE_VALUE) {
+            skip_plugin(c, "guard_unavailable", NULL);
+            continue;
+        }
 
         HMODULE mod = LoadLibraryW(c->dll_path_w);
+        DWORD load_error = mod ? 0 : GetLastError();
         /* Close anti-TOCTOU file handle only AFTER LoadLibraryW completes */
         v3mf_pe_inspect_close(&c->pe);
 
         if (!mod) {
             api_log(V3MF_LOG_ERROR, "loader", "LoadLibraryW failed for '%s' (err=%lu)",
-                    c->id, (unsigned long)GetLastError());
-            record_plugin_slot(c, NULL, V3MF_PLUGIN_FAILED);
-            DeleteFileW(guard_path_w);
+                    c->id, (unsigned long)load_error);
+            record_plugin_slot(c, NULL, V3MF_PLUGIN_FAILED, "load_library", NULL);
+            v3mf_policy_end(guard);
             continue;
         }
 
-        record_plugin_slot(c, mod, V3MF_PLUGIN_LOADED);
+        record_plugin_slot(c, mod, V3MF_PLUGIN_LOADING, "", NULL);
 
         if (c->pe.has_v3mf_load) {
             v3mf_plugin_load_fn fn = (v3mf_plugin_load_fn)GetProcAddress(mod, "v3mf_plugin_load");
             if (!fn) {
                 api_log(V3MF_LOG_ERROR, "loader", "missing v3mf_plugin_load after mapping '%s'", c->id);
                 host_rollback_and_fault(mod, 0, "resolve_entry");
-                DeleteFileW(guard_path_w);
+                v3mf_policy_end(guard);
                 continue;
             }
             uint32_t exc = 0;
@@ -2156,13 +2778,8 @@ static void discover_and_load_plugins(void) {
                 host_rollback_and_fault(mod, exc, "v3mf_plugin_load");
             } else if (rc != V3MF_OK) {
                 api_log(V3MF_LOG_WARN, "loader", "plugin '%s' returned rc=%d; rolling back", c->id, rc);
-                v3mf_hook_rollback_owner(mod);
-                unregister_all_host_resources_for_owner(mod);
-                AcquireSRWLockExclusive(&g_plugins_lock);
-                V3mfPluginSlot *ps = find_plugin_by_module_locked(mod);
-                if (ps) ps->state = V3MF_PLUGIN_FAILED;
-                ReleaseSRWLockExclusive(&g_plugins_lock);
-            } else {
+                finish_plugin_init(mod, 0);
+            } else if (finish_plugin_init(mod, 1)) {
                 api_log(V3MF_LOG_INFO, "loader", "loaded plugin '%s' v%s (sha256=%.12s...)",
                         c->id, c->version, c->pe.sha256);
             }
@@ -2171,7 +2788,7 @@ static void discover_and_load_plugins(void) {
             if (!fn) {
                 api_log(V3MF_LOG_ERROR, "v3nl-compat", "missing V3NL_PluginInit after mapping '%s'", c->id);
                 host_rollback_and_fault(mod, 0, "resolve_v3nl_entry");
-                DeleteFileW(guard_path_w);
+                v3mf_policy_end(guard);
                 continue;
             }
             uint32_t exc = 0;
@@ -2182,25 +2799,22 @@ static void discover_and_load_plugins(void) {
             } else if (rc != 0) {
                 api_log(V3MF_LOG_WARN, "v3nl-compat", "plugin '%s' V3NL_PluginInit returned %lu; rolling back",
                         c->id, (unsigned long)rc);
-                v3mf_hook_rollback_owner(mod);
-                unregister_all_host_resources_for_owner(mod);
-                AcquireSRWLockExclusive(&g_plugins_lock);
-                V3mfPluginSlot *ps = find_plugin_by_module_locked(mod);
-                if (ps) ps->state = V3MF_PLUGIN_FAILED;
-                ReleaseSRWLockExclusive(&g_plugins_lock);
-            } else {
+                finish_plugin_init(mod, 0);
+            } else if (finish_plugin_init(mod, 1)) {
                 api_log(V3MF_LOG_INFO, "v3nl-compat", "loaded legacy V3NL plugin '%s' (sha256=%.12s...)",
                         c->id, c->pe.sha256);
             }
         }
 
-        DeleteFileW(guard_path_w);
+        v3mf_policy_end(guard);
     }
 
-    for (int i = 0; i < cand_count; ++i) {
-        v3mf_pe_inspect_close(&cands[i].pe);
-    }
-    free(cands);
+}
+
+static void free_plugin_plan(void) {
+    for (int i = 0; i < plan.count; ++i) v3mf_pe_inspect_close(&plan.items[i].pe);
+    free(plan.items);
+    memset(&plan, 0, sizeof(plan));
 }
 
 /* ============================================================================
@@ -2209,8 +2823,19 @@ static void discover_and_load_plugins(void) {
 
 static void NTAPI hooked_rtl_exit_user_process(LONG status) {
     if (InterlockedCompareExchange(&g_exit_emitted, 1, 0) == 0) {
+        v3mf_host_events_stop();
+        v3mf_lifecycle_stop();
         int32_t exit_code = (int32_t)status;
         host_emit_event(V3MF_EVENT_PROCESS_EXIT, &exit_code);
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+        /* Exit path must stay non-blocking: never unhook (SuspendThread), call
+         * cross-thread SetWindowLongPtrW, or free heap owned by active threads. */
+        v3mf_task_shutdown_nonblocking();
+        v3mf_memory_stop();
+#endif
+        EnterCriticalSection(&g_log_cs);
+        v3mf_host_log_close();
+        LeaveCriticalSection(&g_log_cs);
     }
     if (g_orig_rtl_exit) {
         g_orig_rtl_exit(status);
@@ -2241,8 +2866,15 @@ static void resolve_directories(void) {
             wcsncpy(g_framework_dir_w, self_dir, 1023);
             g_framework_dir_w[1023] = 0;
         } else {
-            _snwprintf(g_framework_dir_w, 1024, L"%sV3ModFramework\\", g_game_dir_w);
+            _snwprintf(g_framework_dir_w, 1024, L"%sV3ModFramework", g_game_dir_w);
             g_framework_dir_w[1023] = 0;
+            /* Keep existing grants, quarantine and settings together until migration. */
+            if (GetModuleHandleW(L"V3ModFramework.dll") == g_self_module &&
+                _wcsicmp(basename_w(trimmed), L"V3Performance") == 0 &&
+                GetFileAttributesW(g_framework_dir_w) == INVALID_FILE_ATTRIBUTES &&
+                GetLastError() == ERROR_FILE_NOT_FOUND) {
+                wcscpy(g_framework_dir_w, self_dir);
+            }
         }
         ensure_trailing_slash_w(g_framework_dir_w, 1024);
     }
@@ -2254,25 +2886,11 @@ static void resolve_directories(void) {
         ensure_trailing_slash_w(g_user_dir_w, 1024);
     } else {
         const wchar_t *cmd = GetCommandLineW();
-        const wchar_t *flag = cmd ? wcsstr(cmd, L"-userdir") : NULL;
         int got_cmd = 0;
-        if (flag) {
-            flag += 8;
-            while (*flag == L' ' || *flag == L'\t' || *flag == L'=') ++flag;
-            if (*flag != 0) {
-                wchar_t quote = (*flag == L'"') ? *flag++ : 0;
-                size_t n = 0;
-                while (*flag && ((quote && *flag != quote) || (!quote && *flag != L' ' && *flag != L'\t'))) {
-                    if (n + 1 < 1024) g_user_dir_w[n++] = *flag;
-                    ++flag;
-                }
-                g_user_dir_w[n] = 0;
-                if (n > 0) {
-                    normalize_slashes_w(g_user_dir_w);
-                    ensure_trailing_slash_w(g_user_dir_w, 1024);
-                    got_cmd = 1;
-                }
-            }
+        if (v3mf_parse_userdir_cmdline_w(cmd, g_user_dir_w, 1023)) {
+            normalize_slashes_w(g_user_dir_w);
+            ensure_trailing_slash_w(g_user_dir_w, 1024);
+            got_cmd = 1;
         }
         if (!got_cmd) {
             wchar_t prof[512];
@@ -2325,10 +2943,8 @@ static void detect_game_version(void) {
     }
 }
 
-static BOOL WINAPI host_init_once_cb(INIT_ONCE *once, PVOID param, PVOID *ctx) {
-    (void)once; (void)param; (void)ctx;
-
-    g_main_thread_id = GetCurrentThreadId();
+static void prepare_host(int early) {
+    if (!early) g_main_thread_id = GetCurrentThreadId();
     InitializeCriticalSection(&g_log_cs);
     g_log_cs_ready = 1;
     InitializeCriticalSection(&g_cmd_exec_cs);
@@ -2350,7 +2966,9 @@ static BOOL WINAPI host_init_once_cb(INIT_ONCE *once, PVOID param, PVOID *ctx) {
         root_orig_w[1023] = 0;
         _snwprintf(root_chain_w, 1024, L"%schain_dll.txt", g_game_dir_w);
         root_chain_w[1023] = 0;
-        if (GetModuleHandleW(L"version_orig.dll") != NULL ||
+        if (GetModuleHandleW(L"V3ModFramework.dll") == g_self_module) {
+            g_load_mode = V3MF_MODE_BUNDLED_HOST;
+        } else if (GetModuleHandleW(L"version_orig.dll") != NULL ||
             file_exists_w(v3p_chain_w) ||
             file_exists_w(root_orig_w) ||
             file_exists_w(root_chain_w)) {
@@ -2390,24 +3008,23 @@ static BOOL WINAPI host_init_once_cb(INIT_ONCE *once, PVOID param, PVOID *ctx) {
 
     /* Open log file inside framework_dir (best effort) */
     CreateDirectoryW(g_framework_dir_w, NULL);
-    wchar_t log_path_w[1024];
-    _snwprintf(log_path_w, 1024, L"%sv3mf.log", g_framework_dir_w);
-    log_path_w[1023] = 0;
-    g_log_file = CreateFileW(log_path_w, GENERIC_WRITE, FILE_SHARE_READ, NULL,
-                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    EnterCriticalSection(&g_log_cs);
+    v3mf_host_log_open(g_framework_dir_w);
+    LeaveCriticalSection(&g_log_cs);
 
     detect_game_version();
     populate_api_table();
 
     api_log(V3MF_LOG_INFO, "host", "V3ModFramework %s initializing (mode=%d, game=%s, build=%s, tid=%lu)",
             V3MF_LOADER_SEMVER, g_load_mode, g_game_version, g_game_build_id, (unsigned long)g_main_thread_id);
+    flush_init_log();
 
     /* Initialize MinHook & safe hook W^X engine */
     MH_STATUS mh = MH_Initialize();
     if (mh != MH_OK && mh != MH_ERROR_ALREADY_INITIALIZED) {
         api_log(V3MF_LOG_ERROR, "host", "MH_Initialize failed: %s", MH_StatusToString(mh));
     }
-    if (v3mf_hook_subsystem_init(owner_swap_tls, host_rollback_and_fault) != V3MF_OK) {
+    if (v3mf_hook_subsystem_init(owner_swap_tls, host_rollback_and_fault, owner_running) != V3MF_OK) {
         api_log(V3MF_LOG_ERROR, "host", "failed to initialize W^X safe hook pages");
     }
 
@@ -2423,6 +3040,8 @@ static BOOL WINAPI host_init_once_cb(INIT_ONCE *once, PVOID param, PVOID *ctx) {
         }
     }
 
+    /* Built-in commands run under the host identity. */
+    HMODULE prior_owner = owner_swap_tls(g_self_module);
     /* Register built-in console commands */
     api_register_command("help",     "List available commands", cmd_help, NULL);
     api_register_command("plugins",  "List discovered/loaded plugins", cmd_plugins, NULL);
@@ -2430,9 +3049,74 @@ static BOOL WINAPI host_init_once_cb(INIT_ONCE *once, PVOID param, PVOID *ctx) {
     api_register_command("loglevel", "Get or set default log level", cmd_loglevel, NULL);
     api_register_command("reload",   "Emit config_reload event on main thread", cmd_reload, NULL);
 
-    /* Discover, validate, DAG-sort and load plugins (unless master switch [general] enabled = false) */
-    if (v3mf_ini_get_bool(g_ini_text, g_ini_len, "general", "enabled", 1)) {
-        discover_and_load_plugins();
+    owner_swap_tls(prior_owner);
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+    /* Pre-check data access sites before profiler or plugin hooks can patch 0x36af840/0x36af950. */
+    v3mf_data_precheck(&g_api);
+    v3mf_vfs_init(&g_api, content_caller);
+    v3mf_startup_set_vfs_checker(v3mf_vfs_is_registered_root_w);
+    v3mf_gui_vars_init(&g_api, gui_caller);
+    v3mf_gfx_start(&g_api, gfx_caller, owner_swap_tls, host_rollback_and_fault);
+    v3mf_map_overlay_start(&g_api, gfx_caller);
+    v3mf_task_start(&g_api, task_caller, owner_swap_tls, host_rollback_and_fault, owner_running);
+    v3mf_memory_start(&g_api);
+    v3mf_session_host_start(&g_api, register_session_host_service, v3mf_post_host_event_main);
+#endif
+    if (v3mf_has_bundle() || v3mf_ini_get_bool(g_ini_text, g_ini_len, "general", "enabled", 1)) {
+        discover_plugins(early);
+        if (early) {
+            int menu = v3mf_config_menu_enabled(g_ini_text, g_ini_len, plan.third_party);
+            v3mf_startup_init(&g_api, content_caller, g_ini_text, g_ini_len, menu || plan.content);
+            load_plugins(0, plan.early);
+        }
+    }
+}
+
+static void finish_host(void) {
+    g_main_thread_id = GetCurrentThreadId();
+    if (v3mf_has_bundle() || v3mf_ini_get_bool(g_ini_text, g_ini_len, "general", "enabled", 1)) {
+        int menu = v3mf_config_menu_enabled(g_ini_text, g_ini_len, plan.third_party);
+        if (v3mf_ini_get_bool(g_ini_text, g_ini_len, "lifecycle", "enabled", 0))
+            v3mf_lifecycle_start(&g_api, host_emit_event);
+        int scripting = v3mf_ini_get_bool(g_ini_text, g_ini_len, "script", "enabled", 0);
+        if (scripting) v3mf_script_start(&g_api, script_caller, owner_swap_tls, host_rollback_and_fault);
+        v3mf_startup_init(&g_api, content_caller, g_ini_text, g_ini_len, menu || plan.content);
+        if (v3mf_ini_get_bool(g_ini_text, g_ini_len, "gui", "enabled", menu || plan.gui))
+            v3mf_gui_start(&g_api, gui_caller, owner_swap_tls, host_rollback_and_fault);
+        int data_enabled = v3mf_ini_get_bool(g_ini_text, g_ini_len, "data", "enabled", 0);
+        if (data_enabled || (menu && v3mf_gui_service() && v3mf_content_service()))
+            v3mf_data_start(&g_api, data_enabled ? data_access : NULL);
+        if (data_enabled && v3mf_data_service())
+            v3mf_objects_start(&g_api, object_lifetime, v3mf_script_at);
+        v3mf_config_start(&g_api, config_caller, config_changed, config_busy, g_ini_text, g_ini_len,
+                          plan.third_party);
+        /* Static rejections and early entries predate main-thread config. */
+        AcquireSRWLockShared(&g_plugins_lock);
+        for (int i = 0; i < V3MF_MAX_PLUGINS; ++i) {
+            const V3mfPluginSlot *p = &g_plugins[i];
+            if (p->in_use) {
+                v3mf_config_track(p->state == V3MF_PLUGIN_LOADED ? p->module : NULL,
+                                  p->id, p->version, p->author, p->description,
+                                  p->deps.ids, p->deps.count, p->reason, p->blocked_by);
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+                if (is_diagnostics_default_off(p->id)) v3mf_config_set_default(p->id, 0);
+#endif
+            }
+        }
+        ReleaseSRWLockShared(&g_plugins_lock);
+        if (plan.early) host_emit_event(V3MF_EVENT_MAIN_READY, NULL);
+        load_plugins(plan.early, plan.length);
+        free_plugin_plan();
+        v3mf_gui_publish();
+        AcquireSRWLockShared(&g_plugins_lock);
+        for (int i = 0; i < V3MF_MAX_PLUGINS; ++i) {
+            const V3mfPluginSlot *p = &g_plugins[i];
+            if (p->in_use && p->reason && *p->reason)
+                v3mf_config_status(p->id, p->reason, p->blocked_by);
+        }
+        ReleaseSRWLockShared(&g_plugins_lock);
+        v3mf_config_publish();
+        if (scripting) v3mf_script_publish();
     } else {
         api_log(V3MF_LOG_INFO, "host", "plugin loading disabled by framework.ini [general] enabled = false");
     }
@@ -2441,23 +3125,61 @@ static BOOL WINAPI host_init_once_cb(INIT_ONCE *once, PVOID param, PVOID *ctx) {
 
     /* Emit lifecycle event once all plugins finish loading */
     host_emit_event(V3MF_EVENT_PLUGINS_LOADED, NULL);
-    return TRUE;
+    flush_init_log();
+    write_plugin_report();
 }
 
 V3MF_EXPORT const V3MF_API *v3mf_get_api(void) {
     return &g_api;
 }
 
-V3MF_EXPORT int v3mf_host_init_sync(void) {
-    if (!InitOnceExecuteOnce(&g_init_once, host_init_once_cb, NULL, NULL)) {
-        return V3MF_EFAIL;
-    }
+V3MF_EXPORT int v3mf_host_init_early_sync(void) {
+    if (g_exit_emitted) return V3MF_EBUSY;
+    LONG prior = InterlockedCompareExchange(&g_phase, HOST_STARTING, HOST_IDLE);
+    if (prior == HOST_EARLY) return V3MF_OK;
+    if (prior != HOST_IDLE) return V3MF_EBUSY;
+    prepare_host(1);
+    flush_init_log();
+    InterlockedExchange(&g_phase, HOST_EARLY);
     return V3MF_OK;
 }
 
+/* Never wait for plugin code on a reentrant message pump. Only an actual
+ * main-thread poll can finish a pending early start. */
+static int bind_main(int poll) {
+    if (g_phase == HOST_READY) return V3MF_OK;
+    if (g_exit_emitted) return V3MF_EBUSY;
+    LONG prior = InterlockedCompareExchange(&g_phase, HOST_BINDING, HOST_IDLE);
+    if (prior == HOST_IDLE) {
+        prepare_host(0);
+    } else if (!poll || prior != HOST_EARLY ||
+               InterlockedCompareExchange(&g_phase, HOST_BINDING, HOST_EARLY) != HOST_EARLY) {
+        return V3MF_EBUSY;
+    }
+    finish_host();
+    InterlockedExchange(&g_phase, HOST_READY);
+    return V3MF_OK;
+}
+
+V3MF_EXPORT int v3mf_host_init_sync(void) { return bind_main(0); }
+
 static BOOL WINAPI hooked_peek_message_w(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax, UINT wRemoveMsg) {
-    v3mf_host_init_sync();
-    if (GetCurrentThreadId() == g_main_thread_id) {
+    if (bind_main(1) == V3MF_OK && GetCurrentThreadId() == g_main_thread_id) {
+        static int startup_poll;
+        if (startup_poll != 2) {
+            if (startup_poll) return g_orig_peek_message_w ?
+                g_orig_peek_message_w(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg) : FALSE;
+            startup_poll = 1;
+#if defined(V3MF_BUILDING_HOST) && V3MF_BUILDING_HOST
+            v3mf_startup_poll(startup_deliver_event);
+#else
+            v3mf_startup_poll(host_emit_event);
+#endif
+            startup_poll = 2;
+        }
+        v3mf_host_events_drain(g_main_thread_id, host_emit_event);
+        v3mf_lifecycle_drain();
+        v3mf_config_frame();
         drain_main_queue_and_frames();
     }
     if (g_orig_peek_message_w) {

@@ -8,6 +8,7 @@
 #include <new>
 #include <type_traits>
 #include "queue_eval_fast.hpp"
+#include "../scheduling/mp_state.hpp"
 #ifdef V3_PROFILE
 #include "../profiling/weekly_cost.hpp"
 #include "../profiling/wall_profile.hpp"
@@ -46,7 +47,6 @@ constexpr std::uintptr_t kRvaSite08f731b = 0x08f731bu;
 constexpr std::uintptr_t kRvaSite08f7a43 = 0x08f7a43u;
 constexpr std::uintptr_t kRvaSite096e8b5 = 0x096e8b5u;
 constexpr std::uintptr_t kRvaSite096ea88 = 0x096ea88u;
-constexpr std::uintptr_t kRvaMpFlag = 0x5c9d578u;
 constexpr std::uint64_t kHitFlushMask = 63u;
 
 Fn0918e00 orig_0918e00 = nullptr;
@@ -267,7 +267,7 @@ void WINAPI on_0918e00(void* country) {
 std::uint16_t WINAPI on_08f78f0(unsigned char* entry, std::uint32_t edx_queued,
                                 std::int32_t r8d_rem_slots, void* r9_tooltip) {
     if (tl_scope.active()) {
-        const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+        const std::uint8_t mp_flag = v3::mp_state::role_relaxed(image);
         if (mp_flag > 2) {
             record_hit(g_diag_mp_bypass, tl_scope.pending_mp_bypass);
         } else if (entry != nullptr) {
@@ -377,7 +377,7 @@ DdaOut16* WINAPI on_0dda1c0(const unsigned char* state_rcx, DdaOut16* out_rdx,
                             const unsigned char* btype_r8, std::uint64_t flags_r9,
                             const void* tooltip_arg5) {
     if (tl_scope.active()) {
-        const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+        const std::uint8_t mp_flag = v3::mp_state::role_relaxed(image);
         if (gate_dda1c0(true, mp_flag, state_rcx, out_rdx, btype_r8, tooltip_arg5)) {
             return eval_dda1c0_core(state_rcx, out_rdx, btype_r8, flags_r9);
         }
@@ -411,7 +411,7 @@ std::uint32_t WINAPI on_08c60a0(const unsigned char* queue_rcx,
                                 const unsigned char* btype_rdx,
                                 const unsigned char* state_r8) {
     if (tl_scope.active()) {
-        const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+        const std::uint8_t mp_flag = v3::mp_state::role_relaxed(image);
         if (mp_flag > 2) {
             record_hit(g_diag_mp_bypass, tl_scope.pending_mp_bypass);
         } else if (queue_rcx != nullptr && btype_rdx != nullptr && state_r8 != nullptr) {
@@ -444,7 +444,7 @@ std::uint32_t WINAPI on_09649b0(const unsigned char* investor_rcx,
                                 const unsigned char* btype_rdx,
                                 const unsigned char* state_r8) {
     if (tl_scope.active()) {
-        const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+        const std::uint8_t mp_flag = v3::mp_state::role_relaxed(image);
         if (mp_flag > 2) {
             record_hit(g_diag_mp_bypass, tl_scope.pending_mp_bypass);
         } else if (investor_rcx != nullptr && btype_rdx != nullptr && state_r8 != nullptr) {
@@ -485,7 +485,7 @@ void WINAPI on_08f72b0(const unsigned char* state_rcx,
                        std::uint64_t* err_arg5,
                        void* tooltip_arg6) {
     if (tl_scope.active()) {
-        const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+        const std::uint8_t mp_flag = v3::mp_state::role_relaxed(image);
         if (gate_8f72b0(true, mp_flag, state_rcx, btype_rdx, err_arg5, tooltip_arg6)) {
             const std::uint64_t flags40 =
                 static_cast<std::uint64_t>(r9d_rem_slots) | (1ULL << 32u);
@@ -514,7 +514,7 @@ void WINAPI on_1867ba0(const void* btype_rcx, const void* rdx_unused, const void
                        std::uint32_t r9d, std::uint32_t arg5, std::uint64_t* err_arg6,
                        const void* tooltip_arg7) {
     if (tl_scope.active()) {
-        const std::uint8_t mp_flag = __atomic_load_n(image + kRvaMpFlag, __ATOMIC_RELAXED);
+        const std::uint8_t mp_flag = v3::mp_state::role_relaxed(image);
         const auto ret_rva = static_cast<std::uintptr_t>(
             reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) -
             reinterpret_cast<std::uintptr_t>(image));

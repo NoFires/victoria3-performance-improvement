@@ -2,7 +2,7 @@
 
 **简体中文** | [English](en/TROUBLESHOOTING.md) · [首页](../README.md)
 
-适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。标准包共 **10 个文件**（内置统一原生 Mod 框架宿主 `V3ModFramework.dll` 及中英文 Steam 一键启动脚本 `设置Steam一键启动.cmd`、`Setup_Steam_Launch.cmd`、`setup_steam_launch.ps1`）。`Play.exe` 启动游戏后默认在后台静默检查更新并在退出后替换；无参数双击 `Play.exe` 默认请求 Steam 启动游戏，用 `--launcher` 或 `--dowser` 可直接打开 Paradox 启动器。
+适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。`v0.5.7` 标准包共 **10 个文件**（内置统一原生 Mod 框架宿主 `V3ModFramework.dll` 及中英文 Steam 一键启动脚本 `设置Steam一键启动.cmd`、`Setup_Steam_Launch.cmd`、`setup_steam_launch.ps1`）。`Play.exe` 启动游戏后默认在后台静默检查更新并在退出后替换；无参数双击 `Play.exe` 默认请求 Steam 启动游戏，用 `--launcher` 或 `--dowser` 可直接打开 Paradox 启动器。
 
 ## 如何确认补丁已生效
 
@@ -18,7 +18,7 @@
 
 ## 核对下载与安装
 
-先按[目录情况](../README.md#选哪一种)确认安装方式。以下 ZIP 校验示例仅适用于标准发布包。用过其他版本时，先按[原方式卸载](../README.md#升级与卸载)，勿用标准包覆盖。
+先按[目录情况](../README.md#选哪一种)确认安装方式。以下 ZIP 校验示例适用于 `v0.5.7` 标准发布包。已有安装时，先按[升级与卸载](../README.md#升级与卸载)核对旧文件的来源。
 
 > [!WARNING]
 > Chrome 提示[“检测到病毒”或“病毒扫描失败”](https://support.google.com/chrome/answer/2898334?hl=zh-Hans)时，先暂停安装，保留安全防护。按下载时间查看 Windows 安全中心的“保护历史记录”或第三方杀毒软件的日志。反馈时附上补丁版本、Chrome 提示原文、安全软件名称及记录中的威胁名称和文件名，隐去个人路径。
@@ -32,11 +32,31 @@
   ```
 
 - 将输出的 `Hash` 与校验文件中 **ZIP 文件名对应的一行** 比较，忽略大小写。若不一致，停止安装并重新下载。校验文件也列出了各个 DLL 的哈希值，切勿用 ZIP 的哈希值核对 DLL。
-- 标准包共 **10 个文件**。`binaries\` 下应并列放置 `victoria3.exe`、`version.dll` 和 `V3Performance\`（含 `Play.exe`、4 个核心优化 DLL、统一原生 Mod 框架宿主 `V3ModFramework.dll`、`设置Steam一键启动.cmd`、`Setup_Steam_Launch.cmd`、`setup_steam_launch.ps1`）。如果其他插件已占用 `version.dll`，请勿覆盖。目录结构见[安装与使用](../README.md#安装与使用)。
+- **已发布的 `v0.5.7`**　标准包共 **10 个文件**。`victoria3.exe`、`version.dll` 和 `V3Performance\` 应在同一目录。勿覆盖第三方 `version.dll`。详见[标准版](../README.md#标准版)。
+- **开发版（未发布）**　主发布包共 **20 个文件**，文件名统一为 `V3Performance-<版本>-win64-v3-1.15.3.zip`（去掉 `-runtime` 后缀，保留 `-v3-1.15.3` 提示适用游戏版本，无需额外跳板包）。线上 `v0.5.4–v0.5.7` 可直接自动升级并在下次启动自动补齐缺失文件；手动覆盖 `v0.1.0–v0.5.3` 且文件齐备后，会自动离线清理旧版 3 个 DLL 与 `MinHook-LICENSE.txt`。自动更新器不锁死单一游戏版本，游戏后续更新并发布新版后仍可自动升级。保留旧配置、授权、第三方插件、用户数据及备份，不要混用不同构建的 DLL 和清单。
+
+## 开发版插件设置
+
+`version.dll` 或可选入口 `plugins\V3PerformanceLoader.dll` 加载共享运行时 `V3TaskQueue.dll`。运行时完成校验并启动宿主 `V3ModFramework.dll`，宿主再通过公共插件接口加载插件。`session_active` 只确认运行时已启动，每个插件的结果请查 `v3mf.log` 和 `plugins.last.tsv`。
+
+新装默认在 `binaries\V3Performance\` 读取 `framework.ini`，已有 `binaries\V3ModFramework\` 时继续使用旧目录。退出游戏后合并以下设置，重启生效。`1` 启用，`0` 禁用，下面是普通启动的默认值。
+
+```ini
+[plugins]
+v3_scheduler=1
+v3_memory=1
+v3_simulation=1
+v3_rendering=1
+v3_diagnostics=0
+```
+
+- **停用第三方插件**　设置 `V3PERF_MOD_FRAMEWORK=0` 或在 `[general]` 下写 `enabled=0`。宿主和内置插件继续运行。要单独停用调度、内存、模拟、渲染或诊断，请修改上方对应 ID。若已设为 `1` 仍未加载，检查 `[plugins]` 的 `disabled` 列表和日志中的跳过原因。诊断按需开启。
+- **缺少插件或清单**　出现 `plugin_manifest_missing` 或 `bundle_mismatch` 时，核对 `V3Performance\plugins\<ID>\` 下的 `<ID>.dll` 和 `plugin.json` 是否来自同一次构建。用同版完整包修复，保留各目录内的配置和用户文件。
+- **没有模组设置**　启动时识别到第三方原生插件才显示。逐个停用或加载失败的插件仍可触发入口。仅装内置插件或普通工坊 Mod 时隐藏。检查第三方插件总开关、`[config] menu=0` 和[菜单日志](../src/framework/README.md#启用模组设置)。菜单界面及中英文文本位于 `V3Performance\content_packs\v3mf.settings\`。显式设置 `V3MF_FRAMEWORK_DIR` 会同时改变配置和菜单资源的根目录。
 
 ## 自动更新、Steam 一键启动与画面防撕裂
 
-- **静默自动更新（默认开启）**：仅 `Play.exe` 在后台检查更新，游戏 DLL 绝不联网。日志写入 `V3Performance\updater.log`（无代理密码或个人路径）。若更新失败，会自动回滚且不影响游玩。
+- **静默自动更新（默认开启）**：仅 `Play.exe` 在后台检查更新，游戏 DLL 绝不联网。日志写入 `V3Performance\updater.log`（无代理密码或个人路径）。若更新失败，会自动回滚且不影响游玩。若检测到缺失文件或游戏版本不符，`Play.exe` 最多等待 5 秒尝试启动前同步自愈（超时或断网则无缝转后台继续，不阻塞启动）；同版连续自愈失败 2 次会写入 `.repair_cooldown.txt` 冷却防循环，成功后自动清除。
   - **关闭方法**：Steam 启动项中在 `--` **之前**加入 `--no-update`（或 `-no-update`），或设置环境变量 `V3PERF_NO_UPDATE=1`，或在 `V3Performance\update_config.txt` 中写入 `auto_update=off`。
   - **联机提醒**：自动更新会在游戏退出后生效，**多人联机请确认房主与全部客机处于同一版本**。
 - **双语 Steam 一键启动脚本**：先**完全关闭 Steam**，再双击 `V3Performance\设置Steam一键启动.cmd`（中文）或 `Setup_Steam_Launch.cmd`（英文），按提示安装或卸载。脚本会首次备份 `localconfig.vdf.v3perf.bak` 并保留你原有的启动参数。若 Steam 提示仍未关闭（退出码 `2`），请彻底退出系统托盘 Steam 后重试。
@@ -71,7 +91,7 @@
 | `size_mismatch` 或 `sha256_mismatch` | 游戏 EXE 与补丁支持的版本不符。核对 Steam 分支、游戏版本及修改 EXE 的插件。 |
 | `open_failed` 或 `hash_failed` | 检查游戏文件的读取权限及占用情况。关闭游戏和占用文件的程序后重试。 |
 | `smart_app_control_blocked` 或 `0xc0e90002` | 查看 Windows 安全中心的保护历史记录，核对来源和文件哈希。仍被拦截时保留系统防护，记录文件名和错误码并反馈。 |
-| `dll_corrupt_or_blocked`、`load_v3performance_failed` 或 `missing_v3run_export` | 查看 `dll_name`、`dll_subreason` 和 `dll_win32_error`（如有），检查缺失、隔离或混用不同版本的文件。标准版请在游戏目录外核对原包；插件版用匹配构建修复。 |
+| `dll_corrupt_or_blocked`、`load_v3taskqueue_failed`、`plugin_manifest_missing` 或 `missing_v3run_export` | 查看 `dll_name`、`dll_subreason` 和 `dll_win32_error`（如有），检查缺失、隔离或混用不同版本的文件。标准版请在游戏目录外核对原包；插件版用匹配构建修复。 |
 | `chain_config_invalid`、`partner_missing` 或 `partner_load_failed` | 检查 `V3Performance\chain_dll.txt` 是否为 UTF-8 单行安全 `.dll` 文件名（无路径、`..` 或保留名），以及对应 DLL 是否存在且兼容 x64。转发失败不会阻断 `V3Performance` 加载。 |
 | `receipt_invalid`（旧版链式安装） | 若目录中残留旧版 `V3Performance\.chain-install`，请先用旧版链式包卸载恢复原件，再改用新版标准包。 |
 | `armed_token_invalid_or_expired` | 关闭启动器，重新运行 `Play.exe` 并在 15 分钟内进入游戏。 |
@@ -139,13 +159,14 @@
 
 > 排查上述 `SHADOW=1` 熔断问题时，在退出日志或诊断摘要中检查对应模块的 `tripped` 非零、`shadow_mismatches` 或 `diff`/`diff_mask`（如 `ai_a39_fast` 输出 `tripped=%u%u diff=0x%x`）；先单独关闭对应 `V3PERF_*_FAST=0` 复测确认恢复，再反馈脱敏日志。
 
-## 原生 Mod 框架双目录发现与 `doctor` 诊断（`D001..D012`）
+## 原生 Mod 框架发现与 `doctor` 诊断（`D001..D014`）
 
-内置统一宿主 `V3Performance\V3ModFramework.dll`（可通过 `V3PERF_MOD_FRAMEWORK=0` 关闭，基准 `record` 模式自动跳过）按以下固定优先级扫描（最大目录深度 `1`，插件 ID 不区分大小写）：
+内置宿主 `V3Performance\V3ModFramework.dll` 按以下优先级扫描插件，最大目录深度为 `1`，插件 ID 不区分大小写。开发版的基准 `record` 模式默认跳过第三方插件。
 
 1. `binaries\V3Performance\plugins\`（**最高优先级**，同名覆盖旧目录）
-2. `binaries\V3ModFramework\plugins\`（兼容旧手动安装目录）
-3. `<userdir>\content_load.json` 中已启用 Mod 的 `<mod>\native\*.dll`（仅在 `binaries\V3ModFramework\framework.ini` 的 `[discovery]` 显式配置 `scan_enabled_mods=1` 时启用；同级后加载覆盖先加载，低于全局 `plugins/`）
+2. `V3MF_FRAMEWORK_DIR\plugins\`（显式设置框架目录时）
+3. `binaries\V3ModFramework\plugins\`（兼容旧手动安装目录）
+4. `<userdir>\content_load.json` 中已启用 Mod 的 `<mod>\native\*.dll`（仅在框架配置目录下的 `framework.ini` 中为 `[discovery]` 显式配置 `scan_enabled_mods=1` 时启用；同级后加载覆盖先加载，低于全局 `plugins/`）
 
 使用离线只读巡检工具核查布局、清单哈希、依赖 DAG 与日志状态（不启动游戏、不改文件）：
 
@@ -162,11 +183,15 @@ python -B src\framework\tools\v3mf_manager.py doctor --game-dir "<Victoria 3 目
 | `D005` | `plugin_inventory` | 明确标注 **`disk_only`**（统计启用/禁用/被覆盖与 `v3nl_compat` 数量；实际加载结果须看 `v3perf_error.log` 或控制台）。 |
 | `D006` | `plugin_dependencies` | 检出缺失依赖或循环依赖（修复后重跑）。 |
 | `D007` | `ini_syntax` | 检查 `framework.ini` 语法问题及对应 DLL 已移除的残留 `[plugins]` 条目。 |
-| `D008` | `crash_guard` | 若存在 `.crash_guard`，提示上次启动曾发生疑似插件崩溃隔离。 |
+| `D008` | `crash_guard` | 旧版 `.crash_guard` 由宿主按 ID 跳过一次，管理器只读。 |
 | `D009` | `v3perf_logs` | 汇总 `V3Performance\v3perf_error.log` 状态（自动脱敏）。 |
 | `D010` | `oos_dumps` | 检查 `<userdir>\oos\` 是否存在联机失步转储。 |
 | `D011` | `host_resources` | 检查游戏所在盘剩余空间（空间过低会影响自动存档与更新）。 |
 | `D012` | `disk_vs_runtime` | 提示游戏是否正在运行，并重申上述插件状态仅为磁盘静态结果。 |
+| `D013` | `plugin_trust` | `untrusted` 表示未授权。`trust_changed` 或 `trust_invalid` 时复核文件来源、版本、权限和当前游戏构建。`unknown_build` 时检查游戏目录和可执行文件。 |
+| `D014` | `plugin_quarantine` | 从依赖链右端查找故障插件。对照 `plugins.last.tsv` 和 `v3mf.log` 中的阶段和异常码。`startup` 也可能来自加载期间强制结束进程。 |
+
+退出游戏后，在[权限与信任](../src/framework/README.md#授权与解除隔离)中处理授权或解除隔离。先处理根故障，再检查 `D006`。重新启用插件不会清除隔离。若 `last_reason` 为 `guard_unavailable`，检查框架目录的 `trust\` 是否可写、路径是否过长以及有无其他实例正在加载插件。`FAILED / init` 代表入口主动返回错误，检查所需服务和实际授权即可，无需解除隔离。
 
 用 `-TaskTiming` 诊断摘要核对实际效果。`[low_mem_gfx]` 的 `active=1` 只表示进入低内存模式，`tex_applied=1` 才表示补丁覆盖过参数，`tex_stream_late=1` 表示渲染后端已创建，错过了挂钩时机，`tex_share_hits`/`tex_share_bytes`/`tex_share_full` 反映纹理去重状况。另可核对 `[shader_reflect_mini]`（`replaced`/`unexpected`）、`[font_map_ro]`（`mapped`/`fallbacks`/`sharing_denied`）、`[load_crash_guard]`（`hook`/`guarded`）、`[building_eval_fast]`（`calls`/`shadow_mismatches`）、`[stream_save]`（`saves_streamed`）以及 `[multicore_boost]` 的默认值 `park_hook=0 spin_us=0`。Release 不输出上述摘要。
 

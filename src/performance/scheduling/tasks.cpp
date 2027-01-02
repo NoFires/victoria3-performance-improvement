@@ -7,7 +7,9 @@
 #include <cstdio>
 #include <cstring>
 #include "queue.hpp"
+#include "../../framework/src/hook_registry.h"
 #include "features.hpp"
+#include "task_selection.hpp"
 #include "session_reset.hpp"
 #include "join_transfer.hpp"
 #include "../../shared/diag_log.hpp"
@@ -66,7 +68,8 @@ unsigned long long schedule_changes() noexcept;
 #endif
 }
 namespace v3::pace {
-bool prepare(unsigned char*, uint64_t);
+bool prepare(unsigned char*, uint64_t, const V3PerfRenderingV1*);
+bool prepare(unsigned char*, uint64_t, const V3PerfRenderingV1&);
 void stats(unsigned long long*);
 unsigned long long fast_skip_count() noexcept;
 }
@@ -130,6 +133,7 @@ namespace v3::cnpm_fast {
 bool prepare(unsigned char*, bool);
 void stats(unsigned long long*);
 #ifdef V3_PROFILE
+void init_schedule(std::uint64_t, bool, std::uint64_t);
 void init_schedule(std::uint64_t, bool);
 bool schedule_tracing() noexcept;
 std::size_t pool_summary(char*, std::size_t);
@@ -175,6 +179,7 @@ void stats(unsigned long long*);
 #else
 #include "../ai/updateai_commit_probe.hpp"
 namespace v3::weekly {
+bool prepare(unsigned char*, uint64_t, uint64_t);
 bool prepare(unsigned char*, uint64_t);
 bool active() noexcept;
 }
@@ -190,12 +195,29 @@ bool prepare(unsigned char*);
 void stats(unsigned long long*) noexcept;
 }
 #endif
-extern "C" __declspec(dllimport) BOOL WINAPI V3OpenTaskPool();
-extern "C" __declspec(dllimport) void* WINAPI V3TakeTask(void*, size_t, unsigned);
-extern "C" __declspec(dllimport) BOOL WINAPI V3ReturnTask(void*, void*);
-extern "C" __declspec(dllimport) size_t WINAPI V3TaskPoolBytes();
+extern "C" BOOL WINAPI V3OpenTaskPool();
+extern "C" void* WINAPI V3TakeTask(void*, size_t, unsigned);
+extern "C" BOOL WINAPI V3ReturnTask(void*, void*);
+extern "C" size_t WINAPI V3TaskPoolBytes();
+extern "C" void v3_task_batch_begin(const unsigned char* image) noexcept;
+extern "C" void v3_task_batch_commit() noexcept;
+extern "C" void v3_task_batch_rollback_prepared() noexcept;
+extern "C" MH_STATUS v3_task_batch_enable_all(MH_STATUS* out_rollback, MH_STATUS* out_retry) noexcept;
 
 namespace {
+struct TaskBatchGuard {
+    bool active = true;
+    explicit TaskBatchGuard(const unsigned char* image) noexcept { v3_task_batch_begin(image); }
+    TaskBatchGuard(const TaskBatchGuard&) = delete;
+    TaskBatchGuard& operator=(const TaskBatchGuard&) = delete;
+    MH_STATUS enable_all(MH_STATUS& rollback, MH_STATUS& retry) noexcept {
+        active = false;
+        return v3_task_batch_enable_all(&rollback, &retry);
+    }
+    ~TaskBatchGuard() noexcept {
+        if (active) v3_task_batch_rollback_prepared();
+    }
+};
 using NotifyBatch = void (WINAPI*)(unsigned char*, int);
 using SignalSlot = void (WINAPI*)(v3::WaitSlot*);
 NotifyBatch original;
@@ -323,18 +345,9 @@ void append_summary_block(char* buf, std::size_t cap, std::size_t& n, Fn&& fn) {
 }
 } // namespace
 
-BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
-    if (reason == DLL_PROCESS_ATTACH) {
-        DisableThreadLibraryCalls(self);
-    } else if (reason == DLL_PROCESS_DETACH) {
-        v3::token_lookup_fast::shutdown();
-    }
-    return TRUE;
-}
-
 // Called once by the verified 1.15.3 host, outside DllMain. No changes to worker
 // creation, task execution, shutdown broadcast, simulation callbacks or mod APIs.
-extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL record) {
+bool V3StartTasks(uint64_t mode, bool record, v3::TaskSelection selected) {
     namespace feature = v3::feature;
     if (!feature::valid(mode) || mode == feature::memory_only) {
         log_task_fail("invalid_mode", mode);
@@ -364,6 +377,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         return FALSE;
     }
     const bool use_wait = (mode & (feature::wait | feature::quick_wait)) != 0;
+    if (use_wait && !selected.simulation) return false;
     const auto waiter = record ? wait_one<true> : wait_one<false>;
     if (use_wait && std::memcmp(wait_entry, wait_prologue, sizeof(wait_prologue))) {
         log_task_fail("wait_signature_mismatch", mode);
@@ -371,32 +385,38 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     }
     signal_slot = reinterpret_cast<SignalSlot>(image + 0x3e1f700);
     const MH_STATUS init_st = MH_Initialize();
-    if (init_st != MH_OK) {
+    if (init_st != MH_OK && init_st != MH_ERROR_ALREADY_INITIALIZED) {
         log_task_fail("mh_init_failed", mode, static_cast<int>(init_st));
         return FALSE;
     }
-    if (use_wait) wait_policy = v3::wait::calibrate();
-    if (mode & feature::quick_wait) wait_policy = v3::wait::quick(wait_policy);
+    TaskBatchGuard batch_guard(image);
+    if (use_wait) {
+        const auto& policy = *selected.simulation;
+        wait_policy = {policy.wait_rounds, policy.wait_cap, policy.pause_ns};
+    }
     const char* failed_module = nullptr;
     MH_STATUS hook_st = MH_OK;
-    const bool player = feature::player_paths(mode);
-    bool reset_sessions = player || (mode & feature::mp_resync_guard) != 0;
+    const bool player = selected.simulation && selected.simulation->player_paths;
+    [[maybe_unused]] const uint64_t requested_mode = selected.requested ? selected.requested : mode;
+    bool reset_sessions = player || (!record && (selected.rendering || selected.memory)) || (mode & feature::mp_resync_guard) != 0;
 #ifdef V3_PROFILE
-    v3::cnpm_fast::init_schedule(mode, record != FALSE);
+    if (selected.simulation && selected.diagnostics)
+        v3::cnpm_fast::init_schedule(mode, record, requested_mode);
     v3::schedule_trace::enabled = v3::cnpm_fast::schedule_tracing();
     reset_sessions |= v3::schedule_trace::enabled;
 #endif
     if (!v3::session_reset::prepare(image, reset_sessions))
         failed_module = "prepare_mp_resync_guard";
 #ifdef V3_PROFILE
-    if (!failed_module && record && !v3::weekly::prepare(image, mode))
+    if (selected.diagnostics && !failed_module && record &&
+        !v3::weekly::prepare(image, mode, requested_mode))
         failed_module = "prepare_weekly";
-    v3::mp_unlock::init(mode, record != FALSE);
-    if (!failed_module && !v3::employment_runtime::prepare(image, mode, record != FALSE))
+    if (selected.simulation) v3::mp_unlock::init(mode, record && selected.diagnostics);
+    if (selected.simulation && !failed_module && !v3::employment_runtime::prepare(image, mode, record != FALSE))
         failed_module = "prepare_employment_candidates";
     if (!failed_module && feature::combined_schedule() && !v3::dependency_join::prepare(image))
         failed_module = "prepare_dependency_join";
-    if (!failed_module && !prepare_search(image, low_mode)) failed_module = "prepare_search";
+    if (selected.diagnostics && !failed_module && !prepare_search(image, low_mode)) failed_module = "prepare_search";
     if (!failed_module && (mode & feature::timing) && !prepare_profile(image, low_mode)) failed_module = "prepare_profile";
     if (!failed_module && (mode & feature::opt_probe) && !prepare_opt_probe(image, mode)) failed_module = "prepare_opt_probe";
     const bool hook_inner_stages =
@@ -404,22 +424,22 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
                  feature::cnpm_fast)) == 0;
     // The window already owns the task and tick sites. It accepts only
     // the default mask and excludes schedule and manual profiling experiments.
-    if (!failed_module && !v3::weekly::active() &&
+    if (selected.diagnostics && !failed_module && !v3::weekly::active() &&
         !v3::wall_profile::prepare(image, (mode & feature::wall_profile) != 0,
                                    hook_inner_stages, mode))
         failed_module = "prepare_wall_profile";
 #endif
-    if (!failed_module && !prepare_save(image, low_mode)) failed_module = "prepare_save";
+    if (selected.memory && !failed_module && !prepare_save(image, low_mode)) failed_module = "prepare_save";
     if (!failed_module && (mode & feature::pool) && !prepare_pool(image)) failed_module = "prepare_pool";
-    if (!failed_module && !v3::growth::prepare(image, mode)) failed_module = "prepare_growth";
-    if (!failed_module && !v3::pace::prepare(image, mode)) failed_module = "prepare_pace";
-    if (!failed_module && !v3::map_opt::prepare(image, mode)) failed_module = "prepare_map_opt";
-    if (!failed_module && !v3::marker_diff::prepare(image, mode)) failed_module = "prepare_marker_diff";
-    if (!failed_module && !v3::gui_cache::prepare(image, mode)) failed_module = "prepare_gui_cache";
-    if (!failed_module && !v3::ai::prepare(image, mode, record)) failed_module = "prepare_ai";
-    if (!failed_module && !v3::astar_fast::prepare(image, mode)) failed_module = "prepare_astar_fast";
-    if (!failed_module && !v3::pop_fast::prepare(image, mode)) failed_module = "prepare_pop_fast";
-    if (!failed_module && !v3::employment_commit_fast::prepare(image, (mode & feature::pop_qual_fast) != 0))
+    if (selected.simulation && !failed_module && !v3::growth::prepare(image, mode)) failed_module = "prepare_growth";
+    if (!failed_module && !v3::pace::prepare(image, mode, selected.rendering)) failed_module = "prepare_pace";
+    if (selected.rendering && !failed_module && !v3::map_opt::prepare(image, mode)) failed_module = "prepare_map_opt";
+    if (selected.rendering && !failed_module && !v3::marker_diff::prepare(image, mode)) failed_module = "prepare_marker_diff";
+    if (selected.rendering && !failed_module && !v3::gui_cache::prepare(image, mode)) failed_module = "prepare_gui_cache";
+    if (selected.simulation && !failed_module && !v3::ai::prepare(image, mode, record)) failed_module = "prepare_ai";
+    if (selected.simulation && !failed_module && !v3::astar_fast::prepare(image, mode)) failed_module = "prepare_astar_fast";
+    if (selected.simulation && !failed_module && !v3::pop_fast::prepare(image, mode)) failed_module = "prepare_pop_fast";
+    if (selected.simulation && !failed_module && !v3::employment_commit_fast::prepare(image, (mode & feature::pop_qual_fast) != 0))
         failed_module = "prepare_employment_commit_fast";
 #ifdef V3_PROFILE
     // Guard 0xbbd2d0 against double-hooking with employment_runtime or timing stages.cpp.
@@ -430,34 +450,34 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
 #else
     const bool emp_soa_enable = (mode & feature::pop_qual_fast) != 0;
 #endif
-    if (!failed_module && !v3::employment_soa_fast::prepare(image, emp_soa_enable))
+    if (selected.simulation && !failed_module && !v3::employment_soa_fast::prepare(image, emp_soa_enable))
         failed_module = "prepare_employment_soa_fast";
     if (!failed_module && (mode & (feature::migration | feature::copy_slots | feature::migration_direct_lookup)) &&
         !v3::migration::prepare(image, mode, record)) failed_module = "prepare_migration";
-    if (!failed_module && !v3::migration_commit::prepare(image, (mode & feature::migration_commit_fast) != 0))
+    if (selected.simulation && !failed_module && !v3::migration_commit::prepare(image, (mode & feature::migration_commit_fast) != 0))
         failed_module = "prepare_migration_commit";
-    if (!failed_module && !v3::state_trades_fast::prepare(image, (mode & feature::state_trades_fast) != 0))
+    if (selected.simulation && !failed_module && !v3::state_trades_fast::prepare(image, (mode & feature::state_trades_fast) != 0))
         failed_module = "prepare_state_trades_fast";
 #ifdef V3_PROFILE
     const bool allow_da5a40_hook = (mode & feature::wall_profile) == 0;
 #else
     constexpr bool allow_da5a40_hook = true;
 #endif
-    if (!failed_module &&
+    if (selected.simulation && !failed_module &&
         !v3::state_trades_soa::prepare(image, (mode & feature::state_trades_fast) != 0,
                                        allow_da5a40_hook))
         failed_module = "prepare_state_trades_soa";
 #ifdef V3_PROFILE
-    if (!failed_module && !v3::state_trades_fast::prepare_review(image, mode, record != FALSE))
+    if (selected.diagnostics && selected.simulation && !failed_module && !v3::state_trades_fast::prepare_review(image, mode, record != FALSE))
         failed_module = "prepare_trade_review";
 #endif
-    if (!failed_module && !v3::gui_update_fast::prepare(image, (mode & feature::gui_update_skip) != 0))
+    if (selected.rendering && !failed_module && !v3::gui_update_fast::prepare(image, (mode & feature::gui_update_skip) != 0))
         failed_module = "prepare_gui_update_fast";
-    if (!failed_module && !v3::cnpm_fast::prepare(image, (mode & feature::cnpm_fast) != 0))
+    if (selected.simulation && !failed_module && !v3::cnpm_fast::prepare(image, (mode & feature::cnpm_fast) != 0))
         failed_module = "prepare_cnpm_fast";
-    if (!failed_module && !v3::market_delta_fast::prepare(image, (mode & feature::market_delta_fast) != 0))
+    if (selected.simulation && !failed_module && !v3::market_delta_fast::prepare(image, (mode & feature::market_delta_fast) != 0))
         failed_module = "prepare_market_delta_fast";
-    if (!failed_module && !v3::goods_price_fast::prepare(image, (mode & feature::market_delta_fast) != 0))
+    if (selected.simulation && !failed_module && !v3::goods_price_fast::prepare(image, (mode & feature::market_delta_fast) != 0))
         failed_module = "prepare_goods_price_fast";
     if (!failed_module && ((mode & feature::supply_astar_fast)
 #ifdef V3_PROFILE
@@ -466,7 +486,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
                            ) &&
         !v3::supply_astar_fast::ensure_updateai_scope(image))
         failed_module = "ensure_updateai_scope";
-    if (!failed_module && !v3::supply_astar_fast::prepare(image, (mode & feature::supply_astar_fast) != 0))
+    if (selected.simulation && !failed_module && !v3::supply_astar_fast::prepare(image, (mode & feature::supply_astar_fast) != 0))
         failed_module = "prepare_supply_astar_fast";
 #ifdef V3_PROFILE
     const unsigned extensions = v3::mp_unlock::mask();
@@ -487,15 +507,15 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         !v3::updateai_commit_probe::prepare(image, true))
         failed_module = "prepare_updateai_commit_probe";
 #endif
-    if (!failed_module && !v3::pop_set_fast::prepare(image, (mode & feature::pop_set_fast) != 0))
+    if (selected.simulation && !failed_module && !v3::pop_set_fast::prepare(image, (mode & feature::pop_set_fast) != 0))
         failed_module = "prepare_pop_set_fast";
-    if (!failed_module && !v3::queue_eval_fast::prepare(image, (mode & feature::queue_eval_fast) != 0))
+    if (selected.simulation && !failed_module && !v3::queue_eval_fast::prepare(image, (mode & feature::queue_eval_fast) != 0))
         failed_module = "prepare_queue_eval_fast";
-    if (!failed_module &&
+    if (selected.simulation && !failed_module &&
         !v3::invest_priority_fast::prepare(
             image, (mode & feature::queue_eval_fast) != 0 && (mode & feature::wall_profile) == 0))
         failed_module = "prepare_invest_priority_fast";
-    if (!failed_module &&
+    if (selected.simulation && !failed_module &&
         !v3::invest_eval_fast::prepare(
             image, (mode & feature::queue_eval_fast) != 0 && (mode & feature::wall_profile) == 0))
         failed_module = "prepare_invest_eval_fast";
@@ -511,11 +531,11 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     constexpr bool mcb_allow_park = true;
 #endif
     const bool mi_collect_ready =
-        !failed_module && v3::mi_worker_collect::prepare(image, mode != feature::memory_only);
-    if (mi_collect_ready && mcb_allow_park)
+        selected.memory && !failed_module && v3::mi_worker_collect::prepare(image, true);
+    if (selected.simulation && mi_collect_ready && mcb_allow_park)
         v3::multicore_boost::set_park_idle_hook(&v3::mi_worker_collect::on_worker_park);
-    if (!failed_module &&
-        !v3::multicore_boost::prepare(image, mode != feature::memory_only,
+    if (selected.simulation && !failed_module &&
+        !v3::multicore_boost::prepare(image, true,
                                       mcb_allow_split, mcb_allow_park))
         failed_module = "prepare_multicore_boost";
     if (!failed_module && policy &&
@@ -528,11 +548,10 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         failed_module = "hook_wait_task";
     if (failed_module) {
         log_task_fail(failed_module, mode, static_cast<int>(hook_st));
-        MH_Uninitialize();
         return FALSE;
     }
     // M1 probes are optional unless an experiment depends on their observer slots.
-    [[maybe_unused]] const auto mask = v3::mp_gui_diag::prepare(image, mode);
+    [[maybe_unused]] const auto mask = selected.simulation ? v3::mp_gui_diag::prepare(image, mode, player) : 0u;
 #ifdef V3_PROFILE
     // Weekly valuation::candidate validates native return addresses into 0x167f6b0.
     const bool stage2_allow_weekly = !v3::weekly::active();
@@ -544,10 +563,9 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
         (mode & feature::queue_eval_fast) != 0 &&
         (mode & (feature::timing | feature::wall_profile)) == 0 &&
         stage2_allow_weekly;
-    if (!v3::invest_stage2_fast::prepare(
+    if (selected.simulation && !v3::invest_stage2_fast::prepare(
             image, stage2_eligible, !mp_hooked_167, mp_hooked_167)) {
         log_task_fail("prepare_invest_stage2_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     if (mp_hooked_167 && v3::invest_stage2_fast::is_hooked()) {
@@ -556,7 +574,6 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
 #ifdef V3_PROFILE
     if (v3::weekly::active() && !v3::mp_gui_diag::is_167fca0_hooked()) {
         log_task_fail("prepare_weekly_score", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     const bool formation_hooked_token =
@@ -564,69 +581,58 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
 #else
     constexpr bool formation_hooked_token = false;
 #endif
-    if (!v3::oos_checksum_fast::prepare(image, true, formation_hooked_token)) {
+    if (selected.simulation && !v3::oos_checksum_fast::prepare(image, true, formation_hooked_token)) {
         log_task_fail("prepare_oos_checksum_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
 #ifdef V3_PROFILE
     const bool exec_hooked =
         (mode & feature::timing) != 0 || (mode & feature::wall_profile) != 0 ||
         v3::schedule_trace::enabled || v3::weekly::active() || v3::mp_gui_diag::week_tasks_enabled(mode);
-    if (!v3::seed_trace::prepare(image, !exec_hooked)) {
+    if (selected.diagnostics && !v3::seed_trace::prepare(image, !exec_hooked)) {
         log_task_fail("prepare_seed_trace", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     const bool join_with_deflate = (mode & feature::mp_join_fast) != 0;
 #else
     constexpr bool join_with_deflate = false;
 #endif
-    if (mode != feature::memory_only &&
+    if (selected.simulation &&
         !v3::join_transfer::prepare(image, mask, join_with_deflate)) {
         log_task_fail("prepare_join_transfer", mode);
-        MH_Uninitialize();
         return FALSE;
     }
-    if (!v3::low_mem_gfx::prepare(image, mode != feature::memory_only, mode & feature::smart_pace)) {
+    if (selected.memory && !v3::low_mem_gfx::prepare(image, true, selected.rendering && (mode & feature::smart_pace))) {
         log_task_fail("prepare_low_mem_gfx", mode);
-        MH_Uninitialize();
         return FALSE;
     }
-    if (!v3::load_crash_guard::prepare(image, mode != feature::memory_only)) {
+    if (selected.simulation && !v3::load_crash_guard::prepare(image, true)) {
         log_task_fail("prepare_load_crash_guard", mode);
-        MH_Uninitialize();
         return FALSE;
     }
-    if (!v3::building_eval_fast::prepare(image, mode != feature::memory_only)) {
+    if (selected.simulation && !v3::building_eval_fast::prepare(image, true)) {
         log_task_fail("prepare_building_eval_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
-    if (!v3::formation_astar_fast::prepare(image, mode != feature::memory_only)) {
+    if (selected.simulation && !v3::formation_astar_fast::prepare(image, true)) {
         log_task_fail("prepare_formation_astar_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     // Must verify 0x167e0f0 prologue before navy_ai_prep_fast installs the single hook.
-    if (!v3::action_runtime_fast::prepare(image, mode != feature::memory_only, false)) {
+    if (selected.simulation && !v3::action_runtime_fast::prepare(image, true, false)) {
         log_task_fail("prepare_action_runtime_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
-    if (!v3::navy_ai_prep_fast::prepare(image, mode != feature::memory_only)) {
+    if (selected.simulation && !v3::navy_ai_prep_fast::prepare(image, true)) {
         log_task_fail("prepare_navy_ai_prep_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
-    if (!v3::shader_reflect_mini::prepare(image, mode != feature::memory_only)) {
+    if (selected.rendering && !v3::shader_reflect_mini::prepare(image, true)) {
         log_task_fail("prepare_shader_reflect_mini", mode);
-        MH_Uninitialize();
         return FALSE;
     }
-    if (!v3::font_map_ro::prepare(image, v3::low_mem_gfx::active())) {
+    if (selected.memory && !v3::font_map_ro::prepare(image, v3::low_mem_gfx::active())) {
         log_task_fail("prepare_font_map_ro", mode);
-        MH_Uninitialize();
         return FALSE;
     }
 #ifdef V3_PROFILE
@@ -634,34 +640,28 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
 #else
     constexpr bool stream_hook_zip = true;
 #endif
-    if (!v3::stream_save::prepare(image, (mode & feature::compact_save) != 0, stream_hook_zip)) {
+    if (selected.memory && !v3::stream_save::prepare(image, (mode & feature::compact_save) != 0, stream_hook_zip)) {
         log_task_fail("prepare_stream_save", mode);
-        MH_Uninitialize();
         return FALSE;
     }
-    if (!v3::vfs_neg_cache::prepare(image, true)) {
+    if (selected.memory && !v3::vfs_neg_cache::prepare(image, true)) {
         log_task_fail("prepare_vfs_neg_cache", mode);
-        MH_Uninitialize();
         return FALSE;
     }
-    if (!v3::gui_anim_pool::prepare(image, pe_image_size(image), true)) {
+    if (selected.memory && !v3::gui_anim_pool::prepare(image, pe_image_size(image), true)) {
         log_task_fail("prepare_gui_anim_pool", mode);
-        MH_Uninitialize();
         return FALSE;
     }
-    if (!v3::debug_mesh_skip::prepare(image, mode != feature::memory_only)) {
+    if (selected.rendering && !v3::debug_mesh_skip::prepare(image, true)) {
         log_task_fail("prepare_debug_mesh_skip", mode);
-        MH_Uninitialize();
         return FALSE;
     }
-    if (!v3::token_lookup_fast::prepare(image, true)) {
+    if (selected.memory && !v3::token_lookup_fast::prepare(image, true)) {
         log_task_fail("prepare_token_lookup_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
-    if (!v3::log_filter::prepare(image, !record || env_is_one("V3PERF_LOG_FILTER"))) {
+    if (selected.simulation && !v3::log_filter::prepare(image, !record || env_is_one("V3PERF_LOG_FILTER"))) {
         log_task_fail("prepare_log_filter", mode);
-        MH_Uninitialize();
         return FALSE;
     }
 #ifdef V3_PROFILE
@@ -671,58 +671,62 @@ extern "C" __declspec(dllexport) BOOL WINAPI V3StartTasks(uint64_t mode, BOOL re
     constexpr bool allow_no_wall = true;
     constexpr bool allow_no_timing_wall = true;
 #endif
-    if (!v3::ai_a39_fast::prepare(image, mode != feature::memory_only,
+    if (selected.simulation && !v3::ai_a39_fast::prepare(image, true,
                                   allow_no_wall, allow_no_wall)) {
         log_task_fail("prepare_ai_a39_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
-    if (!v3::post_cmd_refresh_fast::prepare(image, mode != feature::memory_only,
+    if (selected.simulation && !v3::post_cmd_refresh_fast::prepare(image, true,
                                             allow_no_timing_wall, allow_no_wall)) {
         log_task_fail("prepare_post_cmd_refresh_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
-    if (!v3::pop_rewrite_fast::prepare(image, (mode & feature::pop_qual_fast) != 0,
+    if (selected.simulation && !v3::pop_rewrite_fast::prepare(image, (mode & feature::pop_qual_fast) != 0,
                                        allow_no_timing_wall)) {
         log_task_fail("prepare_pop_rewrite_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
-    if (!v3::pop_aux_fast::prepare(image, (mode & feature::pop_qual_fast) != 0, allow_no_wall)) {
+    if (selected.simulation && !v3::pop_aux_fast::prepare(image, (mode & feature::pop_qual_fast) != 0, allow_no_wall)) {
         log_task_fail("prepare_pop_aux_fast", mode);
-        MH_Uninitialize();
         return FALSE;
     }
     if (v3::low_mem_gfx::active()) {
         v3::particle::prepare(image);
-        v3::state_adjacency::prepare(image);
-        v3::border_scratch::prepare(image);
+        if (selected.rendering) {
+            v3::state_adjacency::prepare(image);
+            v3::border_scratch::prepare(image);
+        }
     }
 #ifdef V3_PROFILE
-    v3::frame_telemetry::prepare(image, mode);
+    if (selected.diagnostics) v3::frame_telemetry::prepare(image, mode);
 #endif
-    const MH_STATUS enable_st = MH_EnableHook(MH_ALL_HOOKS);
+    if (policy) v3_hook_counter(entry, "task.batches", []() -> uint64_t {
+        return calls.load(std::memory_order_relaxed);
+    });
+    if (use_wait && record) v3_hook_counter(wait_entry, "task.waits", []() -> uint64_t {
+        return waits.load(std::memory_order_relaxed);
+    });
+    MH_STATUS rollback = MH_OK;
+    MH_STATUS retry = MH_OK;
+    const MH_STATUS enable_st = batch_guard.enable_all(rollback, retry);
     if (enable_st != MH_OK) {
         const DWORD error = GetLastError();
-        // Retry only entries still enabled. An in-flight wrapper can still need its trampoline.
-        const auto rollback = MH_DisableHook(MH_ALL_HOOKS);
-        const auto retry = rollback == MH_OK ? MH_OK : MH_DisableHook(MH_ALL_HOOKS);
         log_task_fail("mh_enable_failed", mode, static_cast<int>(enable_st), error, rollback, retry);
         return FALSE;
     }
     // This optional IAT change is outside MinHook's rollback.
-    if (!v3::gfx_driver_opt::prepare(image, true))
+    if (selected.rendering && !v3::gfx_driver_opt::prepare(image, true))
         log_task_fail("prepare_gfx_driver_opt", mode);
-    v3::particle::activate();
+    if (selected.memory) v3::particle::activate();
     // Install separately so an incompatible infrastructure hook cannot disable the core batch.
-    if (!v3::infra_sync_fix::install(image, true))
+    if (selected.simulation && !v3::infra_sync_fix::install(image, true))
         log_task_fail("infra_sync_fix_skipped", mode);
     active_extensions.store(extensions, std::memory_order_release);
 #ifndef V3_PROFILE
-    rel_non_mem_mode.store(mode != feature::memory_only, std::memory_order_release);
+    rel_non_mem_mode.store(selected.simulation != nullptr && mode != feature::memory_only,
+                           std::memory_order_release);
 #endif
-    v3::migration::activate_lookup();
+    if (selected.simulation) v3::migration::activate_lookup();
     if (mode & feature::pool) pool_active.store(true, std::memory_order_release);
     return TRUE;
 }

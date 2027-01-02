@@ -1,0 +1,3 @@
+﻿l_simp_chinese:
+ V3MF_GFX_OVERLAY_ENABLED:0 "启用图形调试覆盖层与示例地图线路"
+ V3MF_GFX_OVERLAY_ROUTES:0 "合成地图线路数量"

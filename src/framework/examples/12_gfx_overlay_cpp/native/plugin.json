@@ -1,0 +1,15 @@
+{
+  "id": "example.gfx_overlay",
+  "name": "GFX & Map Overlay Demo",
+  "author": "V3MF",
+  "version": "1.0.0",
+  "description": "Synthetic graphics debug overlay and map route arrows",
+  "min_api_version": 2,
+  "early_init": true,
+  "require_build": true,
+  "game_builds": "release/1.15.3",
+  "dll": "gfx_overlay_demo.dll",
+  "dll_sha256": "",
+  "dependencies": [],
+  "capabilities": ["content", "gui", "config", "gfx"]
+}

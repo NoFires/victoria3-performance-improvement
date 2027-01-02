@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace vnc = v3::vfs_neg_cache;
@@ -226,6 +227,12 @@ int main() {
     test_normalize_and_hash();
     test_root_classification_and_opaque_reuse();
     test_hash_set_and_mount_override();
+    vnc::RootHashSet old;
+    assert(old.push(7) && old.finalize() && old.current());
+    std::thread(vnc::invalidate_vfs_neg_cache).join();
+    assert(!old.current() && old.contains(7)); // storage remains valid for in-flight readers
+    vnc::RootHashSet fresh;
+    assert(fresh.current());
     test_canary_and_env_summary();
     std::puts("PASS vfs_neg_cache normalize/unsafe, root allowlist, opaque reuse, hash set, mount order, canary, summary");
     return 0;

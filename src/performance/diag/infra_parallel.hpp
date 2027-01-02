@@ -12,6 +12,7 @@
 #include <iterator>
 #include <memory>
 #include <new>
+#include "../scheduling/mp_state.hpp"
 
 namespace v3::infra_parallel {
 
@@ -207,15 +208,16 @@ inline void WINAPI on_dispatch(void* task, Byte* desc, void* next) {
     if (!ready.load(std::memory_order_acquire) || __builtin_return_address(0) != image + 0x14803b7 ||
         !desc || !matches(load<void*>(desc, 0x88)))
         return dispatch(task, desc, next);
-    const unsigned role = __atomic_load_n(image + 0x5c9d578, __ATOMIC_RELAXED);
-    if (role != 1 && role != 2) return dispatch(task, desc, next);
+    const unsigned role = mp_state::role_relaxed(image);
+    if (role != 1u && role != 2u) return dispatch(task, desc, next);
     run_batch(task, desc, next);
 }
 
-inline void install(Byte* base) noexcept {
-    wchar_t value[2]{};
-    if (GetEnvironmentVariableW(L"V3PERF_INFRA_PARALLEL", value, 2) != 1 || value[0] != L'1') return;
-    requested.store(true);
+using DisableHookFn = MH_STATUS (WINAPI*)(LPVOID);
+
+inline bool install_hooks(Byte* base, DisableHookFn disable_fn) noexcept {
+    ready.store(false, std::memory_order_release);
+    if (!base) return false;
     image = base;
     const auto match = [base](unsigned rva, const char (&signature)[25]) {
         return std::memcmp(base + rva, signature, 24) == 0;
@@ -227,7 +229,10 @@ inline void install(Byte* base) noexcept {
         !match(0xdde405, "\xff\xc6\x41\x3b\xf6\x48\x8d\x1d\x6f\x0f\xed\x04\x0f\x85\x29\xfd\xff\xff\x48\x8b\x9c\x24\x10\x06") ||
         !match(0xcbb2e0, "\x48\x89\x5c\x24\x18\x48\x89\x6c\x24\x20\x56\x41\x54\x41\x55\x41\x56\x41\x57\x48\x83\xec\x30\x83") ||
         !match(0xdde3cd, "\x44\x0f\xb6\x0d\xb3\x0f\x92\x03\xb2\x04\x49\x8b\xcd\xe8\x01\xcf\xed\xff\x48\x8b\x44\x24\x48\x48") ||
-        load<const Byte*>(base + 0x470cc38, 16) != base + 0xe314c0) return;
+        load<const Byte*>(base + 0x470cc38, 16) != base + 0xe314c0) {
+        image = nullptr;
+        return false;
+    }
     // The detailed stage profiler may already own the dispatcher.
     struct Hook { unsigned rva; void* fn; void** orig; };
     const Hook hooks[]{
@@ -235,21 +240,65 @@ inline void install(Byte* base) noexcept {
         {0xdde0f0, reinterpret_cast<void*>(on_range), reinterpret_cast<void**>(&run_range)},
         {0xcbb2e0, reinterpret_cast<void*>(on_road), reinterpret_cast<void**>(&road)}
     };
-    unsigned installed = 0;
+    unsigned created = 0;
     for (const auto& h : hooks) {
-        if (MH_CreateHook(base + h.rva, h.fn, h.orig) != MH_OK) break;
-        ++installed;
-        if (!*h.orig || MH_EnableHook(base + h.rva) != MH_OK) {
-            MH_RemoveHook(base + h.rva);
-            --installed;
-            break;
+        *h.orig = nullptr;
+        if (MH_CreateHook(base + h.rva, h.fn, h.orig) != MH_OK || !*h.orig) {
+            if (*h.orig) {
+                MH_RemoveHook(base + h.rva);
+                *h.orig = nullptr;
+            }
+            while (created) {
+                --created;
+                MH_RemoveHook(base + hooks[created].rva);
+                *hooks[created].orig = nullptr;
+            }
+            image = nullptr;
+            return false;
         }
+        ++created;
     }
-    if (installed != std::size(hooks)) {
-        while (installed) MH_RemoveHook(base + hooks[--installed].rva);
-        return;
+    unsigned enabled = 0;
+    for (const auto& h : hooks) {
+        const MH_STATUS en_st = MH_EnableHook(base + h.rva);
+        if (en_st != MH_OK && en_st != MH_ERROR_ENABLED) {
+            bool can_remove[std::size(hooks)]{};
+            for (std::size_t i = 0; i < std::size(hooks); ++i) can_remove[i] = true;
+            // Disable previously enabled hooks before removing; retain trampoline and orig
+            // pointer for any active hook whose disable fails (V3MF_HOOK_RETAINED safety rule).
+            while (enabled) {
+                --enabled;
+                if (disable_fn) {
+                    const MH_STATUS dis_st = disable_fn(base + hooks[enabled].rva);
+                    can_remove[enabled] = (dis_st == MH_OK || dis_st == MH_ERROR_DISABLED);
+                } else {
+                    can_remove[enabled] = false;
+                }
+            }
+            for (std::size_t i = std::size(hooks); i > 0; --i) {
+                if (can_remove[i - 1]) {
+                    MH_RemoveHook(base + hooks[i - 1].rva);
+                    *hooks[i - 1].orig = nullptr;
+                }
+            }
+            image = nullptr;
+            return false;
+        }
+        ++enabled;
     }
     ready.store(true, std::memory_order_release);
+    return true;
+}
+
+inline void install(Byte* base) noexcept {
+    wchar_t value[2]{};
+    if (GetEnvironmentVariableW(L"V3PERF_INFRA_PARALLEL", value, 2) != 1 || value[0] != L'1') return;
+    requested.store(true);
+#ifdef V3_TASK_QUEUE
+    install_hooks(base, &MH_DisableHook);
+#else
+    install_hooks(base, nullptr);
+#endif
 }
 
 inline std::size_t summary(char* buf, std::size_t cap) noexcept {
