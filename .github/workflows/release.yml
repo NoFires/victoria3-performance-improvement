@@ -2,10 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/v3mf-v2-platform]
     tags: ['v*']
   pull_request:
-    branches: [main, feat/v3mf-v2-platform]
+    branches: [main]
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   workflow_dispatch:
     inputs:

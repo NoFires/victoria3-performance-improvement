@@ -2,13 +2,13 @@
 
 [简体中文](../ARCHITECTURE.md) | **English** · [Home](../../README.en.md)
 
-This guide covers the #33 development branch, its five built-in performance plugins and startup sequence, built-in `V3ModFramework.dll` unified native mod host, silent auto-updater and bilingual Steam launcher wrapper, the original 27 feature bits and role-based optimizations, Project Alice-style SoA/SIMD additions, retired experiments, runtime diagnostics and offline tests. It targets Victoria 3 **1.15.3 on Steam for Windows x64**. See the [engine notes](ENGINE_RE_NOTES.md) for image checks and relative virtual addresses (RVAs), the [roadmap](ROADMAP_SPECS.md) for proposals, and the [contribution guide](CONTRIBUTING.md) for development requirements.
+This guide covers `v0.6.0+` unified architecture, its five built-in performance plugins and startup sequence, built-in `V3ModFramework.dll` unified native mod host, silent auto-updater and bilingual Steam launcher wrapper, the original 27 feature bits and role-based optimizations, Project Alice-style SoA/SIMD additions, retired experiments, runtime diagnostics and offline tests. It targets Victoria 3 **1.15.3 on Steam for Windows x64**. See the [engine notes](ENGINE_RE_NOTES.md) for image checks and relative virtual addresses (RVAs), the [roadmap](ROADMAP_SPECS.md) for proposals, and the [contribution guide](CONTRIBUTING.md) for development requirements.
 
 Keep public, redacted architecture notes, research findings and plans in `docs/`. Keep private test saves, raw logs, intermediate builds and local toolchain settings in the Git-ignored `.local/` directory.
 
 ## 1. Modules and startup
 
-The standard package on this branch adds **20 files** under `<Victoria 3>\binaries\`. It leaves the original game files intact. A normal Steam launch without an activation flag or token only uses the proxy's forwarding functions.
+The `v0.6.0+` standard package adds **20 files** under `<Victoria 3>\binaries\`. It leaves the original game files intact. A normal Steam launch without an activation flag or token only uses the proxy's forwarding functions.
 
 ```text
 <Victoria 3>\binaries\

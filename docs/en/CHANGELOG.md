@@ -2,7 +2,16 @@
 
 [简体中文](../CHANGELOG.md) | **English** · [Home](../../README.en.md)
 
-The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.5.7.
+The [release log](../CHANGELOG.md) holds the full history. These highlights cover changes through v0.6.0.
+
+## v0.6.0 · 2027-01-02
+
+For Steam Victoria 3 1.15.3 on Windows x64. The standard ZIP expands to **20 files** (`V3Performance-v0.6.0-win64-v3-1.15.3.zip`). **Standard `v0.5.4–v0.5.7` installations can update automatically**: after the previous updater swaps in the new `Play.exe`, the next launch waits up to 5 seconds to download and complete all 20 files and clean up retired DLLs (falling back safely without blocking launch if slow or offline). Manual overwrites of `v0.1.0–v0.5.3` also clean up the four retired legacy files offline once the layout is complete.
+
+- **Unified native mod host and five built-in performance plugins.** Merges [PR #33](https://github.com/NoFires/victoria3-performance-improvement/pull/33): `V3ModFramework.dll` is now the sole host, retiring standalone `V3Performance.dll`, `V3Memory.dll`, and `V3Scheduler.dll` in favor of five built-in plugins (`v3_scheduler`, `v3_memory`, `v3_simulation`, `v3_rendering`, and opt-in `v3_diagnostics`) running on the same public plugin interfaces as third-party plugins. Also ships `invest_stage2_fast` small-batch inline execution (`-14.5%` cumulative `0x167fca0` time).
+- **Full public plugin services, on-demand Mod Settings, and heavy examples.** Exposes all 9 public service families (task, memory diagnostics, game data, VFS, native GUI, DXGI graphics, map overlay, session, and config), capability/trust enforcement, fault isolation, and standalone heavy C++ examples (`11_dispatch_cpp`, `12_gfx_overlay_cpp`) in the source repository. Pure built-in installs and ordinary Workshop mods keep the vanilla main menu and vanilla multiplayer checksum (`c055`) with zero menu or graphics hooks; installing any third-party native plugin enables the bilingual Mod Settings panel in both the main menu and the in-game Esc menu.
+- **Cross-generation auto-upgrade, self-repair, and `-userdir` fix.** Adds 5-second prelaunch self-repair with background reuse, 2-failure cooldown, and non-blocking offline degradation; automatic offline cleanup of the 4 retired legacy files; verified legacy chained `v3mod_framework.dll` takeover; SHA-256 `trust/*.allow` renewal preserving quarantine markers; a non-version-locked updater ready for future `V3ModFramework\` directory migration; and MSVC-argv parsing for outer-quoted `"-userdir=..."` paths with spaces.
+- **1.15.3 live single-player, GUI, and two-PC multiplayer verification.** On the 1894 120-day Speed 5 benchmark (vanilla `132.478 s` / pre-migration `main` `17.548 s` `7.55×` / `v0.6.0` pure perf `17.664 s` `7.50×`, `-4.03%` working set, `same_simulation=true`, zero added/removed errors), `v0.6.0` matched pre-migration performance with bit-identical bidirectional save reloads; examples 11/12 passed with built-ins ON, OFF, and `overlay_enabled=0` plus live Win32 mouse/keyboard GUI checks across zh-CN/en-US and `1.1`/`1.3` scales; and a live two-PC multiplayer smoke test (`v0.6.0` pure built-in on host + client, checksum `c055`) ran **`1836.1.1 -> 1837.8.4.6` (581 days / 83 weekly ticks)** with identical final ticks, no `oos/` folder, and zero errors. See [results](RESULTS.md#v060-framework-unification-and-live-acceptance).
 
 ## v0.5.7 · 2027-01-01
 

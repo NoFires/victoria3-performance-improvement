@@ -2,7 +2,7 @@
 
 [简体中文](../TROUBLESHOOTING.md) | **English** · [Home](../../README.en.md)
 
-For Victoria 3 1.15.3 on Steam (Windows x64). The `v0.5.7` standard package contains **10 files** (including the built-in `V3ModFramework.dll` unified native mod host and bilingual Steam launch-option scripts `Setup_Steam_Launch.cmd`, `设置Steam一键启动.cmd`, and `setup_steam_launch.ps1`). `Play.exe` checks for updates silently in the background after launching the game and swaps files after exit. Opening `Play.exe` without arguments requests launch through Steam; use `--launcher` or `--dowser` to open the Paradox launcher directly.
+For Victoria 3 1.15.3 on Steam (Windows x64). The `v0.6.0` standard package contains **20 files** (including the built-in `V3ModFramework.dll` unified native mod host, five built-in performance plugins, settings menu assets and bilingual Steam launch-option scripts `Setup_Steam_Launch.cmd`, `设置Steam一键启动.cmd`, and `setup_steam_launch.ps1`). `Play.exe` checks for updates silently in the background after launching the game and swaps files after exit. Opening `Play.exe` without arguments requests launch through Steam; use `--launcher` or `--dowser` to open the Paradox launcher directly.
 
 ## Check whether the patch is active
 
@@ -18,19 +18,18 @@ When using [built-in chain forwarding](../../README.en.md#chain-forwarding), fin
 
 ## Verify the download and installation
 
-[Identify your installation](../../README.en.md#choose-one-installation) first. The ZIP example below uses the standard `v0.5.7` release. For an existing installation, review the [upgrade instructions](../../README.en.md#upgrading-and-uninstalling) before moving any files.
+[Identify your installation](../../README.en.md#choose-one-installation) first. The ZIP example below uses the standard `v0.6.0` release. For an existing installation, review the [upgrade instructions](../../README.en.md#upgrading-and-uninstalling) before moving any files.
 
 - Close the game. Download the Windows ZIP and `SHA256SUMS.txt` from the [same release](https://github.com/NoFires/victoria3-performance-improvement/releases). Open PowerShell in the download folder and substitute the actual filename below.
 
   ```powershell
-  Get-FileHash -Algorithm SHA256 -LiteralPath '.\V3Performance-v0.5.7-win64-v3-1.15.3.zip'
+  Get-FileHash -Algorithm SHA256 -LiteralPath '.\V3Performance-v0.6.0-win64-v3-1.15.3.zip'
   ```
 
 - Compare `Hash` with the line for **that ZIP filename** in the checksum file, ignoring case. If they differ, stop and download the archive again. Each DLL has its own checksum in the same file.
-- **Released version `v0.5.7`.** The [standard package](../../README.en.md#standard-package) contains **10 files**. Check that `victoria3.exe`, `version.dll` and `V3Performance\` sit directly inside `binaries\`. Preserve any third-party `version.dll`.
-- **Development build (unreleased).** The **20-file** player package uses `V3Performance-<tag>-win64-v3-1.15.3.zip` (without the `-runtime` suffix; `-v3-1.15.3` indicates the target game version, with no separate trampoline archive needed). Standard `v0.5.4–v0.5.7` installs update automatically and complete missing files on the next launch. Manual overwrites of `v0.1.0–v0.5.3` clean up the three retired DLLs and `MinHook-LICENSE.txt` offline once the package is complete. The updater is not locked to one game version, so future releases still update automatically after game updates. Keep settings, approvals, third-party plugins, user data and backups, and use DLLs and manifests from one build.
+- **Standard `v0.6.0` package (20 files).** The player package uses `V3Performance-<tag>-win64-v3-1.15.3.zip` (without the `-runtime` suffix; `-v3-1.15.3` indicates the target game version, with no separate trampoline archive needed). Check that `victoria3.exe`, `version.dll` and `V3Performance\` sit directly inside `binaries\` and preserve any third-party `version.dll`; see [standard package](../../README.en.md#standard-package). Standard `v0.5.4–v0.5.7` installs update automatically and complete missing files on the next launch. Manual overwrites of `v0.1.0–v0.5.3` clean up the three retired DLLs and `MinHook-LICENSE.txt` offline once the package is complete. The updater is not locked to one game version, so future releases still update automatically after game updates. Keep settings, approvals, third-party plugins, user data and backups, and use DLLs and manifests from one build.
 
-## Development plugin settings
+## Built-in and third-party plugin settings
 
 `version.dll` or the optional `plugins\V3PerformanceLoader.dll` entry loads the shared runtime `V3TaskQueue.dll`. The runtime verifies the game build and starts `V3ModFramework.dll`. The host then loads the plugins through the public plugin interfaces. A `session_active` record confirms runtime startup. Check `v3mf.log` and `plugins.last.tsv` for the status of individual plugins.
 
