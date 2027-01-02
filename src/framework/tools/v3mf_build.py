@@ -11,6 +11,7 @@ V3ModFramework (V3MF) 一键免 VS 编译器与 PE 合规静态门禁。
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -22,7 +23,10 @@ import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import threading
 from typing import Any
+
+_PRINT_LOCK = threading.Lock()
 
 # Windows 10/11 标准 version.dll 全部 17 个导出函数名
 VERSION_DLL_EXPORTS: tuple[str, ...] = (
@@ -261,7 +265,6 @@ def detect_toolchain(repo_root: Path, bootstrap_zig: bool = False) -> Toolchain:
 
 
 def _run_compiler(cmd: list[str], env: dict[str, str], label: str) -> None:
-    print(f"[编译] {label}")
     proc = subprocess.run(
         cmd,
         env=env,
@@ -272,10 +275,12 @@ def _run_compiler(cmd: list[str], env: dict[str, str], label: str) -> None:
         errors="replace",
         check=False,
     )
-    if proc.stdout.strip():
-        print(proc.stdout.strip())
-    if proc.stderr.strip():
-        print(proc.stderr.strip(), file=sys.stderr if proc.returncode != 0 else sys.stdout)
+    with _PRINT_LOCK:
+        print(f"[编译] {label}")
+        if proc.stdout.strip():
+            print(proc.stdout.strip())
+        if proc.stderr.strip():
+            print(proc.stderr.strip(), file=sys.stderr if proc.returncode != 0 else sys.stdout)
     if proc.returncode != 0:
         raise RuntimeError(f"编译失败 ({label})，退出码={proc.returncode}")
 
@@ -695,15 +700,22 @@ def compile_plugin_target(
         built.replace(out_dll)
 
     info = inspect_pe(out_dll)
-    print(
-        f"[通过] {out_dll}: 导入 DLL={', '.join(info['imports'])}，"
-        f"导出={', '.join(info['exports'][:8])}"
-    )
+    with _PRINT_LOCK:
+        print(
+            f"[通过] {out_dll}: 导入 DLL={', '.join(info['imports'])}，"
+            f"导出={', '.join(info['exports'][:8])}"
+        )
 
     if pj is not None and update_manifest:
         _update_plugin_json_sha256(pj, out_dll)
 
     return out_dll
+
+
+def _parallel_workers(task_count: int) -> int:
+    if task_count <= 1:
+        return 1
+    return max(1, min(os.cpu_count() or 1, 8, task_count))
 
 
 def build_examples(
@@ -717,7 +729,7 @@ def build_examples(
         print("[跳过] 未找到 examples/ 目录，示例尚未就绪。")
         return 0
 
-    built = 0
+    targets: list[Path] = []
     for child in sorted(examples_dir.iterdir()):
         if not child.is_dir():
             continue
@@ -725,20 +737,42 @@ def build_examples(
             _collect_plugin_sources(child)
         except FileNotFoundError:
             continue
-        compile_plugin_target(
-            repo_root,
-            tc,
-            child,
-            werror=werror,
-            strict_imports=True,
-            update_manifest=update_manifest,
-        )
-        built += 1
+        targets.append(child)
 
-    if built == 0:
+    if not targets:
         print("[跳过] examples/ 下没有发现可编译的示例目录。")
+        return 0
+
+    workers = _parallel_workers(len(targets))
+    if workers == 1:
+        for child in targets:
+            compile_plugin_target(
+                repo_root,
+                tc,
+                child,
+                werror=werror,
+                strict_imports=True,
+                update_manifest=update_manifest,
+            )
     else:
-        print(f"[完成] 共编译并通过检查 {built} 个示例插件。")
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(
+                    compile_plugin_target,
+                    repo_root,
+                    tc,
+                    child,
+                    werror=werror,
+                    strict_imports=True,
+                    update_manifest=update_manifest,
+                )
+                for child in targets
+            ]
+            for fut in futures:
+                fut.result()
+
+    built = len(targets)
+    print(f"[完成] 共编译并通过检查 {built} 个示例插件。")
     return built
 
 
@@ -762,7 +796,7 @@ def run_tests(repo_root: Path, tc: Toolchain, werror: bool = False) -> bool:
     c_tests = sorted(p for p in tests_dir.glob("test_*.c") if p.is_file())
     ran_any = False
 
-    for test_src in c_tests:
+    def _compile_c_test(test_src: Path) -> tuple[Path, Path]:
         out_exe = build_dir / f"{test_src.stem}.exe"
         cmd = [
             *tc.cc_cmd,
@@ -785,7 +819,19 @@ def run_tests(repo_root: Path, tc: Toolchain, werror: bool = False) -> bool:
         if werror:
             cmd.append("-Werror")
         _run_compiler(cmd, tc.env, f"测试 {test_src.name}")
+        return test_src, out_exe
 
+    compiled_tests: list[tuple[Path, Path]] = []
+    if c_tests:
+        workers = _parallel_workers(len(c_tests))
+        if workers == 1:
+            compiled_tests = [_compile_c_test(src) for src in c_tests]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_compile_c_test, src) for src in c_tests]
+                compiled_tests = [fut.result() for fut in futures]
+
+    for test_src, out_exe in compiled_tests:
         print(f"[运行] {out_exe.name}")
         proc = subprocess.run([str(out_exe)], cwd=str(repo_root), env=tc.env, check=False)
         if proc.returncode != 0:
