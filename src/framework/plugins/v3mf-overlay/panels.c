@@ -35,7 +35,7 @@ enum { DRAG_TITLE = -1, DRAG_EMPTY = -2, DRAG_CLOSE = -3 };
 static struct {
     V3MF_PanelHandle handle;
     int x, y, resize, row;
-    uint64_t revision;
+    uint64_t layout_revision;
 } drag;
 
 static int clamp(int value, int lo, int hi) {
@@ -82,6 +82,7 @@ static void layout(Panel *p) {
         v->index[v->lines++] = i;
     }
     v->scroll = clamp(v->scroll, 0, max(0, v->lines - capacity(p)));
+    ++p->draw.layout_revision;
     ++p->draw.revision;
 }
 
@@ -114,7 +115,7 @@ static int create_panel(const char *title, V3MF_PanelHandle *out) {
     Panel *p = &slots[index];
     V3MF_PanelHandle h = (++serial << 8) | (unsigned)index;
     p->owner = owner;
-    p->draw = (PanelDraw){h, 1, 36 + 30 * index, 60 + 30 * index, 380, 268};
+    p->draw = (PanelDraw){h, 1, 1, 36 + 30 * index, 60 + 30 * index, 380, 268};
     p->view.hover = -1;
     memcpy(p->view.title, label, sizeof(label));
     order[used++] = index;
@@ -131,6 +132,18 @@ static int destroy_panel(V3MF_PanelHandle h) {
     }
     ReleaseSRWLockExclusive(&model_lock);
     return V3MF_OK;
+}
+
+/* A refresh of plain text alone cannot change the target of a press.
+ * Reusing an ID with a different button label or checked state can. */
+static int text_only(const PanelView *v, const Row *next, int count) {
+    if (count != v->count) return 0;
+    for (int i = 0; i < count; ++i) {
+        const Row *old = &v->rows[i];
+        if (old->kind != next[i].kind) return 0;
+        if (old->kind != V3MF_PANEL_TEXT && memcmp(old, &next[i], sizeof(*old))) return 0;
+    }
+    return 1;
 }
 
 static int set_rows(V3MF_PanelHandle h, const V3MF_PanelRow *rows, uint32_t count, uint32_t stride) {
@@ -158,9 +171,14 @@ static int set_rows(V3MF_PanelHandle h, const V3MF_PanelRow *rows, uint32_t coun
     if ((int)count != p->view.count || memcmp(p->view.rows, next, bytes)) {
         if (!p->view.count && !p->visible)
             p->draw.height = TITLE_HEIGHT + ROW_HEIGHT * clamp((int)count, 2, 7) + FOOTER_HEIGHT;
+        int refresh = text_only(&p->view, next, (int)count);
         memcpy(p->view.rows, next, bytes);
         p->view.count = (int)count;
-        layout(p);
+        if (refresh) ++p->draw.revision;
+        else {
+            layout(p);
+            p->drawn = 0; /* wait until the new controls are actually on screen */
+        }
     }
     ReleaseSRWLockExclusive(&model_lock);
     return V3MF_OK;
@@ -171,11 +189,15 @@ static void visibility(Panel *p, int visible) {
     shown += visible - p->visible;
     p->visible = visible;
     p->view.hover = -1;
+    ++p->draw.layout_revision;
     ++p->draw.revision;
     p->drawn = 0;
     p->visibility_dirty = 1;
     p->next_refresh = GetTickCount64() + p->interval;
-    if (!visible && drag.handle == p->draw.handle) drag.handle = 0;
+    if (!visible) {
+        p->head = p->pending = 0;
+        if (drag.handle == p->draw.handle) drag.handle = 0;
+    }
 }
 
 static void raise_panel(int n) {
@@ -281,7 +303,7 @@ void panels_drawn(HWND hwnd, int width, int height, const PanelSnapshot *frames,
     for (int i = 0; i < count; ++i) {
         const PanelDraw *d = &frames[visible[i]].draw;
         Panel *p = find(d->handle);
-        if (p && p->visible && d->revision == p->draw.revision) p->drawn = 1;
+        if (p && p->visible && d->layout_revision == p->draw.layout_revision) p->drawn = 1;
     }
     ReleaseSRWLockExclusive(&model_lock);
 }
@@ -333,7 +355,7 @@ static int mouse(uint32_t msg, int x, int y, int wheel) {
         if (msg == WM_LBUTTONUP) {
             if (drag.row == DRAG_CLOSE && x >= d->x + d->width - TITLE_HEIGHT && x < d->x + d->width &&
                 y >= d->y && y < d->y + TITLE_HEIGHT) visibility(p, 0);
-            if (drag.row >= 0 && drag.revision == d->revision &&
+            if (drag.row >= 0 && drag.layout_revision == d->layout_revision &&
                 row_at(p, x - d->x, y - d->y) == drag.row) activate(p, drag.row);
             drag.handle = 0;
         } else if (drag.resize) {
@@ -356,7 +378,9 @@ static int mouse(uint32_t msg, int x, int y, int wheel) {
             hover(p, row_at(p, rx, ry));
         } else if (msg == WM_MOUSEWHEEL) {
             int last = max(0, p->view.lines - capacity(p));
-            p->view.scroll = clamp(p->view.scroll + (wheel < 0 ? 1 : -1), 0, last);
+            int scroll = clamp(p->view.scroll + (wheel < 0 ? 1 : -1), 0, last);
+            if (scroll != p->view.scroll) ++d->layout_revision;
+            p->view.scroll = scroll;
             p->view.hover = row_at(p, rx, ry);
             ++d->revision;
         } else if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
@@ -368,7 +392,7 @@ static int mouse(uint32_t msg, int x, int y, int wheel) {
             drag.row = row_at(p, rx, ry);
             if (drag.row < 0) drag.row = DRAG_EMPTY;
             if (ry < TITLE_HEIGHT) drag.row = rx >= d->width - TITLE_HEIGHT ? DRAG_CLOSE : DRAG_TITLE;
-            drag.revision = d->revision;
+            drag.layout_revision = d->layout_revision;
         }
         return 1;
     }

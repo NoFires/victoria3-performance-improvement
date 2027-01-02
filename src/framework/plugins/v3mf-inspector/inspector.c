@@ -126,6 +126,7 @@ static void inspect_command(const char *args, void *user) {
 
 static int copy_unicode(const char *text) {
     HWND owner = GetActiveWindow();
+    if (!owner) owner = GetForegroundWindow();
     DWORD pid = 0;
     if (!owner || !GetWindowThreadProcessId(owner, &pid) || pid != GetCurrentProcessId()) return 0;
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, NULL, 0);
@@ -233,6 +234,7 @@ static int read_name(const V3MF_Objects *o, const V3MF_ObjectRef *ref, int kind,
 }
 
 static Field *field(Snapshot *s, const char *label) {
+    if (s->count < 0 || (size_t)s->count >= sizeof(s->fields) / sizeof(s->fields[0])) return NULL;
     Field *f = &s->fields[s->count++];
     f->label = label;
     return f;
@@ -258,14 +260,17 @@ static int read_detail(const V3MF_Objects *o, const V3MF_ObjectRef *player, Snap
     }
     s->scope = ref.scope;
     Field *f = field(s, browser.screen == PLAYER ? "玩家国家" : kinds[browser.kind].label);
+    if (!f) return V3MF_EQUOTA;
     rc = read_name(o, &ref, browser.kind, f->value, sizeof(f->value));
     if (rc) return rc;
     f = field(s, "完整 ID");
+    if (!f) return V3MF_EQUOTA;
     snprintf(f->value, sizeof(f->value), "0x%08X", (unsigned)ref.scope.id);
     if (browser.kind == COUNTRY) {
         rc = o->state_count(&ref, &s->states);
         if (rc) return rc;
         f = field(s, "所属州");
+        if (!f) return V3MF_EQUOTA;
         snprintf(f->value, sizeof(f->value), "%u", s->states);
         if (ref.scope.id == player->scope.id) {
             const V3MF_Data *data = v3mf_data_get(host);
@@ -275,6 +280,7 @@ static int read_detail(const V3MF_Objects *o, const V3MF_ObjectRef *player, Snap
                     "GetMetaPlayer.GetPlayedOrObservedCountry.GetTotalPopulation"};
                 for (int i = 0; i < 2; ++i) {
                     f = field(s, labels[i]);
+                    if (!f) return V3MF_EQUOTA;
                     rc = data->read(getters[i], f->value, sizeof(f->value));
                     if (rc && !displayable(rc)) return rc;
                     if (rc) snprintf(f->value, sizeof(f->value), "不可用 (%d)", rc);
@@ -283,20 +289,24 @@ static int read_detail(const V3MF_Objects *o, const V3MF_ObjectRef *player, Snap
         }
     } else if (browser.kind == STATE) {
         f = field(s, "所属国家");
+        if (!f) return V3MF_EQUOTA;
         if (!owner.scope.type) strcpy(f->value, "无");
         else {
             rc = read_name(o, &owner, COUNTRY, f->value, sizeof(f->value));
             if (rc) return rc;
             f = field(s, "所属国 ID");
+            if (!f) return V3MF_EQUOTA;
             snprintf(f->value, sizeof(f->value), "0x%08X", (unsigned)owner.scope.id);
         }
         f = field(s, "基础设施");
+        if (!f) return V3MF_EQUOTA;
         rc = o->read(&ref, "State.GetInfrastructure|1", f->value, sizeof(f->value));
         if (rc && !displayable(rc)) return rc;
         if (rc) snprintf(f->value, sizeof(f->value), "不可用 (%d)", rc);
     }
     if (browser.screen == DETAIL) {
         f = field(s, "作用域");
+        if (!f) return V3MF_EQUOTA;
         snprintf(f->value, sizeof(f->value), "%s / %u", kinds[browser.kind].key, (unsigned)s->scope.type);
     }
     return V3MF_OK;

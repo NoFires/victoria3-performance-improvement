@@ -73,6 +73,46 @@ static void click_at(int x, int y) {
     assert(mouse(WM_LBUTTONUP, x, y, 0));
 }
 
+static void test_refresh_and_hide(const V3MF_Panel *p, V3MF_PanelHandle h, V3MF_PanelRow *rows) {
+    int z[PANEL_LIMIT];
+    V3MF_PanelEvent e = {.struct_size = sizeof(e)};
+    assert(panels_snapshot(snapshots, z, 800, 600) == 1);
+    panels_drawn(NULL, 800, 600, snapshots, z, 1);
+    assert(mouse(WM_LBUTTONDOWN, 60, 200, 0));
+    rows[1].value = "Updated";
+    assert(!p->set_rows(h, rows, 4, sizeof(*rows)));
+    /* A present that began before the text refresh still has valid controls. */
+    panels_drawn(NULL, 800, 600, snapshots, z, 1);
+    assert(find(h)->drawn && find(h)->draw.revision != snapshots[z[0]].draw.revision);
+    assert(mouse(WM_LBUTTONUP, 60, 200, 0));
+    assert(next_event(h, V3MF_PANEL_CLICKED).id == 3);
+
+    assert(mouse(WM_LBUTTONDOWN, 60, 200, 0));
+    rows[3].id = 4;
+    assert(!p->set_rows(h, rows, 4, sizeof(*rows)));
+    rows[3].id = 3; /* even changing back must not revive the old press */
+    assert(!p->set_rows(h, rows, 4, sizeof(*rows)));
+    panels_drawn(NULL, 800, 600, snapshots, z, 1);
+    assert(!find(h)->drawn && mouse(WM_LBUTTONUP, 60, 200, 0));
+    assert(p->poll(h, &e) == V3MF_ENOTFOUND);
+
+    for (int mode = 0; mode < 3; ++mode) {
+        assert(panels_snapshot(snapshots, z, 800, 600) == 1);
+        panels_drawn(NULL, 800, 600, snapshots, z, 1);
+        click_at(60, 200);
+        click_at(60, 170);
+        assert(find(h)->pending == 2);
+        if (mode == 0) assert(!p->show(h, 0));
+        else if (mode == 1) click_at(399, 75);
+        else assert(v3mf_gfx_pump_hotkey(VK_F8, V3MF_GFX_MOD_CTRL, 1));
+        if (mode != 2) next_event(h, V3MF_PANEL_HIDDEN);
+        assert(!p->show(h, 1));
+        next_event(h, V3MF_PANEL_SHOWN);
+        assert(p->poll(h, &e) == V3MF_ENOTFOUND);
+        assert(!p->set_rows(h, rows, 4, sizeof(*rows)));
+    }
+}
+
 static void test_api(void) {
     bridge.abi_version = 2;
     assert(v3mf_plugin_load(&api) == V3MF_ENOTFOUND && !published);
@@ -151,6 +191,8 @@ static void test_api(void) {
     next_event(h, V3MF_PANEL_REFRESH);
     V3MF_PanelEvent e = {.struct_size = sizeof(e)};
     assert(p->poll(h, &e) == V3MF_ENOTFOUND);
+    rows[3].id = 3;
+    test_refresh_and_hide(p, h, rows);
     int z[PANEL_LIMIT];
     assert(panels_snapshot(snapshots, z, 800, 600) == 1);
     panels_drawn(NULL, 800, 600, snapshots, z, 1);

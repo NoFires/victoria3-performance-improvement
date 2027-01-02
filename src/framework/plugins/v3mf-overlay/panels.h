@@ -28,7 +28,7 @@ typedef struct PanelView {
 
 typedef struct PanelDraw {
     V3MF_PanelHandle handle;
-    uint64_t revision;
+    uint64_t revision, layout_revision;
     int x, y, width, height;
 } PanelDraw;
 

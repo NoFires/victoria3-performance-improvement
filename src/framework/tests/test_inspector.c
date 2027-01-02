@@ -11,9 +11,9 @@
 /* Exercise UTF-16 conversion and ownership transfer with a private sink. */
 static int clipboard_busy, clipboard_opens;
 static HGLOBAL clipboard;
+static HWND active = HWND_MESSAGE, foreground;
 static DWORD fake_process(HWND h, DWORD *pid) {
-    assert(h == HWND_MESSAGE);
-    *pid = GetCurrentProcessId();
+    *pid = h == HWND_MESSAGE ? GetCurrentProcessId() : GetCurrentProcessId() + 1;
     return 1;
 }
 static int fake_open(HWND h) {
@@ -26,7 +26,8 @@ static HANDLE fake_set(UINT type, HANDLE mem) {
     clipboard = mem;
     return mem;
 }
-#define GetActiveWindow() HWND_MESSAGE
+#define GetActiveWindow() active
+#define GetForegroundWindow() foreground
 #define GetWindowThreadProcessId fake_process
 #define OpenClipboard fake_open
 #define EmptyClipboard() TRUE
@@ -34,6 +35,7 @@ static HANDLE fake_set(UINT type, HANDLE mem) {
 #define CloseClipboard() ((void)0)
 #include "../plugins/v3mf-inspector/inspector.c"
 #undef GetActiveWindow
+#undef GetForegroundWindow
 #undef GetWindowThreadProcessId
 #undef OpenClipboard
 #undef EmptyClipboard
@@ -305,7 +307,14 @@ static void test_overview(void) {
     click(COPY);
     assert(!clipboard && contains("复制失败"));
     clipboard_busy = 0;
+    active = NULL;
+    assert(!copy_unicode("no window"));
+    foreground = (HWND)(uintptr_t)1;
+    assert(!copy_unicode("foreign window") && clipboard_opens == 1);
+    foreground = HWND_MESSAGE;
     click(COPY);
+    active = HWND_MESSAGE;
+    foreground = NULL;
     assert(clipboard && contains("已复制快照"));
     const wchar_t *wide = (const wchar_t *)GlobalLock(clipboard);
     assert(wide && wcsstr(wide, L"勃兰登堡") && wcsstr(wide, L"v3inspect state 0x01000007"));
@@ -435,6 +444,9 @@ static void test_commands_and_sessions(void) {
 }
 
 int main(void) {
+    Snapshot full = {0};
+    for (int i = 0; i < 6; ++i) assert(field(&full, "test") == &full.fields[i]);
+    assert(!field(&full, "overflow") && full.count == 6);
     test_overview();
     test_pages();
     test_commands_and_sessions();

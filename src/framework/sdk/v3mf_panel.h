@@ -60,7 +60,8 @@ typedef struct V3MF_Panel {
     /* 0 disables refresh. Otherwise 50..60000 ms, visible panels only. */
     int (*set_refresh_interval)(V3MF_PanelHandle panel, uint32_t ms);
     /* Poll in your own on_frame callback. ENOTFOUND = no pending event.
-     * Visibility changes and timer ticks coalesce. Actions are FIFO. */
+     * Visibility changes and timer ticks coalesce. Actions are FIFO.
+     * Hiding discards queued actions. Republish control state on SHOWN. */
     int (*poll)(V3MF_PanelHandle panel, V3MF_PanelEvent *out);
 } V3MF_Panel;
 
