@@ -2,7 +2,7 @@
 
 **简体中文** | [English](en/ARCHITECTURE.md)
 
-本文档面向外部贡献者与二次开发者，说明 **V3Performance（#33 开发分支）** 的完整模块加载链、内置统一原生 Mod 框架宿主 `V3ModFramework.dll`、原有 27 个特性位和按角色启用的优化、`Play.exe` 自动更新与双语 Steam 一键启动、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
+本文档面向外部贡献者与二次开发者，说明 **V3Performance（`v0.6.0+` 统一架构）** 的完整模块加载链、内置统一原生 Mod 框架宿主 `V3ModFramework.dll`、原有 27 个特性位和按角色启用的优化、`Play.exe` 自动更新与双语 Steam 一键启动、`v3perf_error.log` / `mp_gui_diag` 诊断体系，以及离线单测矩阵。
 
 > 目标版本：《维多利亚 3》Steam Windows x64 `1.15.3`（映像校验与底层 RVA 细节见 [ENGINE_RE_NOTES.md](ENGINE_RE_NOTES.md)，后续开发蓝图见 [ROADMAP_SPECS.md](ROADMAP_SPECS.md)）。
 >
@@ -12,7 +12,7 @@
 
 ## 1. 模块组成与启动加载链
 
-开发分支的标准包在 `<Victoria 3>\binaries\` 下增加 **20 个文件**，保留游戏原文件。从 Steam 库直接启动时，游戏未继承激活标记且没有有效启动凭证，代理才会默认停留在转发层。
+`v0.6.0+` 标准包在 `<Victoria 3>\binaries\` 下增加 **20 个文件**，保留游戏原文件。从 Steam 库直接启动时，游戏未继承激活标记且没有有效启动凭证，代理才会默认停留在转发层。
 
 ```text
 <Victoria 3>\binaries\

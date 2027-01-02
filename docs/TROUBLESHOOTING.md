@@ -2,7 +2,7 @@
 
 **简体中文** | [English](en/TROUBLESHOOTING.md) · [首页](../README.md)
 
-适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。`v0.5.7` 标准包共 **10 个文件**（内置统一原生 Mod 框架宿主 `V3ModFramework.dll` 及中英文 Steam 一键启动脚本 `设置Steam一键启动.cmd`、`Setup_Steam_Launch.cmd`、`setup_steam_launch.ps1`）。`Play.exe` 启动游戏后默认在后台静默检查更新并在退出后替换；无参数双击 `Play.exe` 默认请求 Steam 启动游戏，用 `--launcher` 或 `--dowser` 可直接打开 Paradox 启动器。
+适用于 Steam 版《维多利亚 3》1.15.3（Windows x64）。`v0.6.0` 标准包共 **20 个文件**（内置统一原生 Mod 框架宿主 `V3ModFramework.dll`、五个内置性能插件、设置菜单资源及中英文 Steam 一键启动脚本 `设置Steam一键启动.cmd`、`Setup_Steam_Launch.cmd`、`setup_steam_launch.ps1`）。`Play.exe` 启动游戏后默认在后台静默检查更新并在退出后替换；无参数双击 `Play.exe` 默认请求 Steam 启动游戏，用 `--launcher` 或 `--dowser` 可直接打开 Paradox 启动器。
 
 ## 如何确认补丁已生效
 
@@ -18,7 +18,7 @@
 
 ## 核对下载与安装
 
-先按[目录情况](../README.md#选哪一种)确认安装方式。以下 ZIP 校验示例适用于 `v0.5.7` 标准发布包。已有安装时，先按[升级与卸载](../README.md#升级与卸载)核对旧文件的来源。
+先按[目录情况](../README.md#选哪一种)确认安装方式。以下 ZIP 校验示例适用于 `v0.6.0` 标准发布包。已有安装时，先按[升级与卸载](../README.md#升级与卸载)核对旧文件的来源。
 
 > [!WARNING]
 > Chrome 提示[“检测到病毒”或“病毒扫描失败”](https://support.google.com/chrome/answer/2898334?hl=zh-Hans)时，先暂停安装，保留安全防护。按下载时间查看 Windows 安全中心的“保护历史记录”或第三方杀毒软件的日志。反馈时附上补丁版本、Chrome 提示原文、安全软件名称及记录中的威胁名称和文件名，隐去个人路径。
@@ -28,14 +28,13 @@
 - 关闭游戏。在[发布页](https://github.com/NoFires/victoria3-performance-improvement/releases)下载同一版本的 Windows ZIP 和 `SHA256SUMS.txt`。在下载目录打开 PowerShell，将下面的文件名替换为实际名称。
 
   ```powershell
-  Get-FileHash -Algorithm SHA256 -LiteralPath '.\V3Performance-v0.5.7-win64-v3-1.15.3.zip'
+  Get-FileHash -Algorithm SHA256 -LiteralPath '.\V3Performance-v0.6.0-win64-v3-1.15.3.zip'
   ```
 
 - 将输出的 `Hash` 与校验文件中 **ZIP 文件名对应的一行** 比较，忽略大小写。若不一致，停止安装并重新下载。校验文件也列出了各个 DLL 的哈希值，切勿用 ZIP 的哈希值核对 DLL。
-- **已发布的 `v0.5.7`**　标准包共 **10 个文件**。`victoria3.exe`、`version.dll` 和 `V3Performance\` 应在同一目录。勿覆盖第三方 `version.dll`。详见[标准版](../README.md#标准版)。
-- **开发版（未发布）**　主发布包共 **20 个文件**，文件名统一为 `V3Performance-<版本>-win64-v3-1.15.3.zip`（去掉 `-runtime` 后缀，保留 `-v3-1.15.3` 提示适用游戏版本，无需额外跳板包）。线上 `v0.5.4–v0.5.7` 可直接自动升级并在下次启动自动补齐缺失文件；手动覆盖 `v0.1.0–v0.5.3` 且文件齐备后，会自动离线清理旧版 3 个 DLL 与 `MinHook-LICENSE.txt`。自动更新器不锁死单一游戏版本，游戏后续更新并发布新版后仍可自动升级。保留旧配置、授权、第三方插件、用户数据及备份，不要混用不同构建的 DLL 和清单。
+- **`v0.6.0` 标准包（20 个文件）**　主发布包文件名统一为 `V3Performance-<版本>-win64-v3-1.15.3.zip`（去掉 `-runtime` 后缀，保留 `-v3-1.15.3` 提示适用游戏版本，无需额外跳板包）。`victoria3.exe`、`version.dll` 和 `V3Performance\` 应在同一目录，勿覆盖第三方 `version.dll`，详见[标准版](../README.md#标准版)。线上 `v0.5.4–v0.5.7` 可直接自动升级并在下次启动自动补齐缺失文件；手动覆盖 `v0.1.0–v0.5.3` 且文件齐备后，会自动离线清理旧版 3 个 DLL 与 `MinHook-LICENSE.txt`。自动更新器不锁死单一游戏版本，游戏后续更新并发布新版后仍可自动升级。保留旧配置、授权、第三方插件、用户数据及备份，不要混用不同构建的 DLL 和清单。
 
-## 开发版插件设置
+## 内置与第三方插件设置
 
 `version.dll` 或可选入口 `plugins\V3PerformanceLoader.dll` 加载共享运行时 `V3TaskQueue.dll`。运行时完成校验并启动宿主 `V3ModFramework.dll`，宿主再通过公共插件接口加载插件。`session_active` 只确认运行时已启动，每个插件的结果请查 `v3mf.log` 和 `plugins.last.tsv`。
 
@@ -161,7 +160,7 @@ v3_diagnostics=0
 
 ## 原生 Mod 框架发现与 `doctor` 诊断（`D001..D014`）
 
-内置宿主 `V3Performance\V3ModFramework.dll` 按以下优先级扫描插件，最大目录深度为 `1`，插件 ID 不区分大小写。开发版的基准 `record` 模式默认跳过第三方插件。
+内置宿主 `V3Performance\V3ModFramework.dll` 按以下优先级扫描插件，最大目录深度为 `1`，插件 ID 不区分大小写。基准 `record` 模式默认跳过第三方插件。
 
 1. `binaries\V3Performance\plugins\`（**最高优先级**，同名覆盖旧目录）
 2. `V3MF_FRAMEWORK_DIR\plugins\`（显式设置框架目录时）

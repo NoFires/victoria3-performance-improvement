@@ -2,6 +2,16 @@
 
 [简体中文](../RESULTS.md) | **English** · [Home](../../README.en.md) · [Reproduction guide](BENCHMARKING.md)
 
+## v0.6.0 framework unification and live acceptance
+
+Live verification of [PR #33](https://github.com/NoFires/victoria3-performance-improvement/pull/33) on Steam Victoria 3 `1.15.3` (Windows x64, DX11) across all seven RFC §5.2 acceptance checks:
+
+- **1894 120-day Speed 5 comparison (12+6 workers, 18 DLCs, two naval mods):** vanilla `132.478 s` (`0.906 d/s`), pre-migration `main` (`1b66b9f`) `17.548 s` (`6.839 d/s`, `7.55×`, WS `-3.39%`), `v0.6.0` pure built-in `17.664 s` (`6.794 d/s`, `7.50×`, `+0.66%` within single-run noise, WS `-4.03%`), and `v0.6.0` with examples 11/12 installed but disabled `17.729 s` (`6.769 d/s`, `7.47×`, WS `-5.54%`). All patched groups achieved `same_simulation=true` and empty `added_errors` / `removed_errors`.
+- **Bidirectional save reload (`1894.7.1`, 120-day window `1894.8.1 -> 1894.11.29`):** `v0.6.0` loading a vanilla save (`17.697 s`) and vanilla loading a `v0.6.0` save (`131.742 s`) produced bit-identical `state_sha256` (`afa8a1c8b00c77d5...`) with zero crashes and no simulation/framework errors.
+- **Heavy examples 11/12 & live Win32 `SendInput` GUI checks (`2560x1440`):** pure built-in runs kept the vanilla main menu and vanilla checksum (`c055`) with zero menu/GFX hooks; examples 11/12 passed with built-ins ON, all five built-ins OFF, and `overlay_enabled=0` (zero `v3mf.gfx.v1` subscriptions); live mouse/keyboard clicks verified Simplified Chinese & English UI, `1.1` & `1.3` non-default GUI scales, live `CONFIG_CHANGED` persistence, `dispatch.user.ini` (`units=27`), `F8` toggle (`visible=1/0`), `overlay rtv built 2560x1440`, in-game Esc Mod Settings, and `session reset gen=2..6`. (`12_gfx_overlay_cpp` is a pure SDK synthetic overlay demo without bundled ImGui; third-party UI mods overriding `frontend_main.gui` were not tested separately.)
+- **Two-PC multiplayer smoke test (pure built-in, checksum `c055`):** desktop host and laptop client both ran `v0.6.0` pure built-in (4 default plugins, `v3_diagnostics` disabled). Client auto-joined in `0.114 s` and both advanced continuously at Speed 5 from `1836.1.1` to **`1837.8.4.6` (581 game days / 83 weekly ticks)** with identical final ticks, absent `oos/` directories, `0 B` `multiplayer.log`, and zero errors or crashes.
+- **Live upgrade & uninstall:** `v0.5.7 -> v0.6.0` via `deploy.ps1 -Migrate` passed `20/20` SHA-256 checks, retired the 3 old DLLs, passed `doctor` (`13 OK / 0 PROBLEM`), and `deploy.ps1 -Uninstall` left zero residual package files with `steam_api64.dll` untouched.
+
 ## v0.5.5 wartime regression
 
 On 1.15.3 with DX11, Naval Treaty Expanded and Iron & Steam, one `--war 1` run per build completed normally. After a one-month warm-up, 120 days took 33.898 s on vanilla and 22.517 s on the release candidate. Observed peak private commit was 14,890.9 and 14,717.4 MiB respectively. These figures compare the full patch to vanilla.
