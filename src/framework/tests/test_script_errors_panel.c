@@ -14,6 +14,7 @@
 #include "../plugins/v3mf-script-errors/baseline.c"
 #include "../plugins/v3mf-script-errors/report.c"
 #include "../plugins/v3mf-script-errors/panel.c"
+#include "../plugins/v3mf-script-errors/service.c"
 #include "../plugins/v3mf-script-errors/script_errors.c"
 
 static wchar_t folder[SE_PATH], logdir[SE_PATH], logfile[SE_PATH];
@@ -78,7 +79,14 @@ static const void *service(const char *name) {
 static int linked,requests;
 static uint32_t target_type, target_id;
 static const DiagnosticLink *registered;
+static const V3MF_Errors *stats;
+static unsigned signals;
+static uint64_t last_notice;
 static int register_link(const char *name, const void *table) {
+    if (!strcmp(name,V3MF_ERRORS_SERVICE)) {
+        stats = table;
+        return 0;
+    }
     assert(!strcmp(name,ERRORS_LINK) && table);
     registered = table;
     return 0;
@@ -92,6 +100,7 @@ static int inspect(uint32_t type, uint32_t id) {
 }
 static const DiagnosticLink peer = {sizeof(DiagnosticLink),1,inspect};
 static const void *service_from(const char *id, const char *name) {
+    if (!strcmp(id,V3MF_ERRORS_PROVIDER) && !strcmp(name,V3MF_ERRORS_SERVICE)) return stats;
     if (!strcmp(id,"v3mf-inspector") && !strcmp(name,INSPECTOR_LINK)) return linked ? &peer : NULL;
     assert(!strcmp(id,V3MF_PANEL_PROVIDER) && !strcmp(name,V3MF_PANEL_SERVICE));
     return &ui;
@@ -109,12 +118,24 @@ static int console(const char *fmt, ...) { (void)fmt; return 0; }
 static void log_msg(int level, const char *tag, const char *fmt, ...) {
     (void)level; (void)tag; (void)fmt; ++failures;
 }
+static int on_summary(const char *name, void *data);
 static const V3MF_API host = {
+    .emit_event = on_summary,
     .register_service = register_link,
     .struct_size = sizeof(host), .api_version = 2, .log = log_msg, .print = console, .get_service = service,
     .get_service_from = service_from, .game_dir_w = dir_w, .framework_dir_w = dir_w, .user_dir_utf8 = dir_utf8,
     .on_frame = subscribe_frame, .on_event = subscribe, .register_command = reg
 };
+
+static int on_summary(const char *name, void *data) {
+    assert(!strcmp(name,V3MF_EVENT_ERRORS_CHANGED) && !data && !in_task);
+    V3MF_ErrorSummary s = {.struct_size = sizeof(s)};
+    const V3MF_Errors *provider = v3mf_errors_get(&host);
+    assert(provider && !provider->summary(&s) && s.revision > last_notice);
+    last_notice = s.revision;
+    ++signals;
+    return 0;
+}
 
 static void append(const char *text) {
     HANDLE h = CreateFileW(logfile, FILE_APPEND_DATA, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
@@ -282,6 +303,58 @@ static void test_pages_and_text(void) {
     assert(b->screen == SE_ITEMS && b->pages[SE_ITEMS] == 1);
 }
 
+static void test_stats(void) {
+    V3MF_ErrorSummary s = {.struct_size=sizeof(s)};
+    V3MF_ErrorEntry page[3] = {0};
+    uint32_t written = 100;
+    assert(!stats->summary(&s) && s.revision && s.source == V3MF_ERRORS_DISK);
+    assert(s.records == 5 && s.distinct == 2 && s.unread == 2 && s.current == 5);
+    assert(s.kinds[V3MF_ERROR_EFFECT].records == 4 && s.kinds[V3MF_ERROR_SCOPE].unread == 1);
+    assert(!stats->read(s.revision,1,page,3,sizeof(*page),&written) && written == 2);
+    assert(page[1].id == 2 && page[1].line == 35 && page[0].file_id == page[1].file_id);
+    assert(page[0].unread == 1 && page[1].current == 1 && page[1].kind == V3MF_ERROR_SCOPE);
+    page[0].unread = 999;
+    assert(!stats->read(s.revision,1,page,1,sizeof(*page),&written) && written==1 && page[0].unread==1);
+    assert(stats->read(s.revision,3,page,1,sizeof(*page),&written)==V3MF_ENOTFOUND && !written);
+    assert(stats->read(s.revision,0,page,1,sizeof(*page),&written)==V3MF_EARG);
+    assert(stats->read(s.revision,1,page,65,sizeof(*page),&written)==V3MF_EARG);
+    assert(stats->read(s.revision,1,page,1,sizeof(*page)-1,&written)==V3MF_EARG && !written);
+    assert(stats->read(s.revision,1,NULL,1,sizeof(*page),&written)==V3MF_EARG);
+    assert(stats->read(s.revision,1,page,1,sizeof(*page),NULL)==V3MF_EARG);
+    assert(stats->summary(NULL)==V3MF_EARG && stats->summary(&(V3MF_ErrorSummary){0})==V3MF_EARG);
+    AcquireSRWLockExclusive(&stats_lock);
+    assert(stats->summary(&s)==V3MF_EBUSY);
+    assert(stats->read(s.revision,1,page,1,sizeof(*page),&written)==V3MF_EBUSY && !written);
+    ReleaseSRWLockExclusive(&stats_lock);
+    uint64_t before = s.revision;
+    tick();
+    assert(!stats->summary(&s) && s.revision==before);
+    show(window,0);
+    append("[12:02:01][x.cpp:10]: [v3perf log_filter] suppressed=500 dup(s)\n");
+    tick();
+    assert(!stats->summary(&s) && (s.flags & V3MF_ERRORS_PENDING));
+    tick();
+    assert(stats->read(before,1,page,1,sizeof(*page),&written)==V3MF_EBUSY && !written);
+    assert(!stats->summary(&s) && s.records==5 && s.filter_summaries==1 && !s.flags);
+    Sleep(260);
+    tick();
+    assert(signals>=2 && last_notice==s.revision && !shown.count);
+    unsigned n = signals;
+    tick();
+    assert(signals==n);
+    const V3MF_Errors *saved = stats;
+    V3MF_Errors invalid = *saved;
+    stats = &invalid;
+    invalid.abi_version++;
+    assert(!v3mf_errors_get(&host));
+    invalid = *saved;
+    invalid.struct_size--;
+    assert(!v3mf_errors_get(&host));
+    stats = NULL;
+    assert(!v3mf_errors_get(&host));
+    stats = saved;
+}
+
 int main(void) {
     wchar_t tmp[SE_PATH], leaf[96];
     assert(GetTempPathW(SE_PATH, tmp));
@@ -294,6 +367,9 @@ int main(void) {
     append(line);
     append(line);
     assert(!v3mf_plugin_load(&host) && present);
+    assert(stats && v3mf_errors_get(&host)==stats);
+    V3MF_ErrorSummary initial = {.struct_size=sizeof(initial)};
+    assert(stats->summary(&initial)==V3MF_EBUSY);
     task_busy = 1;
     on_tick(NULL);
     assert(!queue_count && state == IDLE);
@@ -343,6 +419,7 @@ int main(void) {
     if (pending) finish_task();
     assert(present && job.store.boundaries == 1 && has("4 次") && !failures);
     test_diagnostics();
+    test_stats();
     test_pages_and_text();
     assert(DeleteFileW(logfile) && RemoveDirectoryW(logdir) && RemoveDirectoryW(folder));
     puts("PASS script error panel: scheduling, overload, seen race, stale clicks, drilldown and hidden updates");

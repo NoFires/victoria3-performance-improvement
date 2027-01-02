@@ -1458,7 +1458,8 @@ class TestPluginDevelopment(unittest.TestCase):
         import re
         for required in ("cmake/V3mfSdkConfig.cmake", "cmake/V3mfSdkManifest.cmake",
                          "include/v3mf.h", "include/v3mf.hpp", "sdk/v3mf_sdk.h", "sdk/v3mf_testkit.h",
-                         "sdk/v3mf_services.h", "sdk/v3mf_performance.h", "examples/11_dispatch_cpp/native/plugin.json",
+                         "sdk/v3mf_services.h", "sdk/v3mf_performance.h", "sdk/v3mf_errors.h",
+                         "examples/14_errors_c/error_stats.c", "examples/11_dispatch_cpp/native/plugin.json",
                          "examples/11_dispatch_cpp/CMakeLists.txt", "tools/v3mf_build.py", "tools/v3mf_manager.py"):
             self.assertTrue((ROOT / required).is_file(), required)
         for name in ("README.md", "docs/PLUGIN_DEVELOPER_GUIDE.md", "examples/11_dispatch_cpp/README.md"):
@@ -1481,6 +1482,15 @@ class TestPluginDevelopment(unittest.TestCase):
             with zipfile.ZipFile(archive) as z:
                 self.assertIsNone(z.testzip())
                 self.assertIn("bin/version.dll", z.namelist())
+                self.assertIn("tools/v3mf_error_log.py", z.namelist())
+                for tool in ("tools/v3mf_manager.py", "tools/v3mf_error_log.py"):
+                    z.extract(tool, out)
+                sample = out / "error.log"
+                sample.write_text("[12:34:56][lexer.cpp:1]: Unexpected token in events/sample.txt:42\n", "utf8")
+                reply = subprocess.check_output([sys.executable, "-B", "-X", "utf8", out / "tools/v3mf_manager.py",
+                                                 "script-errors", "--log", sample], cwd=out)
+                self.assertEqual(json.loads(reply)["entries"][0]["line"], 42)
+                self.assertNotIn(b"sample.txt", reply)
                 self.assertIn("optional_examples/02_mod_with_dll_cpp/native/mod_companion.dll", z.namelist())
                 for name in z.namelist():
                     self.assertFalse(name.startswith(("include/", "sdk/", "cmake/")), name)

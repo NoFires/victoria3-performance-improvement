@@ -85,7 +85,8 @@ if(V3MF_BUILD_EXAMPLES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples")
     add_library(v3mf_script_errors SHARED
         ${_errors_dir}/script_errors.c ${_errors_dir}/error_parser.c ${_errors_dir}/log_reader.c
         ${_errors_dir}/mod_resolver.c ${_errors_dir}/report.c ${_errors_dir}/panel.c
-        ${_errors_dir}/source.c ${_errors_dir}/diagnosis.c ${_errors_dir}/baseline.c)
+        ${_errors_dir}/source.c ${_errors_dir}/diagnosis.c ${_errors_dir}/baseline.c
+        ${_errors_dir}/service.c)
     set_target_properties(v3mf_script_errors PROPERTIES PREFIX "" OUTPUT_NAME "v3mf-script-errors")
     v3mf_apply_common_flags(v3mf_script_errors)
     target_link_libraries(v3mf_script_errors PRIVATE kernel32 user32 bcrypt)
@@ -104,6 +105,8 @@ if(V3MF_BUILD_EXAMPLES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples")
                 set_target_properties("example_${_ex_name}" PROPERTIES PREFIX "" OUTPUT_NAME "${_ex_name}")
                 if(_ex_name STREQUAL "13_panel_c")
                     set_target_properties(example_13_panel_c PROPERTIES OUTPUT_NAME "panel_demo")
+                elseif(_ex_name STREQUAL "14_errors_c")
+                    set_target_properties(example_14_errors_c PROPERTIES OUTPUT_NAME "error_stats")
                 endif()
                 v3mf_apply_common_flags("example_${_ex_name}")
                 if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -135,6 +138,7 @@ if(V3MF_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     if(Python3_Interpreter_FOUND)
         foreach(_py_test
             test_manager_py.py
+            test_error_log.py
             test_bundled_plugins.py
             test_settings_visibility.py
             test_sdk_matrix.py

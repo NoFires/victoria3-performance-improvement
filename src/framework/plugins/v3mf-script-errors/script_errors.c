@@ -2,21 +2,24 @@
 #include "view.h"
 #include "v3mf_config.h"
 #include "v3mf_task.h"
+#include "v3mf_errors.h"
 #include "../diagnostic_link.h"
 
 #define TAG "v3mf-script-errors"
-V3MF_PLUGIN_MANIFEST_EX(TAG, "1.1.0", "V3MF", "Script error diagnostics for Victoria 3",
+V3MF_PLUGIN_MANIFEST_EX(TAG, "1.2.0", "V3MF", "Script error diagnostics for Victoria 3",
                         NULL, V3MF_PANEL_PROVIDER, "gui config", V3MF_FLAG_NONE, 2u);
 
 /* This single mailbox has one owner at a time. A task never calls into the
  * panel or game. It publishes an immutable page before returning ownership.
  * Even during catch-up there is at most one outstanding disk operation. */
 enum { IDLE, BUSY, READY };
+extern const V3MF_Errors se_errors_service;
 typedef struct {
     wchar_t user[SE_PATH], game[SE_PATH], framework[SE_PATH];
     const char *game_version, *host_version;
     SeInput input;
     int settings, unread, recent, visible, changed, initialized, link_result;
+    int stats_enabled, stats_changed;
     LONG resets;
     SeReader reader;
     SeStore store;
@@ -92,6 +95,9 @@ static void work(void *user) {
     dirty |= before != s->total + s->invalid + s->summaries + r->gaps ||
              waiting != r->waiting || backlog != r->backlog || file != j->mods.next_file;
     if (dirty && j->visible) se_render(&j->result, b, s, r, &j->mods);
+    if (j->stats_enabled)
+        j->stats_changed |= se_publish_stats(s,r,j->input.action == SE_MARK_ALL ||
+                                            j->input.action == SE_MARK_KIND || j->input.action == SE_MARK_ENTRY);
     j->changed = dirty;
     InterlockedExchange64(&occurrences, (LONG64)s->total);
     InterlockedExchange(&state, READY);
@@ -144,9 +150,17 @@ static void frame(void *user) {
     (void)user;
     LONG phase = InterlockedCompareExchange(&state, IDLE, IDLE);
     if (phase == BUSY) return;
+    ULONGLONG now = GetTickCount64();
+    /* Consumers pull a fresh copy with get_service_from. Never call
+     * listeners while the writer lock is held or on a worker thread. */
+    static ULONGLONG next_signal;
+    if (job.stats_changed && now >= next_signal && V3MF_HAS(api,emit_event)) {
+        job.stats_changed = 0;
+        next_signal = now + 250;
+        api->emit_event(V3MF_EVENT_ERRORS_CHANGED,NULL);
+    }
     const V3MF_Panel *p = v3mf_panel_get(api);
     if (!p) return;
-    ULONGLONG now = GetTickCount64();
     if (phase == READY) {
         static ULONGLONG retry;
         if (now < retry) return;
@@ -250,6 +264,10 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *host) {
     if (!rc) rc = api->register_command("v3errors", "Open error panel or query status", command, NULL);
     if (!rc) rc = api->on_frame(frame, NULL);
     if (!rc) rc = p->show(window, 1);
+    if (!rc && V3MF_HAS(api,register_service)) {
+        job.stats_enabled = !api->register_service(V3MF_ERRORS_SERVICE,&se_errors_service);
+        if (!job.stats_enabled) api->log(V3MF_LOG_WARN,TAG,"Read-only error service unavailable");
+    }
     if (!rc && V3MF_HAS(api,register_service) && api->register_service(ERRORS_LINK,&resume_link))
         api->log(V3MF_LOG_WARN,TAG,"Inspector return link unavailable");
     if (rc) p->destroy(window);

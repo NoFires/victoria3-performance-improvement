@@ -127,6 +127,7 @@ const char *se_baseline(const wchar_t *framework, const SeStore *s, const SeRead
 const char *se_reason(const SeEntry *entry);
 const char *se_advice(const SeEntry *entry, SeKind kind);
 const char *se_object(const char *text, uint32_t *type, uint32_t *id);
+int se_publish_stats(const SeStore *s, const SeReader *r, int marked);
 int se_export(const wchar_t *framework, const SeStore *s, const SeReader *r,
               const SeMods *mods, const char *game, const char *host, int json,
               char *filename, size_t cap);

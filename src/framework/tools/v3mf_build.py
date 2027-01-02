@@ -850,6 +850,7 @@ def run_tests(repo_root: Path, tc: Toolchain, werror: bool = False) -> bool:
 
     for py_test in (
         tests_dir / "test_manager_py.py",
+        tests_dir / "test_error_log.py",
         tests_dir / "test_bundled_plugins.py",
         tests_dir / "test_settings_visibility.py",
         tests_dir / "test_sdk_matrix.py",

@@ -54,6 +54,7 @@ def build_runtime_zip(repo: Path, out_zip: Path) -> None:
         zf.writestr("安装或卸载框架.cmd", make_install_cmd_bytes())
         zf.write(repo / "tools" / "install_runtime.ps1", "tools/install_runtime.ps1")
         zf.write(repo / "tools" / "v3mf_manager.py", "tools/v3mf_manager.py")
+        zf.write(repo / "tools" / "v3mf_error_log.py", "tools/v3mf_error_log.py")
         zf.write(repo / "一键打开管理器.cmd", "打开图形化管理器(需Python).cmd")
         zf.write(host_chain, "bin/v3mod_framework.dll")
         zf.write(host_proxy, "bin/version.dll")

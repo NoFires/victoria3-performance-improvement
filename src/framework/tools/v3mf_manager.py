@@ -3186,6 +3186,14 @@ def inject_dll(pid: int, dll_path: Path | None = None, timeout_ms: int = 15000) 
 # 全中文 Tkinter/ttk 图形界面
 # ---------------------------------------------------------------------------
 
+def _error_log_tool():
+    if __package__:
+        from . import v3mf_error_log
+    else:
+        import v3mf_error_log
+    return v3mf_error_log
+
+
 def launch_gui() -> int:
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
@@ -3523,6 +3531,11 @@ def launch_gui() -> int:
 
     ttk.Button(pbtn_row, text="查看当前播放集 (只读)", command=show_mods_popup).pack(side="right", padx=4)
 
+    try:
+        _error_log_tool().add_tab(notebook, find_user_dir() / "logs")
+    except ImportError:
+        append_log("脚本错误分析模块不可用，请检查 tools/v3mf_error_log.py。")
+
     # Tab 3: 新建 Mod 脚手架
     tab_new = ttk.Frame(notebook, padding=12)
     notebook.add(tab_new, text="新建 Mod 脚手架")
@@ -3679,6 +3692,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_mods = sub.add_parser("list-mods", help="只读读取 launcher-v2.sqlite 播放集与已启用 Mod")
     p_mods.add_argument("--user-dir", type=str, default=None)
 
+    errors = sub.add_parser("script-errors", help="离线分析日志，输出脱敏的错误统计和条目")
+    source = errors.add_mutually_exclusive_group()
+    source.add_argument("--user-dir", help="游戏用户目录，默认使用现有用户目录探测规则")
+    source.add_argument("--logs-dir", type=Path, help="包含 error.log 及轮转段的目录")
+    source.add_argument("--log", type=Path, help="单独分析一份已关闭的 .log 文件")
+    errors.add_argument("--format", choices=("json", "markdown"), default="json", help="脱敏报告格式")
+    errors.add_argument("--report", type=Path, help="同时写入指定的新文件，不覆盖已有内容")
+
     p_plugins = sub.add_parser("list-plugins", help="列出框架插件并执行安全检查与 DAG 依赖拓扑排序")
     p_plugins.add_argument("--game-dir", type=str, required=True)
     p_plugins.add_argument("--user-dir", help="游戏 -userdir 指向的目录")
@@ -3791,6 +3812,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "list-mods":
             res = list_mods(find_user_dir(args.user_dir))
             print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "script-errors":
+            analyzer = _error_log_tool()
+            source = args.log or args.logs_dir or find_user_dir(args.user_dir) / "logs"
+            analysis = analyzer.analyze(source, single=args.log is not None)
+            rendered = analysis.render(args.format)
+            if args.report:
+                analyzer.save_report(args.report, rendered)
+            print(rendered, end="")
             return 0
 
         if args.command == "list-plugins":
