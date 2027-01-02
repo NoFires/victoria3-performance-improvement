@@ -576,7 +576,7 @@ def _plugin_command(repo_root: Path, tc: Toolchain, sources: list[Path], output:
     flags += ["-O0", "-g", "-gcodeview"] if debug else ["-O2", "-shared"]
     if werror:
         flags.append("-Werror")
-    return [*flags, "-o", str(output), *map(str, sources), "-lkernel32", "-luser32"]
+    return [*flags, "-o", str(output), *map(str, sources), "-lkernel32", "-luser32", "-lgdi32"]
 
 
 def test_plugin(repo_root: Path, tc: Toolchain, project: Path, *, run: bool,
@@ -739,6 +739,12 @@ def build_examples(
             continue
         targets.append(child)
 
+    # Compile the opt-in provider with its example. Neither goes into the
+    # five-plugin release manifest or acquires implicit trust.
+    overlay = repo_root / "plugins" / "v3mf-overlay"
+    if overlay.is_dir():
+        targets.append(overlay)
+
     if not targets:
         print("[跳过] examples/ 下没有发现可编译的示例目录。")
         return 0
@@ -813,6 +819,7 @@ def run_tests(repo_root: Path, tc: Toolchain, werror: bool = False) -> bool:
             str(test_src),
             "-lkernel32",
             "-luser32",
+            "-lgdi32",
             "-ladvapi32",
             "-lshell32",
         ]

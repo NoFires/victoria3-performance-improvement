@@ -68,6 +68,12 @@ python -B -X utf8 tools/v3mf_manager.py doctor --game-dir "<游戏根目录>" --
 
 ## 构建与开发
 
+### 可选的通用面板
+
+需要在游戏上方显示工具窗口时，可使用 [通用面板服务](docs/PLUGIN_DEVELOPER_GUIDE.md#通用面板服务)和[交互示例](examples/13_panel_c/panel_demo.c)。[v3mf-overlay](plugins/v3mf-overlay/panels.c) 单独授权 `gfx`，显示窗口的插件申请 `gui`。窗口支持拖动、右下角缩放、滚轮、折叠、勾选和按钮。按 **Ctrl+F8** 切换显隐，也能重新打开点 × 关闭的窗口。
+
+这是本分支的可选组件，标准包仍只内置原有五个插件。已经发布的 v0.6.0 宿主缺少面板调用者身份接口。请用同一源码版本构建宿主和插件，在隔离测试安装中验证，保留正式安装。
+
 ### 插件 API 与启动顺序
 
 宿主提供 API v2，保留 v1 到 `unsubscribe_hook` 为止的全部字段和偏移。原有 v1 插件仍可加载。新插件可用 `V3MF_HAS` 逐项检查表尾的 EXE 文件摘要、文件大小和早期初始化状态。最低版本按插件实际使用的接口填写。

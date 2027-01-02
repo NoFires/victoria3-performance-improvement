@@ -25,6 +25,7 @@
 #include "../include/v3mf.h"
 #include "../sdk/v3mf_ini.h"
 #include "../sdk/v3mf_safe.h"
+#include "../sdk/v3mf_panel_clients.h"
 #include "../third_party/minhook/include/MinHook.h"
 #include "pe_inspect.h"
 #include "plugin_policy.h"
@@ -454,6 +455,49 @@ static uint64_t object_lifetime(int scripted) {
         (scripted && script_caller() != g_window.owner)) return 0;
     return g_window.id;
 }
+
+/* Only the overlay may publish the panel table. A call through it still runs
+ * with the consumer's TLS owner. Do not trust a caller-supplied plugin ID. */
+static int panel_provider(HMODULE owner) {
+    if (!owner) return 0;
+    AcquireSRWLockShared(&g_plugins_lock);
+    const V3mfPluginSlot *slot = find_plugin_by_module_locked(owner);
+    int ok = slot && (slot->capabilities & V3MF_CAP_GFX) && !slot->is_v3nl &&
+             (slot->state == V3MF_PLUGIN_LOADING || slot->state == V3MF_PLUGIN_LOADED) &&
+             v3mf_ascii_ieq(slot->id, V3MF_PANEL_PROVIDER);
+    ReleaseSRWLockShared(&g_plugins_lock);
+    return ok;
+}
+
+static int panel_client_valid(const V3mfPluginSlot *slot) {
+    return slot && slot->in_use && !slot->is_v3nl && (slot->capabilities & V3MF_CAP_GUI) &&
+           (slot->state == V3MF_PLUGIN_LOADING || slot->state == V3MF_PLUGIN_LOADED);
+}
+
+static uint32_t panel_client_current(void) {
+    if (GetCurrentThreadId() != g_main_thread_id) return 0;
+    HMODULE owner = resolve_caller_owner(NULL);
+    if (!owner) return 0;
+    AcquireSRWLockShared(&g_plugins_lock);
+    const V3mfPluginSlot *slot = find_plugin_by_module_locked(owner);
+    uint32_t token = 0;
+    if (panel_client_valid(slot) && (slot->state == V3MF_PLUGIN_LOADING || g_window.owner == owner))
+        token = 1u + (uint32_t)(slot - g_plugins);
+    ReleaseSRWLockShared(&g_plugins_lock);
+    return token;
+}
+
+static int panel_client_alive(uint32_t token) {
+    if (!token || token > V3MF_MAX_PLUGINS) return 0;
+    AcquireSRWLockShared(&g_plugins_lock);
+    int ok = panel_client_valid(&g_plugins[token - 1]);
+    ReleaseSRWLockShared(&g_plugins_lock);
+    return ok;
+}
+
+static const V3MF_PanelClients g_panel_clients = {
+    sizeof(V3MF_PanelClients), 1u, panel_client_current, panel_client_alive
+};
 
 static HMODULE config_caller(void) { return active_caller(V3MF_CAP_CONFIG); }
 static int config_busy(void) { return !g_initialized || v3mf_gui_busy() || v3mf_script_busy(); }
@@ -1676,6 +1720,8 @@ static int api_emit_event(const char *event_name, void *data) {
 static int register_service(HMODULE owner, const char *service_name, const void *service_table) {
     if (!service_name || service_name[0] == '\0' || !service_table) return V3MF_EARG;
     if (strlen(service_name) >= sizeof(g_services[0].name)) return V3MF_EARG;
+    if (v3mf_ascii_ieq(service_name, V3MF_PANEL_CLIENTS_SERVICE) ||
+        (v3mf_ascii_ieq(service_name, V3MF_PANEL_SERVICE) && !panel_provider(owner))) return V3MF_EPERM;
     if (v3mf_ascii_ieq(service_name, V3MF_SCRIPT_SERVICE) ||
         v3mf_ascii_ieq(service_name, V3MF_CONFIG_SERVICE) ||
         v3mf_ascii_ieq(service_name, V3MF_DATA_SERVICE) ||
@@ -1820,6 +1866,8 @@ static const void *api_get_service_from(const char *id, const char *name) {
 
 static const void *api_get_service(const char *service_name) {
     if (!service_name || service_name[0] == '\0') return NULL;
+    if (v3mf_ascii_ieq(service_name, V3MF_PANEL_CLIENTS_SERVICE))
+        return panel_provider(resolve_caller_owner(NULL)) ? &g_panel_clients : NULL;
     if (v3mf_ascii_ieq(service_name, V3MF_CONFIG_SERVICE)) return v3mf_config_service();
     if (v3mf_ascii_ieq(service_name, V3MF_OBJECTS_SERVICE))
         return active_caller(V3MF_CAP_DATA) ? v3mf_objects_service() : NULL;

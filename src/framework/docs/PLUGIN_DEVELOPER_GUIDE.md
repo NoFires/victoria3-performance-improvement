@@ -68,6 +68,7 @@ python -B -X utf8 tools/v3mf_manager.py debug-plugin my_first_mod --game-dir "<V
 |---|---|---|
 | 单个插件的统计或命令 | 从 [C 示例](../examples/01_hello_tick_c/hello_tick.c) 的 `v3mf_plugin_load` 读起。用 `register_command` 注册宿主命令 | 查看 `v3mf.log` 中的 `loaded plugin`。用宿主的 `exec_capture` 检查 `api->print` 输出。命令不会自动出现在游戏控制台 |
 | 主菜单按钮和状态文字 | 用 [GUI 服务](#原生-gui-接口与本地化)注册动作和只读查询，再申请带语言文件的菜单包 | 在主菜单验证发送和重置、切换语言、禁用后的重启回退 |
+| 可拖动的独立工具窗口 | 用 [通用面板服务](#通用面板服务)提交 UTF-8 文本和控件，主线程轮询事件 | 运行 [C 示例](../examples/13_panel_c/panel_demo.c)，切换 Ctrl+F8、折叠分组并重置计数 |
 | 在多个插件间共享能力 | 参照 [C++ 示例](../examples/02_mod_with_dll_cpp/native/mod_companion.cpp)。事件通知订阅者，服务提供可查询的函数表 | 分别检查服务存在、依赖缺失、初始化失败和版本不匹配。示例只检查脚本文件是否存在，不执行脚本 |
 | 观察读档和保存 | 订阅[游戏生命周期事件](#游戏生命周期事件)。自定义事件使用带前缀和版本的名字 | 核对开始与结束记录的操作 ID。`plugins_loaded` 只表示插件加载阶段结束 |
 | 增加通用宿主能力 | 在源码树的 `include/v3mf.h` 中向 `V3MF_API` 尾部追加字段，在 `src/host_core.c` 的 `populate_api_table` 中赋值。按需同步 C++ 封装和离线测试接口 | 保持既有字段偏移，用 `V3MF_HAS` 兼容短表或空指针。在 `tests/test_abi_and_sdk.c` 中验证新旧边界，另测初始化失败和回滚 |
@@ -320,6 +321,52 @@ static int setup_settings(const V3MF_API *api) {
 4. 对照 `V3MF_CONFIG_ECONFLICT` 检查外部编辑，重启后再操作。`V3MF_CONFIG_EIO` 时检查文件权限、磁盘空间、512 KiB 上限和配置内容。写入失败不会发送变更通知。`V3MF_EARG`、`V3MF_EEXIST`、`V3MF_EQUOTA` 分别提示参数、同插件重名或配额问题。
 
 **扩展页面**　需要额外展示内容时声明 `config gui content`。用 `register_bool` 注册调用 `settings->page_active()` 的可见性函数，控件根节点设置 `visible = "[自己的可见性函数]"`。在 `vfs_ready` 验证函数已发布后，调用 `request_page("包 ID", "V3MF控件类型")`。一个插件只能申请一个扩展页，空间为 600×226 逻辑像素。控件文件放在 `content_packs/<包 ID>/gui/<类型>.gui`。申请会同时排队该内容包，不要再重复申请。未提供页面时可只为翻译调用普通的 `request_pack`。`V3MFSettings` 名称前缀留给宿主。
+
+### 通用面板服务
+
+[v3mf.panel.v1](../sdk/v3mf_panel.h) 由 [v3mf-overlay](../plugins/v3mf-overlay/panels.c) 提供。适用于独立工具窗口。需要嵌入原版市场或州页签时用[战局面板](#游戏数据绑定和战局面板)。同一进程可同时使用这两类界面。
+
+**构建和授权**
+
+1. 在隔离的测试安装使用本分支构建的完整宿主。已发行的 v0.6.0 尚无 `v3mf.panel.clients.v1`，面板提供者在旧宿主上会报告缺少调用者身份接口。保留标准包的 20 项布局，勿单独替换正式安装的 DLL。
+2. 在 `src/framework/` 下执行以下命令，在独立目录编译并回写两份清单的哈希。使用可通过 `python -m ziglang` 调用的 Zig，或将 Zig 放到 PATH。
+
+   ```powershell
+   $out = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("v3mf-panel-" + [guid]::NewGuid()))
+   foreach ($source in "plugins/v3mf-overlay", "examples/13_panel_c") {
+       $dest = Join-Path $out.FullName (Split-Path $source -Leaf)
+       Copy-Item -LiteralPath $source -Destination $dest -Recurse
+       python -B -X utf8 tools/v3mf_build.py --bootstrap-zig --plugin $dest --werror
+       if ($LASTEXITCODE) { throw "面板编译失败" }
+       python -B -X utf8 tools/v3mf_build.py --check-plugin $dest
+       if ($LASTEXITCODE) { throw "成品校验失败" }
+   }
+   $out.FullName
+   ```
+
+3. 将每个目录中的 DLL 和配套 `plugin.json` 成对复制到测试安装的 `V3Performance/plugins/v3mf-overlay/` 和 `V3Performance/plugins/example.panel/`。在[管理器](../README.md#安装插件)核对来源及摘要，分别授权提供者的 `gfx` 和使用者的 `gui`。两者都是需要单独许可的原生插件。无需申请 `hook`、`data` 或 `script`，也无需自行挂载 GUI 文件。
+4. 重启后检查 `v3mf.log` 中提供者先于示例加载。勾选「每秒刷新」观察计数，取消后验证计数停止，点击「重置计数」。按 **Ctrl+F8** 切换窗口或点 × 关闭。禁用示例后重启，检查不再显示该窗口。
+
+**编写消费方**
+
+在导出清单与 `plugin.json` 中声明 API v2 和 `gui`。必须显示窗口的插件按[示例清单](../examples/13_panel_c/plugin.json)填写必需依赖 `v3mf-overlay`。能无窗口运行的插件可用 `optional_dependencies`，并处理服务缺失。普通初始化或主线程回调中通过 `v3mf_panel_get(api)` 核对提供者、版本和函数表。早期插件等到 `plugins_loaded`，确保普通插件已经加载。
+
+| 操作 | 约定 |
+|---|---|
+| `create` / `destroy` | 初始隐藏。每个插件最多 4 个窗口，全局 12 个。句柄只在本进程、本插件、本次创建期间有效。越权或失效返回 `V3MF_EPERM`。 |
+| `set_rows` | 整批替换，最多 64 行。每行填写 `struct_size`，步长传 `sizeof(V3MF_PanelRow)`。标题、标签和值各限 127 个 UTF-8 字节。服务复制所有文本，非法输入保留原内容。传零行可清空。 |
+| 行类型 | 文本行 ID 为 0，可携带值。按钮、复选框、分组使用窗口内唯一的非零 ID。勾选或展开时 `checked=1`。分组控制到下一个分组之前的行。 |
+| `show` | 传 1 显示并置顶，传 0 隐藏并排除在快捷键之外。点 × 关闭的窗口可以通过快捷键再打开。最后一个窗口被显式隐藏或销毁后，提供者在下一次主线程轮询撤销图形订阅。 |
+| `set_refresh_interval` | 0 关闭刷新，50 至 60000 毫秒开启。只在可见时产生刷新请求。计时使用系统时间，不代表游戏日期。 |
+| `poll` | 在自己的 `on_frame` 中初始化事件的 `struct_size` 并读到 `V3MF_ENOTFOUND`。显隐与刷新合并，按钮和状态变化按发生顺序排队。每窗最多 32 条待处理操作，队列满时拒绝新操作并保持原状态。收到 `CHANGED` 后同步本地状态，下一次提交行时使用新值。 |
+
+参考[完整示例](../examples/13_panel_c/panel_demo.c)。图形订阅由提供者在其主线程回调中发起。`show` 成功表示请求已接收，图形订阅失败会回滚并产生 `V3MF_PANEL_UNAVAILABLE`，修复后显式调用 `show` 重试。每次主线程回调重新查询服务，失去提供者时停止使用旧表。读取战局时只把文本副本交给面板，不保存游戏对象引用。
+
+**验证边界**
+
+首版支持 D3D11 单采样、默认用途的 RGBA8 和 BGRA8 后缓冲区，包括对应的 sRGB 格式。其他格式或逻辑客户区小于 240 × 118 时跳过绘制及鼠标拦截。字体由 Windows 提供。多显示器缩放、其他覆盖层并用、真实游戏输入和换档仍需实机检查。
+
+[面板测试](../tests/test_panel.c)随框架 `--all` 运行，覆盖权限、失效句柄、跨插件隔离、事件、输入和订阅失败回滚。在带桌面的 Windows 上设置 `$env:V3MF_PANEL_WARP = "1"` 后执行全量测试，还会创建隐藏窗口，用软件 D3D11 交换链读回两种格式的面板内外像素，验证显隐、调整大小和设备重置通知。测试结束后清除该环境变量。这项测试不启动游戏。
 
 ### 原生 GUI 接口与本地化
 
