@@ -122,13 +122,14 @@ inline bool parse_shadow_env(const char* value) noexcept {
     return value != nullptr && value[0] == '1' && value[1] == '\0';
 }
 
+// SP + MP (role 0..2); per-thread FLS price cache is scoped to UpdateAI epoch.
 inline bool gate_15f5be0(bool enabled,
                          bool tripped,
                          std::uint8_t role,
                          const std::int64_t* out,
                          const unsigned char* market,
                          const v3::ai_a39_fast::GoodsMap50* map) noexcept {
-    return enabled && !tripped && role == 0u &&
+    return enabled && !tripped && role <= 2u &&
            out != nullptr && market != nullptr && map != nullptr;
 }
 

@@ -372,7 +372,7 @@ v3::ai_a39_fast::GoodsMap50* WINAPI on_1541030(const unsigned char* form,
         (ret_addr >= img_addr) ? (ret_addr - img_addr) : ~std::uintptr_t{0};
     if (!g_bmg_enabled || !g_enabled ||
         g_tripped.load(std::memory_order_acquire) != 0u ||
-        current_role() != 0u || !form || !out_map || !opts_arr ||
+        current_role() > 2u || !form || !out_map || !opts_arr ||
         !is_bmg_values_only_ret(ret_rva)) {
         return g_orig_bmg(form, out_map, opts_arr, flag);
     }
@@ -431,7 +431,7 @@ bool eval_army_goods_values_only(const unsigned char* form,
 
     if (!g_bmg_enabled || !g_image || !form || !opts_arr ||
         g_tripped.load(std::memory_order_acquire) != 0u ||
-        current_role() != 0u) {
+        current_role() > 2u) {
         return false;
     }
     if (g_fn_tls_accum_active() != 0u) {

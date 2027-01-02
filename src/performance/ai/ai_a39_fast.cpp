@@ -406,7 +406,7 @@ std::int64_t* WINAPI on_15422b0(const unsigned char* obj,
         return ret;
     }
 
-    // Single-player UpdateAI epoch memoization (role == 0, ep != 0).
+    // UpdateAI epoch memoization (role <= 2u, ep != 0; per-thread FLS, separate from UiDotCache).
     const std::uint64_t ai_ep = allow_dot_caches ? v3::astar_fast::current_updateai_epoch() : 0ULL;
     WorkerCache* ai_wc = (ai_ep != 0ULL) ? get_or_create_worker() : nullptr;
     if (ai_wc && ai_ep != 0ULL) {

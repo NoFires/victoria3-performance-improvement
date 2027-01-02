@@ -32,12 +32,13 @@ void test_env_and_gating() {
     unsigned char dummy[32]{};
     std::int64_t out_s = 0;
     constexpr std::int64_t base_s = 0x16e360; // R8 at the first 1902 war tick.
-    const std::uint8_t roles[]{0u, 1u, 2u, 3u, 255u, 0u};
+    const std::uint8_t roles[]{0u, 1u, 2u, 3u, 4u, 255u, 0u};
     for (auto role : roles) {
         const bool sp = role == 0u;
+        const bool sim = role <= 2u;
         assert(gate_1535440(true, false, 1ULL, role, dummy, dummy, dummy, nullptr, nullptr) == sp);
         assert(gate_1533ae0(true, false, 1ULL, role, false, dummy, &out_s, base_s, dummy, nullptr) == sp);
-        assert(gate_15422b0(true, false, role, dummy, &out_s) == sp);
+        assert(gate_15422b0(true, false, role, dummy, &out_s) == sim);
     }
     assert(!gate_1535440(true, false, 0ULL, 0u, dummy, dummy, dummy, nullptr, nullptr));
     assert(!gate_1535440(false, false, 1ULL, 0u, dummy, dummy, dummy, nullptr, nullptr));

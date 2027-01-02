@@ -152,9 +152,10 @@ inline bool gate_1533ae0(bool enabled,
            base_speed_val != 0 && owner_or_loc != nullptr && tooltip == nullptr;
 }
 
+// SP + MP (role 0..2); UiDotCache requires access == 1, AiDotCache requires ai_ep != 0.
 inline bool gate_15422b0(bool enabled, bool tripped, std::uint8_t role,
                          const unsigned char* obj, const std::int64_t* out) noexcept {
-    return enabled && !tripped && role == 0u && obj && out;
+    return enabled && !tripped && role <= 2u && obj && out;
 }
 
 inline void write_travel_result6(unsigned char* out, const unsigned char (&res)[6]) noexcept {
@@ -492,7 +493,7 @@ inline std::size_t hash_ai_dot_key(const unsigned char* obj,
     return static_cast<std::size_t>(h);
 }
 
-// Per-worker 512-set 2-way FLS cache for 0x15422b0 inside UpdateAI epoch (role == 0).
+// Per-worker 512-set 2-way FLS cache for 0x15422b0 inside UpdateAI epoch (role <= 2u, ep != 0).
 struct AiDotCache {
     static constexpr std::size_t kSets = 512u;
     static constexpr std::size_t kMask = kSets - 1u;

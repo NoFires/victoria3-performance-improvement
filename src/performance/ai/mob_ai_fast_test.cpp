@@ -39,8 +39,10 @@ void test_env_and_gating() {
     std::int64_t out = 0;
     unsigned char market[8]{};
     GoodsMap50 map{};
-    assert(gate_15f5be0(true, false, 0u, &out, market, &map));
-    for (std::uint8_t r : {1u, 2u, 3u, 255u}) {
+    for (std::uint8_t r : {0u, 1u, 2u}) {
+        assert(gate_15f5be0(true, false, r, &out, market, &map));
+    }
+    for (std::uint8_t r : {3u, 4u, 255u}) {
         assert(!gate_15f5be0(true, false, r, &out, market, &map));
     }
     assert(!gate_15f5be0(false, false, 0u, &out, market, &map));
