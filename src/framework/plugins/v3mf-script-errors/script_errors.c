@@ -2,9 +2,10 @@
 #include "view.h"
 #include "v3mf_config.h"
 #include "v3mf_task.h"
+#include "../diagnostic_link.h"
 
 #define TAG "v3mf-script-errors"
-V3MF_PLUGIN_MANIFEST_EX(TAG, "1.0.0", "V3MF", "Script error diagnostics for Victoria 3",
+V3MF_PLUGIN_MANIFEST_EX(TAG, "1.1.0", "V3MF", "Script error diagnostics for Victoria 3",
                         NULL, V3MF_PANEL_PROVIDER, "gui config", V3MF_FLAG_NONE, 2u);
 
 /* This single mailbox has one owner at a time. A task never calls into the
@@ -15,7 +16,7 @@ typedef struct {
     wchar_t user[SE_PATH], game[SE_PATH], framework[SE_PATH];
     const char *game_version, *host_version;
     SeInput input;
-    int settings, unread, recent, visible, changed, initialized;
+    int settings, unread, recent, visible, changed, initialized, link_result;
     LONG resets;
     SeReader reader;
     SeStore store;
@@ -32,6 +33,13 @@ static SeView shown;
 static uint32_t serial, interval = 250;
 static int visible;
 static ULONGLONG due;
+
+static int resume_errors(uint32_t type, uint32_t id) {
+    if (type || id) return V3MF_EARG;
+    InterlockedExchange(&show_requested,2);
+    return V3MF_OK;
+}
+static const DiagnosticLink resume_link = {sizeof(DiagnosticLink),1,resume_errors};
 
 static void work(void *user) {
     Job *j = user;
@@ -54,6 +62,16 @@ static void work(void *user) {
     }
     /* Apply seen marks before polling. New errors in this batch remain unread. */
     if (j->input.action != SE_NONE) se_navigate(b, j->input, s);
+    if (j->input.action == SE_INSPECT && j->link_result)
+        strcpy(b->notice,"检查器不可用，请检查插件和单机战局");
+    if (j->input.action == SE_PREVIEW || j->input.action == SE_OPEN_COPY || j->input.action == SE_RELOAD) {
+        const SeEntry *e = &s->entries[b->entry];
+        se_preview(&b->source,&j->mods,&s->paths[b->file],b->root,e->line_file == b->file ? e->line : 0);
+        unsigned first = se_preferred(&s->paths[b->file]);
+        memset(&b->reference,0,sizeof(b->reference));
+        if (first != b->root && e->line_file == b->file && !b->source.error)
+            se_preview(&b->reference,&j->mods,&s->paths[b->file],first,e->line);
+    }
     if (j->input.action == SE_MD || j->input.action == SE_JSON) {
         char file[96];
         if (se_export(j->framework, s, r, &j->mods, j->game_version, j->host_version,
@@ -66,6 +84,11 @@ static void work(void *user) {
     uint32_t file = j->mods.next_file;
     se_poll(r, s, j->user);
     se_resolve(&j->mods, s, 256);
+    if (j->input.action == SE_COMPARE || j->input.action == SE_WRITE) {
+        int save = j->input.action == SE_WRITE;
+        b->diff_error = se_baseline(j->framework,s,r,&b->diff,save);
+        if (save) snprintf(b->notice,sizeof(b->notice),"%s",b->diff_error ? b->diff_error : "已保存本次活动日志基线");
+    }
     dirty |= before != s->total + s->invalid + s->summaries + r->gaps ||
              waiting != r->waiting || backlog != r->backlog || file != j->mods.next_file;
     if (dirty && j->visible) se_render(&j->result, b, s, r, &j->mods);
@@ -138,9 +161,10 @@ static void frame(void *user) {
         job.input = (SeInput){0};
         InterlockedExchange(&state, IDLE);
     }
-    if (InterlockedExchange(&show_requested, 0)) {
+    LONG request = InterlockedExchange(&show_requested, 0);
+    if (request) {
         if (p->show(window, 1)) return;
-        job.input = (SeInput){.action = SE_HOME};
+        if (request == 1) job.input = (SeInput){.action = SE_HOME};
         visible = 1;
         job.changed = 1;
         due = 0;
@@ -163,6 +187,11 @@ static void frame(void *user) {
             if (i >= shown.count) continue;
             job.input = shown.rows[i].input;
             job.input.checked = ev.checked;
+            if (job.input.action == SE_INSPECT) {
+                const DiagnosticLink *link = tool_link(api,1);
+                job.link_result = !link || job.resets || InterlockedCompareExchange(&resets,0,0)
+                    ? V3MF_EBUSY : link->open(shown.target_type,shown.target_id);
+            }
             due = 0;
         }
     }
@@ -174,6 +203,11 @@ static void frame(void *user) {
     LONG changes = InterlockedExchange(&resets, 0);
     if (changes) { job.resets += changes; due = 0; }
     if (now < due) return;
+    int inspector = tool_link(api,1) != NULL;
+    if (job.browser.inspector != inspector) {
+        job.browser.inspector = inspector;
+        job.changed = 1;
+    }
     const V3MF_Task *t = v3mf_task_get(api);
     job.visible = visible;
     InterlockedExchange(&state, BUSY);
@@ -216,6 +250,8 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *host) {
     if (!rc) rc = api->register_command("v3errors", "Open error panel or query status", command, NULL);
     if (!rc) rc = api->on_frame(frame, NULL);
     if (!rc) rc = p->show(window, 1);
+    if (!rc && V3MF_HAS(api,register_service) && api->register_service(ERRORS_LINK,&resume_link))
+        api->log(V3MF_LOG_WARN,TAG,"Inspector return link unavailable");
     if (rc) p->destroy(window);
     return rc;
 }

@@ -576,7 +576,7 @@ def _plugin_command(repo_root: Path, tc: Toolchain, sources: list[Path], output:
     flags += ["-O0", "-g", "-gcodeview"] if debug else ["-O2", "-shared"]
     if werror:
         flags.append("-Werror")
-    return [*flags, "-o", str(output), *map(str, sources), "-lkernel32", "-luser32", "-lgdi32"]
+    return [*flags, "-o", str(output), *map(str, sources), "-lkernel32", "-luser32", "-lgdi32", "-lbcrypt"]
 
 
 def test_plugin(repo_root: Path, tc: Toolchain, project: Path, *, run: bool,
@@ -822,6 +822,7 @@ def run_tests(repo_root: Path, tc: Toolchain, werror: bool = False) -> bool:
             "-luser32",
             "-lgdi32",
             "-ladvapi32",
+            "-lbcrypt",
             "-lshell32",
         ]
         if werror:

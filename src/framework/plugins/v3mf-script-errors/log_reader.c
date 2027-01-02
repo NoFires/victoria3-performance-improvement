@@ -94,6 +94,8 @@ static void resume_at(SeReader *r, const Segment *f) {
     r->offset = 0;
     r->quiet = 0;
     memset(&r->parser, 0, sizeof(r->parser));
+    if (!f->number) r->active_seen = 1;
+    r->parser.historical = !r->active_seen;
 }
 
 static int advance(SeReader *r, SeStore *s, Segment *files, int count, int hole) {

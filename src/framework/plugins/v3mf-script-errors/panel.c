@@ -5,6 +5,10 @@
 
 void se_navigate(SeBrowser *b, SeInput in, SeStore *s) {
     b->notice[0] = 0;
+    if (b->screen == SE_CODE && (in.action == SE_BACK || in.action == SE_LAYERS || in.action == SE_HOME)) {
+        memset(&b->source,0,sizeof(b->source));
+        memset(&b->reference,0,sizeof(b->reference));
+    }
     switch (in.action) {
     case SE_HOME:
         b->screen = SE_OVERVIEW;
@@ -17,9 +21,31 @@ void se_navigate(SeBrowser *b, SeInput in, SeStore *s) {
         b->screen = SE_FILES;
         break;
     case SE_GROUP: b->group = in.arg; b->screen = SE_ITEMS; break;
-    case SE_SELECT: b->entry = in.arg; b->screen = SE_DETAIL; break;
+    case SE_SELECT:
+        b->from_diff = b->screen == SE_DIFF;
+        b->entry = in.arg;
+        b->screen = SE_DETAIL;
+        break;
+    case SE_LAYERS: b->file = in.arg; b->screen = SE_COPIES; break;
+    case SE_PREVIEW: case SE_OPEN_COPY:
+        b->from_copies = b->screen == SE_COPIES;
+        if (in.action == SE_PREVIEW) {
+            b->file = in.arg;
+            b->root = se_preferred(&s->paths[b->file]);
+        } else b->root = in.arg;
+        b->screen = SE_CODE;
+        break;
+    case SE_RELOAD: break;
+    case SE_COMPARE: b->screen = SE_DIFF; break;
+    case SE_SAVE: b->screen = SE_CONFIRM; break;
+    case SE_WRITE: b->screen = SE_OVERVIEW; break;
     case SE_BACK:
-        if (b->screen == SE_FILES) b->screen = b->mod >= 0 ? SE_PLAYSET : SE_OVERVIEW;
+        if (b->screen == SE_CODE) {
+            b->screen = b->from_copies ? SE_COPIES : SE_DETAIL;
+        } else if (b->screen == SE_CONFIRM) b->screen = SE_DIFF;
+        else if (b->screen == SE_DIFF) b->screen = SE_OVERVIEW;
+        else if (b->screen == SE_DETAIL && b->from_diff) b->screen = SE_DIFF;
+        else if (b->screen == SE_FILES) b->screen = b->mod >= 0 ? SE_PLAYSET : SE_OVERVIEW;
         else if (b->screen != SE_OVERVIEW) --b->screen;
         return; /* retain the previous page */
     case SE_NEXT: case SE_MORE_TEXT: ++b->pages[b->screen]; return;
@@ -71,23 +97,6 @@ static int compare_rank(const void *a, const void *b) {
     return (int)x->id - (int)y->id;
 }
 
-/* At most eight distinct candidates for the two sides of a conflict. Count
- * one record once per candidate even when both files come from that mod. */
-static int candidates(const SeStore *s, const SeGroup *g, unsigned ids[SE_MATCHES*2]) {
-    int n = 0;
-    const SeFile *files[] = {&s->paths[g->file], &s->paths[g->second]};
-    for (int j = 0; j < 2; ++j) {
-        const SeFile *f = files[j];
-        for (unsigned a = 0; f->resolved && a < f->hits && a < SE_MATCHES; ++a) {
-            int i = 0;
-            while (i < n && ids[i] != f->matches[a]) ++i;
-            if (i == n) ids[n++] = f->matches[a];
-        }
-    }
-    if (!n) ids[n++] = SE_UNKNOWN;
-    return n;
-}
-
 static void accumulate(SeRank *r, const SeEntry *e, int recent) {
     ++r->distinct;
     r->total += e->total;
@@ -111,11 +120,14 @@ static unsigned ranking(SeBrowser *b, const SeStore *s) {
         } else if (b->screen == SE_FILES && b->kind >= 0) {
             if ((int)g->kind == b->kind) accumulate(&b->ranks[e->group], e, b->recent);
         } else {
-            unsigned ids[SE_MATCHES*2];
-            int count = candidates(s, g, ids);
-            for (int j=0; j<count; ++j) {
-                if (b->screen == SE_PLAYSET) accumulate(&b->ranks[ids[j]], e, b->recent);
-                else if (ids[j] == (unsigned)b->mod) accumulate(&b->ranks[e->group], e, b->recent);
+            /* Union the two paths, so a mod providing both counts once. */
+            const SeFile *a = &s->paths[g->file], *c = &s->paths[g->second];
+            int known = (a->resolved && a->hits) || (c->resolved && c->hits);
+            for (unsigned j=known ? 0 : SE_UNKNOWN; j <= SE_UNKNOWN; ++j) {
+                if (j == SE_UNKNOWN ? known : !((a->resolved && se_matches(a,j)) ||
+                                                 (c->resolved && se_matches(c,j)))) continue;
+                if (b->screen == SE_PLAYSET) accumulate(&b->ranks[j], e, b->recent);
+                else if (j == (unsigned)b->mod) accumulate(&b->ranks[e->group], e, b->recent);
             }
         }
     }
@@ -148,13 +160,27 @@ static void file_info(SeView *p, const SeStore *s, const SeMods *m, uint32_t id)
         add(p, SE_NONE, 0, "文件来源", "%s", f->resolved ? "未找到匹配" : "正在匹配");
         return;
     }
-    for (unsigned i = 0; i < f->hits && i < SE_MATCHES; ++i) {
-        uint32_t mod = f->matches[i];
-        char label[64];
-        snprintf(label, sizeof(label), "%s  %s%u", f->hits == 1 ? "唯一匹配" : "候选来源", mod ? "M" : "#", mod);
-        add(p, SE_NONE, 0, label, "%s", mod_label(m, mod));
+    uint32_t mod = se_preferred(f);
+    char label[64];
+    snprintf(label, sizeof(label), "%s  %s%u", f->hits == 1 ? "唯一匹配" : "优先候选", mod ? "M" : "#", mod);
+    add(p, SE_NONE, 0, label, "%s", mod_label(m,mod));
+}
+
+static void file_actions(SeView *p, const SeStore *s, const SeEntry *e, unsigned file) {
+    const SeFile *f = &s->paths[file];
+    if (!file || !f->resolved || !f->hits) return;
+    if (se_text_file(f->name)) {
+        if (e->line_file == file) add(p,SE_PREVIEW,file,NULL,"预览源码  ·  F%u 第 %u 行",file,e->line);
+        else add(p,SE_PREVIEW,file,NULL,"预览文件开头  ·  F%u 无行号",file);
     }
-    if (f->hits > SE_MATCHES) add(p, SE_NONE, 0, NULL, "另有 %u 个候选来源", f->hits - SE_MATCHES);
+    add(p,SE_LAYERS,file,NULL,"覆盖关系  ·  F%u  共 %u 个来源",file,f->hits);
+}
+
+static const char *se_target(const SeStore *s, unsigned index, uint32_t *type, uint32_t *id) {
+    *type = *id = 0;
+    if (!index || index > s->count) return NULL;
+    const SeEntry *e = &s->entries[index];
+    return e->current && e->last_seq > s->last_reset ? se_object(e->text,type,id) : NULL;
 }
 
 /* A very long message gets its own text pages. Prefer splitting a line
@@ -174,13 +200,125 @@ static const char *wrap_line(const char *s, char *line) {
     return p + (*p == '\n' || *p == ' ');
 }
 
+static void wrapped(SeView *p, const char *text) {
+    char line[SE_WIDTH];
+    for (int i=0; *text && i<16; ++i) {
+        text = wrap_line(text,line);
+        add(p,SE_NONE,0,NULL,"%s",line);
+    }
+    if (*text) add(p,SE_NONE,0,NULL,"…");
+}
+
+static void copies(SeView *p, const SeBrowser *b, const SeStore *s, const SeMods *m) {
+    const SeFile *f = &s->paths[b->file];
+    const uint32_t top = se_preferred(f), page = b->pages[SE_COPIES];
+    add(p,SE_NONE,0,"同路径来源","%u 份  ·  第 %u / %u 页",f->hits,page+1,(f->hits+SE_PAGE-1)/SE_PAGE);
+    wrapped(p,f->name);
+    add(p,SE_NONE,0,NULL,"按播放集从后往前推断，未核实实际挂载");
+    if (m->partial) add(p,SE_NONE,0,NULL,"播放集不完整，可能遗漏其他来源");
+    if (m->replacement) add(p,SE_NONE,0,NULL,"播放集含目录替换声明，请核对作用范围");
+    if (page) add(p,SE_PREV,0,NULL,"上一页");
+    unsigned n = 0;
+    int text = se_text_file(f->name);
+    for (uint32_t i=m->count; i && n<(page+1)*SE_PAGE; --i) {
+        unsigned root = i-1;
+        if (!se_matches(f,root) || n++ < page*SE_PAGE) continue;
+        const char *status = f->hits == 1 ? "唯一匹配" : root == top ? "优先候选" : "可能被覆盖";
+        add(p,text ? SE_OPEN_COPY : SE_NONE,root,NULL,"%s  %s%u  %s",status,root?"M":"#",root,mod_label(m,root));
+        if (m->roots[root].uncertain) add(p,SE_NONE,0,NULL,"此 Mod 的元数据缺失或无法解析");
+    }
+    if ((page+1)*SE_PAGE < f->hits) add(p,SE_NEXT,0,NULL,"下一页");
+    add(p,SE_NONE,0,NULL,"%s",text ? "选择来源可查看该副本的同一行" : "该资源类型不支持文本预览");
+}
+
+static void code(SeView *p, const SeBrowser *b, const SeStore *s, const SeMods *m) {
+    const SeSource *v = &b->source;
+    uint32_t part = b->pages[SE_CODE], start = part*10, n = 0;
+    add(p,SE_NONE,0,"本地源码  ·  只读","%s%u  %s",b->root?"M":"#",b->root,mod_label(m,b->root));
+    wrapped(p,s->paths[b->file].name);
+    if (v->error) wrapped(p,v->error);
+    else {
+        int located = s->entries[b->entry].line_file == b->file;
+        if (!located) add(p,SE_NONE,0,NULL,"日志未指明该文件行号，显示开头");
+        if (part) add(p,SE_LESS_TEXT,0,NULL,"上一段");
+        for (uint32_t i=0; i<v->count; ++i) {
+            const char *src = v->text[i];
+            int first = 1;
+            do {
+                char segment[SE_WIDTH];
+                src = wrap_line(src,segment);
+                if (n >= start && n < start+10) {
+                    uint32_t line = v->first+i;
+                    if (first) add(p,SE_NONE,0,NULL,"%s %u   %s",located && line==v->target ? "▶" : " ",line,segment);
+                    else add(p,SE_NONE,0,NULL,"     ↳  %s",segment);
+                }
+                ++n;
+                first = 0;
+            } while (*src);
+        }
+        if (n > start+10) add(p,SE_MORE_TEXT,0,NULL,"下一段");
+        if (v->clipped) add(p,SE_NONE,0,NULL,"超长内容已截断");
+        const SeSource *ref = &b->reference;
+        if (ref->error) add(p,SE_NONE,0,NULL,"优先候选无法对照 · %s",ref->error);
+        else if (ref->count) {
+            const char *top = ref->text[ref->target-ref->first];
+            const char *local = v->text[v->target-v->first];
+            unsigned root = se_preferred(&s->paths[b->file]);
+            add(p,SE_NONE,0,NULL,"对照优先候选 M%u  ·  第 %u 行",root,v->target);
+            if (ref->clipped || v->clipped) add(p,SE_NONE,0,NULL,"预览存在截断，仅供手动核对");
+            else add(p,SE_NONE,0,NULL,"目标行显示文本%s",strcmp(local,top) ? "不同" : "相同");
+            wrapped(p,*top ? top : "（空行）");
+        }
+    }
+    add(p,SE_RELOAD,0,NULL,"重新读取当前副本");
+    if (!b->from_copies && s->paths[b->file].hits > 1)
+        add(p,SE_LAYERS,b->file,NULL,"切换来源  ·  查看覆盖关系");
+    add(p,SE_NONE,0,NULL,"当前磁盘内容可能与报错时不同");
+}
+
+static void comparison(SeView *p, const SeBrowser *b, const SeStore *s) {
+    const SeComparison *d = &b->diff;
+    const SYSTEMTIME *t = &d->saved;
+    if (b->diff_error) wrapped(p,b->diff_error);
+    else {
+        add(p,SE_NONE,0,"基线时间","%04u-%02u-%02u %02u:%02u",t->wYear,t->wMonth,t->wDay,t->wHour,t->wMinute);
+        add(p,SE_NONE,0,"活动日志  ·  次数","%llu → %llu",d->before,d->now);
+        add(p,SE_NONE,0,NULL,"新增 %u 条   复现 %u 条   未再见 %u 条",d->added,d->recurring,d->absent);
+        add(p,SE_NONE,0,NULL,"仅比较已采集部分，未再见不代表已修复");
+    }
+    add(p,SE_COMPARE,0,NULL,"刷新对比");
+    if (!b->diff_error) {
+        uint32_t page = b->pages[SE_DIFF];
+        if (page) add(p,SE_PREV,0,NULL,"上一页");
+        for (uint32_t i=page*SE_PAGE; i<d->count && i<(page+1)*SE_PAGE; ++i) {
+            const SeChange *c = &d->items[i];
+            const SeEntry *e = &s->entries[c->id];
+            add(p,SE_SELECT,c->id,NULL,"%s %llu→%llu   E%u  %s",c->before ? "复现" : "新增",
+                c->before,c->now,c->id,basename_of(s,s->buckets[e->group].file));
+        }
+        if ((page+1)*SE_PAGE < d->count) add(p,SE_NEXT,0,NULL,"下一页");
+        for (int i=0; i<SE_KINDS; ++i) if (d->missing[i])
+            add(p,SE_NONE,0,se_labels[i],"本次未见 %u 条",d->missing[i]);
+    }
+    add(p,SE_SAVE,0,NULL,"将本次活动日志设为基线…");
+}
+
 static void detail(SeView *p, SeBrowser *b, const SeStore *s, const SeMods *m) {
     const SeEntry *e = &s->entries[b->entry];
     const SeGroup *g = &s->buckets[e->group];
     add(p, SE_NONE, 0, se_labels[g->kind], "E%u  ·  %llu 次  +%llu", b->entry, e->total, e->total-e->seen);
     if (e->line) add(p, SE_NONE, 0, "脚本行号", "%u", e->line);
     file_info(p, s, m, g->file);
+    file_actions(p,s,e,g->file);
     file_info(p, s, m, g->second);
+    file_actions(p,s,e,g->second);
+    add(p,SE_NONE,0,NULL,"排查建议  ·  %s",se_reason(e));
+    wrapped(p,se_advice(e,g->kind));
+    if (b->inspector) {
+        const char *name = se_target(s,b->entry,&p->target_type,&p->target_id);
+        if (name) add(p,SE_INSPECT,0,NULL,"查看当前战局  ·  %s 0x%08X",name,p->target_id);
+        else add(p,SE_INSPECT,0,NULL,"打开对象检查器  ·  玩家概览");
+    }
     add(p, SE_NONE, 0, "首次 / 最近", "%s / %s", e->first, e->last);
     add(p, SE_MARK_ENTRY, b->entry, NULL, "标记此条已读");
     add(p, SE_NONE, 0, NULL, "引擎来源    %s", *e->source ? e->source : "未知");
@@ -228,6 +366,17 @@ void se_render(SeView *p, SeBrowser *b, const SeStore *s, const SeReader *r, con
         detail(p, b, s, m);
         return;
     }
+    if (b->screen == SE_COPIES) { copies(p,b,s,m); return; }
+    if (b->screen == SE_CODE) { code(p,b,s,m); return; }
+    if (b->screen == SE_DIFF) { comparison(p,b,s); return; }
+    if (b->screen == SE_CONFIRM) {
+        add(p,SE_NONE,0,NULL,"保存后将替换上一次本地基线");
+        add(p,SE_NONE,0,NULL,"仅记录活动日志的摘要、分类和次数");
+        add(p,SE_NONE,0,NULL,"不写入原文、源码、路径或 Mod 名称");
+        add(p,SE_WRITE,0,NULL,"确认保存基线");
+        add(p,SE_BACK,0,NULL,"取消");
+        return;
+    }
     unsigned n = ranking(b, s);
     if (home) {
         uint64_t fresh = 0;
@@ -268,6 +417,7 @@ void se_render(SeView *p, SeBrowser *b, const SeStore *s, const SeReader *r, con
     add(p, SE_MODS, 0, NULL, "按 Mod 候选查看");
     add(p, SE_MD, 0, NULL, "导出全部 · 脱敏 Markdown");
     add(p, SE_JSON, 0, NULL, "导出全部 · 脱敏 JSON");
+    add(p, SE_COMPARE, 0, NULL, "跨启动对比  ·  管理基线");
     if (report_notice) add(p, SE_NONE, 0, NULL, "%s", b->notice);
     add(p, SE_NONE, 0, NULL, "按落盘记录计数 · 含可用的历史分段");
     if (r->full_at_start) add(p, SE_NONE, 0, NULL, "开始时轮转已满，更早记录可能缺失");

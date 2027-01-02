@@ -10,9 +10,10 @@
 #include "v3mf_objects.h"
 #include "v3mf_panel.h"
 #include "v3mf_services.h"
+#include "../diagnostic_link.h"
 
 #define TAG "v3mf-inspector"
-V3MF_PLUGIN_MANIFEST_EX(TAG, "1.0.0", "V3MF", "Read-only single-player object inspector",
+V3MF_PLUGIN_MANIFEST_EX(TAG, "1.1.0", "V3MF", "Read-only single-player object inspector",
                         "release/1.15.3", V3MF_PANEL_PROVIDER, "gui data", V3MF_FLAG_REQUIRE_BUILD, 2u);
 
 static const struct Kind {
@@ -31,7 +32,7 @@ enum { COUNTRY, STATE, KIND_COUNT = sizeof(kinds) / sizeof(*kinds), PAGE_SIZE = 
 enum Screen { PLAYER, TYPES, LIST, DETAIL, INVALID };
 enum Action {
     HOME = 1, BROWSE, OWNED, PREV, NEXT, FIRST, BACK, RELOAD, TRACK, COPY,
-    TYPE_BASE = 20, PICK_BASE = 40
+    ERRORS, TYPE_BASE = 20, PICK_BASE = 40
 };
 
 typedef struct Field {
@@ -104,24 +105,35 @@ static int parse_request(const char *args, Request *r) {
     return 1;
 }
 
-static void inspect_command(const char *args, void *user) {
-    (void)user;
-    Request r = {.pending = 1, .reset = epoch()};
-    if (!parse_request(args, &r)) {
-        host->print("v3inspect [country|state|building|market|character|interest_group|pop <id>]\n");
-        return;
-    }
+static int enqueue_request(Request r) {
     if (r.kind >= 0) {
         const V3PerfSessionV1 *s = v3perf_session_get(host);
-        if (!s || !s->is_singleplayer()) {
-            host->print("Inspector requires a single-player session.\n");
-            return;
-        }
+        if (!s || !s->is_singleplayer()) return V3MF_EPERM;
         r.generation = s->session_gen();
     }
     AcquireSRWLockExclusive(&request_lock);
     request = r;
     ReleaseSRWLockExclusive(&request_lock);
+    return V3MF_OK;
+}
+
+static int open_inspector(uint32_t type, uint32_t id) {
+    Request r = {.pending=1, .kind=-1, .id=id, .reset=epoch()};
+    if (type) {
+        for (int i=0; i<KIND_COUNT; ++i) if (kinds[i].type == type) r.kind = i;
+        if (r.kind < 0 || id == UINT32_MAX) return V3MF_EARG;
+    } else if (id) return V3MF_EARG;
+    return enqueue_request(r);
+}
+static const DiagnosticLink inspector_link = {sizeof(DiagnosticLink),1,open_inspector};
+
+static void inspect_command(const char *args, void *user) {
+    (void)user;
+    Request r = {.pending = 1, .reset = epoch()};
+    if (!parse_request(args, &r))
+        host->print("v3inspect [country|state|building|market|character|interest_group|pop <id>]\n");
+    else if (enqueue_request(r))
+        host->print("Inspector requires a single-player session.\n");
 }
 
 static int copy_unicode(const char *text) {
@@ -216,6 +228,7 @@ static void message(const V3MF_Panel *p, const char *why, int rc) {
         row(&page, 0, "返回码", code);
     }
     row(&page, HOME, "重新读取玩家国家", NULL);
+    if (tool_link(host,0)) row(&page,ERRORS,"返回脚本错误分析",NULL);
     publish(p, &page);
 }
 
@@ -345,6 +358,7 @@ static void draw_detail(Page *page, const Snapshot *s, int copied) {
     if (browser.tracking) row(page, 0, browser.change[0] ? browser.change : "等待字段变化", NULL);
     row(page, RELOAD, "立即刷新", NULL);
     row(page, COPY, copied > 0 ? "已复制快照" : copied < 0 ? "复制失败，点击重试" : "复制快照", NULL);
+    if (tool_link(host,0)) row(page,ERRORS,"返回脚本错误分析",NULL);
 }
 
 static int draw_list(const V3MF_Objects *o, const V3MF_ObjectRef *player, Page *page) {
@@ -557,6 +571,11 @@ static void frame(void *user) {
         action = 0;
         redraw = 1;
     }
+    if (action == ERRORS) {
+        const DiagnosticLink *link = tool_link(host,0);
+        if (link && !link->open(0,0)) return;
+        action = 0;
+    }
     if (!s || !s->is_singleplayer()) {
         if (browser.player_known || redraw || r.pending || timer)
             message(p, s ? "联机或状态未知，已停止读取" : "等待战局服务", 0);
@@ -589,6 +608,8 @@ V3MF_EXPORT int v3mf_plugin_load(const V3MF_API *api) {
     if (!rc) rc = api->on_event(V3MF_EVENT_SERVICE_REMOVED, invalidate, NULL);
     if (!rc) rc = api->register_command("v3inspect", "Open inspector [type id]", inspect_command, NULL);
     if (!rc) rc = api->on_frame(frame, NULL);
+    if (!rc && V3MF_HAS(api,register_service) && api->register_service(INSPECTOR_LINK,&inspector_link))
+        api->log(V3MF_LOG_WARN,TAG,"Error panel link unavailable");
     if (rc && window) {
         p->destroy(window);
         window = 0;

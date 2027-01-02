@@ -45,22 +45,14 @@ static void file_alias(char *out, size_t cap, const SeStore *s, uint32_t index) 
     const SeFile *f = &s->paths[index];
     int n = snprintf(out, cap, "F%u", index);
     if (!f->resolved || !f->hits) { strcat(out, f->resolved ? "/unknown" : "/pending"); return; }
-    for (uint32_t i = 0; i < f->hits && i < SE_MATCHES; ++i) {
-        if (f->matches[i]) n += snprintf(out+n, cap-n, "/M%u", f->matches[i]);
+    unsigned shown = 0;
+    for (uint32_t i = 0; i < SE_ROOTS && shown < 4; ++i) {
+        if (!se_matches(f,i)) continue;
+        ++shown;
+        if (i) n += snprintf(out+n, cap-n, "/M%u", i);
         else n += snprintf(out+n, cap-n, "/game");
     }
-    if (f->hits > SE_MATCHES) snprintf(out+n, cap-n, "/+%u", f->hits-SE_MATCHES);
-}
-
-static const char *reason(const SeEntry *e) {
-    if (strstr(e->text, "Duplicate localization key")) return "duplicate_localization_key";
-    if (strstr(e->text, "invalid scope") || strstr(e->text, "Invalid scope")) return "invalid_scope";
-    if (strstr(e->text, "Unknown trigger")) return "unknown_trigger";
-    if (strstr(e->text, "Unknown effect")) return "unknown_effect";
-    if (strstr(e->text, "Script system error!")) return "script_system_error";
-    if (strstr(e->text, "Unexpected token")) return "unexpected_token";
-    if (strstr(e->text, "Could not open file")) return "cannot_open_file";
-    return "other";
+    if (f->hits > shown) snprintf(out+n, cap-n, "/+%u", f->hits-shown);
 }
 
 /* Only expose an allowlisted root and suffix, never a user filename. */
@@ -96,16 +88,18 @@ static void report(Writer *w, const SeStore *s, const SeReader *r, const SeMods 
         const SeEntry *e = &s->entries[i];
         const SeGroup *g = &s->buckets[e->group];
         char file[80], other[80], path[64], second[64];
-        file_alias(file, sizeof(file), s, g->file);
-        file_alias(other, sizeof(other), s, g->second);
-        virtual_alias(path, s, g->file);
-        virtual_alias(second, s, g->second);
+        int swap = e->line_file && e->line_file == g->second;
+        uint32_t a = swap ? g->second : g->file, b = swap ? g->file : g->second;
+        file_alias(file, sizeof(file), s, a);
+        file_alias(other, sizeof(other), s, b);
+        virtual_alias(path, s, a);
+        virtual_alias(second, s, b);
         if (json && i > 1) emit(w, ",\n");
         snprintf(buf, sizeof(buf), json ?
             "{\"id\":%u,\"type\":\"%s\",\"reason\":\"%s\",\"path\":\"%s\",\"file\":\"%s\",\"other_path\":\"%s\",\"second\":\"%s\","
             "\"line\":%u,\"count\":%llu,\"unread\":%llu,\"first\":\"%s\",\"last\":\"%s\"}" :
             "| E%u | %s | %s | %s (%s) | %s (%s) | %u | %llu | %llu | %s | %s |\n",
-            i, se_labels[g->kind], reason(e), path, file, second, other, e->line, e->total, e->total-e->seen, e->first, e->last);
+            i, se_labels[g->kind], se_reason(e), path, file, second, other, e->line, e->total, e->total-e->seen, e->first, e->last);
         emit(w, buf);
     }
     if (json) emit(w, "\n]}\n");

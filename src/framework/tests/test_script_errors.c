@@ -6,6 +6,9 @@
 #include "../plugins/v3mf-script-errors/error_parser.c"
 #include "../plugins/v3mf-script-errors/log_reader.c"
 #include "../plugins/v3mf-script-errors/mod_resolver.c"
+#include "../plugins/v3mf-script-errors/source.c"
+#include "../plugins/v3mf-script-errors/diagnosis.c"
+#include "../plugins/v3mf-script-errors/baseline.c"
 #include "../plugins/v3mf-script-errors/report.c"
 
 static SeStore store;
@@ -216,11 +219,155 @@ static void test_capacity(void) {
     assert(store.entries[1].total == 2);
 }
 
+static void test_layers(void) {
+    memset(&store,0,sizeof(store));
+    wchar_t game[SE_PATH], base[SE_PATH], manifest[SE_PATH], mod[SE_PATH], dir[SE_PATH];
+    wchar_t bin[SE_PATH], src[SE_PATH], other[SE_PATH], meta[SE_PATH], info[SE_PATH];
+    assert(se_join(game,root,L"game") && CreateDirectoryW(game,NULL) && se_join(bin,root,L"binaries"));
+    assert(CreateDirectoryW(bin,NULL) && se_join(manifest,root,L"content_load.json"));
+    assert(se_join(base,game,L"events") && CreateDirectoryW(base,NULL));
+    assert(se_join(src,base,L"脚本.txt"));
+    write_text(src,"game\nsecond\n",0);
+    for (int i=1; i<=6; ++i) {
+        wchar_t name[] = {L'M',(wchar_t)(L'0'+i),0};
+        assert(se_join(mod,root,name) && CreateDirectoryW(mod,NULL));
+        assert(se_join(dir,mod,L"events") && CreateDirectoryW(dir,NULL));
+        assert(se_join(src,dir,L"脚本.txt"));
+        write_text(src,"earlier\n",0);
+    }
+    assert(se_join(meta,mod,L".metadata") && CreateDirectoryW(meta,NULL));
+    assert(se_join(info,meta,L"metadata.json"));
+    write_text(info,"{\"name\":\"演示\",\"game_custom_data\":{\"replace_paths\":[\"events\"]}}",0);
+    write_text(manifest,"{\"enabledMods\":[\"M1\",\"M2\",\"M3\",\"M4\",\"M5\",\"M6\"]}",0);
+    se_load_mods(&mods,root,bin);
+    assert(mods.count == 7 && !mods.partial && mods.replacement);
+    SeParser parser = {0};
+    parse(&parser,"[09:24:00][lexer.cpp:2]: Unexpected token events/脚本.txt:5\n"
+                  "[09:24:01][pdx_localize.cpp:3]: localization/a.yml:2 and localization/b.yml\n"
+                  "[09:24:02][pdx_localize.cpp:3]: localization/b.yml:7 and localization/a.yml\n");
+    se_flush(&parser,&store);
+    assert(store.entries[2].group == store.entries[3].group);
+    assert(store.entries[3].line_file == 3 && store.entries[3].line == 7);
+    assert(strstr(se_advice(&store.entries[1],SE_SYNTAX),"花括号"));
+    for (int n=0; n<30; ++n) se_resolve(&mods,&store,1);
+    SeFile *f = &store.paths[1];
+    assert(f->hits == 7 && se_preferred(f) == 6);
+    for (int i=0; i<7; ++i) assert(se_matches(f,i));
+    assert(!se_matches(f,7) && !se_matches(f,SE_ROOTS));
+    SeSource page;
+    se_preview(&page,&mods,f,0,1);
+    assert(!page.error && page.count == 2 && !strcmp(page.text[0],"game"));
+    write_text(src,"\xef\xbb\xbf" "first\r\n二\n\r\n\tthird\r目标行\n6\n7\n8\n9",0);
+    se_preview(&page,&mods,f,6,5);
+    assert(!page.error && page.first == 2 && page.count == 7 && !strcmp(page.text[3],"目标行"));
+    assert(!page.text[1][0] && !strcmp(page.text[2]," third") && !strcmp(page.text[6],"8"));
+    se_preview(&page,&mods,f,6,1);
+    assert(!page.error && !strcmp(page.text[0],"first"));
+    se_preview(&page,&mods,f,6,9);
+    assert(!page.error && page.count == 4 && !strcmp(page.text[3],"9"));
+    se_preview(&page,&mods,f,6,10);
+    assert(page.error && !page.count && !page.text[0][0]);
+    se_preview(&page,&mods,f,7,1);
+    assert(page.error);
+    char big[16400];
+    memset(big,'a',sizeof(big));
+    memcpy(big+506,"文字",6);
+    strcpy(big+16383,"\r\n下一行");
+    write_text(src,big,0);
+    se_preview(&page,&mods,f,6,2);
+    assert(page.clipped && !page.error && !strcmp(page.text[1],"下一行"));
+    assert(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,page.text[0],-1,NULL,0));
+    write_text(src,"\xff",0);
+    se_preview(&page,&mods,f,6,1);
+    assert(page.error && !page.count);
+    assert(!se_text_file("events/../outside.txt") && !se_text_file("events/a.txt:stream") &&
+           !se_text_file("gfx/a.dds") && !se_text_file("events/aux.txt") &&
+           !se_text_file("private/hidden.txt") && se_text_file("gui/示例.gui"));
+    assert(se_join(other,dir,L"alias.txt") && CreateHardLinkW(other,src,NULL));
+    se_preview(&page,&mods,f,6,1);
+    assert(page.error && DeleteFileW(other));
+    assert(DeleteFileW(info) && RemoveDirectoryW(meta) && DeleteFileW(manifest));
+    for (int i=1; i<=6; ++i) {
+        wchar_t name[] = {L'M',(wchar_t)(L'0'+i),0};
+        assert(se_join(mod,root,name) && se_join(dir,mod,L"events") && se_join(src,dir,L"脚本.txt"));
+        assert(DeleteFileW(src) && RemoveDirectoryW(dir) && RemoveDirectoryW(mod));
+    }
+    se_preview(&page,&mods,f,6,1);
+    assert(page.error && !page.count);
+    assert(se_join(src,base,L"脚本.txt") && DeleteFileW(src) && RemoveDirectoryW(base));
+    assert(RemoveDirectoryW(game) && RemoveDirectoryW(bin));
+}
+
+static SeComparison changes;
+static void test_comparison(void) {
+    wchar_t path[SE_PATH];
+    assert(se_join(path,root,L"script-errors-baseline.v1"));
+    const char *a = "[12:20:00][lexer.cpp:9]: events/private-file.txt:42\n";
+    const char *old = "[12:20:01][effect.cpp:5]: Unknown effect OldSecret\n";
+    const char *extra = "[12:20:01][trigger.cpp:9]: Unknown trigger NewSecret\n";
+    memset(&store,0,sizeof(store));
+    memset(&reader,0,sizeof(reader));
+    write_text(rotated,extra,0);
+    write_text(active,a,0);
+    write_text(active,old,1);
+    poll_stable();
+    assert(store.entries[1].current == 0 && store.entries[2].current == 1);
+    assert(se_baseline(root,&store,&reader,&changes,0));
+    assert(!se_baseline(root,&store,&reader,&changes,1));
+    assert(!se_baseline(root,&store,&reader,&changes,1)); /* atomic replacement */
+    HANDLE h = CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
+    char raw[4096];
+    DWORD got = 0;
+    assert(h != INVALID_HANDLE_VALUE && ReadFile(h,raw,sizeof(raw),&got,NULL));
+    CloseHandle(h);
+    assert(got == sizeof(Baseline)+2*sizeof(Signature));
+    for (DWORD i=0; i+7<=got; ++i) assert(memcmp(raw+i,"private",7) && memcmp(raw+i,"OldSecr",7));
+    assert(DeleteFileW(rotated) && MoveFileW(active,rotated));
+    write_text(active,"[15:00:00][lexer.cpp:9]: events/private-file.txt:42\n",0);
+    write_text(active,extra,1);
+    memset(&store,0,sizeof(store));
+    memset(&reader,0,sizeof(reader));
+    poll_stable();
+    se_mark(&store,-1,0);
+    assert(!se_baseline(root,&store,&reader,&changes,0));
+    assert(changes.before == 2 && changes.now == 2 && changes.added == 1 && changes.recurring == 1);
+    assert(changes.absent == 1 && changes.missing[SE_EFFECT] == 1 && !changes.items[0].before);
+    assert(DeleteFileW(rotated) && MoveFileW(active,rotated));
+    write_text(active,a,0);
+    poll_stable();
+    assert(!se_baseline(root,&store,&reader,&changes,0) && changes.now == 3);
+    assert(changes.items[1].before == 1 && changes.items[1].now == 2);
+    assert(store.entries[1].total == 3 && store.entries[1].current == 2);
+    reader.backlog = 1;
+    assert(se_baseline(root,&store,&reader,&changes,1));
+    reader.backlog = 0;
+    assert(!se_baseline(root,&store,&reader,&changes,0));
+    write_text(path,"bad",1);
+    assert(se_baseline(root,&store,&reader,&changes,0) && !changes.count);
+    write_text(path,"bad",0);
+    assert(se_baseline(root,&store,&reader,&changes,0));
+    assert(DeleteFileW(path) && DeleteFileW(rotated) && DeleteFileW(active));
+}
+
+static void test_hints(void) {
+    uint32_t type,id;
+    assert(se_object("state id=0x01000007",&type,&id) && type == V3MF_SCRIPT_STATE && id == 0x01000007);
+    assert(se_object("scope=5 id=12",&type,&id) && type == V3MF_SCRIPT_COUNTRY && id == 12);
+    assert(se_object("interest_group_id: 111",&type,&id) && type == V3MF_SCRIPT_INTEREST_GROUP);
+    assert(!se_object("events/character.txt:42 country=FRA id=123",&type,&id));
+    assert(!se_object("pop id=-2",&type,&id));
+    assert(!se_object("state id=4294967295",&type,&id));
+    assert(!se_object("country id=1 market id=2",&type,&id) && !type && !id);
+}
+
 int main(void) {
     fixture();
     test_parse();
     test_rotation();
     test_sources_and_reports();
+    test_layers();
+    test_hints();
+    test_comparison();
     test_capacity();
     assert(RemoveDirectoryW(logs) && RemoveDirectoryW(root));
     puts("PASS script errors: parsing, read marks, rotation, playset, reports, overflow and capacity");

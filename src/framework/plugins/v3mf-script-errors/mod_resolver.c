@@ -151,6 +151,11 @@ static void add_root(SeMods *m, const wchar_t *user, const wchar_t *value) {
     wchar_t *text = read_json(full, L".metadata\\metadata.json", 512u * 1024u);
     const wchar_t *obj = document(text);
     const wchar_t *name = obj ? member(obj, L"name") : NULL;
+    r->uncertain = !obj;
+    const wchar_t *data = obj ? member(obj, L"game_custom_data") : NULL;
+    if ((obj && (member(obj, L"replace_path") || member(obj, L"replace_paths"))) ||
+        (data && (member(data, L"replace_path") || member(data, L"replace_paths"))))
+        m->replacement = 1;
     wchar_t label[192];
     if (!name || !string_value(name, label, 192) || !*label ||
         !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, label, -1, r->label, sizeof(r->label), NULL, NULL))
@@ -195,7 +200,7 @@ void se_resolve(SeMods *m, SeStore *s, unsigned probes) {
                 if (!se_join(path, m->roots[m->next_root].dir, rel) || !se_local_path(path, 0)) continue;
                 DWORD a = GetFileAttributesW(path);
                 if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY)) continue;
-                if (f->hits < SE_MATCHES) f->matches[f->hits] = (uint16_t)m->next_root;
+                f->matches[m->next_root/32] |= 1u << (m->next_root%32);
                 ++f->hits;
             }
         }

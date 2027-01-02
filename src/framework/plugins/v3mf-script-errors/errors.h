@@ -11,7 +11,7 @@
 
 enum {
     SE_MAX = 32768, SE_SLOTS = 2 * SE_MAX, SE_RECORD = 16384,
-    SE_PATH = 1024, SE_ROOTS = 128, SE_MATCHES = 4, SE_BUDGET = 256 * 1024,
+    SE_PATH = 1024, SE_ROOTS = 128, SE_BUDGET = 256 * 1024,
     SE_SEGMENTS = 6, SE_ARENA = 24 * 1024 * 1024
 };
 typedef enum {
@@ -21,9 +21,19 @@ typedef enum {
 
 typedef struct {
     const char *name;                  /* validated game-relative path */
-    uint16_t hits, matches[SE_MATCHES]; /* indexes into the playset */
+    uint32_t matches[SE_ROOTS / 32], hits;
     int resolved;
 } SeFile;
+
+static inline int se_matches(const SeFile *f, unsigned root) {
+    return root < SE_ROOTS && (f->matches[root/32] & (1u << (root%32))) != 0;
+}
+
+/* Playset order predicts the search order, not actual mounted files. */
+static inline unsigned se_preferred(const SeFile *f) {
+    for (unsigned i = SE_ROOTS; i; --i) if (se_matches(f, i-1)) return i-1;
+    return SE_ROOTS;
+}
 
 typedef struct {
     SeKind kind;
@@ -32,8 +42,8 @@ typedef struct {
 
 typedef struct {
     const char *source, *text; /* engine source and local diagnostic text */
-    uint64_t total, seen, last_seq;
-    uint32_t group, line;
+    uint64_t total, seen, last_seq, current;
+    uint32_t group, line, line_file;
     char first[9], last[9];
 } SeEntry;
 
@@ -52,7 +62,7 @@ _Static_assert(sizeof(SeStore) <= 32u * 1024u * 1024u, "error storage budget");
 typedef struct {
     char line[SE_RECORD], record[SE_RECORD], source[128], time[9];
     size_t fill, length;
-    int active, malformed, bad_line;
+    int active, malformed, bad_line, historical;
 } SeParser;
 
 typedef struct {
@@ -66,20 +76,40 @@ typedef struct {
     unsigned char tail[64];
     SeParser parser;
     uint64_t gaps;
-    int started, full_at_start, waiting, backlog, retry, quiet;
+    int started, full_at_start, waiting, backlog, retry, quiet, active_seen;
     unsigned char buffer[SE_BUDGET];
 } SeReader;
 
 typedef struct {
     wchar_t dir[SE_PATH];
     char label[192];
+    int uncertain;
 } SeRoot;
 
 typedef struct {
     SeRoot roots[SE_ROOTS]; /* zero is reserved for the base game */
     uint32_t count, next_file, next_root;
-    int partial;
+    int partial, replacement;
 } SeMods;
+
+enum { SE_RADIUS = 3, SE_LINES = 2*SE_RADIUS+1, SE_COLUMNS = 512, SE_SCAN_LIMIT = 8*1024*1024 };
+typedef struct {
+    uint32_t first, target, count;
+    char text[SE_LINES][SE_COLUMNS];
+    const char *error;
+    int clipped;
+} SeSource;
+
+typedef struct {
+    uint64_t before, now;
+    uint32_t id;
+} SeChange;
+typedef struct {
+    SeChange items[SE_MAX];
+    uint32_t count, added, recurring, missing[SE_KINDS], absent;
+    uint64_t before, now;
+    SYSTEMTIME saved;
+} SeComparison;
 
 extern const char *const se_labels[SE_KINDS];
 void se_feed(SeParser *p, SeStore *s, const void *bytes, size_t n);
@@ -90,6 +120,13 @@ int se_join(wchar_t out[SE_PATH], const wchar_t *dir, const wchar_t *name);
 int se_local_path(const wchar_t *path, int missing_leaf);
 void se_load_mods(SeMods *m, const wchar_t *user, const wchar_t *binaries);
 void se_resolve(SeMods *m, SeStore *s, unsigned probes);
+int se_text_file(const char *path);
+void se_preview(SeSource *out, const SeMods *mods, const SeFile *file, uint32_t root, uint32_t line);
+const char *se_baseline(const wchar_t *framework, const SeStore *s, const SeReader *r,
+                        SeComparison *out, int create);
+const char *se_reason(const SeEntry *entry);
+const char *se_advice(const SeEntry *entry, SeKind kind);
+const char *se_object(const char *text, uint32_t *type, uint32_t *id);
 int se_export(const wchar_t *framework, const SeStore *s, const SeReader *r,
               const SeMods *mods, const char *game, const char *host, int json,
               char *filename, size_t cap);

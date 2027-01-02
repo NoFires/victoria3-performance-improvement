@@ -9,6 +9,9 @@
 #include "../plugins/v3mf-script-errors/error_parser.c"
 #include "../plugins/v3mf-script-errors/log_reader.c"
 #include "../plugins/v3mf-script-errors/mod_resolver.c"
+#include "../plugins/v3mf-script-errors/source.c"
+#include "../plugins/v3mf-script-errors/diagnosis.c"
+#include "../plugins/v3mf-script-errors/baseline.c"
 #include "../plugins/v3mf-script-errors/report.c"
 #include "../plugins/v3mf-script-errors/panel.c"
 #include "../plugins/v3mf-script-errors/script_errors.c"
@@ -72,7 +75,24 @@ static const V3MF_Panel ui = {sizeof(ui), 1, create, destroy, rows, show, set_ms
 static const void *service(const char *name) {
     return !strcmp(name, V3MF_TASK_SERVICE) ? &tasks : NULL;
 }
+static int linked,requests;
+static uint32_t target_type, target_id;
+static const DiagnosticLink *registered;
+static int register_link(const char *name, const void *table) {
+    assert(!strcmp(name,ERRORS_LINK) && table);
+    registered = table;
+    return 0;
+}
+static int inspect(uint32_t type, uint32_t id) {
+    assert(!in_task);
+    ++requests;
+    target_type = type;
+    target_id = id;
+    return 0;
+}
+static const DiagnosticLink peer = {sizeof(DiagnosticLink),1,inspect};
 static const void *service_from(const char *id, const char *name) {
+    if (!strcmp(id,"v3mf-inspector") && !strcmp(name,INSPECTOR_LINK)) return linked ? &peer : NULL;
     assert(!strcmp(id,V3MF_PANEL_PROVIDER) && !strcmp(name,V3MF_PANEL_SERVICE));
     return &ui;
 }
@@ -90,6 +110,7 @@ static void log_msg(int level, const char *tag, const char *fmt, ...) {
     (void)level; (void)tag; (void)fmt; ++failures;
 }
 static const V3MF_API host = {
+    .register_service = register_link,
     .struct_size = sizeof(host), .api_version = 2, .log = log_msg, .print = console, .get_service = service,
     .get_service_from = service_from, .game_dir_w = dir_w, .framework_dir_w = dir_w, .user_dir_utf8 = dir_utf8,
     .on_frame = subscribe_frame, .on_event = subscribe, .register_command = reg
@@ -136,6 +157,92 @@ static int has(const char *text) {
     for (unsigned i=0; i<shown.count; ++i)
         if (strstr(shown.rows[i].label,text) || strstr(shown.rows[i].value,text)) return 1;
     return 0;
+}
+
+static void test_diagnostics(void) {
+    wchar_t events[SE_PATH], path[SE_PATH], baseline[SE_PATH], other[SE_PATH], dir[SE_PATH];
+    assert(se_join(events,folder,L"events") && CreateDirectoryW(events,NULL));
+    assert(se_join(path,events,L"demo.txt") && se_join(baseline,folder,L"script-errors-baseline.v1"));
+    FILE *file = _wfopen(path,L"wb");
+    assert(file);
+    for (int i=1; i<=40; ++i) fprintf(file,"PrivateSource%d\r\n",i);
+    assert(!fclose(file));
+    /* Reuse one directory in the fake scheduler. The core test builds
+     * independent copies of the same script in seven real directories. */
+    SeFile *f = &job.store.paths[1];
+    job.mods.count = 8;
+    for (unsigned i=0; i<8; ++i) {
+        wcscpy(job.mods.roots[i].dir,folder);
+        snprintf(job.mods.roots[i].label,192,"候选%u",i);
+    }
+    assert(se_join(dir,logdir,L"events") && CreateDirectoryW(dir,NULL) && se_join(other,dir,L"demo.txt"));
+    wcscpy(job.mods.roots[0].dir,logdir);
+    file = _wfopen(other,L"wb");
+    assert(file);
+    for (int i=1; i<=40; ++i) fprintf(file,"VersionA%d\r\n",i);
+    assert(!fclose(file));
+    f->hits = 8;
+    f->matches[0] = 255;
+    assert(registered && registered->open(2,1) == V3MF_EARG);
+    click(SE_COMPARE,0);
+    assert(has("基线缺失"));
+    click(SE_SAVE,0);
+    click(SE_BACK,0);
+    assert(has("基线缺失") && GetFileAttributesW(baseline)==INVALID_FILE_ATTRIBUTES);
+    click(SE_SAVE,0);
+    click(SE_WRITE,0);
+    assert(has("已保存") && GetFileAttributesW(baseline)!=INVALID_FILE_ATTRIBUTES);
+    append("[10:27:02][jomini_script_system.cpp:4]: invalid scope state id=0x01000007 at events/demo.txt:35\n");
+    linked = 1;
+    tick();
+    tick();
+    click(SE_COMPARE,0);
+    assert(has("新增 1 条") && has("复现 1 条"));
+    click(SE_SELECT,2);
+    assert(has("排查建议") && has("0x01000007") && has("候选7"));
+    click(SE_LAYERS,1);
+    assert(has("可能被覆盖") && has("候选7") && !has("候选1"));
+    click(SE_NEXT,0);
+    assert(has("候选0") && !has("候选7"));
+    click(SE_OPEN_COPY,0);
+    assert(has("▶ 35") && has("VersionA32") && has("VersionA38") && !has("VersionA39"));
+    assert(has("目标行显示文本不同") && has("PrivateSource35") && !has("PrivateSource34"));
+    click(SE_BACK,0);
+    assert(has("候选0"));
+    click(SE_BACK,0);
+    click(SE_PREVIEW,1);
+    assert(has("候选7") && has("PrivateSource35"));
+    assert(DeleteFileW(path));
+    click(SE_RELOAD,0);
+    assert(!has("PrivateSource") && has("不可用"));
+    click(SE_BACK,0);
+    assert(!job.browser.source.count);
+    click(SE_INSPECT,0);
+    assert(requests == 1 && target_type == V3MF_SCRIPT_STATE && target_id == 0x01000007);
+    show(window,0);
+    tick();
+    assert(!shown.count && !registered->open(0,0));
+    tick();
+    assert(has("排查建议") && job.browser.entry == 2);
+    signal_change(V3MF_EVENT_SESSION_RESET,NULL,NULL);
+    tick();
+    /* The original diagnostic text still contains its old ID. Only the
+     * button must stop offering to resolve it in a different session. */
+    assert(has("玩家概览") && !has("查看当前战局"));
+    click(SE_INSPECT,0);
+    assert(requests == 2 && !target_type && !target_id);
+    linked = 0;
+    click(SE_INSPECT,0);
+    assert(requests == 2 && has("检查器不可用"));
+    click(SE_BACK,0);
+    assert(has("新增 1 条"));
+    click(SE_BACK,0);
+    click(SE_MODS,0);
+    click(SE_NEXT,0);
+    click(SE_BY_MOD,7);
+    assert(has("demo.txt"));
+    assert(DeleteFileW(other) && RemoveDirectoryW(dir));
+    assert(DeleteFileW(baseline) && RemoveDirectoryW(events));
 }
 
 static void test_pages_and_text(void) {
@@ -235,6 +342,7 @@ int main(void) {
     finish_task();
     if (pending) finish_task();
     assert(present && job.store.boundaries == 1 && has("4 次") && !failures);
+    test_diagnostics();
     test_pages_and_text();
     assert(DeleteFileW(logfile) && RemoveDirectoryW(logdir) && RemoveDirectoryW(folder));
     puts("PASS script error panel: scheduling, overload, seen race, stale clicks, drilldown and hidden updates");

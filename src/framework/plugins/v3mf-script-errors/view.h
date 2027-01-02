@@ -8,7 +8,8 @@ enum { SE_PAGE = 6, SE_WIDTH = V3MF_PANEL_MAX_TEXT+1, SE_UNKNOWN = SE_ROOTS };
 typedef enum {
     SE_NONE, SE_HOME, SE_BACK, SE_BY_KIND, SE_MODS, SE_BY_MOD, SE_GROUP, SE_SELECT,
     SE_NEXT, SE_PREV, SE_UNREAD, SE_RECENT, SE_MARK_ALL, SE_MARK_KIND, SE_MARK_ENTRY,
-    SE_MD, SE_JSON, SE_MORE_TEXT, SE_LESS_TEXT
+    SE_MD, SE_JSON, SE_MORE_TEXT, SE_LESS_TEXT, SE_LAYERS, SE_PREVIEW, SE_OPEN_COPY,
+    SE_RELOAD, SE_COMPARE, SE_SAVE, SE_WRITE, SE_INSPECT
 } SeAction;
 
 typedef struct {
@@ -21,6 +22,7 @@ typedef struct {
 } SeRow;
 typedef struct {
     uint32_t count;
+    uint32_t target_type, target_id; /* validated while rendering the button */
     SeRow rows[V3MF_PANEL_MAX_ROWS];
 } SeView;
 typedef struct {
@@ -28,13 +30,19 @@ typedef struct {
     uint64_t total, unread, score;
 } SeRank;
 
-typedef enum { SE_OVERVIEW, SE_PLAYSET, SE_FILES, SE_ITEMS, SE_DETAIL } SeScreen;
+typedef enum {
+    SE_OVERVIEW, SE_PLAYSET, SE_FILES, SE_ITEMS, SE_DETAIL, SE_COPIES, SE_CODE,
+    SE_DIFF, SE_CONFIRM, SE_SCREENS
+} SeScreen;
 
 typedef struct {
     SeScreen screen;
-    uint32_t pages[5], group, entry;
-    int kind, mod, unread, recent;
+    uint32_t pages[SE_SCREENS], group, entry, file, root;
+    int kind, mod, unread, recent, from_diff, from_copies, inspector;
     char notice[SE_WIDTH];
+    SeSource source, reference;
+    const char *diff_error;
+    SeComparison diff;
     SeRank ranks[SE_MAX+1];
 } SeBrowser;
 

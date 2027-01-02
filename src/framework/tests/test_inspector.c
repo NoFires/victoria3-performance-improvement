@@ -212,7 +212,22 @@ static const void *service(const char *key) {
     if (!strcmp(key, V3MF_DATA_SERVICE)) return &metrics;
     abort();
 }
+static const DiagnosticLink *registered;
+static int linked, returns;
+static int back_to_errors(uint32_t type, uint32_t id) {
+    assert(!type && !id && in_tick);
+    ++returns;
+    return 0;
+}
+static const DiagnosticLink other_tool = {sizeof(DiagnosticLink),1,back_to_errors};
+static int register_link(const char *name, const void *table) {
+    assert(!strcmp(name,INSPECTOR_LINK));
+    registered = table;
+    return 0;
+}
 static const void *from(const char *provider, const char *key) {
+    if (!strcmp(provider,"v3mf-script-errors") && !strcmp(key,ERRORS_LINK))
+        return linked ? &other_tool : NULL;
     assert(!strcmp(provider, "v3mf-overlay") && !strcmp(key, V3MF_PANEL_SERVICE));
     return missing_panel ? NULL : &ui;
 }
@@ -232,6 +247,7 @@ static void log_msg(int level, const char *tag, const char *fmt, ...) {
     (void)level; (void)tag; (void)fmt;
 }
 static const V3MF_API api = {
+    .register_service = register_link,
     .api_version = 2, .struct_size = sizeof(api), .get_service = service, .get_service_from = from,
     .on_frame = on_tick, .on_event = on_event, .register_command = reg, .print = console, .log = log_msg
 };
@@ -450,6 +466,24 @@ int main(void) {
     test_overview();
     test_pages();
     test_commands_and_sessions();
+    assert(registered && !contains("脚本错误"));
+    linked = 1;
+    assert(registered->open(999,42)==V3MF_EARG && registered->open(V3MF_SCRIPT_STATE,UINT32_MAX)==V3MF_EARG);
+    single = 0;
+    assert(registered->open(V3MF_SCRIPT_STATE,1)==V3MF_EPERM && !request.pending);
+    single = 1;
+    assert(!registered->open(V3MF_SCRIPT_STATE,0x01000007));
+    pump();
+    assert(contains("勃兰登堡") && contains("返回脚本错误"));
+    click(ERRORS);
+    assert(returns == 1);
+    linked = 0;
+    click(ERRORS);
+    assert(returns == 1 && !contains("返回脚本错误"));
+    assert(!registered->open(V3MF_SCRIPT_STATE,0x01000007));
+    ++session_id;
+    pump();
+    assert(browser.screen == PLAYER);
     assert(clipboard_opens == 2 && !clipboard);
     puts("PASS inspector: 7 types, paging, tracking, full IDs, Unicode, session and stale guards");
     return 0;

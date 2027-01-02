@@ -56,6 +56,19 @@ static int valid_relative(const char *s) {
     return 1;
 }
 
+int se_text_file(const char *path) {
+    if (!path || !valid_relative(path) || strchr(path,'\\')) return 0;
+    const char *sep = strchr(path, '/'), *ext = strrchr(path, '.');
+    if (!sep || !ext || ext <= sep) return 0;
+    for (size_t i=0; i<sizeof(dirs)/sizeof(*dirs); ++i) {
+        if (strlen(dirs[i]) != (size_t)(sep-path) || _strnicmp(path,dirs[i],sep-path)) continue;
+        return !_stricmp(ext, ".txt") || !_stricmp(ext, ".gui") || !_stricmp(ext, ".yml") ||
+               !_stricmp(ext, ".gfx") || !_stricmp(ext, ".asset") || !_stricmp(ext, ".lua") ||
+               !_stricmp(ext, ".json");
+    }
+    return 0;
+}
+
 static uint32_t line_number(const char *s) {
     while (*s == ' ' || *s == '\t') ++s;
     if (*s < '0' || *s > '9') return 0;
@@ -128,13 +141,18 @@ static uint32_t path_id(SeStore *s, const char *name) {
     return s->by_path[pos] = s->files;
 }
 
-static uint32_t group_id(SeStore *s, SeKind kind, const char *body, uint32_t *line) {
+static uint32_t group_id(SeStore *s, SeKind kind, const char *body, SeEntry *entry) {
     char path[SE_PATH] = {0}, other[SE_PATH] = {0};
     const char *where = find_ci(body, "Script location:");
-    const char *end = extract_path(where ? where : body, path, line);
-    if (end && kind == SE_LOCALIZATION) extract_path(end, other, NULL);
+    entry->line = 0;
+    uint32_t second_line = 0;
+    const char *end = extract_path(where ? where : body, path, &entry->line);
+    if (end && kind == SE_LOCALIZATION) extract_path(end, other, &second_line);
     uint32_t a = path_id(s, path), b = path_id(s, other);
     if ((*path && !a) || (*other && !b)) return 0;
+    /* Sorting a pair for grouping must not transfer the line to its peer. */
+    entry->line_file = entry->line ? a : second_line ? b : 0;
+    if (!entry->line) entry->line = second_line;
     if (b && b < a) { uint32_t swap = a; a = b; b = swap; }
     uint32_t pos = (a * 2654435761u + b * 37u + kind) % SE_SLOTS;
     while (s->by_group[pos]) {
@@ -183,7 +201,7 @@ static void commit_record(SeParser *p, SeStore *s) {
         return;
     }
     e = &s->entries[s->count+1];
-    e->group = group_id(s, classify(p->source, p->record), p->record, &e->line);
+    e->group = group_id(s, classify(p->source, p->record), p->record, e);
     if (!e->group || s->used + p->length + strlen(p->source) + 2 > SE_ARENA) {
         ++s->dropped;
         return;
@@ -194,6 +212,7 @@ static void commit_record(SeParser *p, SeStore *s) {
     s->by_text[pos] = ++s->count;
 found:
     ++e->total;
+    if (!p->historical) ++e->current;
     e->last_seq = s->total;
     memcpy(e->last, p->time, sizeof(e->last));
 }
