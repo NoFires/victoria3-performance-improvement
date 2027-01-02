@@ -38,7 +38,7 @@ typedef struct {
 } SeEntry;
 
 typedef struct {
-    uint64_t total, dropped, summaries, invalid, repaired, boundaries;
+    uint64_t total, dropped, summaries, invalid, repaired, boundaries, last_reset;
     uint32_t count, files, groups, used;
     SeEntry entries[SE_MAX + 1];
     SeFile paths[SE_MAX + 1];
@@ -66,7 +66,7 @@ typedef struct {
     unsigned char tail[64];
     SeParser parser;
     uint64_t gaps;
-    int started, full_at_start, waiting, backlog, retry;
+    int started, full_at_start, waiting, backlog, retry, quiet;
     unsigned char buffer[SE_BUDGET];
 } SeReader;
 

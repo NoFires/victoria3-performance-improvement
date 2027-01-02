@@ -42,7 +42,7 @@ typedef struct {
     SeIdentity id;
     HANDLE handle;
     uint64_t size;
-    int active;
+    int number;
 } Segment;
 
 static int same_file(SeIdentity a, SeIdentity b) {
@@ -72,7 +72,7 @@ static int snapshot(const wchar_t *user, Segment *files, int *count, int *hole) 
             return 0;
         }
         Segment f = {{info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
-                      info.ftCreationTime}, h, ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow, i==0};
+                      info.ftCreationTime}, h, ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow, i};
         files[(*count)++] = f;
         for (int j = 0; j+1 < *count; ++j) if (same_file(files[j].id, f.id)) return 0;
         if (previous > i+1) *hole = 1;
@@ -92,6 +92,7 @@ static void resume_at(SeReader *r, const Segment *f) {
     r->started = 1;
     r->id = f->id;
     r->offset = 0;
+    r->quiet = 0;
     memset(&r->parser, 0, sizeof(r->parser));
 }
 
@@ -99,7 +100,6 @@ static int advance(SeReader *r, SeStore *s, Segment *files, int count, int hole)
     int i = 0;
     if (!r->started) {
         if (hole && !r->retry++) return 0;
-        if (hole) ++r->gaps;
         r->full_at_start = count == SE_SEGMENTS;
         resume_at(r, files);
     } else {
@@ -124,11 +124,15 @@ static int advance(SeReader *r, SeStore *s, Segment *files, int count, int hole)
     DWORD left = SE_BUDGET;
     for (; i < count; ++i) {
         Segment *f = &files[i];
-        if (!same_file(r->id, f->id)) resume_at(r, f);
+        if (!same_file(r->id, f->id)) {
+            if (i && files[i-1].number > f->number + 1) ++r->gaps;
+            resume_at(r, f);
+        }
         uint64_t available = f->size - r->offset;
         DWORD n = available > left ? left : (DWORD)available;
         if (n) {
             if (!read_at(f->handle, r->offset, r->buffer, n)) return 0;
+            r->quiet = 0;
             se_feed(&r->parser, s, r->buffer, n);
             size_t keep = n < sizeof(r->tail) ? sizeof(r->tail) - n : 0;
             if (keep > r->offset) keep = (size_t)r->offset;
@@ -142,11 +146,15 @@ static int advance(SeReader *r, SeStore *s, Segment *files, int count, int hole)
             left -= n;
         }
         if (r->offset < f->size) { r->backlog = 1; return 1; }
-        if (!f->active) se_flush(&r->parser, s);
+        if (f->number) se_flush(&r->parser, s);
         /* Defer the last record until a quiet poll, so an Error: and its
          * Script location: written separately can be joined. Never flush a
          * partial physical line from an active file. */
-        else if (!n && !r->parser.fill) se_flush(&r->parser, s);
+        else if (!n && r->parser.active && !r->parser.fill) {
+            int incomplete = strstr(r->parser.record, "Script system error!") &&
+                             !strstr(r->parser.record, "Script location:");
+            if (!incomplete || ++r->quiet >= 4) se_flush(&r->parser, s);
+        }
     }
     r->backlog = 0;
     return 1;

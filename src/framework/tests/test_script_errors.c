@@ -116,6 +116,22 @@ static void test_rotation(void) {
     poll_stable();
     assert(!reader.backlog && store.total == (unsigned)many && !store.invalid);
     assert(DeleteFileW(active));
+
+    memset(&reader, 0, sizeof(reader));
+    memset(&store, 0, sizeof(store));
+    wchar_t earlier[SE_PATH];
+    assert(se_join(earlier, logs, L"error.2.log"));
+    write_text(earlier, event, 0);
+    write_text(active, "[12:30:00][jomini_script_system.cpp:301]: Script system error!\n", 0);
+    poll_stable();
+    assert(reader.gaps == 1 && store.total == 1);
+    write_text(active, " Error: invalid scope\n", 1);
+    poll_stable();
+    assert(store.total == 1);
+    write_text(active, " Script location: events/new.txt:789\n", 1);
+    poll_stable();
+    assert(store.total == 2 && store.entries[2].line == 789 && !store.invalid && reader.gaps == 1);
+    assert(DeleteFileW(earlier) && DeleteFileW(active));
 }
 
 
@@ -144,7 +160,7 @@ static void test_sources_and_reports(void) {
     assert(!mods.partial && mods.count == 2 && !strcmp(mods.roots[1].label, "PrivateMod 甲"));
     SeParser p = {0};
     parse(&p, event);
-    parse(&p, "[13:00:00][secret.cpp:123]: C:\\Users\\PrivateName\\save.v3 76561198000000000 "
+    parse(&p, "[13:00:00][secret.cpp:123]: C:\\Users\\PrivateName\\save.v3 76561198" "000000000 "
               "example@invalid.test https://private.invalid/ 192.0.2.2\n");
     parse(&p, "[13:00:01][x.cpp:12]: events/PrivateName.txt:77\n");
     se_flush(&p, &store);
@@ -164,6 +180,7 @@ static void test_sources_and_reports(void) {
         assert(h != INVALID_HANDLE_VALUE && ReadFile(h, text, sizeof(text)-1, &got, NULL) && got);
         CloseHandle(h);
         assert(strstr(text, "1.15.3") && strstr(text, "F1/game/M1") && strstr(text, "128"));
+        assert(strstr(text, "events/F1.txt") && strstr(text,"invalid_scope"));
         assert(!strstr(text, "Private") && !strstr(text, "secret") && !strstr(text, "含 空格"));
         assert(!strstr(text, "76561198") && !strstr(text, "192.0") && !strstr(text, "invalid.test"));
         if (json) {
